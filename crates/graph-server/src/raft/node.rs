@@ -539,6 +539,13 @@ impl RaftNode {
         log_store.set_observer(p.append_observer.clone());
         let disk_stall = DiskStall::new();
         disk_stall.set_guard(Some(p.disk.clone()));
+        // Every snapshot build checks the guard first (issue #348): the
+        // start-up repairs below, and openraft's own rebuild inside
+        // `Raft::new` when there is no snapshot on disk and the log was
+        // purged, which would otherwise start a full copy of the store on a
+        // nearly full volume. That rebuild's refusal is not fatal (the
+        // builder answers "not built"; the policy builds once space frees).
+        p.snapshots.set_disk_guard(Some(p.disk.clone()));
         log_store.set_disk_stall(disk_stall.clone());
         log_store.set_reopen_backend(p.storage_backend.clone());
         {
@@ -1514,7 +1521,10 @@ pub const DUTY_FLOOR_MIN: Duration = Duration::from_secs(5);
 /// leads would get M and then need entries this node never had, forever.
 /// So when the store's marker is above the current snapshot and the log
 /// does not reach the marker, a snapshot of the store is built now, before
-/// openraft starts. Returns whether it built one.
+/// openraft starts. Returns whether it built one. Without room for that
+/// copy the disk guard refuses the build at once (issue #348) and the start
+/// fails with its `disk full` error: serving without the snapshot is not
+/// safe, and the copy would only fill the disk and fail anyway.
 pub fn repair_stale_snapshot(
     slot: &StoreSlot,
     snaps: &SnapshotDir,
