@@ -586,8 +586,12 @@ impl RedbLogStore {
         drop(db);
         if let Err(e) = res {
             // redb's compaction commits with two-phase commits: the file is
-            // valid as of its last completed commit (the log intact), and a
-            // later purge or start retries.
+            // valid as of its last completed commit (the log intact). As
+            // before, the next purge retries only once the file has grown
+            // by `COMPACT_SLACK` (a failing disk is not retried on every
+            // purge); a start retries regardless.
+            self.compacted_bytes
+                .store(self.file_bytes(), Ordering::Relaxed);
             tracing::warn!(
                 error = %e,
                 took_ms = started.elapsed().as_millis() as u64,
