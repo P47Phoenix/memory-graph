@@ -316,6 +316,40 @@ impl PowerCutDisk {
         lock(&self.state(path)).events.clone()
     }
 
+    /// Put a file at `path` holding `bytes`, all of them durable (a file
+    /// copied in from the real file system, or an image taken with
+    /// [`image`](Self::image)). Replaces whatever was there; old handles
+    /// write nowhere.
+    pub fn seed(&self, path: &Path, bytes: Vec<u8>) {
+        let mut g = self
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(old) = g.get(path) {
+            lock(old).dead = true;
+        }
+        g.insert(
+            path.to_path_buf(),
+            Arc::new(Mutex::new(FileState {
+                durable: bytes.clone(),
+                current: bytes,
+                ..FileState::default()
+            })),
+        );
+    }
+
+    /// What reads of `path` see right now, synced or not: what a process
+    /// killed at this moment leaves (the OS still writes back its cache),
+    /// as opposed to what a power cut leaves.
+    pub fn image(&self, path: &Path) -> Vec<u8> {
+        lock(&self.state(path)).current.clone()
+    }
+
+    /// The size of `path` as reads see it.
+    pub fn file_len(&self, path: &Path) -> u64 {
+        lock(&self.state(path)).current.len() as u64
+    }
+
     /// Bytes written to `path` but not synced yet.
     pub fn unsynced(&self, path: &Path) -> bool {
         let st = self.state(path);

@@ -297,3 +297,52 @@ pub struct Watchdog {
 
 /// The default [`watchdog`] limit of a cluster test.
 pub const TEST_LIMIT: Duration = Duration::from_secs(300);
+
+/// Make the stopped Raft log at `log` mostly free pages, with its live
+/// pages above the free ones, so a compaction has to move them (issue
+/// #340). Writes 24 MiB to a table of its own, rewrites every row of the
+/// Raft tables with the same bytes (their new pages land above the pad),
+/// then deletes the pad. The log's contents are unchanged.
+pub fn pad_raft_log(log: &Path) {
+    const PAD: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("pad_340");
+    const LOG: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("raft_log");
+    const META: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("raft_meta");
+    use redb::ReadableTable;
+    let db = redb::Database::create(log).unwrap();
+    let wt = db.begin_write().unwrap();
+    {
+        let mut t = wt.open_table(PAD).unwrap();
+        for i in 0..24u64 {
+            t.insert(i, vec![i as u8; 1 << 20].as_slice()).unwrap();
+        }
+    }
+    wt.commit().unwrap();
+    let wt = db.begin_write().unwrap();
+    {
+        let mut t = wt.open_table(LOG).unwrap();
+        let rows: Vec<(u64, Vec<u8>)> = t
+            .iter()
+            .unwrap()
+            .map(|r| r.map(|(k, v)| (k.value(), v.value().to_vec())).unwrap())
+            .collect();
+        for (k, v) in rows {
+            t.insert(k, v.as_slice()).unwrap();
+        }
+        let mut m = wt.open_table(META).unwrap();
+        let rows: Vec<(String, Vec<u8>)> = m
+            .iter()
+            .unwrap()
+            .map(|r| {
+                r.map(|(k, v)| (k.value().to_string(), v.value().to_vec()))
+                    .unwrap()
+            })
+            .collect();
+        for (k, v) in rows {
+            m.insert(k.as_str(), v.as_slice()).unwrap();
+        }
+    }
+    wt.commit().unwrap();
+    let wt = db.begin_write().unwrap();
+    wt.delete_table(PAD).unwrap();
+    wt.commit().unwrap();
+}
