@@ -1408,8 +1408,11 @@ fn delete_org_and_repo() {
     assert_eq!(describe(), ["other/a"]);
 }
 
-/// `vacuum --compact` (ADR 0003 story 3, slice 3f): works end to end and
-/// does not change query results.
+/// `vacuum --compact` (ADR 0003 story 3, slice 3f; #349): works end to end
+/// and does not change query results. On a fresh store there is little to
+/// reclaim, so it skips the rebuild and says why; `--force-compact` and
+/// `--compact-min-reclaim 0` rebuild anyway; after pruning most of the
+/// store a plain `--compact` rebuilds and shrinks the file.
 #[test]
 fn vacuum_compact_flag() {
     let d = tempfile::tempdir().unwrap();
@@ -1418,23 +1421,97 @@ fn vacuum_compact_flag() {
     // Enough distinct, sizeable tokens per file that pruning almost all of
     // them frees whole pages, not just a handful of table rows (a handful
     // of dead rows can still fit in already-allocated pages, so the file
-    // would not visibly shrink even though `compact` worked).
-    for i in 0..60 {
-        let body: String = (0..40)
-            .map(|j| format!("fn f{i}_{j}_{}() {{}}\n", "x".repeat(20)))
+    // would not visibly shrink even though `compact` worked), and enough
+    // files that the store is well above the few MiB a compact rebuilds
+    // even a tiny store to (else pruning cannot reach the threshold).
+    const FILES: usize = 250;
+    for i in 0..FILES {
+        let body: String = (0..100)
+            .map(|j| format!("fn f{i}_{j}_{}(a{j}: u{i}) {{}}\n", "x".repeat(20)))
             .collect();
         std::fs::write(root.join(format!("f{i}.rs")), body).unwrap();
     }
     let r = root.to_str().unwrap();
     let db = d.path().join("g").to_string_lossy().into_owned();
+    let size = || std::fs::metadata(&db).unwrap().len();
 
-    let (ok, out, err) = run(&["--db", &db, "index", "--org", "o", "--repo", "p", r]);
+    // --deterministic: how far redb grows a fresh file depends on commit
+    // timing (#302); fixed batches make it the same file on every run
+    // (measured 17379328 bytes, 0% estimated reclaim).
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "p",
+        "--deterministic",
+        r,
+    ]);
     assert!(ok, "{out}{err}");
 
+    // Fresh: skipped, with the estimate, the threshold and the way out.
+    let before = size();
     let (ok, out, err) = run(&["--db", &db, "vacuum", "--compact"]);
     assert!(ok, "{out}{err}");
     assert!(out.contains("vacuum:"), "{out}");
-    assert!(out.contains("compact:"), "{out}");
+    assert!(
+        out.contains("compact: skipped, estimated reclaim ")
+            && out.contains("is below the 15% threshold (--compact-min-reclaim)")
+            && out.contains("pass --force-compact to compact anyway"),
+        "{out}"
+    );
+    assert!(!out.contains(" bytes -> "), "{out}");
+    assert_eq!(size(), before, "a skipped compact leaves the file alone");
+    // A threshold of its own: still skipped at 50%.
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "vacuum",
+        "--compact",
+        "--compact-min-reclaim",
+        "50",
+    ]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("below the 50% threshold"), "{out}");
+
+    // Forced: rebuilt whatever the estimate.
+    let (ok, out, err) = run(&["--db", &db, "vacuum", "--compact", "--force-compact"]);
+    assert!(ok, "{out}{err}");
+    assert!(
+        out.contains("compact: running, estimated reclaim ") && out.contains(", forced"),
+        "{out}"
+    );
+    assert!(
+        out.contains("compact: ") && out.contains(" bytes -> "),
+        "{out}"
+    );
+    // 0 always rebuilds.
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "vacuum",
+        "--compact",
+        "--compact-min-reclaim",
+        "0",
+    ]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("at least the 0% threshold"), "{out}");
+    assert!(out.contains(" bytes -> "), "{out}");
+
+    // Usage errors: the knobs need --compact; the threshold is a percent.
+    for args in [
+        &["vacuum", "--force-compact"][..],
+        &["vacuum", "--compact-min-reclaim", "20"],
+        &["vacuum", "--compact", "--compact-min-reclaim", "101"],
+        &["vacuum", "--compact", "--compact-min-reclaim", "-1"],
+    ] {
+        let mut a = vec!["--db", db.as_str()];
+        a.extend_from_slice(args);
+        let (ok, out, err) = run(&a);
+        assert!(!ok, "{args:?} must be refused: {out}{err}");
+    }
 
     let f3_tok = format!("f3_0_{}", "x".repeat(20));
     let (ok, out, _) = run(&["--db", &db, "search", &f3_tok, "--json"]);
@@ -1446,19 +1523,29 @@ fn vacuum_compact_flag() {
     // just runs without error: this is the property the whole feature
     // exists for, and a CLI-level assertion on it (not just a library-level
     // one) catches a future regression that silently reorders vacuum and
-    // compact, or breaks the CLI's own stats reporting.
-    for i in 1..60 {
+    // compact, or breaks the CLI's own stats reporting. No --force-compact:
+    // the estimate itself must say it is worth it.
+    for i in 1..FILES {
         std::fs::remove_file(root.join(format!("f{i}.rs"))).unwrap();
     }
     let (ok, out, err) = run(&[
         "--db", &db, "index", "--org", "o", "--repo", "p", "--prune", r,
     ]);
     assert!(ok, "{out}{err}");
-    let before = std::fs::metadata(&db).unwrap().len();
+    let before = size();
     let (ok, out, err) = run(&["--db", &db, "vacuum", "--compact"]);
     assert!(ok, "{out}{err}");
-    let after = std::fs::metadata(&db).unwrap().len();
+    assert!(
+        out.contains("compact: running, estimated reclaim ")
+            && out.contains("at least the 15% threshold"),
+        "{out}"
+    );
+    let after = size();
     assert!(after < before, "before={before} after={after} {out}");
+    assert!(
+        out.contains(&format!("compact: {before} bytes -> {after} bytes")),
+        "{out}"
+    );
 
     let f0_tok = format!("f0_0_{}", "x".repeat(20));
     let (ok, out, _) = run(&["--db", &db, "search", &f0_tok, "--json"]);
@@ -3292,11 +3379,15 @@ fn index_reindex_compact() {
         v
     };
     let before = answers();
-    // A real replace compacts, with no hint left over.
+    // A real replace reaches the compact decision, with no hint left over.
+    // This store is far below the few MiB a compact rebuilds even a tiny
+    // store to, so it skips with the default threshold (#349) and names the
+    // way to force it; size_gate's corpus run checks a real compact.
     let (ok, out, err) = idx(&["--reindex", "--compact"], &s);
     assert!(ok, "{out}{err}");
     assert!(
-        out.contains("compact: ") && out.contains(" bytes -> "),
+        out.contains("compact: skipped, estimated reclaim ")
+            && out.contains("vacuum --compact --force-compact"),
         "{out}"
     );
     assert!(!err.contains("hint:"), "{err}");

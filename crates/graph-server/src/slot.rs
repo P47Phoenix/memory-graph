@@ -335,8 +335,116 @@ impl StoreSlot {
     /// `V2Store::compact` under the write lock (ADR 0004 D5: node-local,
     /// never replicated).
     pub fn compact(&self) -> Result<CompactStats, StoreError> {
+        self.compact_with(0, true)
+    }
+
+    /// [`compact`](Self::compact) only when it is worth it (#349,
+    /// `V2Store::compact_with`): forced, or estimated to reclaim at least
+    /// `min_reclaim_percent` of the file. Logs the decision at info.
+    ///
+    /// **Pinned pages.** redb cannot release pages freed after an older
+    /// read transaction began, so while a Raft snapshot build or a client
+    /// snapshot handle is open the allocated-page count is inflated and the
+    /// reclaim under-estimated (a store that compacted 68.7 -> 49.9 GB during
+    /// a build would look not worth it). So the estimate is taken under the
+    /// write lock, which waits for any snapshot build (builds hold the read
+    /// lock for their whole copy) and stops new reads:
+    /// - worth it: compact (the usual swap: handles dropped and drained);
+    /// - not worth it and no snapshot handle open: no handle pins pages, so
+    ///   skip, without dropping anything or swapping. Close to exact, not
+    ///   guaranteed: a request still reading a just-closed or expired
+    ///   handle (holding its `Arc` until it finishes) can still pin pages,
+    ///   so a rare, transient skip is possible; `--force-compact` gets past
+    ///   it;
+    /// - not worth it but handles open: they may pin pages, so the handles
+    ///   are dropped and drained (as for a compact) and the decision is
+    ///   made again. That skip, if it still skips, has dropped the handles
+    ///   (logged).
+    ///
+    /// **Cost of a skip.** A non-forced compact takes the write lock even
+    /// when it ends up skipping. If a Raft snapshot build is running it
+    /// waits for the whole build, and while it waits new reads and Raft
+    /// apply queue behind it (the lock prefers a waiting writer). Run
+    /// `vacuum --compact` outside snapshot builds (the server logs a running
+    /// build's progress; `cluster status` shows the snapshot index and open
+    /// handles).
+    ///
+    /// Forced: compacts straight away, no separate estimate first.
+    pub fn compact_with(
+        &self,
+        min_reclaim_percent: u32,
+        force: bool,
+    ) -> Result<CompactStats, StoreError> {
         self.file_based("compact")?;
-        self.replace(|store| store.compact())
+        let stats = if force {
+            self.replace(|store| store.compact_with(min_reclaim_percent, true))?
+        } else {
+            let g = self
+                .store
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let store = g.as_ref().ok_or_else(|| {
+                StoreError::Locked(format!("store `{}` is closed", self.path.display()))
+            })?;
+            let est = store.compact_estimate()?;
+            let handles = self.snapshots.len();
+            let worth_it = est.should_compact(min_reclaim_percent, false);
+            drop(g);
+            if !worth_it && handles == 0 {
+                CompactStats {
+                    before_bytes: est.file_bytes,
+                    after_bytes: est.file_bytes,
+                    skipped: true,
+                    forced: false,
+                    live_bytes: est.live_bytes,
+                    estimated_reclaim_bytes: est.reclaim_bytes,
+                    min_reclaim_percent,
+                }
+            } else {
+                if !worth_it {
+                    tracing::info!(
+                        snapshot_handles = handles,
+                        file_bytes = est.file_bytes,
+                        live_bytes = est.live_bytes,
+                        estimated_reclaim_bytes = est.reclaim_bytes,
+                        min_reclaim_percent,
+                        "compact: open snapshot handles may pin freed pages; dropping them to \
+                         estimate again"
+                    );
+                }
+                // Decided again under the write lock, after the handles
+                // are drained.
+                self.replace(|store| store.compact_with(min_reclaim_percent, false))?
+            }
+        };
+        let pct = graph_store::CompactEstimate {
+            file_bytes: stats.before_bytes,
+            reclaim_bytes: stats.estimated_reclaim_bytes,
+            ..Default::default()
+        }
+        .reclaim_percent();
+        if stats.skipped {
+            tracing::info!(
+                file_bytes = stats.before_bytes,
+                live_bytes = stats.live_bytes,
+                estimated_reclaim_bytes = stats.estimated_reclaim_bytes,
+                estimated_reclaim_percent = pct,
+                min_reclaim_percent,
+                "compact skipped: the estimated reclaim is below the threshold"
+            );
+        } else {
+            tracing::info!(
+                before_bytes = stats.before_bytes,
+                after_bytes = stats.after_bytes,
+                live_bytes = stats.live_bytes,
+                estimated_reclaim_bytes = stats.estimated_reclaim_bytes,
+                estimated_reclaim_percent = pct,
+                min_reclaim_percent,
+                force,
+                "compact ran"
+            );
+        }
+        Ok(stats)
     }
 
     /// Close the store, replace its file by the snapshot at `src`
@@ -396,6 +504,98 @@ impl StoreSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store well above the few MiB a compact rebuilds even a tiny one to,
+    /// with `gone` holding most of it. Sized so that, after deleting `gone`
+    /// with a snapshot handle open, the pinned pages push the live count
+    /// over the next power of two (the estimate says "not worth it"), while
+    /// the exact count is under it (worth it). The pinned case needs live
+    /// above 8 MiB with the file under about 21 MB: roughly 20% margins
+    /// either way. A codec or redb change that shrinks storage by ~20%
+    /// trips the test's precondition assert (it fails loudly, never passes
+    /// falsely); resize the fixture then.
+    fn big_slot(d: &Path) -> Arc<StoreSlot> {
+        let slot =
+            StoreSlot::open(&d.join("g.redb"), vec![], None, Duration::from_secs(900)).unwrap();
+        for (repo, files) in [("keep", 60), ("gone", 200)] {
+            slot.with_store(|s| {
+                for i in 0..files {
+                    let src: String = (0..80)
+                        .map(|j| format!("fn f_{repo}_{i}_{j}(x_{j}: u{j}) {{ y_{i}_{j} }}\n"))
+                        .collect();
+                    graph_store::Store::index_bytes(
+                        s,
+                        "o",
+                        repo,
+                        &format!("f{i}.rs"),
+                        src.as_bytes(),
+                        None,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        slot
+    }
+
+    /// #349: an open snapshot handle pins the pages a later delete frees, so
+    /// an estimate taken while it is open sees them as live and says "not
+    /// worth it". The compact must not trust that: it drops the handles and
+    /// decides again, and compacts.
+    #[test]
+    fn a_snapshot_handle_pinning_freed_pages_does_not_make_compact_skip() {
+        let d = tempfile::tempdir().unwrap();
+        let slot = big_slot(d.path());
+        let id = slot
+            .with_store(|s| Ok(slot.snapshots().open(7, s).unwrap()))
+            .unwrap();
+        slot.with_store(|s| graph_store::Store::delete_scope(s, "o", Some("gone"), false))
+            .unwrap();
+        slot.with_store(graph_store::Store::vacuum).unwrap();
+        let pinned = slot.with_store(|s| s.compact_estimate()).unwrap();
+        assert!(
+            !pinned.should_compact(graph_store::DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, false),
+            "the handle pins the freed pages: {pinned:?}"
+        );
+        let st = slot
+            .compact_with(graph_store::DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, false)
+            .unwrap();
+        assert!(!st.skipped && !st.forced, "{st:?}");
+        assert!(st.after_bytes < st.before_bytes, "{st:?}");
+        assert!(slot.snapshots().get(id).is_err(), "the handle was dropped");
+    }
+
+    /// A skip with no snapshot handle open keeps everything as it was, and
+    /// a skip with one open re-decides on exact numbers (dropping it).
+    #[test]
+    fn compact_skips_without_handles_and_redecides_with_them() {
+        let d = tempfile::tempdir().unwrap();
+        let slot = StoreSlot::open(
+            &d.path().join("g.redb"),
+            vec![],
+            None,
+            Duration::from_secs(900),
+        )
+        .unwrap();
+        slot.with_store(|s| {
+            graph_store::Store::index_bytes(s, "o", "r", "a.rs", b"fn a() {}", None)
+        })
+        .unwrap();
+        let st = slot.compact_with(15, false).unwrap();
+        assert!(st.skipped && st.live_bytes > 0, "{st:?}");
+        let id = slot
+            .with_store(|s| Ok(slot.snapshots().open(7, s).unwrap()))
+            .unwrap();
+        let st = slot.compact_with(15, false).unwrap();
+        assert!(
+            st.skipped,
+            "a tiny store is not worth it either way: {st:?}"
+        );
+        assert!(slot.snapshots().get(id).is_err(), "dropped to re-decide");
+        let st = slot.compact().unwrap();
+        assert!(!st.skipped && st.forced, "{st:?}");
+    }
 
     /// A request still reading a dropped snapshot view keeps the old file
     /// open: the swap waits for it and, past the drain timeout, refuses

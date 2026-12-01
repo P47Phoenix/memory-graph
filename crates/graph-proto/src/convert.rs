@@ -686,15 +686,27 @@ impl From<CompactStats> for pb::CompactStats {
         pb::CompactStats {
             before_bytes: s.before_bytes,
             after_bytes: s.after_bytes,
+            skipped: s.skipped,
+            forced: s.forced,
+            live_bytes: s.live_bytes,
+            estimated_reclaim_bytes: s.estimated_reclaim_bytes,
+            min_reclaim_percent: s.min_reclaim_percent,
         }
     }
 }
 
+/// An older server leaves the #349 fields unset: `skipped = false` (it
+/// always compacts) and a zero estimate.
 impl From<pb::CompactStats> for CompactStats {
     fn from(s: pb::CompactStats) -> Self {
         CompactStats {
             before_bytes: s.before_bytes,
             after_bytes: s.after_bytes,
+            skipped: s.skipped,
+            forced: s.forced,
+            live_bytes: s.live_bytes,
+            estimated_reclaim_bytes: s.estimated_reclaim_bytes,
+            min_reclaim_percent: s.min_reclaim_percent,
         }
     }
 }

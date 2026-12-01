@@ -176,7 +176,21 @@ message SysInfoResponse {
   string json = 1;
 }
 
-message CompactRequest {}
+// #349: the server compacts only when it estimates the compact reclaims at
+// least `min_reclaim_percent` of the store file, or when `force` is set.
+// Both fields were added later. A request without a threshold (an older
+// client) keeps the old behaviour: an unconditional compact (reported as
+// `forced`). New clients always send one, by default 15
+// (`DEFAULT_COMPACT_MIN_RECLAIM_PERCENT`). An older server ignores both
+// and always compacts (its response reports `skipped = false` and no
+// estimate).
+message CompactRequest {
+  // Unset: compact unconditionally (the pre-#349 behaviour). 0: compact
+  // whatever the estimate. New clients send 15 unless told otherwise.
+  optional uint32 min_reclaim_percent = 1;
+  // Compact whatever the estimate (`vacuum --force-compact`).
+  bool force = 2;
+}
 message CompactResponse { CompactStats stats = 1; }
 
 message ShutdownRequest {

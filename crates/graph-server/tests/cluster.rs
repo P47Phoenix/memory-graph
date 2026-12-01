@@ -1943,7 +1943,9 @@ fn compact_writes_no_log_entry() {
     let c = connect(s.endpoint());
     index_files(&c, "o", "r", &(0..5).map(small_file).collect::<Vec<_>>());
     let before = c.admin_status().unwrap();
-    c.admin_compact().unwrap();
+    // Forced: a small store is not worth compacting by the default (#349).
+    let st = c.admin_compact_with(Some(15), true).unwrap();
+    assert!(!st.skipped && st.forced, "{st:?}");
     let after = c.admin_status().unwrap();
     assert_eq!(after.last_log_index, before.last_log_index);
     assert_eq!(after.applied_index, before.applied_index);

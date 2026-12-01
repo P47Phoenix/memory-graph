@@ -510,9 +510,32 @@ fn health_cluster_and_sysinfo() {
     assert_eq!(j["node_id"], 1);
     assert!(j["report"].is_object() && j["report"].get("text").is_none());
     // vacuum through the server, with the server's own compact.
+    // #349: the server estimates and decides; this small store is not worth
+    // it by the default threshold, a forced one runs, and a threshold of 0
+    // the client sends runs too.
     let v = ok(&["--server", &addr, "vacuum", "--compact"]);
     assert!(
-        v.contains("vacuum: removed") && v.contains("compact: "),
+        v.contains("vacuum: removed")
+            && v.contains("compact: skipped, estimated reclaim ")
+            && v.contains("below the 15% threshold")
+            && !v.contains(" bytes -> "),
+        "{v}"
+    );
+    let v = ok(&["--server", &addr, "vacuum", "--compact", "--force-compact"]);
+    assert!(
+        v.contains("compact: running, ") && v.contains(", forced") && v.contains(" bytes -> "),
+        "{v}"
+    );
+    let v = ok(&[
+        "--server",
+        &addr,
+        "vacuum",
+        "--compact",
+        "--compact-min-reclaim",
+        "0",
+    ]);
+    assert!(
+        v.contains("at least the 0% threshold") && v.contains(" bytes -> "),
         "{v}"
     );
     server.shutdown();
@@ -591,6 +614,11 @@ fn delete_over_server() {
     assert_eq!(v["deleted"]["repos"], serde_json::json!(["b"]));
     assert_eq!(v["deleted"]["org_removed"], true);
     assert!(v["compact"]["after_bytes"].is_u64(), "{out}");
+    // #349: a tiny store; the server skipped the compact by the default
+    // threshold and says so, with its estimate.
+    assert_eq!(v["compact"]["skipped"], true, "{out}");
+    assert_eq!(v["compact"]["min_reclaim_percent"], 15, "{out}");
+    assert!(v["compact"]["live_bytes"].as_u64().unwrap() > 0, "{out}");
     assert_eq!(repos(), ["keep/a"]);
     let sym = ok(&["--server", &addr, "symbols", "*", "--json"]);
     assert!(!sym.contains("acme") && sym.contains("keep_a"), "{sym}");

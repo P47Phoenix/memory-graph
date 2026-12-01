@@ -228,10 +228,34 @@ impl RemoteStore {
         .map(|r| r.into_inner().json)
     }
 
-    /// `Admin.Compact` (`vacuum --compact` on the server's file).
+    /// `Admin.Compact` (`vacuum --compact` on the server's file) with the
+    /// default threshold, sent explicitly (#349: the server skips the
+    /// compact unless it would reclaim at least 15% of the file). See
+    /// [`admin_compact_with`](Self::admin_compact_with).
     pub fn admin_compact(&self) -> Result<CompactStats> {
+        self.admin_compact_with(
+            Some(graph_store::DEFAULT_COMPACT_MIN_RECLAIM_PERCENT),
+            false,
+        )
+    }
+
+    /// `Admin.Compact` with a threshold in percent of the store file, or
+    /// `force` (compact whatever the estimate). `None` sends no threshold,
+    /// as a pre-#349 client does: the server then compacts unconditionally.
+    /// The stats say whether it was skipped. An older server ignores both
+    /// and always compacts.
+    pub fn admin_compact_with(
+        &self,
+        min_reclaim_percent: Option<u32>,
+        force: bool,
+    ) -> Result<CompactStats> {
         let r = self.run(self.conn.call(Kind::Read, |ch| async move {
-            admin_client(ch).compact(pb::CompactRequest {}).await
+            admin_client(ch)
+                .compact(pb::CompactRequest {
+                    min_reclaim_percent,
+                    force,
+                })
+                .await
         }))?;
         Ok(r.into_inner().stats.unwrap_or_default().into())
     }
