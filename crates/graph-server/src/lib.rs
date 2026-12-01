@@ -74,7 +74,7 @@ pub use disk::{DiskGuard, FreeSpaceProbe};
 pub use extractors::{extractors_hash, SharedExtractor};
 pub use lock::LockFile;
 pub use paths::{InitMode, JoinSpec, NodeJson, NodePaths};
-pub use raft::network::FaultPlan;
+pub use raft::network::{FaultPlan, SentSnapshot};
 pub use raft::RaftSettings;
 pub use server::{
     run_blocking, run_blocking_with, start, Running, ServeConfig, ShutdownHandle, SysInfoFn,
