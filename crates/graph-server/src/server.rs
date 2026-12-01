@@ -81,10 +81,12 @@ pub struct ServeConfig {
     /// [`RaftSettings::cluster`] (`--data-dir`) or
     /// [`RaftSettings::standalone`] (`--db`).
     pub raft: Option<RaftSettings>,
-    /// The disk guard (`--min-free-disk`): writes and snapshot builds are
-    /// refused (`RESOURCE_EXHAUSTED`) while the volume has less than this
-    /// plus one snapshot copy free. 0 (the library default) turns it off;
-    /// the CLI passes its own default.
+    /// The disk guard (`--min-free-disk`): writes and copies of the store
+    /// (copy snapshot builds, on-demand copies) are refused
+    /// (`RESOURCE_EXHAUSTED`) while the volume has less than this plus one
+    /// snapshot copy free; a reference snapshot build (ADR 0014) is never
+    /// checked. 0 (the library default) turns the write check off; the CLI
+    /// passes its own default.
     pub min_free_disk: u64,
     /// The free-space probe (tests inject a fake one); `None`: the system's.
     pub free_space_probe: Option<FreeSpaceProbe>,

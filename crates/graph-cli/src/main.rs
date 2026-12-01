@@ -725,10 +725,11 @@ enum Cmd {
         /// not mean the write was not applied; retries are idempotent
         #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..))]
         quorum_loss_timeout: Option<u64>,
-        /// Refuse writes and snapshot builds (RESOURCE_EXHAUSTED) while the volume has less than
-        /// this free plus one snapshot copy: a size (K/M/G) or a percentage of the volume such as
-        /// 5%. --data-dir default: 5% of the volume, clamped to 2-32 GiB. --db default: off (a
-        /// snapshot build still waits for room for one copy of the store)
+        /// Refuse writes and copies of the store (RESOURCE_EXHAUSTED) while the volume has less
+        /// than this free plus one snapshot copy: a size (K/M/G) or a percentage of the volume
+        /// such as 5%. --data-dir default: 5% of the volume, clamped to 2-32 GiB. --db default:
+        /// off (a copy, a --snapshot-mode copy build or `cluster snapshot --out`/`--upload`,
+        /// still waits for room for one copy of the store; a reference snapshot needs none)
         #[arg(long, value_parser = graph_cli::diskinfo::parse_min_free)]
         min_free_disk: Option<graph_cli::diskinfo::MinFree>,
         /// How long an open snapshot handle (a paging client's frozen view) may live: seconds, or with
