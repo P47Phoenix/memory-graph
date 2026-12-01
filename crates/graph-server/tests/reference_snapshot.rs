@@ -817,3 +817,123 @@ fn an_upload_past_its_deadline_continues_in_the_background() {
     wait_until("the copy to be removed", || export_temps(&db).is_empty());
     only_references(&snaps_dir(&db));
 }
+
+// --- QA round: the policy path on a full volume, the start-up move, the
+// --- membership backstop ---
+
+/// #348's steady state with references: a full volume (1 byte free,
+/// `--min-free-disk 0`) never holds up a build, so the policy alone (no
+/// `cluster snapshot`) snapshots and purges the log as writes come in.
+#[test]
+fn the_policy_purges_on_a_full_volume_without_a_trigger() {
+    let _w = watchdog("policy_full_volume", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let s = TestServer::start_with(&db, exts(), |c| {
+        c.raft = Some(settings());
+        c.min_free_disk = 0;
+        c.free_space_probe = Some(Arc::new(|_| Some(1)));
+    });
+    let c = client(&s);
+    index_some(&c, 0, 12);
+    let raft = s.running().unwrap().raft.raft.clone();
+    wait_until("the policy to snapshot and purge", || {
+        let m = raft.metrics().borrow().clone();
+        m.purged.is_some_and(|p| p.index >= 5)
+    });
+    let node = s.running().unwrap().raft.clone();
+    assert_eq!(node.snapshots.built(), 0);
+    assert!(node.snapshots.references_built() >= 1);
+    assert_eq!(node.snapshots.blocked(), None, "never postponed");
+    only_references(&snaps_dir(&db));
+}
+
+/// An upgraded (or `--snapshot-mode copy`) server with a copy on disk and
+/// an unpurged log, started in reference mode on a full volume: the copy
+/// is replaced by a reference without the disk guard, and the log is
+/// purged up to it at start-up, with no write and no `cluster snapshot`.
+#[test]
+fn a_copy_server_moved_to_references_purges_at_start_on_a_full_volume() {
+    let _w = watchdog("move_purges_at_start", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let probe = |f: &Arc<AtomicU64>| {
+        let f = Arc::clone(f);
+        let p: graph_server::FreeSpaceProbe = Arc::new(move |_| Some(f.load(Ordering::SeqCst)));
+        p
+    };
+    let snap_index = {
+        let p = probe(&free);
+        let s = TestServer::start_with(&db, exts(), move |c| {
+            c.snapshot_mode = Some(SnapshotMode::Copy);
+            c.min_free_disk = 0;
+            c.free_space_probe = Some(p);
+        });
+        let c = client(&s);
+        index_some(&c, 0, 4);
+        let info = c.admin_trigger_snapshot(None).unwrap();
+        assert_eq!(info.kind, "copy");
+        let st = c.admin_status().unwrap();
+        assert_eq!(st.purged_index, 0, "copy mode keeps 1000 log entries");
+        info.last_applied_index
+    };
+    free.store(1, Ordering::SeqCst);
+    let p = probe(&free);
+    let s = TestServer::start_with(&db, exts(), move |c| {
+        c.min_free_disk = 0;
+        c.free_space_probe = Some(p);
+    });
+    only_references(&snaps_dir(&db));
+    let node = s.running().unwrap().raft.clone();
+    assert_eq!(node.snapshots.built(), 0, "no copy on the full volume");
+    let c = client(&s);
+    let st = c.admin_status().unwrap();
+    assert_eq!(st.snapshot_kind, "reference");
+    assert!(st.applied_index >= snap_index, "{st:?}");
+    assert!(
+        st.purged_index >= snap_index,
+        "the log is purged at start-up without a write: {st:?}"
+    );
+    // And `cluster snapshot` says what it did.
+    let info = c.admin_trigger_snapshot(None).unwrap();
+    assert_eq!(info.kind, "reference");
+    assert!(c.admin_status().unwrap().purged_index >= info.last_applied_index);
+}
+
+/// The backstop behind the Admin guards: `RaftNode`'s membership mutators
+/// refuse on a `--db` server themselves.
+#[test]
+fn raft_node_membership_mutators_refuse_on_a_db_server() {
+    let d = tempfile::tempdir().unwrap();
+    let s = TestServer::start(&d.path().join("g.redb"), exts());
+    let node = s.running().unwrap().raft.clone();
+    assert!(node.single_node);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let check = |r: Result<u64, graph_store::StoreError>, what: &str| {
+        let e = r.expect_err(what).to_string();
+        assert!(e.contains("cluster of one"), "{what}: {e}");
+    };
+    check(
+        rt.block_on(node.add_learner(2, "127.0.0.1:1", false)),
+        "add_learner",
+    );
+    check(
+        rt.block_on(node.change_membership(std::collections::BTreeSet::from([1, 2]))),
+        "change_membership",
+    );
+    check(rt.block_on(node.promote(2)), "promote");
+    check(rt.block_on(node.remove(2, true)), "remove");
+    check(
+        rt.block_on(node.set_node_addr(1, "127.0.0.1:2")),
+        "set_node_addr",
+    );
+    assert_eq!(
+        node.metrics()
+            .membership_config
+            .membership()
+            .nodes()
+            .count(),
+        1
+    );
+}

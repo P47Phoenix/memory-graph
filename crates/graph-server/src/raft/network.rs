@@ -1329,4 +1329,52 @@ mod tests {
         assert!(!p.allows(1, 3, RpcKind::AppendEntries));
         assert!(p.allows(1, 3, RpcKind::Vote));
     }
+
+    /// ADR 0014: a reference snapshot is never streamed (the live store
+    /// must never stand in for a file): `send_snapshot` refuses it before
+    /// connecting or opening anything, as an unreachable peer (non-fatal,
+    /// openraft retries), with a message naming the reason.
+    #[tokio::test]
+    async fn a_reference_snapshot_is_never_sent() {
+        use super::super::snapshot_dir::{
+            meta_path_of, reference_path, SnapshotMode, SnapshotSidecar, SIDECAR_FORMAT_REFERENCE,
+        };
+        let d = tempfile::tempdir().unwrap();
+        let last = LogId::new(openraft::CommittedLeaderId::new(1, 0), 3);
+        let side = SnapshotSidecar {
+            term: 1,
+            index: 3,
+            last_log_id: Some(last),
+            membership: Default::default(),
+            snapshot_id: "r".into(),
+            sha256: String::new(),
+            size: 0,
+            extractors_hash: "h".into(),
+            store_format_version: graph_store::SCHEMA_VERSION,
+            kind: SnapshotMode::Reference,
+            format: SIDECAR_FORMAT_REFERENCE,
+        };
+        let path = reference_path(d.path(), Some(&last));
+        std::fs::write(meta_path_of(&path), serde_json::to_string(&side).unwrap()).unwrap();
+        let stats = NetStats::default();
+        let mut c = connection("127.0.0.1:1", &stats);
+        let snap = Snapshot {
+            meta: side.meta(),
+            snapshot: Box::new(super::super::types::SnapshotFile { path: path.clone() }),
+        };
+        let r = c
+            .send_snapshot(
+                Vote::new(1, 1),
+                snap,
+                std::future::pending::<openraft::error::ReplicationClosed>(),
+                &tracing::Span::none(),
+            )
+            .await;
+        let e = r.expect_err("refused").to_string();
+        assert!(
+            e.contains("reference snapshot") && e.contains("cannot be sent"),
+            "{e}"
+        );
+        assert!(!path.exists(), "nothing was created");
+    }
 }

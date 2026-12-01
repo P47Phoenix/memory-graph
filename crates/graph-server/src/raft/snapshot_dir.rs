@@ -283,6 +283,12 @@ pub struct SnapshotDir {
 pub struct TempFile(PathBuf);
 
 impl TempFile {
+    /// Take ownership of the file at `path`: it is removed when this is
+    /// dropped.
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }

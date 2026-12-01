@@ -2326,6 +2326,10 @@ fn run() -> Result<i32> {
                     let info = s
                         .admin_trigger_snapshot(out.as_deref())
                         .context("cluster snapshot")?;
+                    // Where the log is purged to now: a snapshot does not
+                    // always purge (`--log-keep-entries`, or a log a peer
+                    // still needs), and that must not look like it did.
+                    let purged = s.admin_status().map(|st| st.purged_index).ok();
                     if json {
                         out!(
                             "{}",
@@ -2338,6 +2342,7 @@ fn run() -> Result<i32> {
                                 "extractors_hash": info.extractors_hash,
                                 "store_format_version": info.store_format_version,
                                 "kind": if info.kind.is_empty() { "copy" } else { info.kind.as_str() },
+                                "purged_index": purged,
                                 "out": out.as_ref().map(|p| p.display().to_string()),
                             })
                         );
@@ -2360,6 +2365,13 @@ fn run() -> Result<i32> {
                         );
                         if let Some(p) = &out {
                             out!("  written to {} (sha256 and size verified)", p.display());
+                        }
+                    }
+                    if !json {
+                        match purged {
+                            Some(0) => out!("  log not purged (purged 0)"),
+                            Some(p) => out!("  log purged up to {p}"),
+                            None => {}
                         }
                     }
                 }

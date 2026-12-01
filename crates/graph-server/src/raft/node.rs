@@ -695,6 +695,16 @@ impl RaftNode {
                 .await
                 .map_err(|e| fatal(format!("waiting to become leader: {e}")))?;
         }
+        // ADR 0014: a reference written before openraft ran (the start-up
+        // move from a copy, or after an upgrade) is at the store's applied
+        // index, so the policy never finds a build due and a build at that
+        // index is reused: nothing would ever purge the log below it on an
+        // idle server. Purge it now.
+        if node.snapshots.mode() == SnapshotMode::Reference {
+            if let Err(e) = node.purge_to_snapshot(Duration::from_secs(30)).await {
+                tracing::warn!(error = %e, "could not purge the log up to the snapshot at start-up");
+            }
+        }
         tokio::spawn(snapshot_policy(node.clone(), s));
         tokio::spawn(idle_ticks(node.clone()));
         Ok(node)
@@ -1130,7 +1140,16 @@ impl RaftNode {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut rx = self.raft.metrics();
         loop {
-            if let Some(s) = rx.borrow().snapshot.filter(|s| s.index >= applied) {
+            let done = rx.borrow().snapshot.filter(|s| s.index >= applied);
+            if let Some(s) = done {
+                // A reference at the applied index is reused, and openraft
+                // purges only after a new one: purge here, so `cluster
+                // snapshot` on an idle reference server never leaves an
+                // unpurged log behind (ADR 0014).
+                if self.snapshots.mode() == SnapshotMode::Reference {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    self.purge_to_snapshot(left).await?;
+                }
                 return Ok((s.index, s.leader_id.term));
             }
             let now = self.snapshots.build_state();
@@ -1147,6 +1166,38 @@ impl RaftNode {
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
         }
+    }
+
+    /// Purge the log up to the current snapshot, keeping
+    /// `log_keep_entries`, if it is not purged that far yet, and wait (up to
+    /// `wait`) until it is. openraft purges only right after a new snapshot,
+    /// so a snapshot that was already current (a reference written at
+    /// start-up, or reused at the same index) would otherwise leave the log
+    /// as it was (ADR 0014).
+    pub async fn purge_to_snapshot(&self, wait: Duration) -> Result<(), StoreError> {
+        let m = self.metrics();
+        let Some(snap) = m.snapshot else {
+            return Ok(());
+        };
+        let upto = snap.index.saturating_sub(self.settings.log_keep_entries);
+        if upto == 0 || m.purged.map_or(0, |p| p.index) >= upto {
+            return Ok(());
+        }
+        tracing::info!(
+            upto,
+            snapshot = snap.index,
+            "purging the log up to the snapshot"
+        );
+        self.raft.trigger().purge_log(upto).await.map_err(fatal)?;
+        let _ = self
+            .raft
+            .wait(Some(wait))
+            .metrics(
+                |m| m.purged.map_or(0, |p| p.index) >= upto,
+                "the log purged up to the snapshot",
+            )
+            .await;
+        Ok(())
     }
 
     /// openraft's read barrier (ADR 0004 D8, `LINEARIZABLE`): confirms
