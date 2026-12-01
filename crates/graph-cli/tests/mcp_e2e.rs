@@ -385,7 +385,32 @@ fn index_path_skips_what_the_index_command_skips() {
         use std::os::unix::ffi::OsStrExt;
         std::os::unix::fs::symlink(tree.join("b.txt"), tree.join("link.txt")).unwrap();
         let bad = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
-        std::fs::write(tree.join(bad), "x\n").unwrap();
+        // APFS (macOS) refuses non-UTF-8 names with EILSEQ (#350); the
+        // rest of the comparison still holds without that file. EILSEQ per
+        // platform; on any other Unix the errno is unknown here, so a
+        // refusal fails the test loudly rather than being skipped.
+        const EILSEQ: Option<i32> = if cfg!(any(target_os = "linux", target_os = "openbsd")) {
+            Some(84)
+        } else if cfg!(target_vendor = "apple") {
+            Some(92)
+        } else if cfg!(target_os = "freebsd") {
+            Some(86)
+        } else if cfg!(target_os = "netbsd") {
+            Some(85)
+        } else if cfg!(any(target_os = "illumos", target_os = "solaris")) {
+            Some(88)
+        } else {
+            None
+        };
+        match std::fs::write(tree.join(bad), "x\n") {
+            Ok(()) => {}
+            Err(e) if EILSEQ.is_some() && e.raw_os_error() == EILSEQ => {
+                eprintln!(
+                    "note: this file system refuses non-UTF-8 names ({e}); skipping that case"
+                );
+            }
+            Err(e) => panic!("creating a non-UTF-8 file name: {e}"),
+        }
     }
     // The database lives inside the tree for both runs.
     let cli_db = tree.join("cli.redb");
