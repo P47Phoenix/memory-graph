@@ -790,6 +790,13 @@ impl RedbLogStore {
         wt.commit().unwrap();
     }
 
+    /// The index of the last purged entry (`None`: nothing purged).
+    pub fn last_purged_index(&self) -> Result<Option<u64>, StoreError> {
+        let io = |e: StorageError| StoreError::Storage(format!("raft log: {e}"));
+        let purged: Option<LogId> = self.meta(K_PURGED).map_err(io)?;
+        Ok(purged.map(|l| l.index))
+    }
+
     /// The last log index: the last entry's, else the purge point's.
     pub fn last_index(&self) -> Result<Option<u64>, StoreError> {
         let io = |e: StorageError| StoreError::Storage(format!("raft log: {e}"));

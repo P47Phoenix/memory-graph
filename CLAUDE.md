@@ -58,7 +58,7 @@ CI (`.github/workflows/ci.yml`) runs all of the above (fmt, clippy, `cargo test 
   - `raft/` contains:
     - `log_store.rs`: the Raft log in redb, with its own entry framing. After a purge it compacts the file once it is mostly free pages (`compact_if_sparse`).
     - `state_machine.rs`: applies `LogCommand`s through the store's marked writes, exactly once by the `raft_sm` marker, with failpoints for tests.
-    - `snapshot_dir.rs`: snapshot files plus a `.meta` with sha256 and size. A `--db` server in reference mode (ADR 0014, `SnapshotMode`) writes only `snap-T-I.ref.meta` at the live store's marker (no disk guard, no copy) and makes real copies on demand (`export_copy`, behind the guard) for `cluster snapshot --out` / `--upload`; `send_snapshot` and the backup uploader refuse a reference, and every membership change on a `--db` server is refused.
+    - `snapshot_dir.rs`: snapshot files plus a `.meta` with sha256 and size. A `--db` server in reference mode (ADR 0014, `SnapshotMode`) writes only `snap-T-I.ref.meta` at the live store's marker (no disk guard, no copy) and makes real copies on demand (`export_copy_shared`: single-flight, behind the guard with in-flight copies reserved, kept 10 min for a retry) for `cluster snapshot --out` / `--upload`; `send_snapshot` and the backup uploader refuse a reference, and every membership change on a `--db` server is refused.
     - `network.rs`: `GrpcNetwork` over the peers' `Raft` service, and the test `FaultPlan`.
     - `wire.rs`: openraft RPC types on the wire.
     - `node.rs`: `RaftSettings`, the snapshot policy and membership.

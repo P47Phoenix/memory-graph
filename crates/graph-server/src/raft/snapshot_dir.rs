@@ -57,6 +57,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// What a snapshot is (ADR 0014, issue #347), and what a node's builds
 /// make (`serve --snapshot-mode`).
@@ -267,6 +268,11 @@ pub struct SnapshotDir {
     /// Why snapshots are blocked now (set by the snapshot policy; shown by
     /// `cluster status`).
     blocked: std::sync::Mutex<Option<String>>,
+    /// Test hook run inside every on-demand export.
+    export_hook: std::sync::RwLock<Option<BuildHook>>,
+    /// The single-flight on-demand copy.
+    shared: Arc<std::sync::Mutex<SharedExport>>,
+    shared_cv: std::sync::Condvar,
 }
 
 /// A temp file removed when dropped (every error path); a no-op once the
@@ -337,6 +343,34 @@ impl Drop for Progress<'_> {
             self.total.fetch_add(n, Ordering::SeqCst);
         }
     }
+}
+
+/// An on-demand copy of the store shared by everyone who asked for it
+/// while it was made ([`SnapshotDir::export_copy_shared`]): its sidecar and
+/// its temp file, removed when the last holder drops it.
+#[derive(Debug, Clone)]
+pub struct SharedCopy {
+    pub side: SnapshotSidecar,
+    pub file: Arc<TempFile>,
+}
+
+/// A finished on-demand copy is kept this long for a later caller.
+pub const EXPORT_KEEP: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The single-flight state of on-demand copies.
+struct SharedExport {
+    running: bool,
+    /// Exports finished since start.
+    gen: u64,
+    /// The last export's copy, while it is kept.
+    cached: Option<SharedCopy>,
+    /// The last export's error, for its waiters.
+    last_error: Option<String>,
+    keep: std::time::Duration,
+}
+
+fn lock_unpoisoned<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What a promotion did.
@@ -417,6 +451,15 @@ impl SnapshotDir {
             progress_every: std::sync::Mutex::new(BUILD_PROGRESS_EVERY),
             progress_reports: AtomicU64::new(0),
             blocked: std::sync::Mutex::new(None),
+            export_hook: std::sync::RwLock::new(None),
+            shared: Arc::new(std::sync::Mutex::new(SharedExport {
+                running: false,
+                gen: 0,
+                cached: None,
+                last_error: None,
+                keep: EXPORT_KEEP,
+            })),
+            shared_cv: std::sync::Condvar::new(),
         })
     }
 
@@ -981,15 +1024,114 @@ impl SnapshotDir {
 
     /// The disk guard's verdict on a build now (`Ok` without a guard).
     fn check_disk(&self) -> Result<(), StoreError> {
-        let guard = self
-            .disk_guard
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        match guard {
+        match self.guard() {
             Some(g) => g.check_snapshot(),
             None => Ok(()),
         }
+    }
+
+    fn guard(&self) -> Option<DiskGuard> {
+        self.disk_guard
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Set (or clear) the test hook run inside every on-demand export,
+    /// after the copy is written and while the store's read lock is held
+    /// (a blocking hook stands for a long export).
+    pub fn set_export_hook(&self, f: Option<BuildHook>) {
+        *self
+            .export_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = f;
+    }
+
+    /// How long a finished on-demand copy nobody holds is kept for a later
+    /// caller (default [`EXPORT_KEEP`]; tests shorten it).
+    pub fn set_export_keep(&self, keep: std::time::Duration) {
+        lock_unpoisoned(&self.shared).keep = keep;
+    }
+
+    /// The single-flight on-demand copy (ADR 0014; `cluster snapshot --out`
+    /// and `--upload` on a reference node). Blocking.
+    ///
+    /// * While an export runs, a second caller waits for it and shares its
+    ///   copy (or its error): two callers never write two copies.
+    /// * A finished copy is kept for [`EXPORT_KEEP`] after it was made, and
+    ///   handed to a later caller as long as the store has applied nothing
+    ///   since (its marker is the copy's): a caller that gave up (a
+    ///   cancelled `--out`) and asks again gets the copy its first request
+    ///   paid for instead of a new hour-long export.
+    /// * The copy's file is removed once the last holder drops it and the
+    ///   keep has run out (or a newer export replaced it).
+    pub fn export_copy_shared(&self, slot: &StoreSlot) -> Result<SharedCopy, StoreError> {
+        let mut st = lock_unpoisoned(&self.shared);
+        loop {
+            if st.running {
+                let gen = st.gen;
+                st = self
+                    .shared_cv
+                    .wait_while(st, |s| s.running && s.gen == gen)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(e) = st.last_error.clone().filter(|_| st.gen == gen + 1) {
+                    return Err(StoreError::Storage(e));
+                }
+                if let Some(c) = st.cached.clone().filter(|_| st.gen == gen + 1) {
+                    return Ok(c);
+                }
+                continue;
+            }
+            if let Some(c) = st.cached.clone() {
+                let marker =
+                    slot.with_store(super::state_machine::StoreStateMachine::read_applied)?;
+                if marker.0 == c.side.last_log_id {
+                    tracing::info!(
+                        index = c.side.index,
+                        "reusing the on-demand snapshot copy made for an earlier request"
+                    );
+                    return Ok(c);
+                }
+                st.cached = None;
+            }
+            st.running = true;
+            break;
+        }
+        drop(st);
+        let r = self.export_copy(slot).map(|(side, tmp)| SharedCopy {
+            side,
+            file: Arc::new(tmp),
+        });
+        let mut st = lock_unpoisoned(&self.shared);
+        st.running = false;
+        st.gen += 1;
+        let gen = st.gen;
+        match &r {
+            Ok(c) => {
+                st.cached = Some(c.clone());
+                st.last_error = None;
+                // Drop the kept copy once the keep runs out (its holders
+                // keep the file until they are done).
+                let shared = Arc::clone(&self.shared);
+                let keep = st.keep;
+                let _ = std::thread::Builder::new()
+                    .name("snapshot-export-keep".into())
+                    .spawn(move || {
+                        std::thread::sleep(keep);
+                        let mut st = lock_unpoisoned(&shared);
+                        if st.gen == gen {
+                            st.cached = None;
+                        }
+                    });
+            }
+            Err(e) => {
+                st.cached = None;
+                st.last_error = Some(e.to_string());
+            }
+        }
+        drop(st);
+        self.shared_cv.notify_all();
+        r
     }
 
     /// A thread logging a running build's progress every `progress_every`
@@ -1111,6 +1253,9 @@ impl SnapshotDir {
         let started = std::time::Instant::now();
         let tmp = TempFile(self.temp_path("snap-export"));
         let store_bytes = std::fs::metadata(slot.path()).map_or(0, |m| m.len());
+        // Counted in every disk check while it is written (a copy build or
+        // a write meanwhile must not count the same room).
+        let _reserved = self.guard().map(|g| g.reserve(&tmp.0, store_bytes));
         tracing::info!(
             store_bytes,
             temp = %tmp.0.display(),
@@ -1118,7 +1263,18 @@ impl SnapshotDir {
         );
         {
             let _progress = self.progress(&tmp.0, store_bytes, started);
-            slot.with_store(|s| s.export_snapshot(&tmp.0))?;
+            let hook = self
+                .export_hook
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            slot.with_store(|s| {
+                s.export_snapshot(&tmp.0)?;
+                match &hook {
+                    Some(h) => h(&tmp.0),
+                    None => Ok(()),
+                }
+            })?;
         }
         let (last, membership) = {
             let copy = V2Store::open(&tmp.0)?;

@@ -580,7 +580,7 @@ impl RaftNode {
             tokio::task::spawn_blocking(move || {
                 // ADR 0014: a reference above the store (an older store
                 // file put back) would let openraft skip entries it purged.
-                check_reference_behind_store(&slot, &snaps)?;
+                check_reference_behind_store(&slot, &snaps, &log)?;
                 repair_stale_snapshot(&slot, &snaps, &log)?;
                 // Best effort: an outdated snapshot only delays a laggard
                 // (the policy's next build replaces it), so a failed or
@@ -1473,7 +1473,8 @@ fn build_failed_message(
 ) -> String {
     if mode == SnapshotMode::Reference {
         return format!(
-            "snapshot build failed ({} in a row): {} (a reference snapshot: no copy of the              store is written)",
+            "snapshot build failed ({} in a row): {} (a reference snapshot: no copy of the \
+             store is written)",
             st.consecutive_failures.max(1),
             st.last_error.as_deref().unwrap_or("unknown error"),
         );
@@ -1644,31 +1645,59 @@ pub fn repair_stale_snapshot(
     Ok(true)
 }
 
-/// Start-up refusal (ADR 0014): the current snapshot is a reference above
-/// the store's marker. A reference says "the store holds everything up to
-/// here", and openraft purges the log up to it, so a store behind it (an
-/// older `graph.redb` copied back over the live one, say) would never get
-/// the entries in between: refused before openraft starts, in either mode.
+/// Start-up refusal (ADR 0014): the store is older than its Raft log. The
+/// store's marker must be at or above the log's purge point (the entries
+/// below it are gone, so a store behind it can never get them) and at or
+/// above a current reference snapshot (which says "the store holds
+/// everything up to here", and lets openraft purge up to it). An older
+/// `graph.redb` copied back over the live one breaks that; refused before
+/// openraft starts (which would otherwise fail with an opaque re-apply
+/// error, or skip entries), in either mode, with what to do.
 pub fn check_reference_behind_store(
     slot: &StoreSlot,
     snaps: &SnapshotDir,
+    log: &RedbLogStore,
 ) -> Result<(), StoreError> {
-    let Some((side, path)) = snaps.current() else {
-        return Ok(());
-    };
-    if !side.is_reference() {
-        return Ok(());
-    }
     let marker = slot.with_store(|s| s.raft_marker())?.map_or(0, |m| m.index);
-    if marker >= side.index {
+    let purged = log.last_purged_index()?.unwrap_or(0);
+    let reference = snaps
+        .current()
+        .filter(|(side, _)| side.is_reference())
+        .map(|(side, path)| (side.index, super::snapshot_dir::meta_path_of(&path)));
+    let (needed, why) = match &reference {
+        Some((index, meta)) if *index >= purged => (
+            *index,
+            format!(
+                "the reference snapshot `{}` says it holds everything up to {index}",
+                meta.display()
+            ),
+        ),
+        _ => (
+            purged,
+            format!("the Raft log was purged up to index {purged}"),
+        ),
+    };
+    if marker >= needed {
         return Ok(());
     }
-    Err(StoreError::Rejected(format!(
-        "the store `{}` has applied the Raft log up to index {marker}, but the reference          snapshot `{}` says it holds everything up to {}, and the log below that may be          purged: the store file is older than its Raft log (was it restored or copied back?).          Put back the store file that matches, or, to keep this store as it is, stop and          remove the Raft log and the snapshots directory next to it (for --db:          `<db>.raft.redb` and `<db>.snapshots`); the server then starts a new log from the          store",
-        slot.path().display(),
-        super::snapshot_dir::meta_path_of(&path).display(),
-        side.index
+    Err(StoreError::Rejected(behind_store_message(
+        slot.path(),
+        marker,
+        &why,
     )))
+}
+
+/// The refusal of [`check_reference_behind_store`].
+pub fn behind_store_message(store: &std::path::Path, marker: u64, why: &str) -> String {
+    format!(
+        "the store `{}` has applied the Raft log up to index {marker}, but {why}, and the log \
+         entries below that may be gone: the store file is older than its Raft log (was it \
+         restored or copied back?). Put back the store file that matches, or, to keep this \
+         store as it is, stop and remove the Raft log and the snapshots directory next to it \
+         (for --db: `<db>.raft.redb` and `<db>.snapshots`); the server then starts a new log \
+         from the store",
+        store.display()
+    )
 }
 
 /// Start-up replacement of a current snapshot made by another build (#151):
@@ -1709,7 +1738,8 @@ pub fn repair_outdated_snapshot(
         mode = %snaps.mode(),
         format = side.store_format_version,
         extractors_hash = %side.extractors_hash,
-        "the current snapshot was made by another build or is of the other kind; building a          fresh one"
+        "the current snapshot was made by another build or is of the other kind; building a \
+         fresh one"
     );
     disk_check()?;
     snaps.build(slot)?;

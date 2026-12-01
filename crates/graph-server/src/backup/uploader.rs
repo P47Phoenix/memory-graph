@@ -84,7 +84,7 @@ struct Job {
     /// An on-demand copy this job owns (ADR 0014, a reference node's
     /// `cluster snapshot --upload`): removed when the job is dropped,
     /// whether it committed, failed, was superseded or stopped.
-    owned: Option<TempFile>,
+    owned: Option<Arc<TempFile>>,
 }
 
 /// How one job ended, for its waiters.
@@ -208,7 +208,7 @@ impl Backup {
         side: &SnapshotSidecar,
         path: &Path,
         waiter: Option<Waiter>,
-        owned: Option<TempFile>,
+        owned: Option<Arc<TempFile>>,
     ) -> Result<(), Option<Waiter>> {
         let i = &self.inner;
         let mut q = lock(&i.queue);
@@ -279,13 +279,13 @@ impl Backup {
     }
 
     /// [`upload_now`](Self::upload_now) of an on-demand copy (ADR 0014):
-    /// the job owns `copy`, which `side` describes, and removes it when it
-    /// ends (committed, failed, superseded by a newer snapshot, or the
-    /// uploader stopped).
+    /// the job holds `copy`, which `side` describes, until it ends
+    /// (committed, failed, superseded by a newer snapshot, or the uploader
+    /// stopped); the file is removed once its last holder lets go.
     pub fn upload_now_owned(
         &self,
         side: &SnapshotSidecar,
-        copy: TempFile,
+        copy: Arc<TempFile>,
     ) -> tokio::sync::oneshot::Receiver<UploadResult> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let path = copy.path().to_path_buf();

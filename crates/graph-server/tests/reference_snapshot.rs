@@ -335,11 +335,27 @@ fn a_store_rolled_back_below_its_reference_refuses_to_start() {
         .expect("refused");
     let msg = e.to_string();
     assert!(
-        msg.contains("older than its Raft log") && msg.contains(".raft.redb"),
+        msg.contains("older than its Raft log")
+            && msg.contains("the reference snapshot")
+            && msg.contains("`<db>.raft.redb` and `<db>.snapshots`"),
         "{msg}"
     );
-    std::fs::remove_file(log_path(&db)).unwrap();
+    assert!(!msg.contains("  "), "no runs of spaces: {msg}");
+    // Removing only the snapshots is not enough: the log was purged past
+    // the old store's marker, and that is refused with the same advice
+    // (not an opaque re-apply error from openraft).
     std::fs::remove_dir_all(snaps_dir(&db)).unwrap();
+    let e = TestServer::try_start_with(&db, exts(), |c| c.raft = Some(settings()))
+        .err()
+        .expect("refused");
+    let msg = e.to_string();
+    assert!(
+        msg.contains("older than its Raft log") && msg.contains("the Raft log was purged up to"),
+        "{msg}"
+    );
+    assert!(!msg.contains("  "), "no runs of spaces: {msg}");
+    std::fs::remove_file(log_path(&db)).unwrap();
+    let _ = std::fs::remove_dir_all(snaps_dir(&db));
     let s = TestServer::start_with(&db, exts(), |c| c.raft = Some(settings()));
     let c = client(&s);
     assert_eq!(
@@ -374,6 +390,11 @@ fn cluster_snapshot_out_from_a_reference_server_restores() {
     let d = tempfile::tempdir().unwrap();
     let db = d.path().join("g.redb");
     let s = TestServer::start_with(&db, exts(), |c| c.raft = Some(settings()));
+    s.running()
+        .unwrap()
+        .raft
+        .snapshots
+        .set_export_keep(Duration::from_millis(100));
     let c = client(&s);
     index_some(&c, 0, 8);
     let out = d.path().join("out.redb");
@@ -385,6 +406,8 @@ fn cluster_snapshot_out_from_a_reference_server_restores() {
         info.last_applied_index,
         c.admin_status().unwrap().applied_index
     );
+    // The copy is kept briefly for a retry, then removed.
+    wait_until("the copy to be removed", || export_temps(&db).is_empty());
     only_references(&snaps_dir(&db));
     let node = s.running().unwrap().raft.clone();
     assert_eq!((node.snapshots.built(), node.snapshots.exports()), (0, 1));
@@ -416,9 +439,15 @@ fn upload_from_a_reference_server_commits_and_restores() {
     });
     let c = client(&s);
     index_some(&c, 0, 8);
+    s.running()
+        .unwrap()
+        .raft
+        .snapshots
+        .set_export_keep(Duration::from_millis(100));
     let up = c.admin_upload_snapshot().unwrap();
     let entry = up.backup.unwrap();
     assert!(entry.size > 0 && entry.index > 0, "{entry:?}");
+    wait_until("the copy to be removed", || export_temps(&db).is_empty());
     only_references(&snaps_dir(&db));
     let listed = c.admin_list_backups().unwrap();
     assert_eq!(listed.backups.len(), 1);
@@ -597,4 +626,194 @@ fn a_power_cut_inside_the_purge_loses_nothing() {
             check_after_cut(&s, &db, 6, mode);
         }
     }
+}
+
+// --- On-demand copies: single flight, cancellation, background uploads ---
+
+/// A hook that holds every export until `release` is set, and says when
+/// one is inside it.
+fn holding_hook(
+    entered: Arc<std::sync::atomic::AtomicBool>,
+    release: Arc<std::sync::atomic::AtomicBool>,
+) -> graph_server::raft::snapshot_dir::BuildHook {
+    Arc::new(move |_| {
+        entered.store(true, Ordering::SeqCst);
+        while !release.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    })
+}
+
+fn export_temps(db: &Path) -> Vec<String> {
+    files_in(&snaps_dir(db))
+        .into_iter()
+        .filter(|f| f.starts_with("snap-export-"))
+        .collect()
+}
+
+fn raw_admin(
+    rt: &tokio::runtime::Runtime,
+    s: &TestServer,
+) -> graph_proto::pb::admin_client::AdminClient<tonic::transport::Channel> {
+    let addr = format!("http://{}", s.endpoint());
+    rt.block_on(async {
+        let ch = tonic::transport::Endpoint::from_shared(addr)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        graph_proto::pb::admin_client::AdminClient::new(ch)
+    })
+}
+
+/// Two `--out` calls at once share one export (one copy written, never
+/// two), get the same bytes, and the copy is removed once both are done
+/// and its keep has run out.
+#[test]
+fn two_concurrent_out_calls_share_one_export() {
+    let _w = watchdog("concurrent_out", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let s = TestServer::start_with(&db, exts(), |c| c.raft = Some(settings()));
+    let c = client(&s);
+    index_some(&c, 0, 8);
+    let node = s.running().unwrap().raft.clone();
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    node.snapshots.set_export_hook(Some(holding_hook(
+        Arc::clone(&entered),
+        Arc::clone(&release),
+    )));
+    node.snapshots.set_export_keep(Duration::from_millis(200));
+    let outs: Vec<PathBuf> = (0..2)
+        .map(|i| d.path().join(format!("out{i}.redb")))
+        .collect();
+    let threads: Vec<_> = outs
+        .iter()
+        .cloned()
+        .map(|out| {
+            let ep = s.endpoint();
+            std::thread::spawn(move || {
+                let mut cfg = ClientConfig::new(ep);
+                cfg.write_deadline = Duration::from_secs(15);
+                let c = RemoteStore::connect(cfg).unwrap();
+                c.admin_trigger_snapshot(Some(&out)).unwrap()
+            })
+        })
+        .collect();
+    wait_until("an export to start", || entered.load(Ordering::SeqCst));
+    // Give the second call time to arrive while the first export runs.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(export_temps(&db).len(), 1, "one copy being written");
+    release.store(true, Ordering::SeqCst);
+    let infos: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(node.snapshots.exports(), 1, "one export for both calls");
+    assert_eq!(infos[0].sha256, infos[1].sha256);
+    for (out, info) in outs.iter().zip(&infos) {
+        let (sha, size) = graph_server::raft::snapshot_dir::sha256_file(out).unwrap();
+        assert_eq!((sha, size), (info.sha256.clone(), info.size));
+    }
+    wait_until("the shared copy to be removed", || {
+        export_temps(&db).is_empty()
+    });
+    only_references(&snaps_dir(&db));
+}
+
+/// A `--out` whose caller gives up mid-export does not waste the export:
+/// it finishes, and a retry (nothing applied since) gets that copy instead
+/// of starting another.
+#[test]
+fn a_cancelled_out_is_reused_by_the_retry() {
+    let _w = watchdog("cancelled_out", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let s = TestServer::start_with(&db, exts(), |c| c.raft = Some(settings()));
+    let c = client(&s);
+    index_some(&c, 0, 8);
+    let node = s.running().unwrap().raft.clone();
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    node.snapshots.set_export_hook(Some(holding_hook(
+        Arc::clone(&entered),
+        Arc::clone(&release),
+    )));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut a = raw_admin(&rt, &s);
+    let call = rt.spawn(async move {
+        let _ = a
+            .trigger_snapshot(graph_proto::pb::TriggerSnapshotRequest { download: true })
+            .await;
+    });
+    wait_until("the export to start", || entered.load(Ordering::SeqCst));
+    call.abort();
+    drop(rt);
+    release.store(true, Ordering::SeqCst);
+    wait_until("the abandoned export to finish", || {
+        node.snapshots.exports() == 1
+    });
+    let out = d.path().join("out.redb");
+    let info = c.admin_trigger_snapshot(Some(&out)).unwrap();
+    assert_eq!(node.snapshots.exports(), 1, "the retry reused the copy");
+    let (sha, size) = graph_server::raft::snapshot_dir::sha256_file(&out).unwrap();
+    assert_eq!((sha, size), (info.sha256.clone(), info.size));
+    // After a new write the kept copy is stale: a new export.
+    index_some(&c, 8, 9);
+    c.admin_trigger_snapshot(Some(&d.path().join("out2.redb")))
+        .unwrap();
+    assert_eq!(node.snapshots.exports(), 2);
+}
+
+/// `--upload` on a reference server answers within the caller's deadline
+/// while the copy is still being made (DEADLINE_EXCEEDED, "continues in
+/// the background"), and the upload then commits on its own and leaves no
+/// temp file.
+#[test]
+fn an_upload_past_its_deadline_continues_in_the_background() {
+    let _w = watchdog("upload_background", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let bdir = d.path().join("backups");
+    std::fs::create_dir_all(&bdir).unwrap();
+    let url = format!("file://{}", bdir.display()).replace('\\', "/");
+    let mut b = BackupConfig::new(url);
+    b.on = BackupOn::None;
+    let s = TestServer::start_with(&db, exts(), move |c| {
+        c.raft = Some(settings());
+        c.backup = Some(b);
+    });
+    let c = client(&s);
+    index_some(&c, 0, 8);
+    let node = s.running().unwrap().raft.clone();
+    node.snapshots.set_export_keep(Duration::from_millis(100));
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    node.snapshots.set_export_hook(Some(holding_hook(
+        Arc::clone(&entered),
+        Arc::clone(&release),
+    )));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut a = raw_admin(&rt, &s);
+    let started = Instant::now();
+    let st = rt
+        .block_on(async {
+            let mut req = tonic::Request::new(graph_proto::pb::UploadSnapshotRequest {});
+            req.set_timeout(Duration::from_secs(3));
+            a.upload_snapshot(req).await
+        })
+        .expect_err("past its deadline");
+    assert_eq!(st.code(), tonic::Code::DeadlineExceeded, "{st:?}");
+    assert!(
+        st.message().contains("continues in the background")
+            && st.message().contains("on-demand copy"),
+        "{st:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(entered.load(Ordering::SeqCst));
+    release.store(true, Ordering::SeqCst);
+    wait_until("the background upload to commit", || {
+        c.admin_list_backups().unwrap().backups.len() == 1
+    });
+    wait_until("the copy to be removed", || export_temps(&db).is_empty());
+    only_references(&snaps_dir(&db));
 }

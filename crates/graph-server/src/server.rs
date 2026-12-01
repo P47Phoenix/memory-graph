@@ -810,7 +810,22 @@ pub async fn start(
         &hash,
         snapshot_mode,
     )?);
-    tracing::info!(mode = %snapshot_mode, dir = %paths.snapshots_dir.display(), "snapshots");
+    let mode_reason = if cfg.snapshot_mode.is_some() {
+        "--snapshot-mode"
+    } else if paths.data_dir.is_some() {
+        "the --data-dir default (a follower may be sent a copy)"
+    } else if snapshot_mode == SnapshotMode::Copy {
+        "the --db default with --backup-url and --backup-on leader or all (--backup-on \
+         defaults to leader): each build is uploaded, which needs a copy"
+    } else {
+        "the --db default"
+    };
+    tracing::info!(
+        mode = %snapshot_mode,
+        reason = mode_reason,
+        dir = %paths.snapshots_dir.display(),
+        "snapshot mode"
+    );
     let guard_dir = match &paths.data_dir {
         Some(d) => d.clone(),
         None => paths

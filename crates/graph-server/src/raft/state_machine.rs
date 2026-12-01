@@ -1739,4 +1739,147 @@ mod tests {
         let e = crate::backup::restore::check_versions(&side, &checks).unwrap_err();
         assert!(e.to_string().contains("format 9"), "{e}");
     }
+    /// The store older than its log: the full refusal, both for a reference
+    /// above the marker and for a log purged past it with no snapshot left
+    /// (the snapshots directory removed too); a store at or above both
+    /// starts.
+    #[test]
+    fn a_store_behind_its_reference_or_purged_log_is_refused_in_full() {
+        use crate::raft::node::{behind_store_message, check_reference_behind_store};
+        let d = tempfile::tempdir().unwrap();
+        let (slot, _) = sm_at(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(2)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+        let refs = Arc::new(
+            SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
+                .unwrap(),
+        );
+        check_reference_behind_store(&slot, &refs, &log).unwrap();
+        // A reference at 6 (written by a store that is now gone).
+        let ahead = d.path().join("ahead");
+        std::fs::create_dir_all(&ahead).unwrap();
+        let (aslot, _) = sm_at(&ahead);
+        StoreStateMachine::apply_all(&aslot, vec![blank(6)], NO_FP, &Default::default(), None)
+            .unwrap();
+        refs.build(&aslot).unwrap();
+        let e = check_reference_behind_store(&slot, &refs, &log).unwrap_err();
+        let meta = refs.dir().join("snap-1-6.ref.meta");
+        let want = behind_store_message(
+            slot.path(),
+            2,
+            &format!(
+                "the reference snapshot `{}` says it holds everything up to 6",
+                meta.display()
+            ),
+        );
+        assert!(matches!(&e, StoreError::Rejected(m) if *m == want), "{e:?}");
+        assert!(!want.contains("  "), "{want}");
+        // No snapshot, a log purged up to 5.
+        std::fs::remove_file(&meta).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut l = log.clone();
+        rt.block_on(openraft::storage::RaftLogStorage::purge(&mut l, log_id(5)))
+            .unwrap();
+        let e = check_reference_behind_store(&slot, &refs, &log).unwrap_err();
+        let want = behind_store_message(slot.path(), 2, "the Raft log was purged up to index 5");
+        assert!(matches!(&e, StoreError::Rejected(m) if *m == want), "{e:?}");
+        StoreStateMachine::apply_all(&slot, vec![blank(5)], NO_FP, &Default::default(), None)
+            .unwrap();
+        check_reference_behind_store(&slot, &refs, &log).unwrap();
+    }
+
+    /// The on-demand copy is single-flight: callers arriving while it is
+    /// made share it; a later caller reuses the kept copy while nothing was
+    /// applied, and a new write makes the next caller export again; the
+    /// file goes once its holders are gone and the keep ran out. While an
+    /// export runs, the disk guard counts what it has still to write.
+    #[test]
+    fn on_demand_copies_are_single_flight_and_kept_briefly() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = tempfile::tempdir().unwrap();
+        let (slot, _) = sm_at(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(3)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let snaps = Arc::new(
+            SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
+                .unwrap(),
+        );
+        let free = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let f = Arc::clone(&free);
+        let guard = crate::disk::DiskGuard::new(
+            0,
+            Arc::new(move |_| Some(f.load(Ordering::SeqCst))),
+            d.path(),
+            slot.path(),
+            &d.path().join("raft.redb"),
+        );
+        snaps.set_disk_guard(Some(guard.clone()));
+        snaps.set_export_keep(Duration::from_millis(200));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let reserved_inside = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        {
+            let (e, r, g, ri) = (
+                Arc::clone(&entered),
+                Arc::clone(&release),
+                guard.clone(),
+                Arc::clone(&reserved_inside),
+            );
+            snaps.set_export_hook(Some(Arc::new(move |_| {
+                ri.store(g.reservations() as u64, Ordering::SeqCst);
+                e.store(true, Ordering::SeqCst);
+                while !r.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            })));
+        }
+        let callers: Vec<_> = (0..3)
+            .map(|_| {
+                let (snaps, slot) = (Arc::clone(&snaps), Arc::clone(&slot));
+                std::thread::spawn(move || snaps.export_copy_shared(&slot).unwrap())
+            })
+            .collect();
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        release.store(true, Ordering::SeqCst);
+        let copies: Vec<_> = callers.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(snaps.exports(), 1, "one export for three callers");
+        assert!(copies
+            .iter()
+            .all(|c| c.file.path() == copies[0].file.path()));
+        assert_eq!(
+            reserved_inside.load(Ordering::SeqCst),
+            1,
+            "counted while written"
+        );
+        assert_eq!(guard.reservations(), 0, "released once written");
+        let path = copies[0].file.path().to_path_buf();
+        drop(copies);
+        // Kept: a later caller reuses it.
+        let again = snaps.export_copy_shared(&slot).unwrap();
+        assert_eq!((snaps.exports(), again.file.path()), (1, path.as_path()));
+        drop(again);
+        // A new write: the next caller exports again.
+        StoreStateMachine::apply_all(&slot, vec![blank(4)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let newer = snaps.export_copy_shared(&slot).unwrap();
+        assert_eq!(snaps.exports(), 2);
+        assert_eq!(newer.side.last_log_id, Some(log_id(4)));
+        assert!(!path.exists(), "the stale copy went with its last holder");
+        let newer_path = newer.file.path().to_path_buf();
+        drop(newer);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while newer_path.exists() {
+            assert!(std::time::Instant::now() < deadline, "the keep ran out");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A refused export answers every caller with the disk-full error.
+        free.store(1, Ordering::SeqCst);
+        let e = snaps.export_copy_shared(&slot).unwrap_err();
+        assert!(graph_proto::error::is_disk_full(&e.to_string()), "{e}");
+    }
 }

@@ -859,25 +859,18 @@ fn snapshot_info(side: &crate::raft::snapshot_dir::SnapshotSidecar) -> pb::Snaps
     }
 }
 
-/// A full copy of the store made now, and the temp file holding it.
-type ExportedCopy = (
-    crate::raft::snapshot_dir::SnapshotSidecar,
-    crate::raft::snapshot_dir::TempFile,
-);
-
-impl AdminService {
-    /// A full copy of the store made now (ADR 0014,
-    /// [`crate::raft::snapshot_dir::SnapshotDir::export_copy`]): behind the
-    /// disk guard (`RESOURCE_EXHAUSTED` without room for it), into a temp
-    /// file removed when the returned handle is dropped.
-    async fn export_copy(&self) -> Result<ExportedCopy, Status> {
-        let snaps = Arc::clone(&self.ctx.raft.snapshots);
-        let slot = Arc::clone(&self.ctx.slot);
-        tokio::task::spawn_blocking(move || snaps.export_copy(&slot))
-            .await
-            .map_err(|e| Status::internal(format!("snapshot copy task: {e}")))?
-            .map_err(status)
-    }
+/// A full copy of the store (ADR 0014,
+/// [`crate::raft::snapshot_dir::SnapshotDir::export_copy_shared`]): behind
+/// the disk guard (a `disk full` error without room for it), single-flight
+/// (a caller arriving while one is made shares it), in a temp file removed
+/// once its last holder drops it. The export runs on the blocking pool and
+/// finishes even if the caller goes away, so a retry can reuse it.
+async fn shared_copy(ctx: &Ctx) -> Result<crate::raft::snapshot_dir::SharedCopy, StoreError> {
+    let snaps = Arc::clone(&ctx.raft.snapshots);
+    let slot = Arc::clone(&ctx.slot);
+    tokio::task::spawn_blocking(move || snaps.export_copy_shared(&slot))
+        .await
+        .map_err(|e| StoreError::Storage(format!("snapshot copy task: {e}")))?
 }
 
 type SnapshotStream =
@@ -1279,11 +1272,11 @@ impl pb::admin_server::Admin for AdminService {
                 };
                 return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(first)]))));
             }
-            let (copy, tmp) = self.export_copy().await?;
-            let f = std::fs::File::open(tmp.path()).map_err(|e| {
+            let copy = shared_copy(&self.ctx).await.map_err(status)?;
+            let f = std::fs::File::open(copy.file.path()).map_err(|e| {
                 Status::internal(format!("opening the on-demand snapshot copy: {e}"))
             })?;
-            opened = Some((copy, f, Some(tmp)));
+            opened = Some((copy.side, f, Some(copy.file)));
         }
         let (side, file, tmp) = opened.ok_or_else(|| {
             Status::unavailable("the snapshot was replaced twice while opening it; retry")
@@ -1361,22 +1354,50 @@ impl pb::admin_server::Admin for AdminService {
                 .ok_or_else(|| Status::internal("the snapshot was built but is not on disk"))?;
             let index = side.index;
             // ADR 0014: a reference is never handed to the uploader (it
-            // would find no file); a copy is made now, and the upload job
-            // owns it (removed once the job ends or is superseded).
-            let rx = if side.is_reference() {
-                let (copy, tmp) = self.export_copy().await?;
-                backup.upload_now_owned(&copy, tmp)
+            // would find no file). A copy is made in a detached task (an
+            // export of a large store takes as long as a copy build) and
+            // queued once made; the upload job holds it until it ends. The
+            // caller is answered within its budget either way: if the
+            // export or the upload runs past it, both go on in the
+            // background.
+            let (what, rx) = if side.is_reference() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let ctx = Arc::clone(&self.ctx);
+                let backup = backup.clone();
+                tokio::spawn(async move {
+                    let r = match shared_copy(&ctx).await {
+                        Ok(copy) => {
+                            tracing::info!(
+                                index = copy.side.index,
+                                "cluster snapshot --upload: on-demand copy made; uploading it"
+                            );
+                            backup
+                                .upload_now_owned(&copy.side, copy.file)
+                                .await
+                                .unwrap_or(Err(crate::backup::UploadError::Stopped))
+                        }
+                        Err(e) => Err(crate::backup::UploadError::Failed(e.to_string())),
+                    };
+                    let _ = tx.send(r);
+                });
+                (
+                    format!(
+                        "an on-demand copy of the store (made now; the reference snapshot is at \
+                         index {index})"
+                    ),
+                    rx,
+                )
             } else {
-                backup.upload_now(&side, &path)
+                (format!("snapshot {index}"), backup.upload_now(&side, &path))
             };
             let r = match tokio::time::timeout(left(), rx).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(_)) => Err(crate::backup::UploadError::Stopped),
                 Err(_) => {
                     return Err(Status::deadline_exceeded(format!(
-                        "the upload of snapshot {index} did not finish within the request's \
-                         deadline; it continues in the background (see `cluster status` and \
-                         `cluster backups`)"
+                        "the upload of {what} did not finish within the request's deadline; it \
+                         continues in the background (see `cluster status` and `cluster \
+                         backups`)"
                     )))
                 }
             };
