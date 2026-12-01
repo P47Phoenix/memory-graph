@@ -498,9 +498,13 @@ fn open_batch_marker_is_cleared_after_a_completed_batch() {
 /// commit. This indexes this repo's own `crates/` tree one file per chunk
 /// (worst case for marker-write overhead) with the marker and, as a baseline
 /// that pays exactly the same per-chunk commits, without it (a test-only
-/// switch): the commit counts must be equal, and the time ratio, measured
-/// with the fsync off, must stay under a gate (issues #125, #136, #154,
-/// #224).
+/// switch): the commit counts must be equal, and, with the fsync off, the
+/// time ratio must stay under a gate (issues #125, #136, #154, #224). Two
+/// timed checks, both medians of paired with/without rounds and both
+/// re-measured once before failing, so machine load does not fail them
+/// (#356): the ingest-time ratio on the real files catches a fixed per-chunk
+/// cost, and the growth of per-chunk time over a batch of many tiny files
+/// catches marker bookkeeping that grows with the chunk count.
 ///
 /// Only a fixed subset of the tree is used: `SUBSET` files evenly spaced
 /// through the path-sorted list (every `len / SUBSET`-th file, starting at the
@@ -586,7 +590,111 @@ fn chunked_ingest_with_the_open_batch_marker_completes_promptly_on_this_repos_ow
     // One per one-file chunk, plus the final (marker-clearing) one.
     assert_eq!(with_commits, chunks as u64 + 1);
 
-    // Timed half: the commits skip the fsync (`non_durable_commits`). A
+    // Scale-free half (#356): per-chunk cost must not grow with the chunk's
+    // position in the batch. Marker bookkeeping that grows with the chunk
+    // count (an O(n) rewrite per chunk) costs little at 40 chunks of real
+    // files, so the ratio below barely sees it; here a batch of `TINY` tiny
+    // files, one per chunk, timestamps every chunk through `commit_each`'s
+    // per-file callback (the batch loop asks for file i+1 only after chunk i
+    // has committed and the next transaction has been stamped). The median
+    // chunk time over the batch's last quarter, over the median over its
+    // first quarter, is the growth; the same with the marker skipped is the
+    // baseline, since redb's own B-trees grow too. Both runs of a round are
+    // back to back and each growth is within one run, so load that is steady
+    // over a run cancels; the median of `GROWTH_ROUNDS` rounds drops a burst.
+    const TINY: usize = 400;
+    const GROWTH_ROUNDS: usize = 5;
+    let tiny_srcs: Vec<String> = (0..TINY).map(|i| format!("fn f{i}() {{}}\n")).collect();
+    let tiny_paths: Vec<String> = (0..TINY).map(|i| format!("tiny/f{i:04}.rs")).collect();
+    let tiny: Vec<BatchFile<'_>> = tiny_srcs
+        .iter()
+        .zip(&tiny_paths)
+        .map(|(s, p)| BatchFile {
+            path: p,
+            bytes: s.as_bytes(),
+            language: Some("rust"),
+            origin: None,
+            ..Default::default()
+        })
+        .collect();
+    let mut growth = |skip_marker: bool| -> f64 {
+        let mut s = fresh(1, skip_marker);
+        s.non_durable_commits = true;
+        let mut prepared = tiny
+            .iter()
+            .map(|f| s.prepare("o", "r", f, IndexOptions::default()).unwrap())
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut stamps = Vec::with_capacity(TINY);
+        let results = s
+            .commit_each("o", "r", TINY, IndexOptions::default(), 1, None, |_, _| {
+                stamps.push(std::time::Instant::now());
+                Ok(prepared.next().expect("one prepared file per slot"))
+            })
+            .unwrap();
+        assert!(results.iter().all(|r| r.is_ok()));
+        let chunk: Vec<f64> = stamps
+            .windows(2)
+            .map(|w| (w[1] - w[0]).as_secs_f64())
+            .collect();
+        let median = |xs: &[f64]| -> f64 {
+            let mut v = xs.to_vec();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let q = chunk.len() / 4;
+        median(&chunk[chunk.len() - q..]) / median(&chunk[..q])
+    };
+    // Measured (#356), Windows debug local: the median with/without growth
+    // 0.84 to 1.24 over 20 runs beside a release build or a release run of
+    // this crate's whole suite (each growth alone ~1.5); with a 1 KiB row
+    // rewritten per earlier chunk on every marker write, 3.73 and 3.67,
+    // failing both attempts, while the 40-file ratio below saw only +0.02x
+    // of it.
+    //
+    // Both timed checks below re-measure once on a failure: a real
+    // regression fails both measurements, while load heavy and uneven enough
+    // to move a median of paired rounds rarely lasts through a second set.
+    const ATTEMPTS: usize = 2;
+    const GROWTH_GATE: f64 = 2.0;
+    let mut last = String::new();
+    let mut grew = true;
+    for attempt in 1..=ATTEMPTS {
+        let mut ratios = Vec::with_capacity(GROWTH_ROUNDS);
+        let mut pairs = Vec::with_capacity(GROWTH_ROUNDS);
+        for round in 0..GROWTH_ROUNDS {
+            let (m, b) = if round % 2 == 0 {
+                let m = growth(false);
+                (m, growth(true))
+            } else {
+                let b = growth(true);
+                (growth(false), b)
+            };
+            ratios.push(m / b);
+            pairs.push(format!("{m:.2}/{b:.2}"));
+        }
+        ratios.sort_by(f64::total_cmp);
+        let median = ratios[GROWTH_ROUNDS / 2];
+        last = format!(
+            "per-chunk growth (last quarter over first, {TINY} one-file chunks), attempt \
+             {attempt}/{ATTEMPTS}: with/without marker per round {}; median with over without \
+             {median:.3}",
+            pairs.join(", ")
+        );
+        eprintln!("{last}");
+        if median < GROWTH_GATE {
+            grew = false;
+            break;
+        }
+    }
+    assert!(
+        !grew,
+        "per-chunk cost grew with the chunk count over {GROWTH_GATE}x faster with the open-batch \
+         marker than without it on all {ATTEMPTS} attempts; last: {last}"
+    );
+
+    // Timed ratio: the commits skip the fsync (`non_durable_commits`), as in
+    // the growth check above. A
     // durable commit costs ~220 ms on the windows-latest runner and varies
     // there by more than the gate under the parallel test load (#224: +0.51x
     // with no change to the marker), and the batch loop commits as often with
@@ -602,55 +710,86 @@ fn chunked_ingest_with_the_open_batch_marker_completes_promptly_on_this_repos_ow
         secs
     };
 
-    // Relative, not absolute (issues #136, #154). Each round indexes the same
-    // batch one file per chunk twice, with the open-batch marker and without
-    // it, in alternating order. Both pay the same per-chunk commits, so their
-    // ratio isolates what the marker adds. The earlier baseline, an unchunked
-    // ingest, did not: on the windows-latest runner a durable commit costs
-    // ~220 ms (181 commits: unchunked 4.7 s, one chunk per file 44 s, with or
-    // without the marker), which no ratio against unchunked can absorb. The
-    // best (smallest) time of each kind is kept, since load only ever adds
-    // noise; without the fsync a round is short, so there are five.
-    let (mut with_marker, mut without) = (f64::MAX, f64::MAX);
-    for round in 0..5 {
-        let (m, b) = if round % 2 == 0 {
-            let m = time_one(1, false);
-            (m, time_one(1, true))
-        } else {
-            let b = time_one(1, true);
-            (time_one(1, false), b)
-        };
-        with_marker = with_marker.min(m);
-        without = without.min(b);
-    }
-    let excess = (with_marker - without) / without;
-    let per_chunk_ms = (with_marker - without) * 1000.0 / chunks as f64;
-    eprintln!(
-        "one-chunk-per-file ingest, {chunks} files ({total_bytes} bytes): with open-batch marker \
-         {:.1} ms, without {:.1} ms, marker excess {:+.3}x ({per_chunk_ms:+.2} ms per chunk)",
-        with_marker * 1000.0,
-        without * 1000.0,
-        excess
-    );
-    // Measured, marker excess, durable commits (before #224): Windows debug
-    // local, 181 files within +-0.01 and the 40-file subset -0.007 to +0.007;
-    // windows-latest runner, 181 files, -0.10 to +0.03, but once +0.51 under
-    // the parallel test load (#224). Without the fsync (#224), Windows debug
-    // local beside six copies of this crate's whole suite, 40-file subset, 20
-    // runs: -0.03 to +0.16 (durable, three rounds: -0.19 to +0.29); a 15 ms
-    // sleep per marker write: +1.02x. The marker is
-    // two small table writes inside a transaction that commits anyway, so a
-    // real regression (bookkeeping that grows with the chunk count, a sleep or
-    // a sync per marker write) lands far above the gate; an extra chunk commit
-    // counted by the batch loop fails the count check above.
+    // Relative, not absolute (issues #136, #154), and paired (#356). Each
+    // round indexes the same batch one file per chunk twice, with the
+    // open-batch marker and without it, back to back, in alternating order.
+    // Both pay the same per-chunk commits, so their ratio isolates what the
+    // marker adds. The earlier baseline, an unchunked ingest, did not: on the
+    // windows-latest runner a durable commit costs ~220 ms (181 commits:
+    // unchunked 4.7 s, one chunk per file 44 s, with or without the marker),
+    // which no ratio against unchunked can absorb.
+    //
+    // The gate is on the median of the per-round ratios, not on the ratio of
+    // the best time of each kind, as it was before #356: two best times can
+    // come from different rounds, under different load, so a burst that
+    // covered every "with" run but spared one "without" run read as marker
+    // cost (+0.53x on a windows-latest runner, +2.24x on a loaded macOS
+    // machine, with no change to the marker). A burst that spans a round
+    // slows both of its runs, so that round's ratio stays near 1; a burst
+    // that hits one run of a round moves that round only, which the median
+    // ignores. A real regression is in every "with" run, so it moves every
+    // round's ratio.
+    const ROUNDS: usize = 7;
+    let mut measure = || -> (f64, Vec<f64>, f64, f64) {
+        let mut ratios = Vec::with_capacity(ROUNDS);
+        let (mut with_total, mut without_total) = (0.0, 0.0);
+        for round in 0..ROUNDS {
+            let (m, b) = if round % 2 == 0 {
+                let m = time_one(1, false);
+                (m, time_one(1, true))
+            } else {
+                let b = time_one(1, true);
+                (time_one(1, false), b)
+            };
+            ratios.push(m / b);
+            with_total += m;
+            without_total += b;
+        }
+        let mut sorted = ratios.clone();
+        sorted.sort_by(f64::total_cmp);
+        let n = ROUNDS as f64;
+        (
+            sorted[ROUNDS / 2] - 1.0,
+            ratios,
+            with_total / n,
+            without_total / n,
+        )
+    };
+
+    // Measured, median marker excess (#356), Windows debug local, 40-file
+    // subset, 20 runs beside a release build or a release run of this
+    // crate's whole suite: -0.095 to +0.063, every run passing on its first
+    // attempt (per-round ratios there ranged 0.67 to 1.65, which the old
+    // best-of ratio could not absorb). A 30 ms sleep per marker write: +1.03x
+    // and +1.05x, failing both attempts; 15 ms: +0.52x and +0.50x, just
+    // failing. So the floor this check detects is a fixed cost of about half
+    // a chunk's ingest time (~30 ms per chunk here, ~47 ms on the
+    // windows-latest runner); bookkeeping that grows with the chunk count is
+    // the growth check's job above, and an extra chunk commit counted by the
+    // batch loop fails the count check.
     const EXCESS_GATE: f64 = 0.5;
-    assert!(
-        excess < EXCESS_GATE,
-        "one-chunk-per-file ingest with the open-batch marker was {excess:.2}x slower than \
-         without it ({per_chunk_ms:.2} ms per chunk; with {:.1} ms, without {:.1} ms, {chunks} \
-         chunks); expected under {EXCESS_GATE}x",
-        with_marker * 1000.0,
-        without * 1000.0
+    for attempt in 1..=ATTEMPTS {
+        let (excess, ratios, with_mean, without_mean) = measure();
+        let per_chunk_ms = (with_mean - without_mean) * 1000.0 / chunks as f64;
+        let ratios: Vec<String> = ratios.iter().map(|r| format!("{r:.3}")).collect();
+        last = format!(
+            "one-chunk-per-file ingest, {chunks} files ({total_bytes} bytes), attempt \
+             {attempt}/{ATTEMPTS}: median marker excess {excess:+.3}x over {ROUNDS} paired \
+             rounds (with/without per round: {}); mean with {:.1} ms, without {:.1} ms \
+             ({per_chunk_ms:+.2} ms per chunk)",
+            ratios.join(", "),
+            with_mean * 1000.0,
+            without_mean * 1000.0,
+        );
+        eprintln!("{last}");
+        if excess < EXCESS_GATE {
+            return;
+        }
+    }
+    panic!(
+        "one-chunk-per-file ingest with the open-batch marker was over {EXCESS_GATE}x slower \
+         than without it on all {ATTEMPTS} attempts (median of {ROUNDS} paired rounds); last: \
+         {last}"
     );
 }
 
