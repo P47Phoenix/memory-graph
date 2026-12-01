@@ -32,6 +32,21 @@
 //! file, so a meta never describes a different file of the same name and a
 //! file being streamed is never replaced. The current pair is chosen by the
 //! meta's contents, not its name.
+//!
+//! Reference snapshots (ADR 0014, issue #347): a single-node `--db` server
+//! in reference mode ([`SnapshotMode`]) writes no data file. A build reads
+//! the live store's marker and membership and writes only
+//! `snap-<term>-<index>.ref.meta` (sidecar `kind: reference`, format 2, no
+//! sha256, size 0), then prunes every other pair, a copy included. Its
+//! phantom data path `snap-<term>-<index>.ref.redb` is never created; it
+//! keeps [`meta_path_of`] and [`read_sidecar`] working. The store's marker
+//! is at or above a reference's index, durably (every apply commits its
+//! marker with its data), so openraft can purge the log up to it. Such a
+//! build takes no disk guard: it writes a few hundred bytes. A real copy is
+//! made only on demand ([`SnapshotDir::export_copy`], for `cluster snapshot
+//! --out` and `--upload`), into a temp file outside the pairs, behind the
+//! disk guard. A reference is never streamed to a follower
+//! (`network::send_snapshot` refuses it) nor handed to the backup uploader.
 use super::types::{LogId, SnapshotFile, SnapshotMeta, StoredMembership, TypeConfig};
 use crate::disk::DiskGuard;
 use crate::slot::StoreSlot;
@@ -43,6 +58,64 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// What a snapshot is (ADR 0014, issue #347), and what a node's builds
+/// make (`serve --snapshot-mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SnapshotMode {
+    /// A full copy of the store in its own file (ADR 0004 D7): what a
+    /// follower is sent and what a backup uploads. The only kind before
+    /// ADR 0014, so a sidecar without a `kind` is one.
+    #[default]
+    Copy,
+    /// Metadata only: the live store is the snapshot. Its marker is at or
+    /// above the recorded index, durably, so openraft can purge the log up
+    /// to it. Only a single-node `--db` server makes them; there is no data
+    /// file, so it can never be streamed or uploaded.
+    Reference,
+}
+
+impl SnapshotMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Reference => "reference",
+        }
+    }
+}
+
+impl std::str::FromStr for SnapshotMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "copy" => Ok(Self::Copy),
+            "reference" => Ok(Self::Reference),
+            other => Err(format!("`{other}`: expected reference or copy")),
+        }
+    }
+}
+
+impl std::fmt::Display for SnapshotMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The sidecar format of a copy: the format every binary before ADR 0014
+/// wrote, so a copy's sidecar (and a backup's `.meta`) stays readable by
+/// them (they ignore the new `kind` and `format` fields).
+pub const SIDECAR_FORMAT_COPY: u32 = 1;
+/// The sidecar format of a reference (ADR 0014).
+pub const SIDECAR_FORMAT_REFERENCE: u32 = 2;
+/// The highest sidecar format this binary reads. A snapshot directory
+/// holding a higher one (a newer binary's) is refused at start-up, and a
+/// backup with one is refused by `--restore`.
+pub const SIDECAR_FORMAT_MAX: u32 = SIDECAR_FORMAT_REFERENCE;
+
+fn sidecar_format_default() -> u32 {
+    SIDECAR_FORMAT_COPY
+}
+
 /// The `.meta` next to a snapshot file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotSidecar {
@@ -51,11 +124,20 @@ pub struct SnapshotSidecar {
     pub last_log_id: Option<LogId>,
     pub membership: StoredMembership,
     pub snapshot_id: String,
-    /// Lowercase hex SHA-256 of the data file.
+    /// Lowercase hex SHA-256 of the data file (empty for a reference).
     pub sha256: String,
+    /// The data file's length (0 for a reference).
     pub size: u64,
     pub extractors_hash: String,
     pub store_format_version: u64,
+    /// A copy or a reference (ADR 0014); absent (a sidecar written before
+    /// it existed): a copy.
+    #[serde(default)]
+    pub kind: SnapshotMode,
+    /// The sidecar format ([`SIDECAR_FORMAT_COPY`] or
+    /// [`SIDECAR_FORMAT_REFERENCE`]); absent: 1.
+    #[serde(default = "sidecar_format_default")]
+    pub format: u32,
 }
 
 impl SnapshotSidecar {
@@ -66,6 +148,11 @@ impl SnapshotSidecar {
             snapshot_id: self.snapshot_id.clone(),
         }
     }
+
+    /// Whether this is a reference (no data file).
+    pub fn is_reference(&self) -> bool {
+        self.kind == SnapshotMode::Reference
+    }
 }
 
 /// `snap-<term>-<index>` for a last log id (`snap-0-0` for an empty one).
@@ -74,6 +161,23 @@ pub fn stem(last: Option<&LogId>) -> String {
         Some(id) => format!("snap-{}-{}", id.leader_id.term, id.index),
         None => "snap-0-0".into(),
     }
+}
+
+/// The phantom data path of a reference at `last`
+/// (`snap-<term>-<index>.ref.redb`, never created): its meta is
+/// `snap-<term>-<index>.ref.meta`, so [`meta_path_of`] and [`read_sidecar`]
+/// work on it as on a copy's data file.
+pub fn reference_path(dir: &Path, last: Option<&LogId>) -> PathBuf {
+    dir.join(format!("{}.ref.redb", stem(last)))
+}
+
+/// The sidecar format recorded in a `.meta` file's text (1 when absent or
+/// unreadable as JSON: the latter is warned about and skipped elsewhere).
+fn format_of(text: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("format").and_then(serde_json::Value::as_u64))
+        .unwrap_or(SIDECAR_FORMAT_COPY as u64)
 }
 
 /// The `.meta` path of a snapshot data file.
@@ -127,10 +231,17 @@ pub fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
 pub struct SnapshotDir {
     dir: PathBuf,
     extractors_hash: String,
+    /// What this node's builds make (ADR 0014), set at open.
+    mode: SnapshotMode,
     /// Snapshots installed from a leader since start (tests, status).
     installed: AtomicU64,
-    /// Snapshots built since start.
+    /// Full copies built since start (not references, not on-demand
+    /// exports).
     built: AtomicU64,
+    /// References written since start.
+    references: AtomicU64,
+    /// On-demand copies exported since start ([`SnapshotDir::export_copy`]).
+    exports: AtomicU64,
     /// Told about every new build (the backup uploader); must not block.
     on_built: std::sync::RwLock<Option<OnBuilt>>,
     /// Test failpoint: fail a promotion after the data file's rename and
@@ -159,8 +270,17 @@ pub struct SnapshotDir {
 }
 
 /// A temp file removed when dropped (every error path); a no-op once the
-/// file has been renamed into place.
-struct TempFile(PathBuf);
+/// file has been renamed into place. An on-demand copy
+/// ([`SnapshotDir::export_copy`]) hands one to whoever streams or uploads
+/// it, and the copy is removed when they drop it.
+#[derive(Debug)]
+pub struct TempFile(PathBuf);
+
+impl TempFile {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
 
 impl Drop for TempFile {
     fn drop(&mut self) {
@@ -236,22 +356,56 @@ pub(super) enum Promoted {
 pub type OnBuilt = std::sync::Arc<dyn Fn(&SnapshotSidecar, &Path) + Send + Sync>;
 
 impl SnapshotDir {
-    /// Create the directory if needed and drop leftover temp files.
+    /// [`open_with_mode`](Self::open_with_mode) making copies.
     pub fn open(dir: &Path, extractors_hash: &str) -> Result<Self, StoreError> {
+        Self::open_with_mode(dir, extractors_hash, SnapshotMode::Copy)
+    }
+
+    /// Create the directory if needed and drop leftover temp files (an
+    /// interrupted build, install or on-demand export). Refuses a directory
+    /// holding a sidecar in a format above [`SIDECAR_FORMAT_MAX`] (written
+    /// by a newer binary): skipping it would leave openraft without a
+    /// snapshot over a purged log.
+    pub fn open_with_mode(
+        dir: &Path,
+        extractors_hash: &str,
+        mode: SnapshotMode,
+    ) -> Result<Self, StoreError> {
         std::fs::create_dir_all(dir)
             .map_err(|e| StoreError::Storage(format!("creating `{}`: {e}", dir.display())))?;
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
-                if e.file_name().to_string_lossy().ends_with(".tmp") {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.ends_with(".tmp") {
                     let _ = std::fs::remove_file(e.path());
+                    continue;
+                }
+                if !(name.starts_with("snap-") && name.ends_with(".meta")) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(e.path()) else {
+                    continue;
+                };
+                let format = format_of(&text);
+                if format > SIDECAR_FORMAT_MAX as u64 {
+                    return Err(StoreError::Rejected(format!(
+                        "snapshot meta `{}` is sidecar format {format}, and this binary reads \
+                         formats up to {SIDECAR_FORMAT_MAX}: a newer memory-graph wrote it. Run \
+                         that version (or newer), or remove this snapshots directory (the \
+                         server then builds a fresh snapshot of its store when it starts)",
+                        e.path().display()
+                    )));
                 }
             }
         }
         Ok(Self {
             dir: dir.to_path_buf(),
             extractors_hash: extractors_hash.to_string(),
+            mode,
             installed: AtomicU64::new(0),
             built: AtomicU64::new(0),
+            references: AtomicU64::new(0),
+            exports: AtomicU64::new(0),
             on_built: std::sync::RwLock::new(None),
             #[cfg(test)]
             fail_before_meta: Default::default(),
@@ -286,8 +440,25 @@ impl SnapshotDir {
         self.installed.load(Ordering::SeqCst)
     }
 
+    /// Full copies built since start (references and on-demand exports are
+    /// not counted here).
     pub fn built(&self) -> u64 {
         self.built.load(Ordering::SeqCst)
+    }
+
+    /// References written since start.
+    pub fn references_built(&self) -> u64 {
+        self.references.load(Ordering::SeqCst)
+    }
+
+    /// On-demand copies exported since start.
+    pub fn exports(&self) -> u64 {
+        self.exports.load(Ordering::SeqCst)
+    }
+
+    /// What this node's builds make.
+    pub fn mode(&self) -> SnapshotMode {
+        self.mode
     }
 
     /// What the builds did so far.
@@ -389,11 +560,23 @@ impl SnapshotDir {
             if !(name.starts_with("snap-") && name.ends_with(".meta")) {
                 continue;
             }
+            // `snap-T-I.ref.meta` -> `snap-T-I.ref.redb`: a reference's
+            // phantom data path, which lines up with `meta_path_of`.
             let data = e.path().with_extension("redb");
             let Ok(side) = read_sidecar(&data) else {
                 tracing::warn!(meta = %e.path().display(), "unreadable snapshot meta; ignored");
                 continue;
             };
+            if side.format > SIDECAR_FORMAT_MAX {
+                // Refused at open; one written since is skipped.
+                tracing::warn!(meta = %e.path().display(), format = side.format, "snapshot meta in a newer format; ignored");
+                continue;
+            }
+            if side.is_reference() {
+                // No data file: the live store is the snapshot.
+                out.push((side, data));
+                continue;
+            }
             match std::fs::metadata(&data) {
                 Ok(m) if m.len() == side.size => out.push((side, data)),
                 _ => tracing::warn!(
@@ -402,9 +585,16 @@ impl SnapshotDir {
                 ),
             }
         }
-        // At one index (a rebuild that crashed before pruning), a pair made
-        // by this build comes first.
-        out.sort_by_key(|a| (std::cmp::Reverse(a.0.index), self.is_outdated(&a.0)));
+        // At one index (a rebuild that crashed before pruning, or a copy
+        // and the reference that replaces it), a pair made by this build
+        // comes first, then one of the kind this node makes.
+        out.sort_by_key(|a| {
+            (
+                std::cmp::Reverse(a.0.index),
+                self.is_outdated(&a.0),
+                a.0.kind != self.mode,
+            )
+        });
         out
     }
 
@@ -417,9 +607,23 @@ impl SnapshotDir {
     /// snapshot from before an upgrade) or another extractor version set.
     /// Such a pair is never reused by a build, and is replaced at start-up
     /// (`node::repair_outdated_snapshot`) so no follower is sent it (#151).
+    ///
+    /// A snapshot of the other kind than this node makes (ADR 0014) is
+    /// outdated too, so it is replaced at start-up the same way: a copy on
+    /// a reference node (the old copy is pruned at once, freeing its disk),
+    /// a reference on a copy node (a copy is built, after the disk guard).
+    /// A reference on a reference node is never outdated: it holds no
+    /// store bytes, so the format and the extractors do not apply to it.
     pub fn is_outdated(&self, side: &SnapshotSidecar) -> bool {
-        side.store_format_version != graph_store::SCHEMA_VERSION
-            || side.extractors_hash != self.extractors_hash
+        match (side.kind, self.mode) {
+            (SnapshotMode::Reference, SnapshotMode::Reference) => false,
+            (SnapshotMode::Reference, SnapshotMode::Copy)
+            | (SnapshotMode::Copy, SnapshotMode::Reference) => true,
+            (SnapshotMode::Copy, SnapshotMode::Copy) => {
+                side.store_format_version != graph_store::SCHEMA_VERSION
+                    || side.extractors_hash != self.extractors_hash
+            }
+        }
     }
 
     pub fn current_snapshot(&self) -> Option<Snapshot<TypeConfig>> {
@@ -554,6 +758,8 @@ impl SnapshotDir {
             size,
             extractors_hash: self.extractors_hash.clone(),
             store_format_version,
+            kind: SnapshotMode::Copy,
+            format: SIDECAR_FORMAT_COPY,
         };
         let meta = meta_path_of(&final_path);
         // Durable: the data file is synced before its meta exists, and the
@@ -575,6 +781,74 @@ impl SnapshotDir {
         Ok((side, final_path, Promoted::New))
     }
 
+    /// Make a reference at `last` (the live store's marker, read by the
+    /// caller) the current snapshot (ADR 0014): write its meta durably,
+    /// then remove every other pair (a copy it replaces among them), under
+    /// `promote_lock` like a copy's promotion. A current reference at the
+    /// same log id is reused; a newer pair wins (`Stale`). A copy at the
+    /// same log id is replaced, so a node moves from copies to references
+    /// without waiting for a new entry.
+    fn promote_reference(
+        &self,
+        last: Option<LogId>,
+        membership: StoredMembership,
+        snapshot_id: String,
+    ) -> Result<(SnapshotSidecar, PathBuf, Promoted), StoreError> {
+        let _guard = self
+            .promote_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((side, path)) = self.current() {
+            if last.is_some()
+                && side.last_log_id == last
+                && side.is_reference()
+                && !self.is_outdated(&side)
+            {
+                return Ok((side, path, Promoted::Reused));
+            }
+            if side.last_log_id > last {
+                tracing::info!(
+                    current = ?side.last_log_id,
+                    incoming = ?last,
+                    "reference older than the current snapshot; not written"
+                );
+                return Ok((side, path, Promoted::Stale));
+            }
+        }
+        #[cfg(test)]
+        if self.fail_before_meta.load(Ordering::SeqCst) {
+            return Err(StoreError::Storage("failpoint: before the meta".into()));
+        }
+        let data = reference_path(&self.dir, last.as_ref());
+        let side = SnapshotSidecar {
+            term: last.map_or(0, |l| l.leader_id.term),
+            index: last.map_or(0, |l| l.index),
+            last_log_id: last,
+            membership,
+            snapshot_id,
+            sha256: String::new(),
+            size: 0,
+            // The binary that wrote it; not compared for a reference
+            // (`is_outdated`), recorded for the operator.
+            extractors_hash: self.extractors_hash.clone(),
+            store_format_version: graph_store::SCHEMA_VERSION,
+            kind: SnapshotMode::Reference,
+            format: SIDECAR_FORMAT_REFERENCE,
+        };
+        let io = |e: std::io::Error| StoreError::Storage(format!("snapshot: {e}"));
+        // Durable before openraft hears of it: a purge up to this index
+        // must never outlive the meta that allowed it.
+        crate::paths::durable_write(
+            &meta_path_of(&data),
+            serde_json::to_string_pretty(&side)
+                .expect("sidecar serializes")
+                .as_bytes(),
+        )
+        .map_err(io)?;
+        self.prune_except(&data);
+        Ok((side, data, Promoted::New))
+    }
+
     /// Build a snapshot of the store in `slot` (blocking): export in one
     /// read transaction, read the copy's own marker, and promote. A build at
     /// an index that already has a complete pair reuses it.
@@ -591,7 +865,75 @@ impl SnapshotDir {
     /// `cluster snapshot` answers it at once), but not in
     /// `consecutive_failures`: nothing was attempted, so a refusal does not
     /// lengthen the snapshot policy's back-off after real failures.
+    ///
+    /// In reference mode (ADR 0014) a build writes only a meta at the live
+    /// store's marker ([`build_reference`](Self::build_reference)): no copy,
+    /// so no disk guard (a full volume must never stop the log from being
+    /// purged) and no `on_built` (there is nothing to upload).
     pub fn build(&self, slot: &StoreSlot) -> Result<Snapshot<TypeConfig>, StoreError> {
+        match self.mode {
+            SnapshotMode::Reference => self.build_reference(slot),
+            SnapshotMode::Copy => self.build_copy(slot),
+        }
+    }
+
+    /// A reference build: the live store's marker and membership
+    /// (`read_applied`), a durable meta, then the prune of every other
+    /// pair. Counted in [`build_state`](Self::build_state) like a copy, so
+    /// the snapshot policy follows it the same way.
+    pub fn build_reference(&self, slot: &StoreSlot) -> Result<Snapshot<TypeConfig>, StoreError> {
+        let started = std::time::Instant::now();
+        self.with_state(|st| st.started += 1);
+        let r: Result<Snapshot<TypeConfig>, StoreError> = (|| {
+            let (last, membership) =
+                slot.with_store(super::state_machine::StoreStateMachine::read_applied)?;
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default();
+            let snapshot_id = format!("{}-ref-{nanos}", stem(last.as_ref()));
+            let (side, path, promoted) = self.promote_reference(last, membership, snapshot_id)?;
+            if promoted == Promoted::New {
+                self.references.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(Snapshot {
+                meta: side.meta(),
+                snapshot: Box::new(SnapshotFile { path }),
+            })
+        })();
+        let took = started.elapsed();
+        self.with_state(|st| {
+            st.finished += 1;
+            match &r {
+                Ok(_) => {
+                    st.consecutive_failures = 0;
+                    st.last_duration = Some(took);
+                }
+                Err(e) => {
+                    st.failed += 1;
+                    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                    st.last_error = Some(e.to_string());
+                }
+            }
+        });
+        match &r {
+            Ok(s) => tracing::info!(
+                index = s.meta.last_log_id.map_or(0, |l| l.index),
+                took_ms = took.as_millis() as u64,
+                kind = "reference",
+                "snapshot built"
+            ),
+            Err(e) => tracing::error!(
+                error = %e,
+                kind = "reference",
+                "snapshot build failed"
+            ),
+        }
+        r
+    }
+
+    /// A full-copy build (the disk guard first, then the export).
+    fn build_copy(&self, slot: &StoreSlot) -> Result<Snapshot<TypeConfig>, StoreError> {
         let started = std::time::Instant::now();
         self.with_state(|st| st.started += 1);
         if let Err(e) = self.check_disk() {
@@ -747,6 +1089,71 @@ impl SnapshotDir {
             meta: side.meta(),
             snapshot: Box::new(SnapshotFile { path }),
         })
+    }
+
+    /// A full copy of the store made now, outside the snapshot pairs (ADR
+    /// 0014): what `cluster snapshot --out` streams and `--upload` uploads
+    /// on a reference node, which has no copy on disk. Blocking.
+    ///
+    /// The disk guard is checked first (a refusal is a `disk full` error,
+    /// `RESOURCE_EXHAUSTED`), then the store is exported to its own
+    /// `snap-export-<nanos>-<n>.redb.tmp` (never pruned while it is being
+    /// used, swept by [`open`](Self::open) after a crash), and its sidecar
+    /// describes that file: the copy's own marker, sha256 and size. The
+    /// returned [`TempFile`] removes the copy when dropped.
+    ///
+    /// Not a build: it is not counted in [`build_state`](Self::build_state)
+    /// (a failed export must not make the snapshot policy back off or
+    /// `cluster status` report snapshots blocked), nor in `built`, and
+    /// `on_built` is not told.
+    pub fn export_copy(&self, slot: &StoreSlot) -> Result<(SnapshotSidecar, TempFile), StoreError> {
+        self.check_disk()?;
+        let started = std::time::Instant::now();
+        let tmp = TempFile(self.temp_path("snap-export"));
+        let store_bytes = std::fs::metadata(slot.path()).map_or(0, |m| m.len());
+        tracing::info!(
+            store_bytes,
+            temp = %tmp.0.display(),
+            "on-demand snapshot copy started (a full copy of the store)"
+        );
+        {
+            let _progress = self.progress(&tmp.0, store_bytes, started);
+            slot.with_store(|s| s.export_snapshot(&tmp.0))?;
+        }
+        let (last, membership) = {
+            let copy = V2Store::open(&tmp.0)?;
+            super::state_machine::StoreStateMachine::read_applied(&copy)?
+        };
+        // After the open above, which may write (an upgrade): the digest is
+        // of the bytes that will be read.
+        let (sha256, size) = sha256_file(&tmp.0)?;
+        let store_format_version =
+            graph_store::detect_format(&tmp.0)?.unwrap_or(graph_store::SCHEMA_VERSION);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let side = SnapshotSidecar {
+            term: last.map_or(0, |l| l.leader_id.term),
+            index: last.map_or(0, |l| l.index),
+            last_log_id: last,
+            membership,
+            snapshot_id: format!("{}-export-{nanos}", stem(last.as_ref())),
+            sha256,
+            size,
+            extractors_hash: self.extractors_hash.clone(),
+            store_format_version,
+            kind: SnapshotMode::Copy,
+            format: SIDECAR_FORMAT_COPY,
+        };
+        self.exports.fetch_add(1, Ordering::SeqCst);
+        tracing::info!(
+            index = side.index,
+            size,
+            took_ms = started.elapsed().as_millis() as u64,
+            "on-demand snapshot copy exported"
+        );
+        Ok((side, tmp))
     }
 
     /// A snapshot file's own `RAFT_SM` marker must be the snapshot's last

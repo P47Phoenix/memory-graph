@@ -1429,4 +1429,314 @@ mod tests {
         std::fs::write(snaps.dir().join("snap-1-1.redb"), b"x").unwrap();
         assert!(snaps.current().is_none());
     }
+
+    // --- ADR 0014: reference snapshots (issue #347) ---
+
+    use super::super::snapshot_dir::{SnapshotMode, SIDECAR_FORMAT_REFERENCE};
+
+    /// The same directory reopened in reference mode.
+    fn as_reference(snaps: &SnapshotDir) -> Arc<SnapshotDir> {
+        Arc::new(SnapshotDir::open_with_mode(snaps.dir(), "h", SnapshotMode::Reference).unwrap())
+    }
+
+    /// A guard that refuses every build: 1 byte free.
+    fn refusing_guard(d: &Path, slot: &StoreSlot) -> crate::disk::DiskGuard {
+        crate::disk::DiskGuard::new(
+            0,
+            Arc::new(|_| Some(1)),
+            d,
+            slot.path(),
+            &d.join("raft.redb"),
+        )
+    }
+
+    /// The critical inverse of #353's test: a reference build writes a few
+    /// hundred bytes, so the disk guard (which asks for room for a whole
+    /// copy) must never refuse it, or a full volume would stop the log from
+    /// being purged again. With a guard that refuses everything, the build
+    /// succeeds and writes only the reference.
+    #[test]
+    fn a_reference_build_succeeds_with_a_refusing_disk_guard() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, _) = sm_at(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(3)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let snaps = Arc::new(
+            SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
+                .unwrap(),
+        );
+        snaps.set_disk_guard(Some(refusing_guard(d.path(), &slot)));
+        let snap = snaps
+            .build(&slot)
+            .expect("a reference build ignores the guard");
+        assert_eq!(snap.meta.last_log_id, Some(log_id(3)));
+        assert_eq!(files_in(snaps.dir()), vec!["snap-1-3.ref.meta".to_string()]);
+        let st = snaps.build_state();
+        assert_eq!((st.started, st.finished, st.failed), (1, 1, 0));
+        assert_eq!((snaps.references_built(), snaps.built()), (1, 0));
+        // The same guard still refuses an on-demand copy.
+        let e = snaps.export_copy(&slot).unwrap_err();
+        assert!(graph_proto::error::is_disk_full(&e.to_string()), "{e}");
+        assert_eq!(files_in(snaps.dir()), vec!["snap-1-3.ref.meta".to_string()]);
+        assert_eq!(snaps.build_state(), st, "an export is not a build");
+    }
+
+    /// A reference build writes only `snap-T-I.ref.meta` (kind reference,
+    /// format 2, no digest, size 0, the store's marker), the current
+    /// snapshot points at its phantom data path, and the next build at a
+    /// higher index replaces it; a build at the same index reuses it.
+    #[test]
+    fn a_reference_build_writes_only_a_ref_meta() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, _) = sm_at(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(2)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let snaps = Arc::new(
+            SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
+                .unwrap(),
+        );
+        snaps.build(&slot).unwrap();
+        assert_eq!(files_in(snaps.dir()), vec!["snap-1-2.ref.meta".to_string()]);
+        let (side, path) = snaps.current().unwrap();
+        assert_eq!(path, snaps.dir().join("snap-1-2.ref.redb"));
+        assert!(!path.exists(), "a phantom path");
+        assert_eq!(
+            (
+                side.kind,
+                side.format,
+                side.index,
+                side.size,
+                side.sha256.as_str()
+            ),
+            (SnapshotMode::Reference, SIDECAR_FORMAT_REFERENCE, 2, 0, "")
+        );
+        assert_eq!(
+            snaps.current_snapshot().unwrap().meta.last_log_id,
+            Some(log_id(2))
+        );
+        snaps.build(&slot).unwrap();
+        assert_eq!(snaps.references_built(), 1, "reused at the same index");
+        StoreStateMachine::apply_all(&slot, vec![blank(5)], NO_FP, &Default::default(), None)
+            .unwrap();
+        snaps.build(&slot).unwrap();
+        assert_eq!(files_in(snaps.dir()), vec!["snap-1-5.ref.meta".to_string()]);
+        assert_eq!(snaps.references_built(), 2);
+        // Reopened: still the current snapshot (no data file needed).
+        let reopened = as_reference(&snaps);
+        assert_eq!(reopened.current().unwrap().0.index, 5);
+    }
+
+    /// Moving between modes: a copy on disk, reopened in reference mode,
+    /// is outdated; a reference build at the same index (nothing new
+    /// applied) wins over it and prunes it. Reopened in copy mode, the
+    /// reference is outdated and the next copy build replaces it.
+    #[test]
+    fn a_reference_at_the_same_index_as_a_copy_wins_and_prunes_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, copies) = with_snapshot_at_1(d.path());
+        let refs = as_reference(&copies);
+        let (side, _) = refs.current().unwrap();
+        assert_eq!(side.kind, SnapshotMode::Copy);
+        assert!(refs.is_outdated(&side), "a copy on a reference node");
+        assert!(crate::raft::node::repair_outdated_snapshot(&slot, &refs, ok).unwrap());
+        assert_eq!(files_in(refs.dir()), vec!["snap-1-1.ref.meta".to_string()]);
+        let (side, _) = refs.current().unwrap();
+        assert!(side.is_reference() && !refs.is_outdated(&side));
+        assert!(!crate::raft::node::repair_outdated_snapshot(&slot, &refs, ok).unwrap());
+        // And back: a copy node rebuilds a copy over the reference.
+        let copies = Arc::new(SnapshotDir::open(refs.dir(), "h").unwrap());
+        assert!(copies.is_outdated(&copies.current().unwrap().0));
+        assert!(crate::raft::node::repair_outdated_snapshot(&slot, &copies, ok).unwrap());
+        assert_eq!(
+            files_in(copies.dir()),
+            vec!["snap-1-1.meta".to_string(), "snap-1-1.redb".to_string()]
+        );
+    }
+
+    /// At one index, the kind this node makes comes first, whichever was
+    /// written last (a crash before the prune leaves both).
+    #[test]
+    fn at_one_index_the_configured_kind_is_current() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, copies) = with_snapshot_at_1(d.path());
+        // A reference written beside the copy, as if the prune had not run.
+        let ref_meta = {
+            let refs = as_reference(&copies);
+            let keep = files_in(copies.dir());
+            let bytes: Vec<(String, Vec<u8>)> = keep
+                .iter()
+                .map(|n| (n.clone(), std::fs::read(copies.dir().join(n)).unwrap()))
+                .collect();
+            refs.build(&slot).unwrap();
+            for (n, b) in bytes {
+                std::fs::write(copies.dir().join(n), b).unwrap();
+            }
+            refs.dir().join("snap-1-1.ref.meta")
+        };
+        assert!(ref_meta.exists());
+        assert_eq!(copies.current().unwrap().0.kind, SnapshotMode::Copy);
+        assert_eq!(
+            as_reference(&copies).current().unwrap().0.kind,
+            SnapshotMode::Reference
+        );
+    }
+
+    /// A crash before a reference's meta is written leaves the previous
+    /// pair (here a copy) current and untouched; the next build completes.
+    #[test]
+    fn a_reference_build_that_crashes_before_its_meta_keeps_the_old_pair() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, copies) = with_snapshot_at_1(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(4)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let refs = as_reference(&copies);
+        let before = files_in(refs.dir());
+        refs.fail_before_meta
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(refs.build(&slot).is_err());
+        assert_eq!(files_in(refs.dir()), before);
+        assert_eq!(refs.current().unwrap().0.index, 1);
+        assert_eq!(refs.build_state().failed, 1);
+        refs.fail_before_meta
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        refs.build(&slot).unwrap();
+        assert_eq!(files_in(refs.dir()), vec!["snap-1-4.ref.meta".to_string()]);
+    }
+
+    /// A sidecar written before ADR 0014 (no `kind`, no `format`) reads as
+    /// a format-1 copy; a directory holding a format this binary does not
+    /// know is refused at open, in either mode.
+    #[test]
+    fn old_metas_read_as_copies_and_newer_formats_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (_slot, snaps) = with_snapshot_at_1(d.path());
+        let meta = snaps.dir().join("snap-1-1.meta");
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("kind");
+        o.remove("format");
+        std::fs::write(&meta, serde_json::to_string(&v).unwrap()).unwrap();
+        let side =
+            super::super::snapshot_dir::read_sidecar(&snaps.dir().join("snap-1-1.redb")).unwrap();
+        assert_eq!((side.kind, side.format), (SnapshotMode::Copy, 1));
+        let reopened = SnapshotDir::open(snaps.dir(), "h").unwrap();
+        assert_eq!(reopened.current().unwrap().0.index, 1);
+
+        v.as_object_mut()
+            .unwrap()
+            .insert("format".into(), serde_json::json!(3));
+        std::fs::write(&meta, serde_json::to_string(&v).unwrap()).unwrap();
+        for mode in [SnapshotMode::Copy, SnapshotMode::Reference] {
+            let e = SnapshotDir::open_with_mode(snaps.dir(), "h", mode)
+                .err()
+                .expect("refused");
+            let msg = e.to_string();
+            assert!(msg.contains("format 3") && msg.contains("newer"), "{msg}");
+        }
+    }
+
+    /// An on-demand copy: a real store file outside the pairs (a temp
+    /// name), its sidecar matching its bytes and its own marker; not a
+    /// build (no counters, no `on_built`); removed when dropped.
+    #[test]
+    fn an_on_demand_copy_is_a_verified_temp_file_outside_the_pairs() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, _) = sm_at(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(3)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let snaps = Arc::new(
+            SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
+                .unwrap(),
+        );
+        snaps.build(&slot).unwrap();
+        let told = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let t = Arc::clone(&told);
+        snaps.set_on_built(Some(Arc::new(move |_, _| {
+            t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })));
+        let st = snaps.build_state();
+        let (side, tmp) = snaps.export_copy(&slot).unwrap();
+        let path = tmp.path().to_path_buf();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.starts_with("snap-export-") && name.ends_with(".tmp"),
+            "{name}"
+        );
+        let (sha, size) = super::super::snapshot_dir::sha256_file(&path).unwrap();
+        assert_eq!((side.sha256.clone(), side.size), (sha, size));
+        assert_eq!(
+            (side.kind, side.format, side.last_log_id),
+            (SnapshotMode::Copy, 1, Some(log_id(3)))
+        );
+        assert_eq!(
+            StoreStateMachine::read_applied(&V2Store::open(&path).unwrap())
+                .unwrap()
+                .0,
+            Some(log_id(3))
+        );
+        assert_eq!(snaps.build_state(), st);
+        assert_eq!(
+            (
+                snaps.built(),
+                snaps.exports(),
+                told.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+            (0, 1, 0)
+        );
+        // Still only the reference is a snapshot; the copy goes on drop.
+        assert_eq!(snaps.current().unwrap().0.kind, SnapshotMode::Reference);
+        drop(tmp);
+        assert!(!path.exists());
+        assert_eq!(files_in(snaps.dir()), vec!["snap-1-3.ref.meta".to_string()]);
+    }
+
+    /// openraft's builder on a reference node answers the reference (its
+    /// meta at the store's marker) and never a copy.
+    #[tokio::test]
+    async fn the_builder_answers_a_reference_on_a_reference_node() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("g.redb");
+        let slot = StoreSlot::open(&db, vec![], None, Duration::from_secs(900)).unwrap();
+        let snaps = Arc::new(
+            SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
+                .unwrap(),
+        );
+        let mut sm = StoreStateMachine::new(Arc::clone(&slot), Arc::clone(&snaps));
+        sm.apply(vec![blank(1), blank(2)]).await.unwrap();
+        snaps.set_disk_guard(Some(refusing_guard(d.path(), &slot)));
+        let mut b = sm.get_snapshot_builder().await;
+        let snap = b.build_snapshot().await.unwrap();
+        assert_eq!(snap.meta.last_log_id, Some(log_id(2)));
+        assert_eq!(files_in(snaps.dir()), vec!["snap-1-2.ref.meta".to_string()]);
+        let cur = sm.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(cur.meta.last_log_id, Some(log_id(2)));
+    }
+
+    /// `--restore` refuses a reference's meta and a newer sidecar format.
+    #[test]
+    fn restore_refuses_a_reference_and_a_newer_format() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, _) = sm_at(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(1)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let refs = Arc::new(
+            SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
+                .unwrap(),
+        );
+        refs.build(&slot).unwrap();
+        let (mut side, _) = refs.current().unwrap();
+        let checks = crate::backup::restore::RestoreChecks {
+            extractors_hash: "h".into(),
+            allow_extractor_mismatch: false,
+            min_free_disk: 0,
+            probe: None,
+        };
+        let e = crate::backup::restore::check_versions(&side, &checks).unwrap_err();
+        assert!(e.to_string().contains("reference"), "{e}");
+        side.kind = SnapshotMode::Copy;
+        side.format = 9;
+        let e = crate::backup::restore::check_versions(&side, &checks).unwrap_err();
+        assert!(e.to_string().contains("format 9"), "{e}");
+    }
 }
