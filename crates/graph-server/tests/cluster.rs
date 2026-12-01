@@ -2255,6 +2255,18 @@ fn a_long_snapshot_build_is_waited_for_and_the_node_keeps_answering() {
     let st = node.snapshots.build_state();
     assert!(st.running(), "{st:?}");
     assert_eq!((st.started, st.failed), (1, 0), "{st:?}");
+    // Issue #337: `cluster status` reports the build's progress from the
+    // export's counts (the export is done; the hook stands after it).
+    let b = c
+        .admin_status()
+        .unwrap()
+        .snapshot_build
+        .expect("a running build's progress");
+    assert_eq!(b.tables_done, b.tables_total, "{b:?}");
+    assert!(b.tables_total >= 15, "{b:?}");
+    assert_eq!(b.rows_written, b.rows_total, "{b:?}");
+    assert!(b.written_bytes > 0 && b.store_bytes > 0, "{b:?}");
+    assert!(b.approx_percent <= 100, "{b:?}");
     for _ in 0..3 {
         let t = Instant::now();
         assert!(
@@ -2283,6 +2295,10 @@ fn a_long_snapshot_build_is_waited_for_and_the_node_keeps_answering() {
         node.snapshots.progress_reports()
     );
     assert_eq!(node.snapshots.build_state().failed, 0);
+    poll_until("no build progress once it ended", || {
+        c.admin_status().unwrap().snapshot_build.is_none()
+    });
+    assert!(!node.snapshots.build_state().running());
     node.snapshots.set_build_hook(None);
 }
 
