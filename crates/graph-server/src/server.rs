@@ -14,7 +14,7 @@ use crate::paths::{self, ClusterIdentity, InitMode, NodeJson, NodePaths};
 use crate::raft::log_store::{AppendObserver, RedbLogStore};
 use crate::raft::network::FaultPlan;
 use crate::raft::node::NodeStart;
-use crate::raft::snapshot_dir::SnapshotDir;
+use crate::raft::snapshot_dir::{SnapshotDir, SnapshotMode};
 use crate::raft::state_machine::SmFailpoints;
 use crate::raft::{RaftNode, RaftSettings};
 use crate::services::admin::AdminService;
@@ -134,6 +134,10 @@ pub struct ServeConfig {
     pub testing_start_compaction_gate: Option<Arc<dyn Fn() + Send + Sync>>,
     /// `--backup-url` and friends (ADR 0006): upload snapshots; `None`: off.
     pub backup: Option<crate::backup::BackupConfig>,
+    /// `--snapshot-mode` (ADR 0014): what snapshot builds make. `None`: the
+    /// default, [`resolve_snapshot_mode`] (references for a `--db` server
+    /// without per-build backups, copies otherwise).
+    pub snapshot_mode: Option<SnapshotMode>,
     /// `--restore-allow-extractor-mismatch`: a verified restore accepts a
     /// backup made by other extractors.
     pub restore_allow_extractor_mismatch: bool,
@@ -262,6 +266,7 @@ impl ServeConfig {
             testing_apply_gate: None,
             testing_start_compaction_gate: None,
             backup: None,
+            snapshot_mode: None,
             restore_allow_extractor_mismatch: false,
             restore_s3: crate::backup::S3Options::default(),
             worker_threads: None,
@@ -307,6 +312,7 @@ impl std::fmt::Debug for ServeConfig {
             .field("mcp", &self.mcp)
             .field("ready_max_lag", &self.ready_max_lag)
             .field("backup", &self.backup)
+            .field("snapshot_mode", &self.snapshot_mode)
             .field(
                 "restore_allow_extractor_mismatch",
                 &self.restore_allow_extractor_mismatch,
@@ -317,6 +323,50 @@ impl std::fmt::Debug for ServeConfig {
             .field("auth", &self.auth)
             .field("insecure_transport", &self.insecure_transport)
             .finish()
+    }
+}
+
+/// What a server's snapshot builds make (ADR 0014, `serve
+/// --snapshot-mode`), from what was asked for (`requested`, `None`: the
+/// default), whether it is a `--data-dir` node and its `--backup-on` (when
+/// it has a `--backup-url`):
+///
+/// * a `--data-dir` node makes copies (a follower is sent one); asking it
+///   for references is refused;
+/// * a `--db` server with a backup per build (`--backup-url` with
+///   `--backup-on leader` or `all`) makes copies by default, and asking it
+///   for references is refused: each build's upload needs a copy (`cluster
+///   snapshot --upload` and `--out` make one on demand in either mode);
+/// * any other `--db` server makes references by default.
+///
+/// The CLI resolves the mode with this too, to default `--log-keep-entries`
+/// to 0 for references (a cluster of one has no follower to keep log
+/// entries for).
+pub fn resolve_snapshot_mode(
+    requested: Option<SnapshotMode>,
+    data_dir: bool,
+    backup_on: Option<crate::backup::BackupOn>,
+) -> Result<SnapshotMode, String> {
+    use crate::backup::BackupOn;
+    let per_build_backups = matches!(backup_on, Some(BackupOn::Leader | BackupOn::All));
+    match requested {
+        Some(SnapshotMode::Copy) => Ok(SnapshotMode::Copy),
+        None if data_dir || per_build_backups => Ok(SnapshotMode::Copy),
+        None => Ok(SnapshotMode::Reference),
+        Some(SnapshotMode::Reference) if data_dir => Err(
+            "--snapshot-mode reference needs --db: a --data-dir node may send its snapshot to a \
+             follower, which needs a copy (reference snapshots are for a single-node --db \
+             server)"
+                .into(),
+        ),
+        Some(SnapshotMode::Reference) if per_build_backups => Err(
+            "--snapshot-mode reference cannot back up every snapshot (--backup-url with \
+             --backup-on leader or all): a reference has no data to upload. Use --snapshot-mode \
+             copy, or --backup-on none and `cluster snapshot --upload`, which uploads a copy \
+             made on demand"
+                .into(),
+        ),
+        Some(SnapshotMode::Reference) => Ok(SnapshotMode::Reference),
     }
 }
 
@@ -509,6 +559,12 @@ pub async fn start(
         r.validate(paths.data_dir.is_some())
             .map_err(|e| StoreError::Rejected(format!("Raft settings: {e}")))?;
     }
+    let snapshot_mode = resolve_snapshot_mode(
+        cfg.snapshot_mode,
+        paths.data_dir.is_some(),
+        cfg.backup.as_ref().map(|b| b.on),
+    )
+    .map_err(StoreError::Rejected)?;
     let node_id = match &plan {
         Some(p) => p.node_id,
         None => cfg.node_id.unwrap_or(1),
@@ -747,7 +803,12 @@ pub async fn start(
     };
     let lock = LockFile::create_at(&paths.lock, &addr.to_string())
         .map_err(|e| io_err("LOCK sidecar", e))?;
-    let snapshots = Arc::new(SnapshotDir::open(&paths.snapshots_dir, &hash)?);
+    let snapshots = Arc::new(SnapshotDir::open_with_mode(
+        &paths.snapshots_dir,
+        &hash,
+        snapshot_mode,
+    )?);
+    tracing::info!(mode = %snapshot_mode, dir = %paths.snapshots_dir.display(), "snapshots");
     let guard_dir = match &paths.data_dir {
         Some(d) => d.clone(),
         None => paths
@@ -765,6 +826,9 @@ pub async fn start(
     );
     let settings = cfg.raft.unwrap_or(if paths.data_dir.is_some() {
         RaftSettings::cluster()
+    } else if snapshot_mode == SnapshotMode::Reference {
+        // ADR 0014: no follower to keep log entries for below a reference.
+        RaftSettings::standalone_reference()
     } else {
         RaftSettings::standalone()
     });
@@ -807,6 +871,8 @@ pub async fn start(
         obs: Arc::clone(&obs),
         testing_apply_gate: cfg.testing_apply_gate.clone(),
         auth: Arc::clone(&auth),
+        // `--db` is a cluster of one (ADR 0014: no membership change).
+        single_node: paths.data_dir.is_none(),
     })
     .await?;
     // A restart that keeps node.json's address (no move asked for): the
@@ -836,10 +902,15 @@ pub async fn start(
                     && m.state == openraft::ServerState::Leader
                     && m.current_leader == Some(node_id)
             }));
-            let hook = backup.clone();
-            snapshots.set_on_built(Some(Arc::new(move |side, path| {
-                hook.snapshot_built(side, path)
-            })));
+            // Only copies are reported as builds: a reference has nothing to
+            // upload (ADR 0014; `resolve_snapshot_mode` refuses references
+            // with a backup per build).
+            if snapshot_mode == SnapshotMode::Copy {
+                let hook = backup.clone();
+                snapshots.set_on_built(Some(Arc::new(move |side, path| {
+                    hook.snapshot_built(side, path)
+                })));
+            }
             Some(backup)
         }
         None => None,
