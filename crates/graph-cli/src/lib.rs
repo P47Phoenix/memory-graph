@@ -273,6 +273,53 @@ pub fn wants_compact_hint(reindex: bool, compact: bool, replaced: usize, failed:
     reindex && replaced > 0 && !(compact && failed == 0)
 }
 
+/// The lines `vacuum --compact` (and `delete --compact`, `index --reindex
+/// --compact`) print for a compact's outcome (#349): the decision with its
+/// estimate, then, when it ran, the `compact: X bytes -> Y bytes` line. An
+/// older server reports no estimate (`live_bytes == 0`): just the sizes.
+/// `force_hint` says how to compact anyway after a skip
+/// ([`FORCE_HINT_VACUUM`] or [`FORCE_HINT_OTHER`]).
+pub fn compact_report(c: &graph_store::CompactStats, force_hint: &str) -> Vec<String> {
+    let sizes = format!(
+        "compact: {} bytes -> {} bytes",
+        c.before_bytes, c.after_bytes
+    );
+    if c.live_bytes == 0 && !c.skipped {
+        return vec![sizes];
+    }
+    let pct = if c.before_bytes == 0 {
+        0
+    } else {
+        u128::from(c.estimated_reclaim_bytes) * 100 / u128::from(c.before_bytes)
+    };
+    let estimate = format!(
+        "estimated reclaim {} bytes ({pct}%) of {} bytes",
+        c.estimated_reclaim_bytes, c.before_bytes
+    );
+    if c.skipped {
+        return vec![format!(
+            "compact: skipped, {estimate} is below the {}% threshold (--compact-min-reclaim); {force_hint}",
+            c.min_reclaim_percent
+        )];
+    }
+    let why = if c.forced {
+        "forced".to_string()
+    } else {
+        format!(
+            "at least the {}% threshold (--compact-min-reclaim)",
+            c.min_reclaim_percent
+        )
+    };
+    vec![format!("compact: running, {estimate}, {why}"), sizes]
+}
+
+/// [`compact_report`]'s way out of a skip for `vacuum --compact`.
+pub const FORCE_HINT_VACUUM: &str = "pass --force-compact to compact anyway";
+/// [`compact_report`]'s way out of a skip for `delete --compact` and
+/// `index --reindex --compact`, which take the default threshold.
+pub const FORCE_HINT_OTHER: &str =
+    "run `memory-graph vacuum --compact --force-compact` to compact anyway";
+
 /// Print [`compact_hint_text`] for `store` on stderr (embedded stores only:
 /// a remote store reports no space usage).
 fn compact_hint(store: &dyn Store) {
@@ -1547,6 +1594,59 @@ mod hygiene_tests {
             .contains("64M"));
         // Nothing measured: no hint rather than a division by zero.
         assert_eq!(compact_hint_text(u(100, 0)), None);
+    }
+
+    /// #349: the decision line names the estimate, the threshold and how to
+    /// force; a run keeps the `compact: X bytes -> Y bytes` line; an older
+    /// server's stats (no estimate) print the sizes only.
+    #[test]
+    fn compact_report_names_the_decision() {
+        use super::{FORCE_HINT_OTHER, FORCE_HINT_VACUUM};
+        use graph_store::CompactStats;
+        let compact_report = |c: &CompactStats| super::compact_report(c, FORCE_HINT_VACUUM);
+        let skipped = CompactStats {
+            before_bytes: 1000,
+            after_bytes: 1000,
+            skipped: true,
+            live_bytes: 900,
+            estimated_reclaim_bytes: 50,
+            min_reclaim_percent: 15,
+            ..CompactStats::default()
+        };
+        assert_eq!(
+            compact_report(&skipped),
+            vec!["compact: skipped, estimated reclaim 50 bytes (5%) of 1000 bytes is below the 15% threshold (--compact-min-reclaim); pass --force-compact to compact anyway"]
+        );
+        assert!(super::compact_report(&skipped, FORCE_HINT_OTHER)[0]
+            .ends_with("; run `memory-graph vacuum --compact --force-compact` to compact anyway"));
+        let ran = CompactStats {
+            after_bytes: 400,
+            skipped: false,
+            estimated_reclaim_bytes: 500,
+            ..skipped
+        };
+        assert_eq!(
+            compact_report(&ran),
+            vec![
+                "compact: running, estimated reclaim 500 bytes (50%) of 1000 bytes, at least the 15% threshold (--compact-min-reclaim)",
+                "compact: 1000 bytes -> 400 bytes"
+            ]
+        );
+        let forced = CompactStats {
+            forced: true,
+            ..skipped
+        };
+        let forced = CompactStats {
+            skipped: false,
+            ..forced
+        };
+        assert!(compact_report(&forced)[0].ends_with(", forced"));
+        let old = CompactStats {
+            before_bytes: 10,
+            after_bytes: 5,
+            ..CompactStats::default()
+        };
+        assert_eq!(compact_report(&old), vec!["compact: 10 bytes -> 5 bytes"]);
     }
 
     /// #74 with the shipped registry: a database indexed with the Rust

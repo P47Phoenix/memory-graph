@@ -63,8 +63,9 @@ pub use v2::precheck_reads;
 pub use v2::UPGRADABLE_SCHEMA_VERSIONS;
 pub use v2::V2_SCHEMA_VERSION as SCHEMA_VERSION;
 pub use v2::{
-    CancelToken, CompactStats, ExportProgress, MarkedCommitHook, RaftMarker, V2Snapshot, V2Store,
-    VacuumStats, EXPORT_REPORT_BYTES,
+    estimate_compacted_bytes, CancelToken, CompactEstimate, CompactStats, ExportProgress,
+    MarkedCommitHook, RaftMarker, V2Snapshot, V2Store, VacuumStats,
+    DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, EXPORT_REPORT_BYTES,
 };
 
 /// Schema versions stamped by the retired per-node format. A file carrying

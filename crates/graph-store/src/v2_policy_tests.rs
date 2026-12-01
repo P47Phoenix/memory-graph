@@ -3800,6 +3800,187 @@ fn a_new_store_is_stamped_and_snapshots_carry_sym_fold() {
     s.check_consistency(false);
 }
 
+/// Index `files` generated source files of about `bytes_each` bytes into
+/// repo `o/<repo>` (`index_bytes`, generic tokenizer: no extractor).
+fn fill_store(s: &V2Store, repo: &str, files: usize, bytes_each: usize) {
+    for i in 0..files {
+        let mut src = String::with_capacity(bytes_each + 64);
+        let mut j = 0usize;
+        while src.len() < bytes_each {
+            src.push_str(&format!(
+                "fn f_{repo}_{i}_{j}(x_{j}: u{j}) {{ y_{i}_{j} }}\n"
+            ));
+            j += 1;
+        }
+        Store::index_bytes(s, "o", repo, &format!("f{i}.rs"), src.as_bytes(), None).unwrap();
+    }
+}
+
+/// #349: the estimate against real compacts. A fresh store and a just
+/// compacted one are not worth compacting at the default threshold; after
+/// deleting most of a store it is, and the estimate errs high (the real
+/// compact reclaims at least what was estimated). A tiny store never looks
+/// worth it: compacting one grows the file.
+#[test]
+fn compact_estimate_tracks_real_compacts() {
+    let min = DEFAULT_COMPACT_MIN_RECLAIM_PERCENT;
+    for (files, bytes, worth_after_delete) in [(10, 2_000, false), (200, 4_000, true)] {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("v.redb");
+        let s = V2Store::open(&p).unwrap();
+        fill_store(&s, "keep", files / 4, bytes);
+        fill_store(&s, "gone", files, bytes);
+        let e = s.compact_estimate().unwrap();
+        assert_eq!(e.file_bytes, std::fs::metadata(&p).unwrap().len());
+        assert!(
+            !e.should_compact(min, false),
+            "fresh {files}x{bytes}: {e:?}"
+        );
+        let (s, c) = s.compact().unwrap();
+        assert!(
+            e.after_bytes >= c.after_bytes,
+            "estimate errs high: {e:?} vs {c:?}"
+        );
+        let e = s.compact_estimate().unwrap();
+        assert!(!e.should_compact(min, false), "compacted: {e:?}");
+        Store::delete_scope(&s, "o", Some("gone"), false).unwrap();
+        s.vacuum().unwrap();
+        let e = s.compact_estimate().unwrap();
+        assert_eq!(e.should_compact(min, false), worth_after_delete, "{e:?}");
+        let (_s, c) = s.compact().unwrap();
+        if worth_after_delete {
+            assert!(
+                c.before_bytes - c.after_bytes >= e.reclaim_bytes,
+                "the real compact reclaims at least the estimate: {e:?} vs {c:?}"
+            );
+        } else {
+            assert!(c.after_bytes >= c.before_bytes, "{c:?}");
+        }
+    }
+}
+
+/// `compact_with` skips (no rewrite, the store still open and unchanged)
+/// below the threshold, and runs when forced or at a threshold of 0.
+#[test]
+fn compact_with_skips_below_the_threshold_unless_forced() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("v.redb");
+    let s = V2Store::open(&p).unwrap();
+    compact_fixture(&s);
+    let before = std::fs::metadata(&p).unwrap().len();
+    let (s, c) = s
+        .compact_with(DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, false)
+        .unwrap();
+    assert!(c.skipped && !c.forced, "{c:?}");
+    assert_eq!((c.before_bytes, c.after_bytes), (before, before));
+    assert_eq!(c.min_reclaim_percent, DEFAULT_COMPACT_MIN_RECLAIM_PERCENT);
+    assert!(c.live_bytes > 0);
+    assert_eq!(c.estimated_reclaim_bytes, 0);
+    // Not rewritten (the estimate's two empty commits touch redb's header
+    // only); the data reads back the same.
+    assert_eq!(std::fs::metadata(&p).unwrap().len(), before);
+    assert_eq!(s.search(&Query::new("alpha")).unwrap().len(), 1);
+
+    let (s, c) = s
+        .compact_with(DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, true)
+        .unwrap();
+    assert!(!c.skipped && c.forced, "{c:?}");
+    assert_eq!(c.after_bytes, std::fs::metadata(&p).unwrap().len());
+    assert_eq!(s.search(&Query::new("alpha")).unwrap().len(), 1);
+
+    let (s, c) = s.compact_with(0, false).unwrap();
+    assert!(
+        !c.skipped && !c.forced,
+        "a threshold of 0 always runs: {c:?}"
+    );
+    let (_s, c) = s.compact_with(101, false).unwrap();
+    assert!(c.skipped, "above 100 never runs unforced: {c:?}");
+}
+
+/// The estimate's arithmetic: redb's doubling under one 4 GiB region,
+/// whole regions above it, the header allowance, and the threshold.
+#[test]
+fn estimate_compacted_bytes_follows_redb_growth() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const KIB: u64 = 1 << 10;
+    // Per region: 1 MiB + 64 KiB of header allowance; plus 64 KiB fixed.
+    let hdr = |regions: u64| regions * (MIB + 64 * KIB) + 64 * KIB;
+    let est = estimate_compacted_bytes;
+    assert_eq!(est(0), 4 * MIB, "the floor");
+    assert_eq!(est(3 * MIB), 4 * MIB + hdr(1));
+    assert_eq!(est(4 * MIB + 1), 8 * MIB + hdr(1));
+    assert_eq!(est(3 * GIB), 4 * GIB + hdr(1));
+    assert_eq!(est(4 * GIB), 4 * GIB + hdr(1));
+    assert_eq!(est(4 * GIB + 1), 8 * GIB + hdr(2));
+    assert_eq!(est(25 * GIB), 28 * GIB + hdr(7));
+    assert_eq!(est(u64::MAX), u64::MAX, "saturates");
+    // The 135 MB fresh store QA measured (128 MiB usable, 12 KiB of header
+    // over 1 MiB) is not reclaimable.
+    let fresh = CompactEstimate::new(crate::SpaceUsage {
+        file_bytes: 135_278_592,
+        live_bytes: 110_194_688,
+    });
+    assert_eq!(fresh.reclaim_bytes, 0, "{fresh:?}");
+
+    // The issue's runs: a 28 GiB file (7 regions) whose compact gained
+    // nothing is not worth it; a 36 GiB file that compacted to 24 GiB is.
+    let e = |file_bytes, live_bytes| {
+        CompactEstimate::new(crate::SpaceUsage {
+            file_bytes,
+            live_bytes,
+        })
+    };
+    let quiet = e(30_068_502_528, 26 * GIB);
+    assert_eq!(quiet.reclaim_percent(), 0);
+    assert!(!quiet.should_compact(DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, false));
+    assert!(quiet.should_compact(DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, true));
+    let pruned = e(38_659_502_080, 23 * GIB);
+    assert_eq!(pruned.after_bytes, 24 * GIB + hdr(6));
+    assert!(pruned.should_compact(DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, false));
+    assert_eq!(pruned.reclaim_percent(), 33);
+
+    // The threshold compares exactly: 15% of 100 bytes is 15 bytes.
+    let x = CompactEstimate {
+        file_bytes: 100,
+        reclaim_bytes: 15,
+        ..CompactEstimate::default()
+    };
+    assert!(x.should_compact(15, false));
+    assert!(!x.should_compact(16, false));
+    assert!(x.should_compact(0, false));
+    assert_eq!(CompactEstimate::default().reclaim_percent(), 0);
+    // No file size measured: never "compact", whatever the threshold,
+    // unless forced.
+    assert!(!CompactEstimate::default().should_compact(0, false));
+    assert!(CompactEstimate::default().should_compact(0, true));
+}
+
+/// Prints the estimate against real compacts on larger stores (#349).
+#[test]
+#[ignore = "measurement: prints the estimate against real compacts"]
+fn measure_compact_estimate() {
+    for (files, bytes) in [(10, 2_000), (200, 4_000), (400, 20_000)] {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("v.redb");
+        let s = V2Store::open(&p).unwrap();
+        fill_store(&s, "keep", files / 4, bytes);
+        fill_store(&s, "gone", files, bytes);
+        let e = s.compact_estimate().unwrap();
+        eprintln!("fresh {files}x{bytes}: {e:?} {}%", e.reclaim_percent());
+        let (s, c) = s.compact().unwrap();
+        eprintln!("  forced compact: {} -> {}", c.before_bytes, c.after_bytes);
+        let e = s.compact_estimate().unwrap();
+        eprintln!("  after compact: {e:?} {}%", e.reclaim_percent());
+        Store::delete_scope(&s, "o", Some("gone"), false).unwrap();
+        s.vacuum().unwrap();
+        let e = s.compact_estimate().unwrap();
+        eprintln!("  after delete: {e:?} {}%", e.reclaim_percent());
+        let (_s, c) = s.compact().unwrap();
+        eprintln!("  compact: {} -> {}", c.before_bytes, c.after_bytes);
+    }
+}
+
 mod sym_fold_props {
     use super::*;
     use proptest::prelude::*;

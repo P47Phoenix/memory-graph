@@ -620,8 +620,33 @@ fn admin_and_health_surface() {
     let json: serde_json::Value = serde_json::from_str(&remote.admin_sysinfo().unwrap()).unwrap();
     assert!(json.get("db").is_some());
     let before = remote.search(&Query::new("foo")).unwrap();
+    // #349: with the server's default threshold a tiny store is skipped:
+    // the file is untouched and the stats carry the estimate.
+    let size = || std::fs::metadata(server.db()).unwrap().len();
+    let file = size();
     let stats = remote.admin_compact().unwrap();
+    assert!(stats.skipped && !stats.forced, "{stats:?}");
+    assert_eq!(stats.min_reclaim_percent, 15);
+    assert_eq!((stats.before_bytes, stats.after_bytes), (file, file));
+    assert!(stats.live_bytes > 0, "{stats:?}");
+    assert_eq!(size(), file);
+    let stats = remote.admin_compact_with(Some(101), false).unwrap();
+    assert!(
+        stats.skipped && stats.min_reclaim_percent == 101,
+        "{stats:?}"
+    );
+    // Forced, a threshold of 0, or no threshold at all (a pre-#349 client:
+    // the old unconditional compact): it runs.
+    let stats = remote.admin_compact_with(Some(15), true).unwrap();
+    assert!(!stats.skipped && stats.forced, "{stats:?}");
     assert!(stats.after_bytes > 0);
+    assert_eq!(stats.after_bytes, size());
+    let stats = remote.admin_compact_with(None, false).unwrap();
+    assert!(!stats.skipped && stats.forced, "unset runs: {stats:?}");
+    assert_eq!(stats.after_bytes, size());
+    let stats = remote.admin_compact_with(Some(0), false).unwrap();
+    assert!(!stats.skipped && !stats.forced, "{stats:?}");
+    assert_eq!(stats.min_reclaim_percent, 0);
     assert_eq!(
         remote.search(&Query::new("foo")).unwrap(),
         before,
@@ -943,4 +968,227 @@ fn an_old_style_client_still_connects() {
             .into_inner();
         assert_eq!(d.repos.len(), 1);
     });
+}
+
+/// A client for `--server a,b` (in that order: `connect` takes the first
+/// that answers) with a short read budget, so a test of a dead endpoint
+/// finishes quickly.
+fn connect_both(a: &TestServer, b: &TestServer) -> RemoteStore {
+    let mut cfg = ClientConfig::new(a.endpoint());
+    cfg.endpoints.push(b.endpoint());
+    cfg.retry.budget = Duration::from_secs(4);
+    cfg.write_deadline = Duration::from_secs(6);
+    cfg.connect_timeout = Duration::from_secs(2);
+    RemoteStore::connect(cfg).expect("connect")
+}
+
+fn lists(r: &RemoteStore, cap: &str) -> bool {
+    r.hello().capabilities.iter().any(|c| c == cap)
+}
+
+/// Issue #343: failing over to another endpoint sends `Hello` again, and
+/// the capabilities that gate calls are the new server's. Here the first
+/// server lacks `symbol_infix` and the second lists it: after the failover
+/// the client reports the second server's `Hello` and sends it an infix
+/// pattern it would have refused on the first server's stale answer.
+#[test]
+fn failover_sends_hello_again_and_refreshes_capabilities() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = TestServer::start_with(&d.path().join("a.redb"), rust(), |c| {
+        c.testing.without_symbol_infix = true;
+    });
+    let b = TestServer::start(&d.path().join("b.redb"), rust());
+    connect(&b)
+        .index_bytes("o", "r", "a.rs", b"struct Gadget;\nfn forget() {}\n", None)
+        .unwrap();
+    let r = connect_both(&a, &b);
+    assert_eq!(r.hello().endpoint, a.endpoint());
+    assert!(!lists(&r, graph_store::CAPABILITY_SYMBOL_INFIX));
+    let b_node = connect(&b).hello().node_id;
+
+    a.stop();
+    assert_eq!(r.describe(None, None).unwrap().len(), 1, "answered by b");
+    let h = r.hello();
+    assert_eq!(h.endpoint, b.endpoint(), "{h:?}");
+    assert_eq!(h.node_id, b_node);
+    assert!(lists(&r, graph_store::CAPABILITY_SYMBOL_INFIX), "{h:?}");
+    assert!(lists(&r, graph_store::CAPABILITY_DELETE), "{h:?}");
+    let names: Vec<String> = r
+        .search_symbols(&graph_store::SymbolQuery::new("*get*"))
+        .unwrap()
+        .into_iter()
+        .map(|h| h.name)
+        .collect();
+    assert_eq!(names, ["Gadget", "forget"]);
+}
+
+/// Issue #343: a call that fails over from a server listing `delete` and
+/// `symbol_infix` to one that lists neither is refused with the same error
+/// as against that server directly (`Protocol`, CLI exit 5, for delete;
+/// `Rejected` for infix), not UNIMPLEMENTED or a silently empty answer, and
+/// nothing reaches the older server.
+#[test]
+fn failover_to_a_server_with_fewer_capabilities_refuses_the_call() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = TestServer::start(&d.path().join("a.redb"), rust());
+    let b = TestServer::start_with(&d.path().join("b.redb"), rust(), |c| {
+        c.testing.without_delete = true;
+        c.testing.without_symbol_infix = true;
+    });
+    connect(&b)
+        .index_bytes("old", "r", "a.rs", b"fn forget() {}\n", None)
+        .unwrap();
+    let r = connect_both(&a, &b);
+    assert!(lists(&r, graph_store::CAPABILITY_DELETE));
+    assert!(lists(&r, graph_store::CAPABILITY_SYMBOL_INFIX));
+
+    a.stop();
+    for dry in [false, true] {
+        match r.delete_scope("old", None, dry) {
+            Err(StoreError::Protocol(m)) => {
+                assert_eq!(m, "this server does not support delete; upgrade it")
+            }
+            other => panic!("dry={dry}: {other:?}"),
+        }
+    }
+    assert_eq!(r.hello().endpoint, b.endpoint());
+    assert!(!lists(&r, graph_store::CAPABILITY_DELETE));
+    match r.search_symbols(&graph_store::SymbolQuery::new("*get*")) {
+        Err(StoreError::Rejected(m)) => assert_eq!(
+            m,
+            "this server does not support infix symbol search; upgrade it"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        connect(&b).describe(None, None).unwrap().len(),
+        1,
+        "nothing deleted on b"
+    );
+    // Calls that need no capability still work against b.
+    assert_eq!(
+        r.search_symbols(&graph_store::SymbolQuery::new("forget"))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Issue #343: a failover to a server that speaks another protocol version
+/// is the protocol error (CLI exit 5) for reads and writes alike, as at
+/// connect, and the client keeps refusing it rather than misusing it.
+#[test]
+fn failover_to_a_server_with_another_protocol_version_is_a_protocol_error() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = TestServer::start(&d.path().join("a.redb"), rust());
+    let b = TestServer::start_with(&d.path().join("b.redb"), rust(), |c| {
+        c.testing.hello_protocol_version = Some(PROTOCOL_VERSION + 1);
+    });
+    let r = connect_both(&a, &b);
+    a.stop();
+    let protocol = |e: StoreError| match e {
+        StoreError::Protocol(m) => assert!(
+            m.contains(&format!(
+                "server speaks protocol version {}",
+                PROTOCOL_VERSION + 1
+            )),
+            "{m}"
+        ),
+        other => panic!("{other:?}"),
+    };
+    protocol(r.describe(None, None).unwrap_err());
+    protocol(
+        r.index_bytes("o", "r", "a.rs", b"fn a() {}", None)
+            .unwrap_err(),
+    );
+    protocol(r.describe(None, None).unwrap_err());
+    assert_eq!(
+        r.hello().endpoint,
+        a.endpoint(),
+        "the last verified Hello is still a's"
+    );
+}
+
+/// Issue #343: the `Hello` sent after a switch can fail too; it is one RPC
+/// of the call's own retry loop, so with every endpoint down a read ends
+/// with the unavailable error within its budget (no recursion, no endless
+/// loop over the endpoints).
+#[test]
+fn failover_with_every_endpoint_down_ends_within_the_budget() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = TestServer::start(&d.path().join("a.redb"), rust());
+    let mut b = TestServer::start(&d.path().join("b.redb"), rust());
+    let r = connect_both(&a, &b);
+    a.stop();
+    b.stop();
+    let t = std::time::Instant::now();
+    match r.describe(None, None) {
+        // Refused (`unavailable`), or the last re-`Hello` cut short by the
+        // call's deadline (`connection lost: Hello to .. timed out`).
+        Err(StoreError::Storage(m)) => assert!(
+            m.contains("unavailable") || m.contains("Hello to") && m.contains("timed out"),
+            "{m}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    // The last attempt may start just inside the budget and wait one
+    // connect timeout (for the re-Hello, then the call).
+    let bound = r.config().retry.budget + 2 * r.config().connect_timeout;
+    assert!(t.elapsed() < bound, "{:?} >= {bound:?}", t.elapsed());
+}
+
+/// Issue #343 review: a refusal for a missing capability is never made on
+/// a cached `Hello` alone. With `--server a,b` where only `a` lists
+/// `delete`: `a` stops, the client fails over to `b` (and caches its
+/// `Hello`), then `a` comes back and `b` stops. `delete` must not answer
+/// "upgrade it" from `b`'s cached answer: the fresh `Hello` to `b` fails,
+/// the call fails over to `a`, and the delete runs there.
+#[test]
+fn a_missing_capability_is_rechecked_before_refusing() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = TestServer::start(&d.path().join("a.redb"), rust());
+    let mut b = TestServer::start_with(&d.path().join("b.redb"), rust(), |c| {
+        c.testing.without_delete = true;
+    });
+    connect(&a)
+        .index_bytes("gone", "r", "a.rs", b"fn a() {}", None)
+        .unwrap();
+    let r = connect_both(&a, &b);
+    a.stop();
+    r.describe(None, None).unwrap();
+    assert_eq!(r.hello().endpoint, b.endpoint());
+    assert!(!lists(&r, graph_store::CAPABILITY_DELETE));
+
+    let a_addr = a.endpoint();
+    a.restart();
+    assert_eq!(a.endpoint(), a_addr, "a came back on its address");
+    b.stop();
+    let st = r.delete_scope("gone", None, false).expect("deleted on a");
+    assert!(st.org_removed, "{st:?}");
+    assert_eq!(r.hello().endpoint, a.endpoint());
+    assert!(connect(&a).describe(None, None).unwrap().is_empty());
+}
+
+/// Issue #343 review: after a definitive refusal (another protocol
+/// version) the call fails, but the connection moves past that node, so
+/// the next call of a long-lived client reaches the other one once it is
+/// back.
+#[test]
+fn a_protocol_refusal_moves_the_next_call_on() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = TestServer::start(&d.path().join("a.redb"), rust());
+    let b = TestServer::start_with(&d.path().join("b.redb"), rust(), |c| {
+        c.testing.hello_protocol_version = Some(PROTOCOL_VERSION + 1);
+    });
+    let r = connect_both(&a, &b);
+    let a_addr = a.endpoint();
+    a.stop();
+    assert!(matches!(
+        r.describe(None, None),
+        Err(StoreError::Protocol(_))
+    ));
+    a.restart();
+    assert_eq!(a.endpoint(), a_addr, "a came back on its address");
+    assert!(r.describe(None, None).unwrap().is_empty());
+    assert_eq!(r.hello().endpoint, a.endpoint());
 }

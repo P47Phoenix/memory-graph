@@ -1,6 +1,7 @@
 //! [`RemoteStore`]: `graph_store::Store` over the connection.
 use crate::conn::{
     admin_client, block_on, health_client, store_client, write_client, Conn, HelloInfo, Kind,
+    Requires,
 };
 use crate::snapshot::RemoteSnapshot;
 use crate::{reads, ClientConfig};
@@ -150,7 +151,16 @@ impl RemoteStore {
     }
 
     /// What the server answered in `Hello`.
-    pub fn hello(&self) -> &HelloInfo {
+    /// After a failover, the next call sends `Hello` to the new endpoint and
+    /// this reports its answer (issue #343); until then, the last one
+    /// verified (its `endpoint` names the server). Informational only:
+    /// calls that need a capability (`delete_scope`, an infix symbol
+    /// search) check it per attempt against the endpoint that attempt goes
+    /// to, not against this value. Known gap: the once-per-connection
+    /// warning that a server ignores encoding hints
+    /// ([`ignores_encoding_hints`](Self::ignores_encoding_hints)) reads
+    /// this value, so after a failover it may describe the previous server.
+    pub fn hello(&self) -> Arc<HelloInfo> {
         self.conn.hello()
     }
 
@@ -218,10 +228,34 @@ impl RemoteStore {
         .map(|r| r.into_inner().json)
     }
 
-    /// `Admin.Compact` (`vacuum --compact` on the server's file).
+    /// `Admin.Compact` (`vacuum --compact` on the server's file) with the
+    /// default threshold, sent explicitly (#349: the server skips the
+    /// compact unless it would reclaim at least 15% of the file). See
+    /// [`admin_compact_with`](Self::admin_compact_with).
     pub fn admin_compact(&self) -> Result<CompactStats> {
+        self.admin_compact_with(
+            Some(graph_store::DEFAULT_COMPACT_MIN_RECLAIM_PERCENT),
+            false,
+        )
+    }
+
+    /// `Admin.Compact` with a threshold in percent of the store file, or
+    /// `force` (compact whatever the estimate). `None` sends no threshold,
+    /// as a pre-#349 client does: the server then compacts unconditionally.
+    /// The stats say whether it was skipped. An older server ignores both
+    /// and always compacts.
+    pub fn admin_compact_with(
+        &self,
+        min_reclaim_percent: Option<u32>,
+        force: bool,
+    ) -> Result<CompactStats> {
         let r = self.run(self.conn.call(Kind::Read, |ch| async move {
-            admin_client(ch).compact(pb::CompactRequest {}).await
+            admin_client(ch)
+                .compact(pb::CompactRequest {
+                    min_reclaim_percent,
+                    force,
+                })
+                .await
         }))?;
         Ok(r.into_inner().stats.unwrap_or_default().into())
     }
@@ -782,30 +816,27 @@ impl Store for RemoteStore {
     /// dry run is answered by the node it reaches, like a dry-run prune.
     /// Sent only to a server whose `Hello` lists
     /// [`graph_store::CAPABILITY_DELETE`]; an older server gets a
-    /// `Protocol` error (CLI exit 5) before anything is sent.
+    /// `Protocol` error (CLI exit 5) before anything is sent, also when the
+    /// call fails over to it from a newer one (issue #343).
     fn delete_scope(
         &self,
         org: &str,
         repo: Option<&str>,
         dry_run: bool,
     ) -> Result<graph_store::DeleteStats> {
-        if !self
-            .hello()
-            .capabilities
-            .iter()
-            .any(|c| c == graph_store::CAPABILITY_DELETE)
-        {
-            return Err(StoreError::Protocol(
-                "this server does not support delete; upgrade it".into(),
-            ));
-        }
+        let requires = Requires {
+            capability: graph_store::CAPABILITY_DELETE,
+            missing: || {
+                StoreError::Protocol("this server does not support delete; upgrade it".into())
+            },
+        };
         let req = pb::DeleteRequest {
             org: org.into(),
             repo: repo.map(Into::into),
             dry_run,
         };
         let kind = if dry_run { Kind::Read } else { Kind::Write };
-        let r = self.run(self.conn.call(kind, |ch| {
+        let r = self.run(self.conn.call_requiring(kind, requires, |ch| {
             let req = req.clone();
             async move { write_client(ch).delete(req).await }
         }))?;

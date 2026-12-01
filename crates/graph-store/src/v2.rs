@@ -550,11 +550,137 @@ pub struct VacuumStats {
     pub terms_kept: usize,
 }
 
-/// Result of [`V2Store::compact`]: the file size before and after the rebuild.
+/// Result of [`V2Store::compact`] / [`V2Store::compact_with`]: the file size
+/// before and after the rebuild and, for `compact_with`, the estimate it
+/// decided on (#349). A skipped compact leaves the file alone, so
+/// `after_bytes == before_bytes`. [`V2Store::compact`] (always runs) and
+/// [`V2Store::export_snapshot`] leave the estimate fields at zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompactStats {
     pub before_bytes: u64,
     pub after_bytes: u64,
+    /// The compact was skipped: the estimated reclaim was below
+    /// `min_reclaim_percent` and it was not forced.
+    pub skipped: bool,
+    /// The compact was forced (it ran whatever the estimate said).
+    pub forced: bool,
+    /// Bytes in allocated pages when the decision was made
+    /// ([`SpaceUsage::live_bytes`](crate::SpaceUsage)).
+    pub live_bytes: u64,
+    /// What the compact was estimated to reclaim
+    /// ([`CompactEstimate::reclaim_bytes`]).
+    pub estimated_reclaim_bytes: u64,
+    /// The threshold the decision used, in percent of the file.
+    pub min_reclaim_percent: u32,
+}
+
+/// The default `--compact-min-reclaim` (#349): `vacuum --compact` rewrites
+/// the store only when it is estimated to reclaim at least this percentage
+/// of the file. Also what a server applies to an `Admin.Compact` request
+/// that names no threshold (an older client).
+pub const DEFAULT_COMPACT_MIN_RECLAIM_PERCENT: u32 = 15;
+
+/// What a compact of a store with this [`SpaceUsage`](crate::SpaceUsage)
+/// would reclaim (#349), from [`estimate_compacted_bytes`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactEstimate {
+    /// The file's length on disk now.
+    pub file_bytes: u64,
+    /// Bytes in allocated pages now.
+    pub live_bytes: u64,
+    /// The estimated length of the compacted file.
+    pub after_bytes: u64,
+    /// `file_bytes - after_bytes`, or 0 when the estimate is not smaller.
+    pub reclaim_bytes: u64,
+}
+
+impl CompactEstimate {
+    /// The estimate for a store with this space usage.
+    pub fn new(u: crate::SpaceUsage) -> Self {
+        let after_bytes = estimate_compacted_bytes(u.live_bytes);
+        CompactEstimate {
+            file_bytes: u.file_bytes,
+            live_bytes: u.live_bytes,
+            after_bytes,
+            reclaim_bytes: u.file_bytes.saturating_sub(after_bytes),
+        }
+    }
+
+    /// [`reclaim_bytes`](Self::reclaim_bytes) in whole percent of the file,
+    /// rounded down (0 for an empty file).
+    pub fn reclaim_percent(&self) -> u32 {
+        if self.file_bytes == 0 {
+            return 0;
+        }
+        (u128::from(self.reclaim_bytes) * 100 / u128::from(self.file_bytes)) as u32
+    }
+
+    /// Whether a compact should run: forced, or the estimated reclaim is at
+    /// least `min_reclaim_percent` of the file (so 0 always runs, and a
+    /// threshold above 100 never does unless forced). Compared exactly
+    /// (`reclaim * 100 >= min * file`), not on the rounded percentage. An
+    /// estimate with no file size (`file_bytes == 0`, nothing measured)
+    /// never says yes unless forced; [`V2Store::compact_estimate`] refuses
+    /// to produce one.
+    pub fn should_compact(&self, min_reclaim_percent: u32, force: bool) -> bool {
+        if force {
+            return true;
+        }
+        self.file_bytes > 0
+            && u128::from(self.reclaim_bytes) * 100
+                >= u128::from(min_reclaim_percent) * u128::from(self.file_bytes)
+    }
+}
+
+/// The smallest file redb 2.x lays out (`MIN_DESIRED_USABLE_BYTES`).
+const REDB_MIN_USABLE_BYTES: u64 = 1 << 20;
+/// redb 2.x's region size (`MAX_USABLE_REGION_SPACE`): a file grows by
+/// doubling until it is one region, then a region at a time.
+const REDB_REGION_BYTES: u64 = 4 << 30;
+/// The allowance per region for its header (allocator state, sized for a
+/// full region, so the same for every region): measured 1 MiB + 12 KiB on
+/// a one-region file; 1 MiB + 64 KiB leaves a margin.
+const REDB_REGION_HEADER_ALLOWANCE: u64 = (1 << 20) + (64 << 10);
+/// A fixed allowance for the super-header and the region tracker.
+const REDB_FIXED_HEADER_ALLOWANCE: u64 = 64 << 10;
+/// The least a compacted file is estimated at: a store with a few hundred
+/// KiB live compacts to about 3.5 MiB, more than a fresh index of the same
+/// data, so a small store never looks reclaimable and a compact that would
+/// grow it is skipped.
+const COMPACTED_FLOOR: u64 = 4 << 20;
+
+/// The estimated length of a store file holding `live_bytes` of allocated
+/// pages right after [`V2Store::compact`] (#349). The compact copies every
+/// row into a file `Database::create` makes, so its length follows redb
+/// 2.x's growth rule: under one 4 GiB region the usable space doubles from
+/// 1 MiB until the data fits, above it the file grows a whole region at a
+/// time. So a fresh or just-compacted store is up to twice its live data
+/// under 4 GiB (1.65x measured on the corpus) and up to a region more above
+/// it, and a compact cannot go below that: the estimate is that length plus
+/// a header allowance per region and a fixed one, at least 4 MiB. It aims
+/// to err high (measured above the real compact in every case tested, by
+/// up to about a third on small stores), so it can skip a compact that
+/// would gain a little; such a compact can still be forced. It models redb
+/// 2.x and is approximate: allocator rounding and commit timing move the
+/// real length a few percent either way. Tested against real compacts in
+/// `v2_policy_tests`.
+pub fn estimate_compacted_bytes(live_bytes: u64) -> u64 {
+    let usable = if live_bytes <= REDB_REGION_BYTES {
+        let mut u = REDB_MIN_USABLE_BYTES;
+        while u < live_bytes {
+            u = u.saturating_mul(2);
+        }
+        u
+    } else {
+        live_bytes
+            .div_ceil(REDB_REGION_BYTES)
+            .saturating_mul(REDB_REGION_BYTES)
+    };
+    let regions = usable.div_ceil(REDB_REGION_BYTES).max(1);
+    usable
+        .saturating_add(regions.saturating_mul(REDB_REGION_HEADER_ALLOWANCE))
+        .saturating_add(REDB_FIXED_HEADER_ALLOWANCE)
+        .max(COMPACTED_FLOOR)
 }
 
 /// Cooperative cancellation for [`V2Store::export_snapshot_with`] (issue
@@ -4242,6 +4368,77 @@ impl V2Store {
             CompactStats {
                 before_bytes,
                 after_bytes,
+                ..CompactStats::default()
+            },
+        ))
+    }
+
+    /// What [`compact`](Self::compact) would reclaim now (#349), from
+    /// [`Store::space_usage`] (two empty commits release the pages the last
+    /// commit freed, so `live_bytes` is exact unless an older read
+    /// transaction, such as an open snapshot, still pins them) and
+    /// [`estimate_compacted_bytes`]. An unreadable or empty file size is an
+    /// error, never an estimate that says "compact".
+    pub fn compact_estimate(&self) -> Result<CompactEstimate> {
+        let mut u = Store::space_usage(self)?
+            .ok_or_else(|| StoreError::Storage("this store reports no space usage".to_string()))?;
+        // `space_usage` maps a metadata error to 0; read it again here so
+        // the error surfaces.
+        u.file_bytes = std::fs::metadata(&self.path)
+            .map_err(|e| {
+                StoreError::Storage(format!(
+                    "cannot read the size of `{}` to estimate a compact: {e}",
+                    self.path.display()
+                ))
+            })?
+            .len();
+        if u.file_bytes == 0 {
+            return Err(StoreError::Storage(format!(
+                "`{}` reports a size of 0 bytes; not estimating a compact",
+                self.path.display()
+            )));
+        }
+        Ok(CompactEstimate::new(u))
+    }
+
+    /// [`compact`](Self::compact) only when it is worth it (#349): when
+    /// `force`, or when [`compact_estimate`](Self::compact_estimate) says it
+    /// would reclaim at least `min_reclaim_percent` of the file
+    /// ([`DEFAULT_COMPACT_MIN_RECLAIM_PERCENT`] is the CLI's default). A
+    /// skip returns `self` unchanged (still open, no rewrite) with
+    /// `skipped` set and `after_bytes == before_bytes`. Either way the
+    /// stats carry the estimate and the threshold, for the caller to log.
+    pub fn compact_with(
+        self,
+        min_reclaim_percent: u32,
+        force: bool,
+    ) -> Result<(Self, CompactStats)> {
+        let est = self.compact_estimate()?;
+        let decided = CompactStats {
+            before_bytes: est.file_bytes,
+            after_bytes: est.file_bytes,
+            skipped: false,
+            forced: force,
+            live_bytes: est.live_bytes,
+            estimated_reclaim_bytes: est.reclaim_bytes,
+            min_reclaim_percent,
+        };
+        if !est.should_compact(min_reclaim_percent, force) {
+            return Ok((
+                self,
+                CompactStats {
+                    skipped: true,
+                    ..decided
+                },
+            ));
+        }
+        let (s, ran) = self.compact()?;
+        Ok((
+            s,
+            CompactStats {
+                before_bytes: ran.before_bytes,
+                after_bytes: ran.after_bytes,
+                ..decided
             },
         ))
     }
@@ -4374,6 +4571,7 @@ impl V2Store {
         Ok(CompactStats {
             before_bytes,
             after_bytes,
+            ..CompactStats::default()
         })
     }
 

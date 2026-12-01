@@ -124,8 +124,11 @@ fn database_size_stays_within_bounds_of_source_and_tokens() {
         "database is {per_token:.1} B/token ({db_bytes} B for {tokens} tokens); limit 90 B/token"
     );
 
-    let (ok, out, err) = run(&["--db", db, "vacuum", "--compact"]);
+    // Forced: a fresh index is not worth compacting by the default
+    // threshold (#349), but this gate is about the compacted layout.
+    let (ok, out, err) = run(&["--db", db, "vacuum", "--compact", "--force-compact"]);
     assert!(ok, "{out}{err}");
+    assert!(out.contains(" bytes -> "), "{out}");
     let db_bytes = std::fs::metadata(db).unwrap().len();
     let per_source = db_bytes as f64 / source_bytes as f64;
     let per_token = db_bytes as f64 / tokens as f64;
@@ -213,9 +216,11 @@ fn reindex_hints_at_compact_and_compact_restores_the_size() {
     assert!(!err.contains("vacuum --compact"), "unchanged rerun: {err}");
     // #302: how far redb grew the fresh file depends on commit timing (it
     // can already come out doubled, leaving the re-index room to fit), so
-    // the baseline is the fresh index compacted down to its live data.
-    let (ok, out, err) = run(&["--db", db, "vacuum", "--compact"]);
+    // the baseline is the fresh index compacted down to its live data
+    // (forced: a fresh index is not worth it by the default threshold).
+    let (ok, out, err) = run(&["--db", db, "vacuum", "--compact", "--force-compact"]);
     assert!(ok, "{out}{err}");
+    assert!(out.contains(" bytes -> "), "{out}");
     let fresh = std::fs::metadata(db).unwrap().len();
     let err = index(&["--reindex"]);
     let reindexed = std::fs::metadata(db).unwrap().len();
@@ -224,8 +229,11 @@ fn reindex_hints_at_compact_and_compact_restores_the_size() {
         err.contains("hint:") && err.contains("memory-graph vacuum --compact"),
         "--reindex grew the file {fresh} -> {reindexed} B without a hint: {err}"
     );
+    // Not forced: after a full re-index the estimate itself says the
+    // compact is worth it (#349).
     let (ok, out, err) = run(&["--db", db, "vacuum", "--compact"]);
     assert!(ok, "{out}{err}");
+    assert!(out.contains("compact: running, "), "{out}");
     let compacted = std::fs::metadata(db).unwrap().len();
     println!("reindex: after vacuum --compact={compacted} B");
     assert!(
@@ -285,11 +293,21 @@ fn reindex_with_compact_ends_within_bounds_of_a_fresh_index() {
         (out, err)
     };
     index(&[]);
+    // #302: how far redb grew the fresh file depends on commit timing (it
+    // can come out already doubled, leaving the re-index room to fit and
+    // nothing to reclaim), so the baseline is the fresh index compacted
+    // down to its live data, as in the sibling test.
+    let (ok, out, err) = run(&["--db", db, "vacuum", "--compact", "--force-compact"]);
+    assert!(ok, "{out}{err}");
     let fresh = std::fs::metadata(db).unwrap().len();
     let (out, err) = index(&["--reindex", "--compact"]);
     let compacted = std::fs::metadata(db).unwrap().len();
     println!("reindex --compact: fresh={fresh} B, after={compacted} B");
-    assert!(out.contains("compact: "), "no compact line: {out}{err}");
+    // A full re-index is worth compacting by the default threshold (#349).
+    assert!(
+        out.contains("compact: running, ") && out.contains(" bytes -> "),
+        "no compact: {out}{err}"
+    );
     assert!(!err.contains("hint:"), "hint despite --compact: {err}");
     assert!(
         compacted as f64 <= 1.2 * fresh as f64,
