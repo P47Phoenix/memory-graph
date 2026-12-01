@@ -350,12 +350,24 @@ impl StoreSlot {
     /// write lock, which waits for any snapshot build (builds hold the read
     /// lock for their whole copy) and stops new reads:
     /// - worth it: compact (the usual swap: handles dropped and drained);
-    /// - not worth it and no snapshot handle open: nothing pins pages, so
-    ///   the estimate is exact; skip, without dropping anything or swapping;
+    /// - not worth it and no snapshot handle open: no handle pins pages, so
+    ///   skip, without dropping anything or swapping. Close to exact, not
+    ///   guaranteed: a request still reading a just-closed or expired
+    ///   handle (holding its `Arc` until it finishes) can still pin pages,
+    ///   so a rare, transient skip is possible; `--force-compact` gets past
+    ///   it;
     /// - not worth it but handles open: they may pin pages, so the handles
     ///   are dropped and drained (as for a compact) and the decision is
-    ///   made again on exact numbers. That skip, if it still skips, has
-    ///   dropped the handles (logged).
+    ///   made again. That skip, if it still skips, has dropped the handles
+    ///   (logged).
+    ///
+    /// **Cost of a skip.** A non-forced compact takes the write lock even
+    /// when it ends up skipping. If a Raft snapshot build is running it
+    /// waits for the whole build, and while it waits new reads and Raft
+    /// apply queue behind it (the lock prefers a waiting writer). Run
+    /// `vacuum --compact` outside snapshot builds (the server logs a running
+    /// build's progress; `cluster status` shows the snapshot index and open
+    /// handles).
     ///
     /// Forced: compacts straight away, no separate estimate first.
     pub fn compact_with(
@@ -376,11 +388,9 @@ impl StoreSlot {
             })?;
             let est = store.compact_estimate()?;
             let handles = self.snapshots.len();
-            if est.should_compact(min_reclaim_percent, false) {
-                drop(g);
-                self.replace(|store| store.compact_with(min_reclaim_percent, false))?
-            } else if handles == 0 {
-                drop(g);
+            let worth_it = est.should_compact(min_reclaim_percent, false);
+            drop(g);
+            if !worth_it && handles == 0 {
                 CompactStats {
                     before_bytes: est.file_bytes,
                     after_bytes: est.file_bytes,
@@ -391,16 +401,19 @@ impl StoreSlot {
                     min_reclaim_percent,
                 }
             } else {
-                drop(g);
-                tracing::info!(
-                    snapshot_handles = handles,
-                    file_bytes = est.file_bytes,
-                    live_bytes = est.live_bytes,
-                    estimated_reclaim_bytes = est.reclaim_bytes,
-                    min_reclaim_percent,
-                    "compact: open snapshot handles may pin freed pages; dropping them to \
-                     estimate again"
-                );
+                if !worth_it {
+                    tracing::info!(
+                        snapshot_handles = handles,
+                        file_bytes = est.file_bytes,
+                        live_bytes = est.live_bytes,
+                        estimated_reclaim_bytes = est.reclaim_bytes,
+                        min_reclaim_percent,
+                        "compact: open snapshot handles may pin freed pages; dropping them to \
+                         estimate again"
+                    );
+                }
+                // Decided again under the write lock, after the handles
+                // are drained.
                 self.replace(|store| store.compact_with(min_reclaim_percent, false))?
             }
         };
@@ -496,7 +509,11 @@ mod tests {
     /// with `gone` holding most of it. Sized so that, after deleting `gone`
     /// with a snapshot handle open, the pinned pages push the live count
     /// over the next power of two (the estimate says "not worth it"), while
-    /// the exact count is under it (worth it).
+    /// the exact count is under it (worth it). The pinned case needs live
+    /// above 8 MiB with the file under about 21 MB: roughly 20% margins
+    /// either way. A codec or redb change that shrinks storage by ~20%
+    /// trips the test's precondition assert (it fails loudly, never passes
+    /// falsely); resize the fixture then.
     fn big_slot(d: &Path) -> Arc<StoreSlot> {
         let slot =
             StoreSlot::open(&d.join("g.redb"), vec![], None, Duration::from_secs(900)).unwrap();
