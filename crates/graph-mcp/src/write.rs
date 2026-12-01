@@ -12,7 +12,9 @@
 //!
 //! Every path is confined to the index root: the argument is resolved
 //! against it, canonicalised (symlinks and `..` resolved), and refused
-//! unless the result is a directory inside the root. The walk itself
+//! unless the result is a directory inside the root (the root canonicalised
+//! too, so an absolute path may be spelled through the root as given or
+//! as resolved, e.g. macOS `/var` or `/private/var`). The walk itself
 //! never follows a symlink. Where the bytes go is a [`McpWriter`]:
 //! [`StoreWriter`] over any [`Store`] (embedded, or a `RemoteStore`), or
 //! the server's in-process Write service inside `serve`.
@@ -114,7 +116,15 @@ impl McpWriter for StoreWriter {
 /// The write tools turned on: the index root they are confined to, and
 /// the writer.
 pub struct WriteAccess {
+    /// The root canonicalised: what every resolved path is checked against.
     root: PathBuf,
+    /// The root as given, made absolute but not canonicalised (symlinks
+    /// kept). An absolute argument spelled through the same symlinked
+    /// folder (macOS `/var` -> `/private/var`, a Windows 8.3 short name)
+    /// is lexically inside this one but not inside `root`; it is accepted
+    /// by [`Self::lexical`] and then checked against `root` once
+    /// canonicalised, like any other path (#350).
+    given: PathBuf,
     writer: Box<dyn McpWriter>,
     /// The database's own files, never indexed ([`Self::with_excluded`]).
     excluded: Vec<PathBuf>,
@@ -166,8 +176,13 @@ impl WriteAccess {
     /// directory; it is canonicalised here.
     pub fn new(index_root: &Path, writer: Box<dyn McpWriter>) -> Result<Self, StoreError> {
         let root = check_index_root(index_root)?;
+        // Lexical only (no file system access beyond what `check_index_root`
+        // did); falls back to the canonical root if it cannot be made
+        // absolute.
+        let given = std::path::absolute(index_root).unwrap_or_else(|_| root.clone());
         Ok(Self {
             root,
+            given,
             writer,
             excluded: Vec::new(),
         })
@@ -242,13 +257,14 @@ impl WriteAccess {
                     return None;
                 }
             }
-            let plain_root = plain(&self.root);
+            // Under the canonical root or the root as given, each with and
+            // without a `\\?\` prefix; `resolve` re-checks the canonical
+            // result against the canonical root either way.
             let plain_p = plain(p);
-            plain_p
-                .strip_prefix(&plain_root)
-                .or_else(|_| plain_p.strip_prefix(&self.root))
-                .ok()?
-                .to_path_buf()
+            [&self.root, &self.given]
+                .into_iter()
+                .flat_map(|r| [plain(r), r.clone()])
+                .find_map(|r| plain_p.strip_prefix(&r).ok().map(Path::to_path_buf))?
         } else {
             p.to_path_buf()
         };
@@ -627,6 +643,76 @@ mod tests {
         );
         assert!(WriteAccess::new(&outer.path().join("nope"), Box::new(Nothing)).is_err());
         assert!(WriteAccess::new(&root.join("sub/a.txt"), Box::new(Nothing)).is_err());
+    }
+
+    /// #350: an absolute path is accepted spelled either way, through the
+    /// root as given (a plain path; on macOS a temp dir under the `/var`
+    /// symlink) or as canonicalised (`\\?\C:\...` on Windows,
+    /// `/private/var/...` on macOS), and an escape is refused either way.
+    #[test]
+    fn absolute_paths_match_the_root_as_given_or_canonical() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(outer.path().join("secret")).unwrap();
+        let w = WriteAccess::new(&root, Box::new(Nothing)).unwrap();
+        for base in [root.clone(), w.root().to_path_buf()] {
+            let sub = base.join("sub");
+            assert_eq!(
+                w.resolve("index_path", sub.to_str().unwrap()).unwrap().1,
+                "sub",
+                "{}",
+                sub.display()
+            );
+            assert_eq!(
+                w.resolve("index_path", base.to_str().unwrap()).unwrap().1,
+                "."
+            );
+            let escape = base.join("..").join("secret");
+            assert!(
+                w.resolve("index_path", escape.to_str().unwrap()).is_err(),
+                "{}",
+                escape.display()
+            );
+        }
+        if cfg!(windows) {
+            // The given root with a `\\?\` prefix typed in front of it.
+            let verbatim = format!(r"\\?\{}", root.join("sub").display());
+            assert_eq!(w.resolve("index_path", &verbatim).unwrap().1, "sub");
+        }
+    }
+
+    /// #350: an index root reached through a symlinked folder (macOS `/var`
+    /// -> `/private/var`) accepts absolute paths spelled through the
+    /// symlink and through its target, and still refuses what is outside.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_index_root_accepts_paths_through_the_link() {
+        let outer = tempfile::tempdir().unwrap();
+        let real = outer.path().join("real");
+        std::fs::create_dir_all(real.join("root/sub")).unwrap();
+        std::fs::write(real.join("root/sub/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::create_dir_all(real.join("secret")).unwrap();
+        let alias = outer.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let w = WriteAccess::new(&alias.join("root"), Box::new(Nothing)).unwrap();
+        assert!(w.root().starts_with(std::fs::canonicalize(&real).unwrap()));
+        for base in [alias.join("root"), real.join("root")] {
+            let sub = base.join("sub");
+            let (canon, shown) = w.resolve("index_path", sub.to_str().unwrap()).unwrap();
+            assert_eq!(shown, "sub", "{}", sub.display());
+            assert!(canon.starts_with(w.root()));
+            assert!(w
+                .resolve("index_path", base.join("../secret").to_str().unwrap())
+                .is_err());
+        }
+        assert!(w
+            .resolve("index_path", alias.join("secret").to_str().unwrap())
+            .is_err());
+        let v = w
+            .index_path("o", "r", alias.join("root/sub").to_str().unwrap(), false)
+            .unwrap();
+        assert_eq!(v["indexed"], 1, "{v}");
     }
 
     #[cfg(unix)]

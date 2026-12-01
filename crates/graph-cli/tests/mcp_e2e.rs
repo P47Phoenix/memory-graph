@@ -385,7 +385,24 @@ fn index_path_skips_what_the_index_command_skips() {
         use std::os::unix::ffi::OsStrExt;
         std::os::unix::fs::symlink(tree.join("b.txt"), tree.join("link.txt")).unwrap();
         let bad = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
-        std::fs::write(tree.join(bad), "x\n").unwrap();
+        // APFS (macOS) refuses non-UTF-8 names with EILSEQ (#350); the
+        // rest of the comparison still holds without that file.
+        const EILSEQ: i32 = if cfg!(target_os = "linux") {
+            84
+        } else if cfg!(target_vendor = "apple") {
+            92
+        } else {
+            86 // the BSDs
+        };
+        match std::fs::write(tree.join(bad), "x\n") {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(EILSEQ) => {
+                eprintln!(
+                    "note: this file system refuses non-UTF-8 names ({e}); skipping that case"
+                );
+            }
+            Err(e) => panic!("creating a non-UTF-8 file name: {e}"),
+        }
     }
     // The database lives inside the tree for both runs.
     let cli_db = tree.join("cli.redb");
