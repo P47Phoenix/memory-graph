@@ -944,3 +944,166 @@ fn an_old_style_client_still_connects() {
         assert_eq!(d.repos.len(), 1);
     });
 }
+
+/// A client for `--server a,b` (in that order: `connect` takes the first
+/// that answers) with a short read budget, so a test of a dead endpoint
+/// finishes quickly.
+fn connect_both(a: &TestServer, b: &TestServer) -> RemoteStore {
+    let mut cfg = ClientConfig::new(a.endpoint());
+    cfg.endpoints.push(b.endpoint());
+    cfg.retry.budget = Duration::from_secs(4);
+    cfg.write_deadline = Duration::from_secs(6);
+    RemoteStore::connect(cfg).expect("connect")
+}
+
+fn lists(r: &RemoteStore, cap: &str) -> bool {
+    r.hello().capabilities.iter().any(|c| c == cap)
+}
+
+/// Issue #343: failing over to another endpoint sends `Hello` again, and
+/// the capabilities that gate calls are the new server's. Here the first
+/// server lacks `symbol_infix` and the second lists it: after the failover
+/// the client reports the second server's `Hello` and sends it an infix
+/// pattern it would have refused on the first server's stale answer.
+#[test]
+fn failover_sends_hello_again_and_refreshes_capabilities() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = TestServer::start_with(&d.path().join("a.redb"), rust(), |c| {
+        c.testing.without_symbol_infix = true;
+    });
+    let b = TestServer::start(&d.path().join("b.redb"), rust());
+    connect(&b)
+        .index_bytes("o", "r", "a.rs", b"struct Gadget;\nfn forget() {}\n", None)
+        .unwrap();
+    let r = connect_both(&a, &b);
+    assert_eq!(r.hello().endpoint, a.endpoint());
+    assert!(!lists(&r, graph_store::CAPABILITY_SYMBOL_INFIX));
+    let b_node = connect(&b).hello().node_id;
+
+    a.stop();
+    assert_eq!(r.describe(None, None).unwrap().len(), 1, "answered by b");
+    let h = r.hello();
+    assert_eq!(h.endpoint, b.endpoint(), "{h:?}");
+    assert_eq!(h.node_id, b_node);
+    assert!(lists(&r, graph_store::CAPABILITY_SYMBOL_INFIX), "{h:?}");
+    assert!(lists(&r, graph_store::CAPABILITY_DELETE), "{h:?}");
+    let names: Vec<String> = r
+        .search_symbols(&graph_store::SymbolQuery::new("*get*"))
+        .unwrap()
+        .into_iter()
+        .map(|h| h.name)
+        .collect();
+    assert_eq!(names, ["Gadget", "forget"]);
+}
+
+/// Issue #343: a call that fails over from a server listing `delete` and
+/// `symbol_infix` to one that lists neither is refused with the same error
+/// as against that server directly (`Protocol`, CLI exit 5, for delete;
+/// `Rejected` for infix), not UNIMPLEMENTED or a silently empty answer, and
+/// nothing reaches the older server.
+#[test]
+fn failover_to_a_server_with_fewer_capabilities_refuses_the_call() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = TestServer::start(&d.path().join("a.redb"), rust());
+    let b = TestServer::start_with(&d.path().join("b.redb"), rust(), |c| {
+        c.testing.without_delete = true;
+        c.testing.without_symbol_infix = true;
+    });
+    connect(&b)
+        .index_bytes("old", "r", "a.rs", b"fn forget() {}\n", None)
+        .unwrap();
+    let r = connect_both(&a, &b);
+    assert!(lists(&r, graph_store::CAPABILITY_DELETE));
+    assert!(lists(&r, graph_store::CAPABILITY_SYMBOL_INFIX));
+
+    a.stop();
+    for dry in [false, true] {
+        match r.delete_scope("old", None, dry) {
+            Err(StoreError::Protocol(m)) => {
+                assert_eq!(m, "this server does not support delete; upgrade it")
+            }
+            other => panic!("dry={dry}: {other:?}"),
+        }
+    }
+    assert_eq!(r.hello().endpoint, b.endpoint());
+    assert!(!lists(&r, graph_store::CAPABILITY_DELETE));
+    match r.search_symbols(&graph_store::SymbolQuery::new("*get*")) {
+        Err(StoreError::Rejected(m)) => assert_eq!(
+            m,
+            "this server does not support infix symbol search; upgrade it"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        connect(&b).describe(None, None).unwrap().len(),
+        1,
+        "nothing deleted on b"
+    );
+    // Calls that need no capability still work against b.
+    assert_eq!(
+        r.search_symbols(&graph_store::SymbolQuery::new("forget"))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Issue #343: a failover to a server that speaks another protocol version
+/// is the protocol error (CLI exit 5) for reads and writes alike, as at
+/// connect, and the client keeps refusing it rather than misusing it.
+#[test]
+fn failover_to_a_server_with_another_protocol_version_is_a_protocol_error() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = TestServer::start(&d.path().join("a.redb"), rust());
+    let b = TestServer::start_with(&d.path().join("b.redb"), rust(), |c| {
+        c.testing.hello_protocol_version = Some(PROTOCOL_VERSION + 1);
+    });
+    let r = connect_both(&a, &b);
+    a.stop();
+    let protocol = |e: StoreError| match e {
+        StoreError::Protocol(m) => assert!(
+            m.contains(&format!(
+                "server speaks protocol version {}",
+                PROTOCOL_VERSION + 1
+            )),
+            "{m}"
+        ),
+        other => panic!("{other:?}"),
+    };
+    protocol(r.describe(None, None).unwrap_err());
+    protocol(
+        r.index_bytes("o", "r", "a.rs", b"fn a() {}", None)
+            .unwrap_err(),
+    );
+    protocol(r.describe(None, None).unwrap_err());
+    assert_eq!(
+        r.hello().endpoint,
+        a.endpoint(),
+        "the last verified Hello is still a's"
+    );
+}
+
+/// Issue #343: the `Hello` sent after a switch can fail too; it is one RPC
+/// of the call's own retry loop, so with every endpoint down a read ends
+/// with the unavailable error within its budget (no recursion, no endless
+/// loop over the endpoints).
+#[test]
+fn failover_with_every_endpoint_down_ends_within_the_budget() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = TestServer::start(&d.path().join("a.redb"), rust());
+    let mut b = TestServer::start(&d.path().join("b.redb"), rust());
+    let r = connect_both(&a, &b);
+    a.stop();
+    b.stop();
+    let t = std::time::Instant::now();
+    match r.describe(None, None) {
+        Err(StoreError::Storage(m)) => assert!(m.contains("unavailable"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    let budget = r.config().retry.budget;
+    assert!(
+        t.elapsed() < budget + Duration::from_secs(10),
+        "{:?}",
+        t.elapsed()
+    );
+}

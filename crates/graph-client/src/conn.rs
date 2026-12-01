@@ -90,19 +90,54 @@ pub enum Kind {
     Write,
 }
 
+/// A capability (ADR 0011 D6) the server must list in `Hello` before a
+/// call is sent to it, and the error answered when it does not. Checked on
+/// every attempt against the `Hello` of the endpoint that attempt goes to,
+/// so a call that fails over to an older server (issue #343) is refused
+/// with that error instead of reaching it.
+#[derive(Debug, Clone, Copy)]
+pub struct Requires {
+    pub capability: &'static str,
+    pub missing: fn() -> StoreError,
+}
+
+impl Requires {
+    fn met_by(&self, hello: &HelloInfo) -> bool {
+        hello.capabilities.iter().any(|c| c == self.capability)
+    }
+}
+
+/// Where unpinned calls go. The endpoint, its channel and its `Hello` are
+/// swapped together under one lock, so no caller ever pairs an endpoint
+/// with another server's `Hello`.
 struct Active {
     endpoint: String,
     channel: Channel,
+    /// This endpoint's `Hello`; `None` right after a switch (rotation or a
+    /// `NotLeader` redirect) until the next call verifies it (issue #343).
+    hello: Option<Arc<HelloInfo>>,
+    /// The last `Hello` verified on any endpoint (what [`Conn::hello`]
+    /// reports while the active endpoint is not yet verified).
+    last_hello: Arc<HelloInfo>,
+    /// Bumped by every switch: a verification installs its `Hello` only if
+    /// no other switch happened while it was in flight.
+    epoch: u64,
+}
+
+/// A snapshot handle's node, with the `Hello` that node answered.
+struct Pinned {
+    endpoint: String,
+    channel: Channel,
+    hello: Arc<HelloInfo>,
 }
 
 pub struct Conn {
     cfg: ClientConfig,
     active: RwLock<Active>,
-    hello: HelloInfo,
     reads: Arc<ReadLog>,
     /// Open snapshot handles and the endpoint each was opened on: a handle
     /// is node-local (ADR 0004 D8), so its reads go there and never rotate.
-    pins: Mutex<HashMap<u64, Active>>,
+    pins: Mutex<HashMap<u64, Pinned>>,
 }
 
 /// The connect timeout of the first, no-retry pass over several endpoints.
@@ -320,7 +355,7 @@ impl Conn {
                 let channel = lazy(&ep, timeout, &cfg)?;
                 match Self::hello_on(&ep, &channel, &cfg, retry).await {
                     Ok(h) => {
-                        let hello = HelloInfo::from((h, ep.clone()));
+                        let hello = Arc::new(HelloInfo::from((h, ep.clone())));
                         // Later calls get the full connect timeout.
                         let channel = if retry {
                             channel
@@ -332,8 +367,10 @@ impl Conn {
                             active: RwLock::new(Active {
                                 endpoint: ep,
                                 channel,
+                                hello: Some(Arc::clone(&hello)),
+                                last_hello: hello,
+                                epoch: 0,
                             }),
-                            hello,
                             reads: Arc::default(),
                             pins: Mutex::default(),
                         });
@@ -369,37 +406,9 @@ impl Conn {
         let deadline = Instant::now() + cfg.retry.budget;
         let mut attempt = 0u32;
         loop {
-            let r = client
-                .hello(pb::HelloRequest {
-                    protocol_version: PROTOCOL_VERSION,
-                    client_version: cfg.client_version.clone(),
-                })
-                .await;
+            let r = client.hello(hello_request(cfg)).await;
             match r {
-                Ok(resp) => {
-                    let h = resp.into_inner();
-                    if h.protocol_version != PROTOCOL_VERSION {
-                        return Err(StoreError::Protocol(format!(
-                            "server speaks protocol version {}, this client speaks {PROTOCOL_VERSION}",
-                            h.protocol_version
-                        )));
-                    }
-                    // ADR 0012 D7: a trimmed answer (no server version)
-                    // means the server did not accept this client's
-                    // credential, or it sent none.
-                    if h.auth_required && h.server_version.is_empty() {
-                        return Err(StoreError::Unauthenticated(
-                            if cfg.credentials.is_none() {
-                                "server requires a token: set --token-file or \
-                                 MEMORY_GRAPH_TOKEN_FILE"
-                            } else {
-                                "the token was refused"
-                            }
-                            .into(),
-                        ));
-                    }
-                    return Ok(h);
-                }
+                Ok(resp) => return check_hello(resp.into_inner(), cfg),
                 Err(st) if retry && st.code() == Code::Unavailable && st.details().is_empty() => {
                     let delay = jitter(&cfg.retry, attempt);
                     if Instant::now() + delay > deadline {
@@ -413,8 +422,16 @@ impl Conn {
         }
     }
 
-    pub fn hello(&self) -> &HelloInfo {
-        &self.hello
+    /// The `Hello` of the active endpoint, or, right after a switch that
+    /// no call has verified yet, the last one verified (its `endpoint`
+    /// says which server it came from). Informational only: what a call
+    /// requires is checked per attempt ([`Requires`]).
+    pub fn hello(&self) -> Arc<HelloInfo> {
+        let a = self
+            .active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(a.hello.as_ref().unwrap_or(&a.last_hello))
     }
 
     pub fn config(&self) -> &ClientConfig {
@@ -466,22 +483,25 @@ impl Conn {
         self.channel().0
     }
 
-    /// Pin snapshot handle `id` to `endpoint`, the node it was opened on.
-    pub fn pin(&self, id: u64, endpoint: &str) -> Result<(), StoreError> {
+    /// Pin snapshot handle `id` to the node it was opened on: the one
+    /// that answered `hello` (its reads are checked against it).
+    pub fn pin(&self, id: u64, hello: Arc<HelloInfo>) -> Result<(), StoreError> {
         let (cur, ch) = self.channel();
+        let endpoint = hello.endpoint.clone();
         let channel = if cur == endpoint {
             ch
         } else {
-            lazy(endpoint, self.cfg.connect_timeout, &self.cfg)?
+            lazy(&endpoint, self.cfg.connect_timeout, &self.cfg)?
         };
         self.pins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 id,
-                Active {
-                    endpoint: endpoint.to_string(),
+                Pinned {
+                    endpoint,
                     channel,
+                    hello,
                 },
             );
         Ok(())
@@ -495,13 +515,18 @@ impl Conn {
             .remove(&id);
     }
 
-    /// The endpoint (and channel) snapshot handle `id` is pinned to.
-    pub fn pinned(&self, id: u64) -> Option<(String, Channel)> {
+    /// The endpoint, channel and `Hello` snapshot handle `id` is pinned to.
+    fn pinned(&self, id: u64) -> Option<Target> {
         self.pins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&id)
-            .map(|a| (a.endpoint.clone(), a.channel.clone()))
+            .map(|p| Target {
+                endpoint: p.endpoint.clone(),
+                channel: p.channel.clone(),
+                hello: Some(Arc::clone(&p.hello)),
+                epoch: 0,
+            })
     }
 
     /// Run a read of `view`: [`call`](Self::call) with `Kind::Read`, except
@@ -512,11 +537,28 @@ impl Conn {
         F: Fn(Channel) -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
+        self.read_call_requiring(view, None, f).await
+    }
+
+    /// [`read_call`](Self::read_call), sent only to a server whose `Hello`
+    /// lists `requires` (checked on every attempt).
+    pub async fn read_call_requiring<T, F, Fut>(
+        &self,
+        view: View,
+        requires: Option<Requires>,
+        f: F,
+    ) -> Result<T, StoreError>
+    where
+        F: Fn(Channel) -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
         let pin = match view {
             View::Snapshot(id) => self.pinned(id),
             View::Local | View::Linearizable => None,
         };
-        self.call_at(Kind::Read, pin, f).await.map(|(v, _)| v)
+        self.call_at(Kind::Read, pin, requires, f)
+            .await
+            .map(|(v, _)| v)
     }
 
     /// The read deadline (the retry budget, `--read-deadline`), sent as a
@@ -542,18 +584,69 @@ impl Conn {
         (a.endpoint.clone(), a.channel.clone())
     }
 
+    /// The active endpoint, its channel and its `Hello` (if verified), read
+    /// together under one lock.
+    fn target(&self) -> Target {
+        let a = self
+            .active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Target {
+            endpoint: a.endpoint.clone(),
+            channel: a.channel.clone(),
+            hello: a.hello.clone(),
+            epoch: a.epoch,
+        }
+    }
+
+    /// Make `addr` the active endpoint. Its `Hello` is unknown until the
+    /// next attempt verifies it ([`verify`](Self::verify)): no RPC is sent
+    /// here, so a switch never fails over again by itself.
     fn switch_to(&self, addr: &str) -> Result<(), StoreError> {
         let channel = lazy(addr, self.cfg.connect_timeout, &self.cfg)?;
         let mut a = self
             .active
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracing::info!(from = %a.endpoint, to = %addr, "switching to the leader");
-        *a = Active {
-            endpoint: addr.to_string(),
-            channel,
-        };
+        tracing::info!(from = %a.endpoint, to = %addr, "switching endpoint");
+        a.endpoint = addr.to_string();
+        a.channel = channel;
+        a.hello = None;
+        a.epoch += 1;
         Ok(())
+    }
+
+    /// Send `Hello` once (no retry, no rotation) to `t`, the active endpoint
+    /// after a switch, and install the answer as its `Hello` unless another
+    /// switch happened meanwhile. `Err(Ok(status))`: the RPC failed, and the
+    /// caller treats the status like a failed call's (retry, rotate, or
+    /// report, within the same deadline); `Err(Err(e))`: the server answered
+    /// but is unusable (another protocol version, or it refused the
+    /// credential), final for this call as at connect.
+    async fn verify(&self, t: &Target) -> Result<Arc<HelloInfo>, Result<Status, StoreError>> {
+        let resp = store_client(t.channel.clone())
+            .hello(hello_request(&self.cfg))
+            .await
+            .map_err(Ok)?;
+        let h = check_hello(resp.into_inner(), &self.cfg).map_err(Err)?;
+        let hello = Arc::new(HelloInfo::from((h, t.endpoint.clone())));
+        let mut a = self
+            .active
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if a.epoch == t.epoch && a.hello.is_none() {
+            if a.last_hello.cluster_id != hello.cluster_id {
+                tracing::warn!(
+                    endpoint = %t.endpoint,
+                    from = %a.last_hello.cluster_id,
+                    to = %hello.cluster_id,
+                    "the new endpoint belongs to another cluster"
+                );
+            }
+            a.hello = Some(Arc::clone(&hello));
+            a.last_hello = Arc::clone(&hello);
+        }
+        Ok(hello)
     }
 
     /// Run `f` (which builds and awaits one RPC on the channel it is
@@ -574,13 +667,34 @@ impl Conn {
         F: Fn(Channel) -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_at(kind, None, f).await.map(|(v, _)| v)
+        self.call_at(kind, None, None, f).await.map(|(v, _)| v)
+    }
+
+    /// [`call`](Self::call), sent only to a server whose `Hello` lists
+    /// `requires`: checked on every attempt against the endpoint that
+    /// attempt goes to, so a failover to an older server answers
+    /// `requires.missing` and never sends the request there.
+    pub async fn call_requiring<T, F, Fut>(
+        &self,
+        kind: Kind,
+        requires: Requires,
+        f: F,
+    ) -> Result<T, StoreError>
+    where
+        F: Fn(Channel) -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
+        self.call_at(kind, None, Some(requires), f)
+            .await
+            .map(|(v, _)| v)
     }
 
     /// Send `f` once to the active endpoint: no retry, no endpoint
     /// rotation, no resend after a lost connection (for a long, non-
     /// idempotent-looking call such as `Admin.UploadSnapshot`, whose server
-    /// forwards to the leader itself).
+    /// forwards to the leader itself). It may reach an active endpoint
+    /// whose `Hello` is not yet verified after a switch; no call sent this
+    /// way requires a capability.
     pub async fn call_once<T, F, Fut>(&self, f: F) -> Result<T, StoreError>
     where
         F: FnOnce(Channel) -> Fut,
@@ -590,15 +704,24 @@ impl Conn {
         f(channel).await.map_err(|st| map_status(&endpoint, &st))
     }
 
-    /// [`call`](Self::call), also returning the endpoint that answered.
+    /// [`call`](Self::call), also returning the `Hello` of the endpoint
+    /// that answered (its `endpoint` names it).
     /// `pin`: send only there (a snapshot handle's node): no rotation, no
     /// `NotLeader` switch, `UNAVAILABLE` retried on the same endpoint.
-    pub async fn call_at<T, F, Fut>(
+    /// `requires`: see [`call_requiring`](Self::call_requiring).
+    ///
+    /// After a switch the first attempt sends `Hello` to the new endpoint
+    /// before the call itself (issue #343). That `Hello` is one RPC of the
+    /// same loop: when it fails, its status is handled exactly like a
+    /// failed call's (so it may rotate again), and the loop stays bounded
+    /// by the one deadline of this call; nothing recurses.
+    pub(crate) async fn call_at<T, F, Fut>(
         &self,
         kind: Kind,
-        pin: Option<(String, Channel)>,
+        pin: Option<Target>,
+        requires: Option<Requires>,
         f: F,
-    ) -> Result<(T, String), StoreError>
+    ) -> Result<(T, Arc<HelloInfo>), StoreError>
     where
         F: Fn(Channel) -> Fut,
         Fut: Future<Output = Result<T, Status>>,
@@ -611,10 +734,26 @@ impl Conn {
         let mut attempt = 0u32;
         let mut switches = 0u32;
         loop {
-            let (endpoint, channel) = pin.clone().unwrap_or_else(|| self.channel());
-            let st = match f(channel).await {
-                Ok(v) => return Ok((v, endpoint)),
-                Err(st) => st,
+            let t = pin.clone().unwrap_or_else(|| self.target());
+            let endpoint = t.endpoint.clone();
+            let st = 'attempt: {
+                let hello = match &t.hello {
+                    Some(h) => Arc::clone(h),
+                    None => match self.verify(&t).await {
+                        Ok(h) => h,
+                        Err(Ok(st)) => break 'attempt st,
+                        Err(Err(e)) => return Err(e),
+                    },
+                };
+                if let Some(r) = requires {
+                    if !r.met_by(&hello) {
+                        return Err((r.missing)());
+                    }
+                }
+                match f(t.channel).await {
+                    Ok(v) => return Ok((v, hello)),
+                    Err(st) => st,
+                }
             };
             let wire = WireError::from(&st);
             if pin.is_some() {
@@ -688,6 +827,48 @@ fn deadline_error(kind: Kind, endpoint: &str, st: &Status, retry: &RetryConfig) 
         }
         (Kind::Read, e) => e,
     }
+}
+
+/// Where one attempt goes: the active endpoint (with its `Hello`, `None`
+/// until verified after a switch) or a snapshot handle's pinned node.
+#[derive(Clone)]
+pub(crate) struct Target {
+    endpoint: String,
+    channel: Channel,
+    hello: Option<Arc<HelloInfo>>,
+    epoch: u64,
+}
+
+fn hello_request(cfg: &ClientConfig) -> pb::HelloRequest {
+    pb::HelloRequest {
+        protocol_version: PROTOCOL_VERSION,
+        client_version: cfg.client_version.clone(),
+    }
+}
+
+/// Whether a server's `Hello` answer is usable: the same protocol version
+/// (else `Protocol`, CLI exit 5), and not trimmed for a missing or refused
+/// credential (ADR 0012 D7, else `Unauthenticated`).
+fn check_hello(h: pb::HelloResponse, cfg: &ClientConfig) -> Result<pb::HelloResponse, StoreError> {
+    if h.protocol_version != PROTOCOL_VERSION {
+        return Err(StoreError::Protocol(format!(
+            "server speaks protocol version {}, this client speaks {PROTOCOL_VERSION}",
+            h.protocol_version
+        )));
+    }
+    // ADR 0012 D7: a trimmed answer (no server version) means the server
+    // did not accept this client's credential, or it sent none.
+    if h.auth_required && h.server_version.is_empty() {
+        return Err(StoreError::Unauthenticated(
+            if cfg.credentials.is_none() {
+                "server requires a token: set --token-file or MEMORY_GRAPH_TOKEN_FILE"
+            } else {
+                "the token was refused"
+            }
+            .into(),
+        ));
+    }
+    Ok(h)
 }
 
 #[cfg(test)]

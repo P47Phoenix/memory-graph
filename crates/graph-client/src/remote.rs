@@ -1,6 +1,7 @@
 //! [`RemoteStore`]: `graph_store::Store` over the connection.
 use crate::conn::{
     admin_client, block_on, health_client, store_client, write_client, Conn, HelloInfo, Kind,
+    Requires,
 };
 use crate::snapshot::RemoteSnapshot;
 use crate::{reads, ClientConfig};
@@ -150,7 +151,10 @@ impl RemoteStore {
     }
 
     /// What the server answered in `Hello`.
-    pub fn hello(&self) -> &HelloInfo {
+    /// After a failover, the next call sends `Hello` to the new endpoint and
+    /// this reports its answer (issue #343); until then, the last one
+    /// verified (its `endpoint` names the server).
+    pub fn hello(&self) -> Arc<HelloInfo> {
         self.conn.hello()
     }
 
@@ -782,30 +786,27 @@ impl Store for RemoteStore {
     /// dry run is answered by the node it reaches, like a dry-run prune.
     /// Sent only to a server whose `Hello` lists
     /// [`graph_store::CAPABILITY_DELETE`]; an older server gets a
-    /// `Protocol` error (CLI exit 5) before anything is sent.
+    /// `Protocol` error (CLI exit 5) before anything is sent, also when the
+    /// call fails over to it from a newer one (issue #343).
     fn delete_scope(
         &self,
         org: &str,
         repo: Option<&str>,
         dry_run: bool,
     ) -> Result<graph_store::DeleteStats> {
-        if !self
-            .hello()
-            .capabilities
-            .iter()
-            .any(|c| c == graph_store::CAPABILITY_DELETE)
-        {
-            return Err(StoreError::Protocol(
-                "this server does not support delete; upgrade it".into(),
-            ));
-        }
+        let requires = Requires {
+            capability: graph_store::CAPABILITY_DELETE,
+            missing: || {
+                StoreError::Protocol("this server does not support delete; upgrade it".into())
+            },
+        };
         let req = pb::DeleteRequest {
             org: org.into(),
             repo: repo.map(Into::into),
             dry_run,
         };
         let kind = if dry_run { Kind::Read } else { Kind::Write };
-        let r = self.run(self.conn.call(kind, |ch| {
+        let r = self.run(self.conn.call_requiring(kind, requires, |ch| {
             let req = req.clone();
             async move { write_client(ch).delete(req).await }
         }))?;
