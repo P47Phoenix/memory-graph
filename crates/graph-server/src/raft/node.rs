@@ -1291,7 +1291,10 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
         }
         // Only a build this policy triggered (and waits for) sets the
         // back-off: a failed `cluster snapshot` (`snapshot_now`) or start-up
-        // repair answers its own caller and does not delay the policy.
+        // repair answers its own caller and does not delay the policy. (A
+        // failed one does count in `consecutive_failures`, which sizes the
+        // next back-off; a build the disk guard refused, issue #348, is not
+        // counted there.)
         if let Some(mut p) = pending.take() {
             if builds.failed > p.builds.failed {
                 let n = builds.consecutive_failures.max(1);
@@ -1523,8 +1526,11 @@ pub const DUTY_FLOOR_MIN: Duration = Duration::from_secs(5);
 /// does not reach the marker, a snapshot of the store is built now, before
 /// openraft starts. Returns whether it built one. Without room for that
 /// copy the disk guard refuses the build at once (issue #348) and the start
-/// fails with its `disk full` error: serving without the snapshot is not
-/// safe, and the copy would only fill the disk and fail anyway.
+/// fails with its `disk full` error, which tells the operator to free space
+/// or lower `--min-free-disk`: serving without the snapshot is not safe.
+/// The guard asks for `--min-free-disk` plus the store file's length (an
+/// overestimate of the copy), so a start that used to squeeze a copy into
+/// less room than that now fails fast instead.
 pub fn repair_stale_snapshot(
     slot: &StoreSlot,
     snaps: &SnapshotDir,
@@ -1547,7 +1553,16 @@ pub fn repair_stale_snapshot(
          install); building a snapshot of the store before starting"
     );
     let started = std::time::Instant::now();
-    snaps.build(slot)?;
+    snaps.build(slot).map_err(|e| match e {
+        StoreError::Storage(msg) if graph_proto::error::is_disk_full(&msg) => {
+            StoreError::Storage(format!(
+                "{msg}; the store is ahead of its snapshot and log (an interrupted snapshot \
+                 install) and needs a fresh snapshot before it can serve: free space on that \
+                 volume or lower --min-free-disk, then start again"
+            ))
+        }
+        e => e,
+    })?;
     tracing::info!(
         marker,
         took_ms = started.elapsed().as_millis() as u64,

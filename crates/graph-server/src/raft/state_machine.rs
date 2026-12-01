@@ -934,6 +934,36 @@ mod tests {
         assert_eq!(snaps.current().unwrap().0.index, 5);
     }
 
+    /// Issue #348: the interrupted-install repair checks the disk guard too.
+    /// Without room it fails at once with a `disk full` error that tells the
+    /// operator what to do, writes nothing, and keeps the old pair.
+    #[test]
+    fn a_stale_install_repair_without_room_fails_fast() {
+        use crate::disk::DiskGuard;
+        let d = tempfile::tempdir().unwrap();
+        let (slot, snaps) = with_snapshot_at_1(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(5)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+        snaps.set_disk_guard(Some(DiskGuard::new(
+            0,
+            Arc::new(|_| Some(1)),
+            d.path(),
+            slot.path(),
+            &d.path().join("raft.redb"),
+        )));
+        let before = files_in(snaps.dir());
+        let e = crate::raft::node::repair_stale_snapshot(&slot, &snaps, &log).unwrap_err();
+        let msg = e.to_string();
+        assert!(graph_proto::error::is_disk_full(&msg), "{msg}");
+        assert!(
+            msg.contains("--min-free-disk") && msg.contains("free space"),
+            "{msg}"
+        );
+        assert_eq!(files_in(snaps.dir()), before, "no temp file, old pair kept");
+        assert_eq!(snaps.current().unwrap().0.index, 1);
+    }
+
     /// #151: a current snapshot made by another build (an older store
     /// format, or another extractor version set hash) is rebuilt at start,
     /// even at the same index (a build never reuses it); a current one is
@@ -1009,7 +1039,8 @@ mod tests {
 
     /// Issue #348: every build checks the node's disk guard first. A
     /// refused build writes nothing (no temp file, no pair), is counted as
-    /// a failed build with a `disk full` error, and the builder still
+    /// a failed build with a `disk full` error (not in the failure streak),
+    /// and the builder still
     /// answers openraft `Ok` (the current snapshot, or an empty one), never
     /// the `StorageError` that would stop the node or fail its start. Once
     /// space frees up the next build goes ahead.
@@ -1041,7 +1072,8 @@ mod tests {
         let st = snaps.build_state();
         assert_eq!(
             (st.started, st.finished, st.failed, st.consecutive_failures),
-            (1, 1, 1, 1)
+            (1, 1, 1, 0),
+            "a refusal is a failed build, but not in the failure streak"
         );
         let err = st.last_error.unwrap();
         assert!(graph_proto::error::is_disk_full(&err), "{err}");

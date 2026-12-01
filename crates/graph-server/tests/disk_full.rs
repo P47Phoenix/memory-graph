@@ -13,8 +13,10 @@ use graph_client::RemoteStore;
 use graph_core::NodeKind;
 use graph_server::full_disk::FullDisk;
 use graph_server::raft::disk_stall::{DiskStall, StallSource};
-use graph_server::testing::{ClusterTestbed, CLUSTER_WAIT};
+use graph_server::testing::{ClusterTestbed, CLUSTER_WAIT, TEST_RAFT};
+use graph_server::{FreeSpaceProbe, RaftSettings};
 use graph_store::{Store, StoreRead};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -501,4 +503,225 @@ fn the_whole_cluster_full_recovers_without_restarts() {
         assert!(raft_running(&tb, *id));
         assert_eq!(slot_ptr(&tb, *id), slots[i], "node {id} not restarted");
     }
+}
+
+// Issue #348: every snapshot build checks the disk guard, the start-up
+// ones included.
+
+/// Snapshot names (data, meta and temp files) in a snapshots directory.
+fn snapshot_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("snap"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A free-space probe reading `free`.
+fn probe_of(free: &Arc<AtomicU64>) -> FreeSpaceProbe {
+    let f = Arc::clone(free);
+    Arc::new(move |_| Some(f.load(Ordering::SeqCst)))
+}
+
+/// A store ahead of both its snapshot and its log (what an interrupted
+/// snapshot install leaves; here made by truncating the log) needs a fresh
+/// snapshot before the node may serve. Without room for it the restart
+/// fails at once with a `disk full` error naming the remedy, and no copy
+/// is started.
+#[test]
+fn a_stale_install_repair_without_room_fails_the_start_fast() {
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let p = probe_of(&free);
+    let mut tb = ClusterTestbed::with_config(1, exts(), move |_, c| {
+        c.raft = Some(RaftSettings {
+            snapshot_log_entries: u64::MAX,
+            ..TEST_RAFT
+        });
+        c.min_free_disk = 0;
+        c.free_space_probe = Some(p.clone());
+    });
+    let c = tb.client(1);
+    for i in 0..3 {
+        let f = small_file(i);
+        c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+    }
+    drop(c);
+    tb.node_mut(1).stop();
+    let dir = tb.data_dir(1);
+    // The log keeps its vote and first entry but no longer reaches the
+    // store's marker, as after an install's store swap.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut log =
+            graph_server::raft::log_store::RedbLogStore::open(&dir.join("raft.redb")).unwrap();
+        let from = openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 2);
+        openraft::storage::RaftLogStorage::truncate(&mut log, from)
+            .await
+            .unwrap();
+        assert_eq!(log.last_index().unwrap(), Some(1));
+    });
+    drop(rt);
+    let snaps = dir.join("snapshots");
+    assert!(snapshot_files(&snaps).is_empty());
+    free.store(1, Ordering::SeqCst);
+    let t = Instant::now();
+    let e = tb
+        .node_mut(1)
+        .try_restart()
+        .expect_err("no room for the repair's snapshot");
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    let msg = e.to_string();
+    assert!(graph_proto::error::is_disk_full(&msg), "{msg}");
+    assert!(
+        msg.contains("--min-free-disk") && msg.contains("interrupted snapshot install"),
+        "{msg}"
+    );
+    assert!(
+        snapshot_files(&snaps).is_empty(),
+        "no temp file: {:?}",
+        snapshot_files(&snaps)
+    );
+}
+
+/// In a three-node cluster, a follower whose start-up rebuild the guard
+/// refuses (snapshots folder gone, log purged, too little free) starts,
+/// keeps replicating the leader's writes, and builds its snapshot once
+/// space frees up.
+#[test]
+fn a_follower_whose_startup_rebuild_is_refused_keeps_replicating() {
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let p = probe_of(&free);
+    let mut tb = ClusterTestbed::with_config(3, exts(), move |id, c| {
+        c.raft = Some(RaftSettings {
+            snapshot_log_entries: 5,
+            log_keep_entries: 2,
+            purge_batch_size: 1,
+            ..TEST_RAFT
+        });
+        if id == 3 {
+            c.min_free_disk = 0;
+            c.free_space_probe = Some(p.clone());
+        }
+    });
+    tb.form();
+    assert_ne!(tb.leader(), 3);
+    for i in 0..12 {
+        let f = small_file(i);
+        tb.write_via_leader(|c| c.index_bytes("o", "r", &f.0, &f.1, None))
+            .unwrap();
+    }
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    let raft = tb.node(3).raft().unwrap().raft.clone();
+    wait_until("node 3's snapshot and purge", || {
+        let m = raft.metrics().borrow().clone();
+        m.snapshot.is_some() && m.purged.is_some()
+    });
+    drop(raft);
+    tb.node_mut(3).stop();
+    let snaps = tb.data_dir(3).join("snapshots");
+    std::fs::remove_dir_all(&snaps).unwrap();
+    free.store(1, Ordering::SeqCst);
+    tb.node_mut(3).restart();
+
+    let node = tb.node(3).raft().unwrap();
+    let st = node.snapshots.build_state();
+    assert!(st.failed >= 1, "the start-up rebuild was refused: {st:?}");
+    assert!(
+        graph_proto::error::is_disk_full(st.last_error.as_deref().unwrap_or("")),
+        "{st:?}"
+    );
+    assert_eq!(node.snapshots.built(), 0);
+    assert!(
+        snapshot_files(&snaps).is_empty(),
+        "{:?}",
+        snapshot_files(&snaps)
+    );
+    assert!(raft_running(&tb, 3));
+
+    for i in 12..15 {
+        let f = small_file(i);
+        tb.write_via_leader(|c| c.index_bytes("o", "r", &f.0, &f.1, None))
+            .unwrap();
+    }
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    for id in tb.ids() {
+        assert_eq!(files(&tb.client(id)), 15, "node {id}");
+    }
+    assert!(raft_running(&tb, 3));
+
+    free.store(u64::MAX, Ordering::SeqCst);
+    let raft = tb.node(3).raft().unwrap().raft.clone();
+    wait_until("node 3's snapshot once space is free", || {
+        raft.metrics().borrow().snapshot.is_some()
+    });
+    assert!(snapshot_files(&snaps).iter().any(|n| n.ends_with(".meta")));
+}
+
+/// The `cluster snapshot` race: `snapshot_now`'s own pre-check passes, then
+/// space runs out before the build, which the guard refuses. The call
+/// answers that at once as `disk full` (RESOURCE_EXHAUSTED on the wire),
+/// not a timeout, writes nothing, and the next call succeeds once space is
+/// free.
+#[test]
+fn snapshot_now_answers_a_build_the_guard_refuses_at_once() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let passes = Arc::new(AtomicU64::new(0));
+    let (a, n) = (Arc::clone(&armed), Arc::clone(&passes));
+    // Armed: the first check passes, every later one sees a full disk.
+    let probe: FreeSpaceProbe = Arc::new(move |_| {
+        if a.load(Ordering::SeqCst) && n.fetch_add(1, Ordering::SeqCst) > 0 {
+            Some(1)
+        } else {
+            Some(u64::MAX)
+        }
+    });
+    let tb = ClusterTestbed::with_config(1, exts(), move |_, c| {
+        c.raft = Some(RaftSettings {
+            snapshot_log_entries: u64::MAX,
+            ..TEST_RAFT
+        });
+        c.min_free_disk = 0;
+        c.free_space_probe = Some(probe.clone());
+    });
+    let c = tb.client(1);
+    let f = small_file(1);
+    c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+    let node = tb.node(1).raft().unwrap().clone();
+    let snaps = node.snapshots.dir().to_path_buf();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    armed.store(true, Ordering::SeqCst);
+    let t = Instant::now();
+    let e = rt
+        .block_on(node.snapshot_now(CLUSTER_WAIT))
+        .expect_err("the guard refused the build");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(
+        passes.load(Ordering::SeqCst) >= 2,
+        "pre-check, then the build"
+    );
+    let msg = e.to_string();
+    assert!(graph_proto::error::is_disk_full(&msg), "{msg}");
+    assert_eq!(
+        graph_proto::error::store_error_to_status(&e).code(),
+        tonic::Code::ResourceExhausted
+    );
+    assert!(
+        snapshot_files(&snaps).is_empty(),
+        "{:?}",
+        snapshot_files(&snaps)
+    );
+    assert!(node.metrics().running_state.is_ok());
+    armed.store(false, Ordering::SeqCst);
+    let (index, _) = rt.block_on(node.snapshot_now(CLUSTER_WAIT)).unwrap();
+    assert!(index > 0);
+    assert!(snapshot_files(&snaps).iter().any(|n| n.ends_with(".meta")));
 }

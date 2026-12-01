@@ -186,7 +186,8 @@ pub struct BuildState {
     pub finished: u64,
     /// Builds that failed.
     pub failed: u64,
-    /// Failures since the last successful build.
+    /// Failures since the last successful build (a build the disk guard
+    /// refused before writing anything is not one).
     pub consecutive_failures: u32,
     /// The last failure's error.
     pub last_error: Option<String>,
@@ -586,9 +587,10 @@ impl SnapshotDir {
     /// The disk guard ([`set_disk_guard`](Self::set_disk_guard)) is checked
     /// first: a build without room for one copy of the store is refused
     /// before anything is written (a `disk full: ...` error, issue #348),
-    /// logged, and counted as a failed build with that error, so a waiting
-    /// `cluster snapshot` answers it at once and the snapshot policy backs
-    /// off as after any failure.
+    /// logged, and counted as a failed build with that error (so a waiting
+    /// `cluster snapshot` answers it at once), but not in
+    /// `consecutive_failures`: nothing was attempted, so a refusal does not
+    /// lengthen the snapshot policy's back-off after real failures.
     pub fn build(&self, slot: &StoreSlot) -> Result<Snapshot<TypeConfig>, StoreError> {
         let started = std::time::Instant::now();
         self.with_state(|st| st.started += 1);
@@ -596,7 +598,6 @@ impl SnapshotDir {
             self.with_state(|st| {
                 st.finished += 1;
                 st.failed += 1;
-                st.consecutive_failures = st.consecutive_failures.saturating_add(1);
                 st.last_error = Some(e.to_string());
             });
             tracing::warn!(

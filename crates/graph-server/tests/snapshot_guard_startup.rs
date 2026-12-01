@@ -71,7 +71,8 @@ fn a_startup_rebuild_without_room_is_refused_and_the_node_serves() {
         .with_env_filter(tracing_subscriber::EnvFilter::new("graph_server=info"))
         .with_ansi(false)
         .with_writer(move || w.clone())
-        .init();
+        .try_init()
+        .expect("this binary's only test installs the log subscriber");
 
     // `--min-free-disk 0`: writes are never refused, and a snapshot build
     // still needs room for one copy of the store.
