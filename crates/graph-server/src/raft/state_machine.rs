@@ -497,6 +497,13 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
     /// store already holds it). Either way nothing is purged that a snapshot
     /// does not cover, and openraft's "building" flag is cleared so the
     /// snapshot policy can retry (with back-off, `node::snapshot_policy`).
+    ///
+    /// A build the disk guard refuses (issue #348) is such a failed build:
+    /// [`SnapshotDir::build`] checks it before writing anything. This
+    /// matters most at start-up, where openraft calls this builder from
+    /// `Raft::new` when there is no snapshot on disk and the log was purged:
+    /// an `Err` there would fail the node's start, and an unchecked build
+    /// would copy the whole store onto a nearly full volume.
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError> {
         let slot = Arc::clone(&self.slot);
         let snaps = Arc::clone(&self.snapshots);
@@ -927,6 +934,36 @@ mod tests {
         assert_eq!(snaps.current().unwrap().0.index, 5);
     }
 
+    /// Issue #348: the interrupted-install repair checks the disk guard too.
+    /// Without room it fails at once with a `disk full` error that tells the
+    /// operator what to do, writes nothing, and keeps the old pair.
+    #[test]
+    fn a_stale_install_repair_without_room_fails_fast() {
+        use crate::disk::DiskGuard;
+        let d = tempfile::tempdir().unwrap();
+        let (slot, snaps) = with_snapshot_at_1(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(5)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+        snaps.set_disk_guard(Some(DiskGuard::new(
+            0,
+            Arc::new(|_| Some(1)),
+            d.path(),
+            slot.path(),
+            &d.path().join("raft.redb"),
+        )));
+        let before = files_in(snaps.dir());
+        let e = crate::raft::node::repair_stale_snapshot(&slot, &snaps, &log).unwrap_err();
+        let msg = e.to_string();
+        assert!(graph_proto::error::is_disk_full(&msg), "{msg}");
+        assert!(
+            msg.contains("--min-free-disk") && msg.contains("free space"),
+            "{msg}"
+        );
+        assert_eq!(files_in(snaps.dir()), before, "no temp file, old pair kept");
+        assert_eq!(snaps.current().unwrap().0.index, 1);
+    }
+
     /// #151: a current snapshot made by another build (an older store
     /// format, or another extractor version set hash) is rebuilt at start,
     /// even at the same index (a build never reuses it); a current one is
@@ -998,6 +1035,67 @@ mod tests {
         assert!(r.is_err());
         assert_eq!(files_in(snaps.dir()), before);
         assert!(snaps.is_outdated(&snaps.current().unwrap().0));
+    }
+
+    /// Issue #348: every build checks the node's disk guard first. A
+    /// refused build writes nothing (no temp file, no pair), is counted as
+    /// a failed build with a `disk full` error (not in the failure streak),
+    /// and the builder still
+    /// answers openraft `Ok` (the current snapshot, or an empty one), never
+    /// the `StorageError` that would stop the node or fail its start. Once
+    /// space frees up the next build goes ahead.
+    #[tokio::test]
+    async fn a_build_the_disk_guard_refuses_writes_nothing_and_is_not_fatal() {
+        use crate::disk::DiskGuard;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let d = tempfile::tempdir().unwrap();
+        let (slot, mut sm) = sm_at(d.path());
+        sm.apply(vec![blank(1)]).await.unwrap();
+        let free = Arc::new(AtomicU64::new(1));
+        let f = Arc::clone(&free);
+        let guard = DiskGuard::new(
+            0,
+            Arc::new(move |_| Some(f.load(Ordering::SeqCst))),
+            d.path(),
+            slot.path(),
+            &d.path().join("raft.redb"),
+        );
+        let snaps = Arc::clone(&sm.snapshots);
+        snaps.set_disk_guard(Some(guard));
+
+        // No snapshot yet: an empty one, dropped by openraft.
+        let mut b = sm.get_snapshot_builder().await;
+        let snap = b.build_snapshot().await.expect("never a StorageError");
+        assert_eq!(snap.meta.last_log_id, None);
+        assert!(files_in(snaps.dir()).is_empty(), "nothing written");
+        assert_eq!(snaps.built(), 0);
+        let st = snaps.build_state();
+        assert_eq!(
+            (st.started, st.finished, st.failed, st.consecutive_failures),
+            (1, 1, 1, 0),
+            "a refusal is a failed build, but not in the failure streak"
+        );
+        let err = st.last_error.unwrap();
+        assert!(graph_proto::error::is_disk_full(&err), "{err}");
+        assert!(err.contains("snapshot refused"), "{err}");
+        // `SnapshotDir::build` itself answers the refusal.
+        let e = snaps.build(&slot).unwrap_err();
+        assert!(graph_proto::error::is_disk_full(&e.to_string()), "{e}");
+
+        // Space frees up: built.
+        free.store(u64::MAX, Ordering::SeqCst);
+        let snap = b.build_snapshot().await.unwrap();
+        assert_eq!(snap.meta.last_log_id, Some(log_id(1)));
+        assert_eq!(snaps.build_state().consecutive_failures, 0);
+
+        // Full again, with a current snapshot: that one is the answer, and
+        // it is left as it was.
+        sm.apply(vec![blank(2)]).await.unwrap();
+        free.store(1, Ordering::SeqCst);
+        let before = files_in(snaps.dir());
+        let snap = b.build_snapshot().await.unwrap();
+        assert_eq!(snap.meta.last_log_id, Some(log_id(1)));
+        assert_eq!(files_in(snaps.dir()), before);
     }
 
     /// #151 dev review: a rebuild at the index of an outdated pair never

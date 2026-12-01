@@ -33,6 +33,7 @@
 //! file being streamed is never replaced. The current pair is chosen by the
 //! meta's contents, not its name.
 use super::types::{LogId, SnapshotFile, SnapshotMeta, StoredMembership, TypeConfig};
+use crate::disk::DiskGuard;
 use crate::slot::StoreSlot;
 use graph_store::{StoreError, V2Store};
 use openraft::Snapshot;
@@ -145,6 +146,9 @@ pub struct SnapshotDir {
     state: std::sync::Mutex<BuildState>,
     /// Test hook run inside a build ([`BuildHook`]).
     build_hook: std::sync::RwLock<Option<BuildHook>>,
+    /// The node's disk guard, checked before every build (issue #348):
+    /// `None` (unit tests, a bare directory) builds unchecked.
+    disk_guard: std::sync::RwLock<Option<DiskGuard>>,
     /// How often a running build logs its progress.
     progress_every: std::sync::Mutex<std::time::Duration>,
     /// Progress lines logged since start (tests).
@@ -182,7 +186,8 @@ pub struct BuildState {
     pub finished: u64,
     /// Builds that failed.
     pub failed: u64,
-    /// Failures since the last successful build.
+    /// Failures since the last successful build (a build the disk guard
+    /// refused before writing anything is not one).
     pub consecutive_failures: u32,
     /// The last failure's error.
     pub last_error: Option<String>,
@@ -254,6 +259,7 @@ impl SnapshotDir {
             temp_seq: AtomicU64::new(0),
             state: Default::default(),
             build_hook: std::sync::RwLock::new(None),
+            disk_guard: std::sync::RwLock::new(None),
             progress_every: std::sync::Mutex::new(BUILD_PROGRESS_EVERY),
             progress_reports: AtomicU64::new(0),
             blocked: std::sync::Mutex::new(None),
@@ -305,6 +311,18 @@ impl SnapshotDir {
             .build_hook
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = f;
+    }
+
+    /// Set (or clear) the disk guard every build checks first
+    /// ([`DiskGuard::check_snapshot`]; issue #348). The node sets it before
+    /// anything can build: the start-up repairs, openraft's own rebuild in
+    /// `Raft::new` (no snapshot on disk and a purged log), the snapshot
+    /// policy and `cluster snapshot` all go through [`build`](Self::build).
+    pub fn set_disk_guard(&self, guard: Option<DiskGuard>) {
+        *self
+            .disk_guard
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = guard;
     }
 
     /// Set how often a running build logs its progress (tests shorten it).
@@ -565,9 +583,29 @@ impl SnapshotDir {
     /// then finished, or failed with its error), logs its progress every
     /// [`BUILD_PROGRESS_EVERY`] while it runs (bytes written against the
     /// store's size), and removes its temp file on every error path.
+    ///
+    /// The disk guard ([`set_disk_guard`](Self::set_disk_guard)) is checked
+    /// first: a build without room for one copy of the store is refused
+    /// before anything is written (a `disk full: ...` error, issue #348),
+    /// logged, and counted as a failed build with that error (so a waiting
+    /// `cluster snapshot` answers it at once), but not in
+    /// `consecutive_failures`: nothing was attempted, so a refusal does not
+    /// lengthen the snapshot policy's back-off after real failures.
     pub fn build(&self, slot: &StoreSlot) -> Result<Snapshot<TypeConfig>, StoreError> {
         let started = std::time::Instant::now();
         self.with_state(|st| st.started += 1);
+        if let Err(e) = self.check_disk() {
+            self.with_state(|st| {
+                st.finished += 1;
+                st.failed += 1;
+                st.last_error = Some(e.to_string());
+            });
+            tracing::warn!(
+                error = %e,
+                "snapshot build refused by the disk guard; no copy of the store was started"
+            );
+            return Err(e);
+        }
         let r = self.build_inner(slot, started);
         let took = started.elapsed();
         self.with_state(|st| {
@@ -597,6 +635,19 @@ impl SnapshotDir {
             ),
         }
         r
+    }
+
+    /// The disk guard's verdict on a build now (`Ok` without a guard).
+    fn check_disk(&self) -> Result<(), StoreError> {
+        let guard = self
+            .disk_guard
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match guard {
+            Some(g) => g.check_snapshot(),
+            None => Ok(()),
+        }
     }
 
     /// A thread logging a running build's progress every `progress_every`
