@@ -360,7 +360,7 @@ python3 scripts/cluster_soak.py --bin target/release/memory-graph --minutes 5 --
 
 `crates/graph-cli/tests/size_gate.rs` indexes `testdata/corpus` and fails if
 the database grows past a fixed multiple of the source bytes (and bytes per
-token), before and after `vacuum --compact`, so on-disk cost regressions are
+token), before and after `vacuum --compact --force-compact`, so on-disk cost regressions are
 caught in CI. `scripts/measure-size.py` prints the full matrix (commit modes,
 re-index, vacuum, compact) as a Markdown table; its numbers are the
 provenance for the gate thresholds and for `diskinfo::DISK_RATIO`.

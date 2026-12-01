@@ -365,22 +365,33 @@ impl StoreSlot {
                 min_reclaim_percent,
             }
         };
-        tracing::info!(
-            file_bytes = stats.before_bytes,
-            live_bytes = stats.live_bytes,
-            estimated_reclaim_bytes = stats.estimated_reclaim_bytes,
-            estimated_reclaim_percent = est.reclaim_percent(),
-            min_reclaim_percent,
-            force,
-            skipped = stats.skipped,
-            after_bytes = stats.after_bytes,
-            "compact {}",
-            if stats.skipped {
-                "skipped: the estimated reclaim is below the threshold"
-            } else {
-                "ran"
-            }
-        );
+        let pct = graph_store::CompactEstimate {
+            file_bytes: stats.before_bytes,
+            reclaim_bytes: stats.estimated_reclaim_bytes,
+            ..Default::default()
+        }
+        .reclaim_percent();
+        if stats.skipped {
+            tracing::info!(
+                file_bytes = stats.before_bytes,
+                live_bytes = stats.live_bytes,
+                estimated_reclaim_bytes = stats.estimated_reclaim_bytes,
+                estimated_reclaim_percent = pct,
+                min_reclaim_percent,
+                "compact skipped: the estimated reclaim is below the threshold"
+            );
+        } else {
+            tracing::info!(
+                before_bytes = stats.before_bytes,
+                after_bytes = stats.after_bytes,
+                live_bytes = stats.live_bytes,
+                estimated_reclaim_bytes = stats.estimated_reclaim_bytes,
+                estimated_reclaim_percent = pct,
+                min_reclaim_percent,
+                force,
+                "compact ran"
+            );
+        }
         Ok(stats)
     }
 

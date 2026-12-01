@@ -1435,7 +1435,20 @@ fn vacuum_compact_flag() {
     let db = d.path().join("g").to_string_lossy().into_owned();
     let size = || std::fs::metadata(&db).unwrap().len();
 
-    let (ok, out, err) = run(&["--db", &db, "index", "--org", "o", "--repo", "p", r]);
+    // --deterministic: how far redb grows a fresh file depends on commit
+    // timing (#302); fixed batches make it the same file on every run
+    // (measured 17379328 bytes, 0% estimated reclaim).
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "p",
+        "--deterministic",
+        r,
+    ]);
     assert!(ok, "{out}{err}");
 
     // Fresh: skipped, with the estimate, the threshold and the way out.
