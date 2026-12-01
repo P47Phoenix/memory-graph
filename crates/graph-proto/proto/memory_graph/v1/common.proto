@@ -321,6 +321,15 @@ message DeleteStats {
 message CompactStats {
   uint64 before_bytes = 1;
   uint64 after_bytes = 2;
+  // #349 (added later; an older server leaves them unset): the compact was
+  // skipped (estimated reclaim below `min_reclaim_percent`, not forced; the
+  // file is unchanged, `after_bytes == before_bytes`), or forced; the
+  // allocated bytes and estimated reclaim the decision used; the threshold.
+  bool skipped = 3;
+  bool forced = 4;
+  uint64 live_bytes = 5;
+  uint64 estimated_reclaim_bytes = 6;
+  uint32 min_reclaim_percent = 7;
 }
 
 // graph_core::SymbolDecl: a symbol declared by an extractor.

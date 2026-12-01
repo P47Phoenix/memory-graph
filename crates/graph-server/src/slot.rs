@@ -335,8 +335,53 @@ impl StoreSlot {
     /// `V2Store::compact` under the write lock (ADR 0004 D5: node-local,
     /// never replicated).
     pub fn compact(&self) -> Result<CompactStats, StoreError> {
+        self.compact_with(0, true)
+    }
+
+    /// [`compact`](Self::compact) only when it is worth it (#349,
+    /// `V2Store::compact_with`): forced, or estimated to reclaim at least
+    /// `min_reclaim_percent` of the file. The estimate is taken under the
+    /// read lock first, so a skip neither swaps the store nor drops
+    /// snapshot handles. Logs the decision at info.
+    pub fn compact_with(
+        &self,
+        min_reclaim_percent: u32,
+        force: bool,
+    ) -> Result<CompactStats, StoreError> {
         self.file_based("compact")?;
-        self.replace(|store| store.compact())
+        let est = self.with_store(|s| s.compact_estimate())?;
+        let stats = if est.should_compact(min_reclaim_percent, force) {
+            // Decided again under the write lock (a write in between can
+            // only have changed the estimate a little).
+            self.replace(|store| store.compact_with(min_reclaim_percent, force))?
+        } else {
+            CompactStats {
+                before_bytes: est.file_bytes,
+                after_bytes: est.file_bytes,
+                skipped: true,
+                forced: false,
+                live_bytes: est.live_bytes,
+                estimated_reclaim_bytes: est.reclaim_bytes,
+                min_reclaim_percent,
+            }
+        };
+        tracing::info!(
+            file_bytes = stats.before_bytes,
+            live_bytes = stats.live_bytes,
+            estimated_reclaim_bytes = stats.estimated_reclaim_bytes,
+            estimated_reclaim_percent = est.reclaim_percent(),
+            min_reclaim_percent,
+            force,
+            skipped = stats.skipped,
+            after_bytes = stats.after_bytes,
+            "compact {}",
+            if stats.skipped {
+                "skipped: the estimated reclaim is below the threshold"
+            } else {
+                "ran"
+            }
+        );
+        Ok(stats)
     }
 
     /// Close the store, replace its file by the snapshot at `src`

@@ -825,8 +825,9 @@ enum Cmd {
         #[arg(long)]
         reindex: bool,
         /// With --reindex: after a run that replaced at least one stored file, compact the database file
-        /// (as `vacuum --compact`) to reclaim the old copies' pages, which redb otherwise keeps (the file
-        /// stays about twice its size). Embedded --db only; on a server run `vacuum --compact --server`
+        /// (as `vacuum --compact`, with its default 15% --compact-min-reclaim) to reclaim the old copies'
+        /// pages, which redb otherwise keeps (the file stays about twice its size). Embedded --db only; on
+        /// a server run `vacuum --compact --server`
         #[arg(long, requires = "reindex")]
         compact: bool,
         /// Parse threads (default, or 0: one per CPU but one, left for the database writer). Files are still
@@ -901,9 +902,18 @@ enum Cmd {
     /// Drop dictionary terms that no file refers to any more
     Vacuum {
         /// Also rebuild the file to reclaim the space `vacuum` frees but redb does not return on its own
-        /// (single-process rebuild-then-rename)
+        /// (single-process rebuild-then-rename), when it is estimated to reclaim at least
+        /// --compact-min-reclaim of the file; prints the estimate and the decision
         #[arg(long)]
         compact: bool,
+        /// With --compact: rebuild only when the estimated reclaimable space is at least this
+        /// percentage of the file [default: 15]. 0 always rebuilds
+        #[arg(long, value_name = "PERCENT", requires = "compact",
+              value_parser = clap::value_parser!(u32).range(0..=100))]
+        compact_min_reclaim: Option<u32>,
+        /// With --compact: rebuild whatever the estimate says
+        #[arg(long, requires = "compact")]
+        force_compact: bool,
     },
     /// Delete a repo (`--org O --repo R`) or a whole org and every repo in it (`--org O`): its files,
     /// symbols and tokens, the repo node(s), and the org node when the org is deleted or its last repo
@@ -923,8 +933,9 @@ enum Cmd {
         /// Confirm the delete (required unless --dry-run)
         #[arg(long)]
         yes: bool,
-        /// Afterwards, reclaim the space as `vacuum --compact` does (on --server, the server's own
-        /// vacuum and `Admin.Compact`)
+        /// Afterwards, reclaim the space as `vacuum --compact` does, with its default 15%
+        /// --compact-min-reclaim (on --server, the server's own vacuum and `Admin.Compact`); to force
+        /// the rebuild, run `vacuum --compact --force-compact`
         #[arg(long, conflicts_with = "dry_run")]
         compact: bool,
         /// Print JSON (the counts, `dry_run` and, with --compact, the file sizes) instead of text
@@ -2565,18 +2576,19 @@ fn run() -> Result<i32> {
             if compact && replaced > 0 {
                 let s = graph_cli::target::open_embedded(&db, || open_v2(&db, overrides))
                     .with_context(|| format!("opening database `{}`", db.display()))?;
-                // The same two steps as `vacuum --compact`.
+                // The same two steps as `vacuum --compact`, with its default
+                // threshold (#349).
                 s.vacuum()?;
-                let (_, cst) = s.compact().context("compacting after --reindex")?;
-                let line = format!(
-                    "compact: {} bytes -> {} bytes",
-                    cst.before_bytes, cst.after_bytes
-                );
-                // Keep stdout a single JSON document under --json.
-                if json {
-                    eprintln!("{line}");
-                } else {
-                    out!("{line}");
+                let (_, cst) = s
+                    .compact_with(graph_store::DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, false)
+                    .context("compacting after --reindex")?;
+                for line in graph_cli::compact_report(&cst, graph_cli::FORCE_HINT_OTHER) {
+                    // Keep stdout a single JSON document under --json.
+                    if json {
+                        eprintln!("{line}");
+                    } else {
+                        out!("{line}");
+                    }
                 }
             }
         }
@@ -2626,14 +2638,19 @@ fn run() -> Result<i32> {
                 }
             }
         },
-        Cmd::Vacuum { compact } => {
+        Cmd::Vacuum {
+            compact,
+            compact_min_reclaim,
+            force_compact,
+        } => {
             let (vst, cst) = match &target {
                 Target::Remote { addr, read } => {
                     let s = remote(addr, *read, overrides)?;
                     let vst = s.vacuum()?;
-                    // The server's own vacuum --compact (`Admin.Compact`).
+                    // The server's own vacuum --compact (`Admin.Compact`):
+                    // the server estimates and decides (#349).
                     let cst = if compact {
-                        Some(s.admin_compact()?)
+                        Some(s.admin_compact_with(compact_min_reclaim, force_compact)?)
                     } else {
                         None
                     };
@@ -2650,7 +2667,13 @@ fn run() -> Result<i32> {
                     let s = graph_cli::target::open_embedded(db, || open_v2(db, overrides))
                         .with_context(|| format!("opening database `{}`", db.display()))?;
                     let vst = s.vacuum()?;
-                    let cst = if compact { Some(s.compact()?.1) } else { None };
+                    let cst = if compact {
+                        let min = compact_min_reclaim
+                            .unwrap_or(graph_store::DEFAULT_COMPACT_MIN_RECLAIM_PERCENT);
+                        Some(s.compact_with(min, force_compact)?.1)
+                    } else {
+                        None
+                    };
                     (vst, cst)
                 }
             };
@@ -2660,11 +2683,9 @@ fn run() -> Result<i32> {
                 vst.terms_kept
             );
             if let Some(cst) = cst {
-                out!(
-                    "compact: {} bytes -> {} bytes",
-                    cst.before_bytes,
-                    cst.after_bytes
-                );
+                for line in graph_cli::compact_report(&cst, graph_cli::FORCE_HINT_VACUUM) {
+                    out!("{line}");
+                }
             }
         }
         Cmd::Delete {
@@ -2705,7 +2726,14 @@ fn run() -> Result<i32> {
                     let st = s.delete_scope(&org, repo.as_deref(), dry_run)?;
                     let cst = if compact {
                         s.vacuum()?;
-                        Some(s.compact()?.1)
+                        // The default threshold, as `vacuum --compact` (#349).
+                        Some(
+                            s.compact_with(
+                                graph_store::DEFAULT_COMPACT_MIN_RECLAIM_PERCENT,
+                                false,
+                            )?
+                            .1,
+                        )
                     } else {
                         None
                     };
@@ -2718,6 +2746,11 @@ fn run() -> Result<i32> {
                     v["compact"] = serde_json::json!({
                         "before_bytes": c.before_bytes,
                         "after_bytes": c.after_bytes,
+                        "skipped": c.skipped,
+                        "forced": c.forced,
+                        "live_bytes": c.live_bytes,
+                        "estimated_reclaim_bytes": c.estimated_reclaim_bytes,
+                        "min_reclaim_percent": c.min_reclaim_percent,
                     });
                 }
                 out!("{}", serde_json::to_string(&v)?);
@@ -2744,11 +2777,9 @@ fn run() -> Result<i32> {
             }
             if let Some(cst) = cst {
                 if !json {
-                    out!(
-                        "compact: {} bytes -> {} bytes",
-                        cst.before_bytes,
-                        cst.after_bytes
-                    );
+                    for line in graph_cli::compact_report(&cst, graph_cli::FORCE_HINT_OTHER) {
+                        out!("{line}");
+                    }
                 }
             }
         }

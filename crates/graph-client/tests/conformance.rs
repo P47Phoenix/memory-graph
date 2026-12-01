@@ -620,8 +620,29 @@ fn admin_and_health_surface() {
     let json: serde_json::Value = serde_json::from_str(&remote.admin_sysinfo().unwrap()).unwrap();
     assert!(json.get("db").is_some());
     let before = remote.search(&Query::new("foo")).unwrap();
+    // #349: with the server's default threshold a tiny store is skipped:
+    // the file is untouched and the stats carry the estimate.
+    let size = || std::fs::metadata(server.db()).unwrap().len();
+    let file = size();
     let stats = remote.admin_compact().unwrap();
+    assert!(stats.skipped && !stats.forced, "{stats:?}");
+    assert_eq!(stats.min_reclaim_percent, 15);
+    assert_eq!((stats.before_bytes, stats.after_bytes), (file, file));
+    assert!(stats.live_bytes > 0, "{stats:?}");
+    assert_eq!(size(), file);
+    let stats = remote.admin_compact_with(Some(101), false).unwrap();
+    assert!(
+        stats.skipped && stats.min_reclaim_percent == 101,
+        "{stats:?}"
+    );
+    // Forced, or a threshold of 0: it runs.
+    let stats = remote.admin_compact_with(None, true).unwrap();
+    assert!(!stats.skipped && stats.forced, "{stats:?}");
     assert!(stats.after_bytes > 0);
+    assert_eq!(stats.after_bytes, size());
+    let stats = remote.admin_compact_with(Some(0), false).unwrap();
+    assert!(!stats.skipped && !stats.forced, "{stats:?}");
+    assert_eq!(stats.min_reclaim_percent, 0);
     assert_eq!(
         remote.search(&Query::new("foo")).unwrap(),
         before,

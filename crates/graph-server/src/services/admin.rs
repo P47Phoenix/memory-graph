@@ -970,9 +970,18 @@ impl pb::admin_server::Admin for AdminService {
 
     async fn compact(
         &self,
-        _req: Request<pb::CompactRequest>,
+        req: Request<pb::CompactRequest>,
     ) -> Result<Response<pb::CompactResponse>, Status> {
-        let stats = self.ctx.blocking(|slot| slot.compact()).await?;
+        let req = req.into_inner();
+        // #349: an older client sends no threshold and gets the default.
+        let min = req
+            .min_reclaim_percent
+            .unwrap_or(graph_store::DEFAULT_COMPACT_MIN_RECLAIM_PERCENT);
+        let force = req.force;
+        let stats = self
+            .ctx
+            .blocking(move |slot| slot.compact_with(min, force))
+            .await?;
         Ok(Response::new(pb::CompactResponse {
             stats: Some(stats.into()),
         }))
