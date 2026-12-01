@@ -808,7 +808,10 @@ impl Conn {
                         // A cached `Hello` may describe a server that has
                         // since stopped (the endpoint now answers nothing)
                         // or been replaced: ask once more before refusing,
-                        // so a dead endpoint fails over instead.
+                        // so a dead endpoint fails over instead. Cost:
+                        // while the server really lacks the capability,
+                        // each such call pays one extra Hello round trip
+                        // before it is refused.
                         let again = if pinned {
                             self.hello_once(&t, deadline).await
                         } else {
@@ -1170,6 +1173,33 @@ mod tests {
             c.verify(&current, deadline, false).await.unwrap();
             let installed = c.target().hello.expect("installed");
             assert_eq!(installed.endpoint, live);
+            assert_eq!(c.hello().endpoint, live);
+        });
+    }
+
+    /// Issue #343 review: a fresh check of a cached `Hello` (`replace`)
+    /// overwrites the one stored for the current epoch.
+    #[test]
+    fn a_fresh_verification_replaces_a_cached_hello() {
+        let d = tempfile::tempdir().unwrap();
+        let ts = graph_server::testing::TestServer::start(
+            &d.path().join("g.redb"),
+            vec![Box::new(graph_lang_rust::RustExtractor)],
+        );
+        let live = ts.endpoint();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let c = offline_conn(&[&live, "127.0.0.1:1"]);
+            let cached = c.target();
+            assert_eq!(cached.hello.as_ref().unwrap().cluster_id, "placeholder");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let fresh = c.verify(&cached, deadline, true).await.unwrap();
+            let stored = c.target().hello.expect("still verified");
+            assert!(
+                Arc::ptr_eq(&stored, &fresh),
+                "the cached Hello was replaced"
+            );
+            assert_ne!(stored.cluster_id, "placeholder");
             assert_eq!(c.hello().endpoint, live);
         });
     }
