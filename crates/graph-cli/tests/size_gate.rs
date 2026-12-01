@@ -306,15 +306,33 @@ fn reindex_with_compact_ends_within_bounds_of_a_fresh_index() {
 /// reuses freed pages but never shrinks the file on its own).
 #[test]
 fn raft_log_after_snapshot_and_purge_stays_within_bounds_of_source() {
+    raft_log_gate(false);
+}
+
+/// The same gate for a single-node `--db` server (ADR 0014): its snapshots
+/// are references, so after the purge (by the default `--log-keep-entries`
+/// of 0, no flag) `<db>.snapshots` holds only `.ref.meta` files and the
+/// disk holds the store plus a small log.
+#[test]
+fn raft_log_of_a_db_server_with_reference_snapshots_stays_within_bounds() {
+    raft_log_gate(true);
+}
+
+fn raft_log_gate(db_mode: bool) {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path().join("node");
     let mut serve = Command::new(env!("CARGO_BIN_EXE_memory-graph"));
-    serve
-        .env_remove("MEMORY_GRAPH_SERVER")
-        .arg("serve")
-        .arg("--data-dir")
-        .arg(&dir)
-        .args([
+    serve.env_remove("MEMORY_GRAPH_SERVER").arg("serve");
+    let (log, snaps) = if db_mode {
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("g.redb");
+        serve
+            .arg("--db")
+            .arg(&db)
+            .args(["--listen", "127.0.0.1:0"]);
+        (dir.join("g.redb.raft.redb"), dir.join("g.redb.snapshots"))
+    } else {
+        serve.arg("--data-dir").arg(&dir).args([
             "--bootstrap",
             "--node-id",
             "1",
@@ -325,6 +343,8 @@ fn raft_log_after_snapshot_and_purge_stays_within_bounds_of_source() {
             "--min-free-disk",
             "1",
         ]);
+        (dir.join("raft.redb"), dir.join("snapshots"))
+    };
     let ServeProcess { child, addr, .. } = start_serve(serve, StartOptions::default());
     struct Kill(std::process::Child);
     impl Drop for Kill {
@@ -367,7 +387,6 @@ fn raft_log_after_snapshot_and_purge_stays_within_bounds_of_source() {
             .collect();
         source_bytes += source_size(&corpus, &skipped).1;
     }
-    let log = dir.join("raft.redb");
     let before = std::fs::metadata(&log).unwrap().len();
 
     let (ok, out, err) = run(&["--server", &addr, "cluster", "snapshot", "--json"]);
@@ -399,11 +418,32 @@ fn raft_log_after_snapshot_and_purge_stays_within_bounds_of_source() {
     }
     let after = std::fs::metadata(&log).unwrap().len();
     let ratio = after as f64 / source_bytes as f64;
+    let snap_files: Vec<(String, u64)> = std::fs::read_dir(&snaps)
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                e.metadata().map_or(0, |m| m.len()),
+            )
+        })
+        .collect();
+    let snap_bytes: u64 = snap_files.iter().map(|(_, n)| n).sum();
     println!(
-        "raft size gate: source={source_bytes} B, raft.redb before snapshot={before} B ({:.2}x), \
-         after snapshot at {snap_index} + purge={after} B ({ratio:.2}x)",
+        "raft size gate ({}): source={source_bytes} B, raft.redb before snapshot={before} B \
+         ({:.2}x), after snapshot at {snap_index} + purge={after} B ({ratio:.2}x), snapshots \
+         dir {snap_bytes} B",
+        if db_mode { "--db, reference" } else { "--data-dir, copy" },
         before as f64 / source_bytes as f64
     );
+    if db_mode {
+        assert_eq!(snap["kind"], "reference", "{snap}");
+        assert!(
+            !snap_files.is_empty() && snap_files.iter().all(|(n, _)| n.ends_with(".ref.meta")),
+            "only reference metas: {snap_files:?}"
+        );
+        assert!(snap_bytes < 64 * 1024, "{snap_files:?}");
+    }
     assert!(
         after < before,
         "the purge after the snapshot did not shrink raft.redb ({before} B -> {after} B)"

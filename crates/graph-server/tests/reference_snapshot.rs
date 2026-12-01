@@ -1,0 +1,600 @@
+//! ADR 0014 (issue #347): a single-node `--db` server makes reference
+//! snapshots. A build writes only `snap-T-I.ref.meta` at the live store's
+//! marker; the log is purged up to it; a restart keeps its state and makes
+//! no copy; `cluster snapshot --out` and `--upload` make a copy on demand;
+//! membership changes are refused; a store rolled back below its reference
+//! refuses to start; and a power cut around the reference and its purge
+//! loses and re-applies nothing.
+mod support;
+use support::*;
+
+use graph_client::{ClientConfig, RemoteStore};
+use graph_server::backup::{BackupConfig, BackupOn};
+use graph_server::powercut::{CutMode, PowerCutDisk};
+use graph_server::testing::TestServer;
+use graph_server::{InitMode, RaftSettings, ServeConfig, SnapshotMode};
+use graph_store::{Store, StoreRead};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(60);
+
+fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn client(s: &TestServer) -> RemoteStore {
+    let mut cfg = ClientConfig::new(s.endpoint());
+    cfg.write_deadline = Duration::from_secs(15);
+    RemoteStore::connect(cfg).unwrap()
+}
+
+/// `<db>.snapshots`.
+fn snaps_dir(db: &Path) -> PathBuf {
+    let mut p = db.as_os_str().to_owned();
+    p.push(".snapshots");
+    PathBuf::from(p)
+}
+
+/// `<db>.raft.redb`.
+fn log_path(db: &Path) -> PathBuf {
+    let mut p = db.as_os_str().to_owned();
+    p.push(".raft.redb");
+    PathBuf::from(p)
+}
+
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Only `snap-*.ref.meta` files (at least one), and no data file at all.
+fn only_references(dir: &Path) {
+    let files = files_in(dir);
+    assert!(!files.is_empty(), "a reference in {}", dir.display());
+    for f in &files {
+        assert!(
+            f.starts_with("snap-") && f.ends_with(".ref.meta"),
+            "only reference metas in {}: {files:?}",
+            dir.display()
+        );
+    }
+}
+
+/// Snapshot after 5 entries, purge right up to it.
+fn settings() -> RaftSettings {
+    RaftSettings {
+        snapshot_log_entries: 5,
+        log_keep_entries: 0,
+        purge_batch_size: 1,
+        ..RaftSettings::standalone()
+    }
+}
+
+fn index_some(c: &RemoteStore, from: usize, to: usize) {
+    for i in from..to {
+        let f = small_file(i);
+        c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+    }
+}
+
+/// Every file's tokens: the query answers compared before and after.
+fn answers(c: &RemoteStore, n: usize) -> Vec<Option<usize>> {
+    (0..n)
+        .map(|i| {
+            c.file_tokens("o", "r", &small_file(i).0)
+                .unwrap()
+                .map(|t| t.len())
+        })
+        .collect()
+}
+
+#[test]
+fn a_db_server_purges_up_to_references_and_restarts_without_a_copy() {
+    let _w = watchdog("references_restart", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let mut s = TestServer::start_with(&db, exts(), |c| c.raft = Some(settings()));
+    let c = client(&s);
+    index_some(&c, 0, 12);
+    let raft = s.running().unwrap().raft.raft.clone();
+    wait_until("a snapshot and a purged log", || {
+        let m = raft.metrics().borrow().clone();
+        m.snapshot.is_some() && m.purged.is_some()
+    });
+    drop(raft);
+    let info = c.admin_trigger_snapshot(None).unwrap();
+    assert_eq!(info.kind, "reference");
+    assert_eq!((info.size, info.sha256.as_str()), (0, ""));
+    let st = c.admin_status().unwrap();
+    assert_eq!(st.snapshot_kind, "reference");
+    assert!(
+        st.purged_index > 0 && st.purged_index == st.snapshot_index,
+        "{st:?}"
+    );
+    assert_eq!(info.last_applied_index, st.snapshot_index);
+    only_references(&snaps_dir(&db));
+    let node = s.running().unwrap().raft.clone();
+    assert_eq!(node.snapshots.built(), 0, "no copy built");
+    assert!(node.snapshots.references_built() >= 1);
+    drop(node);
+    let before = (st.applied_index, summary(&c), answers(&c, 12));
+    drop(c);
+
+    s.restart();
+    let c = client(&s);
+    let st = c.admin_status().unwrap();
+    assert_eq!(
+        (st.applied_index, summary(&c), answers(&c, 12)),
+        before,
+        "same applied index and answers after the restart"
+    );
+    let node = s.running().unwrap().raft.clone();
+    assert_eq!(
+        (node.snapshots.built(), node.snapshots.exports()),
+        (0, 0),
+        "no full copy at start-up"
+    );
+    only_references(&snaps_dir(&db));
+    // And it keeps serving writes, snapshots and purges.
+    index_some(&c, 12, 20);
+    let target = c.applied_index().load(Ordering::SeqCst);
+    c.admin_trigger_snapshot(None).unwrap();
+    let st = c.admin_status().unwrap();
+    assert!(st.snapshot_index >= target, "{st:?}");
+    only_references(&snaps_dir(&db));
+}
+
+/// The acceptance criterion's "missing snapshot folder": the folder is
+/// removed and the log was purged; at start-up openraft asks for a build,
+/// and a reference is written, not a copy, even with less than one store
+/// copy free.
+#[test]
+fn a_missing_snapshot_folder_gets_a_reference_even_on_a_full_volume() {
+    let _w = watchdog("missing_folder", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let f2 = Arc::clone(&free);
+    let mut s = TestServer::start_with(&db, exts(), move |c| {
+        c.raft = Some(settings());
+        c.min_free_disk = 0;
+        c.free_space_probe = Some(Arc::new(move |_| Some(f2.load(Ordering::SeqCst))));
+    });
+    let c = client(&s);
+    index_some(&c, 0, 12);
+    let raft = s.running().unwrap().raft.raft.clone();
+    wait_until("a snapshot and a purged log", || {
+        let m = raft.metrics().borrow().clone();
+        m.purged.is_some_and(|p| p.index > 0)
+    });
+    drop(raft);
+    let before = summary(&c);
+    drop(c);
+    s.stop();
+    std::fs::remove_dir_all(snaps_dir(&db)).unwrap();
+    free.store(1, Ordering::SeqCst);
+    s.restart();
+    let node = s.running().unwrap().raft.clone();
+    assert_eq!(node.snapshots.built(), 0, "no copy");
+    assert!(node.snapshots.references_built() >= 1, "a reference");
+    only_references(&snaps_dir(&db));
+    let c = client(&s);
+    assert_eq!(summary(&c), before);
+    // Full volume, `--min-free-disk 0`: writes and reference snapshots go on.
+    index_some(&c, 12, 20);
+    c.admin_trigger_snapshot(None).unwrap();
+    assert_eq!(node.snapshots.blocked(), None);
+    // ... and an on-demand copy is refused with RESOURCE_EXHAUSTED.
+    let out = d.path().join("out.redb");
+    let e = c.admin_trigger_snapshot(Some(&out)).unwrap_err();
+    assert!(
+        graph_proto::error::is_disk_full(&e.to_string()),
+        "a disk-full refusal: {e}"
+    );
+    assert!(!out.exists());
+    only_references(&snaps_dir(&db));
+    assert_eq!(node.snapshots.blocked(), None, "an export is not a build");
+}
+
+/// A `--db` server is a cluster of one: every membership change is refused
+/// with FAILED_PRECONDITION (the message names `--data-dir`).
+#[test]
+fn membership_changes_on_a_db_server_are_refused() {
+    let _w = watchdog("membership_refused", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    for mode in [SnapshotMode::Reference, SnapshotMode::Copy] {
+        let s = TestServer::start_with(&db, exts(), |c| c.snapshot_mode = Some(mode));
+        let c = client(&s);
+        let refused = |r: Result<u64, graph_store::StoreError>, what: &str| {
+            let e = r.expect_err(what).to_string();
+            assert!(
+                e.contains("cluster of one") && e.contains("--data-dir"),
+                "{what}: {e}"
+            );
+        };
+        refused(c.admin_add_learner(2, "127.0.0.1:1", false), "add-learner");
+        refused(c.admin_promote(2), "promote");
+        refused(c.admin_transfer_leader(2), "transfer-leader");
+        let e = c.admin_remove(2, true).expect_err("remove").to_string();
+        assert!(e.contains("cluster of one"), "remove: {e}");
+        // Join and update-advertise, over the raw Admin service.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let addr = format!("http://{}", s.endpoint());
+        rt.block_on(async {
+            let ch = tonic::transport::Endpoint::from_shared(addr)
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let mut a = graph_proto::pb::admin_client::AdminClient::new(ch);
+            let st = a
+                .join(graph_proto::pb::JoinRequest {
+                    node_id: 2,
+                    advertise: "127.0.0.1:1".into(),
+                    extractors_hash: String::new(),
+                    store_format_version: graph_store::SCHEMA_VERSION,
+                    protocol_version: graph_proto::PROTOCOL_VERSION,
+                    ..Default::default()
+                })
+                .await
+                .expect_err("join");
+            assert_eq!(st.code(), tonic::Code::FailedPrecondition, "{st:?}");
+            assert!(st.message().contains("cluster of one"), "{st:?}");
+            let st = a
+                .update_advertise(graph_proto::pb::UpdateAdvertiseRequest {
+                    node_id: 1,
+                    addr: "127.0.0.1:2".into(),
+                })
+                .await
+                .expect_err("update-advertise");
+            assert_eq!(st.code(), tonic::Code::FailedPrecondition, "{st:?}");
+            let st = a
+                .add_learner(graph_proto::pb::AddLearnerRequest {
+                    node_id: 2,
+                    addr: "127.0.0.1:1".into(),
+                    blocking: false,
+                })
+                .await
+                .expect_err("add-learner");
+            assert_eq!(st.code(), tonic::Code::FailedPrecondition, "{st:?}");
+        });
+        assert_eq!(member_list(&c).len(), 1, "{mode}: still one member");
+    }
+}
+
+/// `--snapshot-mode copy` on a `--db` server still writes copies, and the
+/// first reference build of a later reference-mode start prunes them.
+#[test]
+fn copy_mode_writes_copies_and_reference_mode_prunes_them() {
+    let _w = watchdog("copy_mode", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    {
+        let s = TestServer::start_with(&db, exts(), |c| {
+            c.snapshot_mode = Some(SnapshotMode::Copy);
+        });
+        let c = client(&s);
+        index_some(&c, 0, 4);
+        let info = c.admin_trigger_snapshot(None).unwrap();
+        assert_eq!(info.kind, "copy");
+        assert!(info.size > 0 && !info.sha256.is_empty());
+        let files = files_in(&snaps_dir(&db));
+        assert!(files.iter().any(|f| f.ends_with(".redb")), "{files:?}");
+        assert!(!files.iter().any(|f| f.ends_with(".ref.meta")), "{files:?}");
+        assert_eq!(c.admin_status().unwrap().snapshot_kind, "copy");
+    }
+    // The default (reference) on the same files: the copy is replaced at
+    // start-up, nothing new applied.
+    let s = TestServer::start(&db, exts());
+    only_references(&snaps_dir(&db));
+    let node = s.running().unwrap().raft.clone();
+    assert_eq!(node.snapshots.built(), 0);
+    let c = client(&s);
+    assert_eq!(answers(&c, 4).iter().filter(|a| a.is_some()).count(), 4);
+}
+
+/// A reference says the store holds everything up to its index. A store
+/// file older than that (copied back) refuses to start, with what to do;
+/// removing the Raft log and the snapshots as the message says starts it.
+#[test]
+fn a_store_rolled_back_below_its_reference_refuses_to_start() {
+    let _w = watchdog("rolled_back", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let old = d.path().join("old.redb");
+    {
+        let s = TestServer::start_with(&db, exts(), |c| c.raft = Some(settings()));
+        let c = client(&s);
+        index_some(&c, 0, 3);
+    }
+    std::fs::copy(&db, &old).unwrap();
+    {
+        let s = TestServer::start_with(&db, exts(), |c| c.raft = Some(settings()));
+        let c = client(&s);
+        index_some(&c, 3, 12);
+        c.admin_trigger_snapshot(None).unwrap();
+    }
+    std::fs::copy(&old, &db).unwrap();
+    let e = TestServer::try_start_with(&db, exts(), |c| c.raft = Some(settings()))
+        .err()
+        .expect("refused");
+    let msg = e.to_string();
+    assert!(
+        msg.contains("older than its Raft log") && msg.contains(".raft.redb"),
+        "{msg}"
+    );
+    std::fs::remove_file(log_path(&db)).unwrap();
+    std::fs::remove_dir_all(snaps_dir(&db)).unwrap();
+    let s = TestServer::start_with(&db, exts(), |c| c.raft = Some(settings()));
+    let c = client(&s);
+    assert_eq!(
+        answers(&c, 12).iter().filter(|a| a.is_some()).count(),
+        3,
+        "the old store as it was"
+    );
+    index_some(&c, 3, 5);
+    assert_eq!(answers(&c, 12).iter().filter(|a| a.is_some()).count(), 5);
+}
+
+/// The restore side of a copy: a `--data-dir --bootstrap --restore` node.
+fn restored_from(root: &Path, name: &str, from: &Path) -> TestServer {
+    let dir = root.join(name);
+    let c = ServeConfig::for_data_dir(
+        &dir,
+        "127.0.0.1:0".parse().unwrap(),
+        InitMode::Bootstrap {
+            restore: Some(from.to_path_buf()),
+        },
+        Some(1),
+    );
+    TestServer::try_start_config(c, exts()).unwrap()
+}
+
+/// `cluster snapshot --out` from a reference server is a real copy made on
+/// demand: its bytes match what the server announced, it restores into a
+/// `--data-dir` node with the same answers, and no temp file is left.
+#[test]
+fn cluster_snapshot_out_from_a_reference_server_restores() {
+    let _w = watchdog("out_restores", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let s = TestServer::start_with(&db, exts(), |c| c.raft = Some(settings()));
+    let c = client(&s);
+    index_some(&c, 0, 8);
+    let out = d.path().join("out.redb");
+    let info = c.admin_trigger_snapshot(Some(&out)).unwrap();
+    assert_eq!(info.kind, "copy");
+    let (sha, size) = graph_server::raft::snapshot_dir::sha256_file(&out).unwrap();
+    assert_eq!((info.sha256.clone(), info.size), (sha, size));
+    assert_eq!(
+        info.last_applied_index,
+        c.admin_status().unwrap().applied_index
+    );
+    only_references(&snaps_dir(&db));
+    let node = s.running().unwrap().raft.clone();
+    assert_eq!((node.snapshots.built(), node.snapshots.exports()), (0, 1));
+    let want = (summary(&c), answers(&c, 8));
+    let r = restored_from(d.path(), "restored", &out);
+    let rc = client(&r);
+    assert_eq!((summary(&rc), answers(&rc, 8)), want);
+}
+
+/// `cluster snapshot --upload` from a reference server (`--backup-on
+/// none`) uploads a copy made on demand, commits it, removes the copy, and
+/// the backup restores. A backup per build (`--backup-on leader`) with
+/// `--snapshot-mode reference` is refused at start, and is a copy server
+/// by default.
+#[test]
+fn upload_from_a_reference_server_commits_and_restores() {
+    let _w = watchdog("upload_restores", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let bdir = d.path().join("backups");
+    std::fs::create_dir_all(&bdir).unwrap();
+    let url = format!("file://{}", bdir.display().to_string().replace('\\', "/"));
+    let mut b = BackupConfig::new(url.clone());
+    b.on = BackupOn::None;
+    let bc = b.clone();
+    let s = TestServer::start_with(&db, exts(), move |c| {
+        c.raft = Some(settings());
+        c.backup = Some(bc);
+    });
+    let c = client(&s);
+    index_some(&c, 0, 8);
+    let up = c.admin_upload_snapshot().unwrap();
+    let entry = up.backup.unwrap();
+    assert!(entry.size > 0 && entry.index > 0, "{entry:?}");
+    only_references(&snaps_dir(&db));
+    let listed = c.admin_list_backups().unwrap();
+    assert_eq!(listed.backups.len(), 1);
+    let want = (summary(&c), answers(&c, 8));
+    drop(c);
+    drop(s);
+    // The committed backup restores (its URL, verified against its .meta).
+    let data = PathBuf::from(entry.url.clone());
+    let r = restored_from(d.path(), "restored", &data);
+    let rc = client(&r);
+    assert_eq!((summary(&rc), answers(&rc, 8)), want);
+    drop(rc);
+    drop(r);
+
+    // A backup per build needs copies.
+    let mut leader = BackupConfig::new(url);
+    leader.on = BackupOn::Leader;
+    let l2 = leader.clone();
+    let e = TestServer::try_start_with(&d.path().join("h.redb"), exts(), move |c| {
+        c.backup = Some(l2);
+        c.snapshot_mode = Some(SnapshotMode::Reference);
+    })
+    .err()
+    .expect("refused");
+    assert!(e.to_string().contains("--backup-on"), "{e}");
+    let s = TestServer::start_with(&d.path().join("h.redb"), exts(), move |c| {
+        c.backup = Some(leader);
+    });
+    assert_eq!(
+        s.running().unwrap().raft.snapshots.mode(),
+        SnapshotMode::Copy,
+        "per-build backups default to copies"
+    );
+}
+
+/// A `--data-dir` node refuses `--snapshot-mode reference`.
+#[test]
+fn a_data_dir_node_refuses_reference_mode() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = ServeConfig::for_data_dir(
+        d.path().join("n"),
+        "127.0.0.1:0".parse().unwrap(),
+        InitMode::Bootstrap { restore: None },
+        Some(1),
+    );
+    c.snapshot_mode = Some(SnapshotMode::Reference);
+    let e = TestServer::try_start_config(c, exts())
+        .err()
+        .expect("refused");
+    assert!(e.to_string().contains("needs --db"), "{e}");
+}
+
+// --- Power cuts (the `powercut` harness, a `--db` server on it) ---
+
+fn powercut_config(db: &Path, disk: &PowerCutDisk, purge_batch: u64) -> ServeConfig {
+    let mut c = ServeConfig::new(db, "127.0.0.1:0".parse().unwrap());
+    c.shutdown_grace = Duration::from_secs(5);
+    c.storage_backend = Some(disk.factory());
+    c.raft = Some(RaftSettings {
+        // Only `cluster snapshot` builds.
+        snapshot_log_entries: u64::MAX,
+        snapshot_log_bytes: u64::MAX,
+        log_keep_entries: 0,
+        purge_batch_size: purge_batch,
+        ..RaftSettings::standalone()
+    });
+    c
+}
+
+/// After the restart: the store's marker is at or above the reference,
+/// every acknowledged file is there, and only entries above the marker
+/// before the restart were applied (none twice).
+fn check_after_cut(s: &TestServer, db: &Path, n: usize, mode: CutMode) {
+    let metas: Vec<String> = files_in(&snaps_dir(db))
+        .into_iter()
+        .filter(|f| f.ends_with(".meta"))
+        .collect();
+    assert_eq!(metas.len(), 1, "{mode:?}: {metas:?}");
+    let side = graph_server::raft::snapshot_dir::read_sidecar(
+        &snaps_dir(db).join(&metas[0]).with_extension("redb"),
+    )
+    .unwrap();
+    assert!(side.is_reference(), "{mode:?}");
+    let c = client(s);
+    let st = c.admin_status().unwrap();
+    assert!(
+        st.applied_index >= side.index,
+        "{mode:?}: marker {} below the reference {}",
+        st.applied_index,
+        side.index
+    );
+    assert_eq!(
+        answers(&c, n).iter().filter(|a| a.is_some()).count(),
+        n,
+        "{mode:?}: an acknowledged file was lost"
+    );
+    // Applied since this start: at most the entries above the reference
+    // (a new leader's blank entry among them); a re-applied entry would
+    // fail its exactly-once marker check and stop the node.
+    assert!(
+        st.entries_applied_total <= st.last_log_index.saturating_sub(side.index),
+        "{mode:?}: {st:?}"
+    );
+}
+
+fn cut_modes() -> [CutMode; 3] {
+    [
+        CutMode::DropUnsynced,
+        CutMode::Subset { seed: 7 },
+        CutMode::Prefix { seed: 11 },
+    ]
+}
+
+/// A power cut after the reference's meta and before the purge (the purge
+/// batch is never reached): the node restarts with nothing lost.
+#[test]
+fn a_power_cut_between_a_reference_and_its_purge_loses_nothing() {
+    let _w = watchdog("powercut_before_purge", TEST_LIMIT);
+    for mode in cut_modes() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("g.redb");
+        let disk = PowerCutDisk::new();
+        let mut s =
+            TestServer::try_start_config(powercut_config(&db, &disk, u64::MAX), exts()).unwrap();
+        let c = client(&s);
+        index_some(&c, 0, 6);
+        let info = c.admin_trigger_snapshot(None).unwrap();
+        assert_eq!(info.kind, "reference");
+        index_some(&c, 6, 8);
+        drop(c);
+        disk.power_cut_with(d.path(), mode);
+        s.kill();
+        s.restart();
+        check_after_cut(&s, &db, 8, mode);
+    }
+}
+
+/// The log's disk dies inside the purge that follows a reference (before
+/// its commit writes anything, right after the commit's sync, or at that
+/// sync, which then does not take effect), then the power goes out: the
+/// node restarts with nothing lost and nothing applied twice.
+#[test]
+fn a_power_cut_inside_the_purge_loses_nothing() {
+    let _w = watchdog("powercut_in_purge", TEST_LIMIT);
+    // (fail_at_sync, n): the disk dies right after its n-th sync from now,
+    // or at it.
+    for (at, n) in [(false, 0u64), (false, 1), (true, 1)] {
+        for mode in cut_modes() {
+            let d = tempfile::tempdir().unwrap();
+            let db = d.path().join("g.redb");
+            let disk = PowerCutDisk::new();
+            let mut s =
+                TestServer::try_start_config(powercut_config(&db, &disk, 1), exts()).unwrap();
+            let c = client(&s);
+            index_some(&c, 0, 6);
+            if at {
+                disk.fail_at_sync(&log_path(&db), n);
+            } else {
+                disk.fail_after_syncs(&log_path(&db), n);
+            }
+            // The reference is written whatever the log does; the purge
+            // after it is where the disk dies.
+            let _ = c.admin_trigger_snapshot(None);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !disk.is_dead(&log_path(&db)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                disk.is_dead(&log_path(&db)),
+                "at={at} n={n} {mode:?}: the log's disk died"
+            );
+            drop(c);
+            disk.power_cut_with(d.path(), mode);
+            s.kill();
+            s.restart();
+            check_after_cut(&s, &db, 6, mode);
+        }
+    }
+}
