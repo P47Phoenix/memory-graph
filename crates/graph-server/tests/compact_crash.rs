@@ -16,17 +16,22 @@
 //! 4. Restart the node.
 //!
 //! The unit sweep in `raft::log_store` covers every sync and every cut
-//! mode. This test covers the node: the start-up path, the store beside
-//! the log, and serving afterwards.
+//! mode. These tests cover the node: the start-up path, the store beside
+//! the log (with a purge point), serving afterwards, and a follower that
+//! catches up with a leader that kept writing.
 mod support;
 use support::*;
 
 use graph_core::NodeKind;
 use graph_server::powercut::{CutMode, PowerCutDisk};
 use graph_server::raft::log_store::{LogContents, RedbLogStore};
-use graph_server::testing::{ClusterTestbed, TEST_RAFT};
+use graph_server::testing::{ClusterTestbed, CLUSTER_WAIT, TEST_RAFT};
+use graph_server::RaftSettings;
 use graph_store::{Store, StoreRead};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// What the log in the file `bytes` holds, read from a copy (opening it
 /// repairs it, and the original must stay as the crash left it).
@@ -103,6 +108,62 @@ fn big_file(i: usize) -> (String, Vec<u8>) {
     (format!("src/big{i}.rs"), src)
 }
 
+/// No entry of `prev` (the log at an earlier point) was lost or changed
+/// in `now`: every entry still above the purge point is byte-identical,
+/// and the log did not go backwards. The node may have appended since,
+/// and purged below a snapshot.
+fn assert_kept(prev: &LogContents, now: &LogContents, what: &str) {
+    let first = now.entries.keys().next().copied().unwrap_or(u64::MAX);
+    for (i, bytes) in &prev.entries {
+        if *i >= first {
+            assert!(
+                now.entries.get(i) == Some(bytes),
+                "{what}: entry {i} lost or changed"
+            );
+        }
+    }
+    assert!(
+        now.entries.keys().last() >= prev.entries.keys().last(),
+        "{what}: the log went backwards"
+    );
+}
+
+/// The log at `log` in `scratch`, padded and crashed in the compaction at
+/// sync `at` of a clean run, then `crash`: written back over `log`.
+/// Returns the padded size and the log's contents before the crash, which
+/// the crashed file is checked to hold.
+fn crash_log_in_place(
+    log: &Path,
+    at: At,
+    crash: Crash,
+    scratch: &Path,
+    what: &str,
+) -> (u64, LogContents) {
+    pad_raft_log(log);
+    let padded = std::fs::read(log).unwrap();
+    let syncs = compaction_syncs(&padded);
+    assert!(
+        syncs >= 12,
+        "{what}: the compaction made only {syncs} syncs"
+    );
+    let n = match at {
+        At::First => 1,
+        At::Middle => syncs / 2,
+        At::Last => syncs,
+    };
+    let before = padded.len() as u64;
+    assert!(before > 24 << 20, "{what}: padded to {before} B");
+    let want = contents_of(&padded, scratch);
+    let crashed = crashed_image(&padded, n, crash);
+    assert_eq!(
+        contents_of(&crashed, scratch),
+        want,
+        "{what}: the crash at sync {n} of {syncs} changed the log"
+    );
+    std::fs::write(log, &crashed).unwrap();
+    (before, want)
+}
+
 #[test]
 fn a_crash_during_the_start_up_compaction_is_repaired_on_the_next_start() {
     let _w = watchdog(
@@ -110,8 +171,14 @@ fn a_crash_during_the_start_up_compaction_is_repaired_on_the_next_start() {
         TEST_LIMIT,
     );
     let scratch = tempfile::tempdir().unwrap();
+    // Snapshots (and purges) every few entries, so the log holds a purge
+    // point and the node purges between rounds too.
     let mut tb = ClusterTestbed::with_config(1, exts(), |_, c| {
-        c.raft = Some(TEST_RAFT);
+        c.raft = Some(RaftSettings {
+            snapshot_log_entries: 4,
+            log_keep_entries: 1,
+            ..TEST_RAFT
+        });
     });
     let log = tb.data_dir(1).join("raft.redb");
     let mut files = 0usize;
@@ -122,6 +189,11 @@ fn a_crash_during_the_start_up_compaction_is_repaired_on_the_next_start() {
             c.index_bytes("o", "r", &path, &bytes, None).unwrap();
             files += 1;
         }
+    }
+    let deadline = Instant::now() + CLUSTER_WAIT;
+    while tb.node(1).raft().unwrap().metrics().purged.is_none() {
+        assert!(Instant::now() < deadline, "the log was never purged");
+        std::thread::sleep(Duration::from_millis(20));
     }
     tb.node_mut(1).stop();
     // Crash points: the first sync (before any page moved), the middle of
@@ -135,41 +207,16 @@ fn a_crash_during_the_start_up_compaction_is_repaired_on_the_next_start() {
         (At::Last, Crash::PowerCut(CutMode::DropUnsynced)),
     ];
     let mut prev: Option<LogContents> = None;
-    for (round, (point, crash)) in cases.into_iter().enumerate() {
-        pad_raft_log(&log);
-        let padded = std::fs::read(&log).unwrap();
-        let syncs = compaction_syncs(&padded);
-        assert!(syncs >= 12, "the compaction made only {syncs} syncs");
-        let at = match point {
-            At::First => 1,
-            At::Middle => syncs / 2,
-            At::Last => syncs,
-        };
-        let what = format!("round {round}: crash at sync {at} of {syncs}, {crash:?}");
-        let before = padded.len() as u64;
-        assert!(before > 24 << 20, "{what}: padded to {before} B");
-        let want = contents_of(&padded, scratch.path());
-        // No entry the node had before the last round was lost or changed
-        // since (it may have appended, and purged below a snapshot).
-        if let Some(prev) = &prev {
-            let first = want.entries.keys().next().copied().unwrap_or(u64::MAX);
-            for (i, bytes) in &prev.entries {
-                if *i >= first {
-                    assert_eq!(want.entries.get(i), Some(bytes), "{what}: entry {i}");
-                }
-            }
-            assert!(
-                want.entries.keys().last() >= prev.entries.keys().last(),
-                "{what}"
-            );
-        }
-        let crashed = crashed_image(&padded, at, crash);
-        assert_eq!(
-            contents_of(&crashed, scratch.path()),
-            want,
-            "{what}: the crash changed the log"
+    for (round, (at, crash)) in cases.into_iter().enumerate() {
+        let what = format!("round {round}: crash at {at:?}, {crash:?}");
+        let (before, want) = crash_log_in_place(&log, at, crash, scratch.path(), &what);
+        assert!(
+            want.meta.contains_key("last_purged"),
+            "{what}: the log holds a purge point: {want:?}"
         );
-        std::fs::write(&log, &crashed).unwrap();
+        if let Some(prev) = &prev {
+            assert_kept(prev, &want, &what);
+        }
         // The restart repairs the file (its open), compacts it, and serves.
         tb.node_mut(1).restart();
         let after = std::fs::metadata(&log).unwrap().len();
@@ -195,4 +242,74 @@ fn a_crash_during_the_start_up_compaction_is_repaired_on_the_next_start() {
         assert_eq!(names, ["raft.redb"], "{what}");
         prev = Some(want);
     }
+    // The last round's restart kept the log too.
+    let now = RedbLogStore::open(&log).unwrap().contents().unwrap();
+    assert_kept(prev.as_ref().unwrap(), &now, "after the last round");
+}
+
+/// A follower of a three-node cluster restarts from a crash in the middle
+/// of its start-up compaction while the leader keeps taking writes. The
+/// restart compacts the follower's log, and it catches up to the leader:
+/// same last applied index, same files.
+#[test]
+fn a_follower_restarting_from_a_compaction_crash_catches_up() {
+    let _w = watchdog(
+        "a_follower_restarting_from_a_compaction_crash_catches_up",
+        TEST_LIMIT,
+    );
+    let scratch = tempfile::tempdir().unwrap();
+    let mut tb = ClusterTestbed::new(3, exts());
+    tb.form();
+    let leader = tb.leader();
+    let follower = tb.ids().into_iter().find(|i| *i != leader).unwrap();
+    tb.write_via_leader(|c| {
+        for i in 0..4 {
+            let (path, bytes) = big_file(i);
+            c.index_bytes("o", "r", &path, &bytes, None).unwrap();
+        }
+    });
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    tb.node_mut(follower).stop();
+    let log = tb.data_dir(follower).join("raft.redb");
+    let (before, _) = crash_log_in_place(&log, At::Middle, Crash::Kill, scratch.path(), "follower");
+    // The leader keeps writing while the follower restarts.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let c = tb.client(leader);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop.load(Ordering::SeqCst) {
+                let (path, bytes) = small_file(1000 + n);
+                c.index_bytes("o", "r", &path, &bytes, None).unwrap();
+                n += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            n
+        })
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    tb.node_mut(follower).restart();
+    let after = std::fs::metadata(&log).unwrap().len();
+    assert!(
+        after < before / 2,
+        "compacted at start-up: {before} B -> {after} B"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    stop.store(true, Ordering::SeqCst);
+    let written = writer.join().unwrap();
+    assert!(written > 0, "the leader took writes meanwhile");
+    assert_eq!(tb.leader(), leader, "the leader stayed");
+    let last = tb.leader_last_log_index();
+    tb.wait_applied(last, CLUSTER_WAIT);
+    let files = 4 + written;
+    assert_eq!(
+        tb.client(leader).count_nodes(NodeKind::File).unwrap(),
+        files
+    );
+    assert_eq!(
+        tb.client(follower).count_nodes(NodeKind::File).unwrap(),
+        files,
+        "the follower caught up"
+    );
 }

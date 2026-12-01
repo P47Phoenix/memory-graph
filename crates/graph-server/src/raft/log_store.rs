@@ -616,7 +616,8 @@ impl RedbLogStore {
     /// Logs "raft log: compaction in progress" every
     /// [`COMPACT_PROGRESS_EVERY`] (tests lower it) until dropped, on its own
     /// thread under the caller's subscriber. A compaction that ends sooner
-    /// logs nothing more than its start and end.
+    /// logs nothing more than its end (and, at start-up, its start: a
+    /// compaction after a purge logs no start line).
     fn progress_ticker(
         &self,
         before: u64,
@@ -933,12 +934,38 @@ impl RedbLogStore {
 
 /// [`RedbLogStore::contents`]: the log's stored bytes.
 #[doc(hidden)]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct LogContents {
     /// Encoded entries by index.
     pub entries: std::collections::BTreeMap<u64, Vec<u8>>,
     /// `vote`, `committed`, `last_purged` (serde_json), as saved.
     pub meta: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+/// Short enough for a failed `assert_eq!`: each entry as its length and a
+/// hash of its bytes (entries run to megabytes), the metadata in full.
+impl Debug for LogContents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::hash::{Hash, Hasher};
+        let entries: std::collections::BTreeMap<u64, (usize, u64)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                v.hash(&mut h);
+                (*k, (v.len(), h.finish()))
+            })
+            .collect();
+        let meta: std::collections::BTreeMap<&str, String> = self
+            .meta
+            .iter()
+            .map(|(k, v)| (k.as_str(), String::from_utf8_lossy(v).into_owned()))
+            .collect();
+        f.debug_struct("LogContents")
+            .field("entries (len, hash)", &entries)
+            .field("meta", &meta)
+            .finish()
+    }
 }
 
 impl RaftLogReader<TypeConfig> for RedbLogStore {
@@ -1205,7 +1232,7 @@ mod tests {
     /// `graph-cli/tests/size_gate.rs` checks the same end to end).
     /// 24 entries of 1 MiB each, written the way `append` writes them (one
     /// fsynced transaction per batch of 4).
-    fn fill_24_mib(log: &RedbLogStore) {
+    pub(super) fn fill_24_mib(log: &RedbLogStore) {
         for batch in 0..6u64 {
             let wt = log.write_txn().unwrap();
             {

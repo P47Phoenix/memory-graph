@@ -71,6 +71,9 @@ fn a_compaction_logs_its_start_progress_and_end() {
         "{before} B -> {} B",
         log.file_bytes()
     );
+    // A ticker left running would go on logging (every 1 ms) after the
+    // end line: give it time to.
+    std::thread::sleep(Duration::from_millis(20));
     let lines = lines.0.lock().unwrap().clone();
     let at = |m: &str| lines.iter().position(|(msg, _)| msg == m);
     let start = at("raft log: compacting a mostly empty log file at start-up")

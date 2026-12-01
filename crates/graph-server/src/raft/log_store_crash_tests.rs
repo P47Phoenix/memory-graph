@@ -7,7 +7,7 @@
 //! up. So "a crash before, in the middle of or after the copy" means "the
 //! disk dies at the n-th sync of the compaction", for every n. There is no
 //! leftover temporary file to clean up.
-use super::tests::wait_compacted;
+use super::tests::{fill_24_mib, wait_compacted};
 use super::*;
 use crate::powercut::{CutMode, PowerCutDisk};
 
@@ -124,6 +124,47 @@ fn check_recovered(disk: &PowerCutDisk, want: &LogContents, before: u64, what: &
     assert_eq!(log.contents().unwrap(), more, "{what}: after a reopen");
 }
 
+/// How many syncs a compaction of the log in `image` makes (the open,
+/// which repairs a crashed image, not counted).
+fn compaction_syncs(image: &[u8]) -> u64 {
+    let disk = PowerCutDisk::new();
+    disk.seed(crash_path(), image.to_vec());
+    let log = open_on(&disk).unwrap();
+    let opened = disk.syncs(crash_path());
+    assert!(compact_now(&log));
+    disk.syncs(crash_path()) - opened
+}
+
+/// Compact the log in `image` with the disk dying at sync `n` (after the
+/// open), then crash: `None` is a process kill (every write so far kept),
+/// `Some(mode)` a power cut. Returns the disk as the crash left it, and
+/// the unsynced bytes the cut wrote back.
+fn crash_at(image: &[u8], n: u64, cut: Option<CutMode>, what: &str) -> (PowerCutDisk, u64) {
+    let disk = PowerCutDisk::new();
+    disk.seed(crash_path(), image.to_vec());
+    let log = open_on(&disk).unwrap();
+    disk.fail_at_sync(crash_path(), n);
+    assert!(
+        !compact_now(&log),
+        "{what}: the disk died in the compaction"
+    );
+    assert!(disk.is_dead(crash_path()), "{what}");
+    match cut {
+        None => {
+            let at_death = disk.image(crash_path());
+            drop(log);
+            let fresh = PowerCutDisk::new();
+            fresh.seed(crash_path(), at_death);
+            (fresh, 0)
+        }
+        Some(mode) => {
+            let leftovers = disk.power_cut_with(Path::new(CRASH_DIR), mode);
+            drop(log);
+            (disk, leftovers)
+        }
+    }
+}
+
 /// The crash sweep. For every sync n of a start-up compaction, the disk
 /// dies at that sync: the sync fails and the compaction reports false.
 /// Then one of two things happens:
@@ -139,14 +180,7 @@ fn check_recovered(disk: &PowerCutDisk, want: &LogContents, before: u64, what: &
 fn a_crash_at_any_sync_of_the_start_up_compaction_is_repaired() {
     let (image, want) = sparse_log_image();
     let before = image.len() as u64;
-    // A clean run, to count the syncs the compaction makes.
-    let disk = PowerCutDisk::new();
-    disk.seed(crash_path(), image.clone());
-    let log = open_on(&disk).unwrap();
-    let opened = disk.syncs(crash_path());
-    assert!(compact_now(&log));
-    let syncs = disk.syncs(crash_path()) - opened;
-    drop(log);
+    let syncs = compaction_syncs(&image);
     // The release commits, then several page-moving passes: enough syncs
     // that most crash points fall inside the copy.
     assert!(syncs >= 12, "the compaction made only {syncs} syncs");
@@ -159,31 +193,71 @@ fn a_crash_at_any_sync_of_the_start_up_compaction_is_repaired() {
         let cuts = CutMode::all(n).into_iter().map(Some);
         for cut in kill.chain(cuts) {
             let what = format!("crash at sync {n} of {syncs}, {cut:?} (None: a kill)");
-            let disk = PowerCutDisk::new();
-            disk.seed(crash_path(), image.clone());
-            let log = open_on(&disk).unwrap();
-            disk.fail_at_sync(crash_path(), n);
-            assert!(
-                !compact_now(&log),
-                "{what}: the disk died in the compaction"
-            );
-            assert!(disk.is_dead(crash_path()), "{what}");
-            let disk = match cut {
-                None => {
-                    let at_death = disk.image(crash_path());
-                    drop(log);
-                    let fresh = PowerCutDisk::new();
-                    fresh.seed(crash_path(), at_death);
-                    fresh
-                }
-                Some(mode) => {
-                    leftovers += disk.power_cut_with(Path::new(CRASH_DIR), mode);
-                    drop(log);
-                    disk
-                }
-            };
+            let (disk, kept) = crash_at(&image, n, cut, &what);
+            leftovers += kept;
             check_recovered(&disk, &want, before, &what);
         }
     }
     assert!(leftovers > 0, "some cuts kept unsynced writes");
+}
+
+/// A crash during the compaction that a start runs after a first crash
+/// (QA on #359). The first crash lands at the first, a middle or the last
+/// sync (a kill or a `Prefix` cut). The next start's compaction, on what
+/// that crash left, then crashes at every one of its syncs, alternating a
+/// kill and a `Subset` cut. Each time the log is intact, compacts and
+/// serves.
+#[test]
+fn a_crash_during_the_compaction_after_a_crash_is_repaired() {
+    let (image, want) = sparse_log_image();
+    let before = image.len() as u64;
+    let syncs = compaction_syncs(&image);
+    let firsts = [
+        (1, None),
+        (syncs / 2, Some(CutMode::Prefix { seed: 359 })),
+        (syncs, None),
+    ];
+    for (n1, cut1) in firsts {
+        let what1 = format!("first crash at sync {n1} of {syncs}, {cut1:?}");
+        let (first, _) = crash_at(&image, n1, cut1, &what1);
+        let crashed = first.image(crash_path());
+        let again = compaction_syncs(&crashed);
+        for n2 in 1..=again {
+            let cut2 = (n2 % 2 == 0).then_some(CutMode::Subset { seed: n2 });
+            let what = format!("{what1}; then at sync {n2} of {again}, {cut2:?} (None: a kill)");
+            let (disk, _) = crash_at(&crashed, n2, cut2, &what);
+            check_recovered(&disk, &want, before, &what);
+        }
+    }
+}
+
+/// A failed compaction still records the file's size as the floor, so the
+/// next purge's attempt skips until the file grows by `COMPACT_SLACK`
+/// instead of failing again at once. A persistent savepoint makes redb's
+/// compaction fail.
+#[test]
+fn a_failed_compaction_keeps_the_floor() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("raft.redb");
+    let mut log = RedbLogStore::open(&path).unwrap();
+    fill_24_mib(&log);
+    log.set_compact_max_live(0);
+    rt().block_on(log.purge(LogId::new(CommittedLeaderId::new(1, 1), 22)))
+        .unwrap();
+    wait_compacted(&log);
+    log.set_compact_max_live(COMPACT_MAX_LIVE);
+    let wt = log.write_txn().unwrap();
+    wt.persistent_savepoint().unwrap();
+    wt.commit().unwrap();
+    // Past the sparsity checks (the savepoint holds pages), into redb.
+    assert!(!compact_now(&log));
+    assert_eq!(log.last_skip(), Some("compaction failed"));
+    let file = log.file_bytes();
+    assert!(file > 24 << 20, "not compacted: {file} B");
+    assert!(!log.compact_if_sparse());
+    assert_eq!(
+        log.last_skip(),
+        Some("under the floor"),
+        "the failed compaction set the floor"
+    );
 }
