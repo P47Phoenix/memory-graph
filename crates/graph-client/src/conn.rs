@@ -465,17 +465,30 @@ impl Conn {
     /// every write is idempotent on a resend of the same request (ADR 0004
     /// D2/D7). Reads under a snapshot handle never rotate (see
     /// [`pin`](Self::pin)).
-    fn rotate(&self) {
+    ///
+    /// `from_epoch` is the epoch of the active endpoint the failed attempt
+    /// used: the rotation happens only if no other switch happened since
+    /// (a compare-and-swap), so several callers failing on the same node
+    /// at once move the connection one step, not back and forth.
+    fn rotate(&self, from_epoch: u64) {
         let eps = &self.cfg.endpoints;
         if eps.len() < 2 {
             return;
         }
-        let (cur, _) = self.channel();
+        let mut a = self
+            .active
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if a.epoch != from_epoch {
+            return;
+        }
         let next = eps
             .iter()
-            .position(|e| *e == cur)
+            .position(|e| *e == a.endpoint)
             .map_or(0, |i| (i + 1) % eps.len());
-        let _ = self.switch_to(&eps[next]);
+        if let Ok(channel) = lazy(&eps[next], self.cfg.connect_timeout, &self.cfg) {
+            switch_locked(&mut a, &eps[next], channel);
+        }
     }
 
     /// The active endpoint (where unpinned calls go now).
@@ -608,33 +621,60 @@ impl Conn {
             .active
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracing::info!(from = %a.endpoint, to = %addr, "switching endpoint");
-        a.endpoint = addr.to_string();
-        a.channel = channel;
-        a.hello = None;
-        a.epoch += 1;
+        switch_locked(&mut a, addr, channel);
         Ok(())
     }
 
-    /// Send `Hello` once (no retry, no rotation) to `t`, the active endpoint
-    /// after a switch, and install the answer as its `Hello` unless another
-    /// switch happened meanwhile. `Err(Ok(status))`: the RPC failed, and the
-    /// caller treats the status like a failed call's (retry, rotate, or
-    /// report, within the same deadline); `Err(Err(e))`: the server answered
-    /// but is unusable (another protocol version, or it refused the
-    /// credential), final for this call as at connect.
-    async fn verify(&self, t: &Target) -> Result<Arc<HelloInfo>, Result<Status, StoreError>> {
-        let resp = store_client(t.channel.clone())
-            .hello(hello_request(&self.cfg))
-            .await
-            .map_err(Ok)?;
+    /// Send `Hello` once (no retry, no rotation) to `t`'s endpoint, bounded
+    /// by `deadline` (with a small floor): a node that accepts the
+    /// connection but never answers fails the attempt with a detail-less
+    /// `DEADLINE_EXCEEDED`, which the retry loop handles like any lost
+    /// call. `Err(Ok(status))`: the RPC failed, and the caller treats the
+    /// status like a failed call's (retry, rotate, or report, within the
+    /// same deadline); `Err(Err(e))`: the server answered but is unusable
+    /// (another protocol version, or it refused the credential), final for
+    /// this call as at connect.
+    async fn hello_once(
+        &self,
+        t: &Target,
+        deadline: Instant,
+    ) -> Result<Arc<HelloInfo>, Result<Status, StoreError>> {
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .max(HELLO_TIMEOUT_FLOOR);
+        let mut req = tonic::Request::new(hello_request(&self.cfg));
+        req.set_timeout(wait);
+        let mut client = store_client(t.channel.clone());
+        let resp = match tokio::time::timeout(wait, client.hello(req)).await {
+            Ok(r) => r.map_err(Ok)?,
+            Err(_) => {
+                return Err(Ok(Status::deadline_exceeded(format!(
+                    "Hello to {} timed out",
+                    t.endpoint
+                ))))
+            }
+        };
         let h = check_hello(resp.into_inner(), &self.cfg).map_err(Err)?;
-        let hello = Arc::new(HelloInfo::from((h, t.endpoint.clone())));
+        Ok(Arc::new(HelloInfo::from((h, t.endpoint.clone()))))
+    }
+
+    /// [`hello_once`](Self::hello_once) to `t`, the active endpoint, and
+    /// install the answer as its `Hello` unless another switch happened
+    /// meanwhile (`t.epoch` is no longer the active one). `replace`: also
+    /// over an already verified `Hello` (a fresh check of a cached one);
+    /// otherwise only while it is still unverified.
+    async fn verify(
+        &self,
+        t: &Target,
+        deadline: Instant,
+        replace: bool,
+    ) -> Result<Arc<HelloInfo>, Result<Status, StoreError>> {
+        let hello = self.hello_once(t, deadline).await?;
         let mut a = self
             .active
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if a.epoch == t.epoch && a.hello.is_none() {
+        if a.epoch == t.epoch && (replace || a.hello.is_none()) {
             if a.last_hello.cluster_id != hello.cluster_id {
                 tracing::warn!(
                     endpoint = %t.endpoint,
@@ -647,6 +687,18 @@ impl Conn {
             a.last_hello = Arc::clone(&hello);
         }
         Ok(hello)
+    }
+
+    /// A `Hello` refused definitively (`e`: another protocol version, or a
+    /// refused credential) ends this call with `e`; unpinned and with
+    /// several endpoints, the connection first moves past that node, so a
+    /// long-lived client's next call tries the next one instead of staying
+    /// on it.
+    fn refused(&self, pinned: bool, epoch: u64, e: StoreError) -> StoreError {
+        if !pinned {
+            self.rotate(epoch);
+        }
+        e
     }
 
     /// Run `f` (which builds and awaits one RPC on the channel it is
@@ -736,16 +788,38 @@ impl Conn {
         loop {
             let t = pin.clone().unwrap_or_else(|| self.target());
             let endpoint = t.endpoint.clone();
+            let epoch = t.epoch;
+            let pinned = pin.is_some();
             let st = 'attempt: {
-                let hello = match &t.hello {
+                let mut fresh = false;
+                let mut hello = match &t.hello {
                     Some(h) => Arc::clone(h),
-                    None => match self.verify(&t).await {
-                        Ok(h) => h,
+                    None => match self.verify(&t, deadline, false).await {
+                        Ok(h) => {
+                            fresh = true;
+                            h
+                        }
                         Err(Ok(st)) => break 'attempt st,
-                        Err(Err(e)) => return Err(e),
+                        Err(Err(e)) => return Err(self.refused(pinned, epoch, e)),
                     },
                 };
                 if let Some(r) = requires {
+                    if !fresh && !r.met_by(&hello) {
+                        // A cached `Hello` may describe a server that has
+                        // since stopped (the endpoint now answers nothing)
+                        // or been replaced: ask once more before refusing,
+                        // so a dead endpoint fails over instead.
+                        let again = if pinned {
+                            self.hello_once(&t, deadline).await
+                        } else {
+                            self.verify(&t, deadline, true).await
+                        };
+                        hello = match again {
+                            Ok(h) => h,
+                            Err(Ok(st)) => break 'attempt st,
+                            Err(Err(e)) => return Err(self.refused(pinned, epoch, e)),
+                        };
+                    }
                     if !r.met_by(&hello) {
                         return Err((r.missing)());
                     }
@@ -782,13 +856,13 @@ impl Conn {
                 }
                 WireError::NoLeader { retry_after_ms } => {
                     switches = 0;
-                    self.rotate();
+                    self.rotate(epoch);
                     Duration::from_millis(*retry_after_ms)
                         .clamp(self.cfg.retry.base, self.cfg.retry.cap)
                 }
                 _ if retryable(kind, &st) || read_moves_on(kind, self.cfg.endpoints.len(), &st) => {
                     switches = 0;
-                    self.rotate();
+                    self.rotate(epoch);
                     jitter(&self.cfg.retry, attempt)
                 }
                 // The leader (asked directly or through a forward) refused
@@ -837,6 +911,20 @@ pub(crate) struct Target {
     channel: Channel,
     hello: Option<Arc<HelloInfo>>,
     epoch: u64,
+}
+
+/// The shortest wait for a re-`Hello` even when the call's deadline has
+/// (nearly) passed: the loop's own deadline check ends the call after it.
+const HELLO_TIMEOUT_FLOOR: Duration = Duration::from_millis(50);
+
+/// Make `addr` (on `channel`) the active endpoint, with its `Hello`
+/// unverified and a new epoch, in the caller's one write lock.
+fn switch_locked(a: &mut Active, addr: &str, channel: Channel) {
+    tracing::info!(from = %a.endpoint, to = %addr, "switching endpoint");
+    a.endpoint = addr.to_string();
+    a.channel = channel;
+    a.hello = None;
+    a.epoch += 1;
 }
 
 fn hello_request(cfg: &ClientConfig) -> pb::HelloRequest {
@@ -982,6 +1070,108 @@ mod tests {
                 "{attempt}: {d:?}"
             );
         }
+    }
+
+    /// A `Conn` on `endpoints` (the first active, with a placeholder
+    /// verified `Hello`) that has sent nothing. Needs a runtime context
+    /// (a lazy channel spawns its worker there).
+    fn offline_conn(endpoints: &[&str]) -> Conn {
+        let mut cfg = ClientConfig::new(endpoints[0]);
+        cfg.endpoints = endpoints.iter().map(|e| e.to_string()).collect();
+        let hello = Arc::new(HelloInfo {
+            protocol_version: PROTOCOL_VERSION,
+            server_version: "test".into(),
+            store_format_version: 0,
+            extractors_hash: String::new(),
+            node_id: 1,
+            leader_id: None,
+            leader_addr: None,
+            cluster_id: "placeholder".into(),
+            capabilities: Vec::new(),
+            auth_required: false,
+            endpoint: endpoints[0].into(),
+        });
+        let channel = lazy(endpoints[0], cfg.connect_timeout, &cfg).unwrap();
+        Conn {
+            active: RwLock::new(Active {
+                endpoint: endpoints[0].into(),
+                channel,
+                hello: Some(Arc::clone(&hello)),
+                last_hello: hello,
+                epoch: 0,
+            }),
+            cfg,
+            reads: Arc::default(),
+            pins: Mutex::default(),
+        }
+    }
+
+    /// Issue #343 review: a rotation is a compare-and-swap on the epoch the
+    /// failed attempt used, so many callers failing on the same node at
+    /// once move the connection exactly one step (not a -> b -> a), and the
+    /// new endpoint starts unverified.
+    #[test]
+    fn concurrent_failures_on_one_epoch_rotate_once() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let eps = ["127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"];
+        let c = Arc::new(rt.block_on(async { offline_conn(&eps) }));
+        let e0 = c.target().epoch;
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let (c, barrier, handle) =
+                    (Arc::clone(&c), Arc::clone(&barrier), rt.handle().clone());
+                std::thread::spawn(move || {
+                    let _g = handle.enter();
+                    barrier.wait();
+                    c.rotate(e0);
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let t = c.target();
+        assert_eq!(t.endpoint, eps[1]);
+        assert_eq!(t.epoch, e0 + 1);
+        assert!(t.hello.is_none(), "the new endpoint is unverified");
+        let _g = rt.enter();
+        c.rotate(e0);
+        assert_eq!(c.active_endpoint(), eps[1], "a stale epoch moves nothing");
+        c.rotate(t.epoch);
+        assert_eq!(c.active_endpoint(), eps[2]);
+        c.rotate(c.target().epoch);
+        assert_eq!(c.active_endpoint(), eps[0], "wraps around");
+    }
+
+    /// Issue #343 review: a re-`Hello` that answers after another switch
+    /// (its target's epoch is stale) installs nothing; one for the current
+    /// epoch installs its answer.
+    #[test]
+    fn a_stale_verification_installs_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let ts = graph_server::testing::TestServer::start(
+            &d.path().join("g.redb"),
+            vec![Box::new(graph_lang_rust::RustExtractor)],
+        );
+        let live = ts.endpoint();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let c = offline_conn(&["127.0.0.1:1", &live]);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            c.switch_to(&live).unwrap();
+            let stale = c.target();
+            c.switch_to(&live).unwrap();
+            let h = c.verify(&stale, deadline, false).await.unwrap();
+            assert_eq!(h.endpoint, live);
+            assert!(c.target().hello.is_none(), "stale: nothing installed");
+            assert_eq!(c.hello().cluster_id, "placeholder");
+            let current = c.target();
+            c.verify(&current, deadline, false).await.unwrap();
+            let installed = c.target().hello.expect("installed");
+            assert_eq!(installed.endpoint, live);
+            assert_eq!(c.hello().endpoint, live);
+        });
     }
 
     #[test]

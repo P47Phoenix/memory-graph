@@ -153,7 +153,13 @@ impl RemoteStore {
     /// What the server answered in `Hello`.
     /// After a failover, the next call sends `Hello` to the new endpoint and
     /// this reports its answer (issue #343); until then, the last one
-    /// verified (its `endpoint` names the server).
+    /// verified (its `endpoint` names the server). Informational only:
+    /// calls that need a capability (`delete_scope`, an infix symbol
+    /// search) check it per attempt against the endpoint that attempt goes
+    /// to, not against this value. Known gap: the once-per-connection
+    /// warning that a server ignores encoding hints
+    /// ([`ignores_encoding_hints`](Self::ignores_encoding_hints)) reads
+    /// this value, so after a failover it may describe the previous server.
     pub fn hello(&self) -> Arc<HelloInfo> {
         self.conn.hello()
     }

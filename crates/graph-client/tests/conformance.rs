@@ -953,6 +953,7 @@ fn connect_both(a: &TestServer, b: &TestServer) -> RemoteStore {
     cfg.endpoints.push(b.endpoint());
     cfg.retry.budget = Duration::from_secs(4);
     cfg.write_deadline = Duration::from_secs(6);
+    cfg.connect_timeout = Duration::from_secs(2);
     RemoteStore::connect(cfg).expect("connect")
 }
 
@@ -1097,13 +1098,72 @@ fn failover_with_every_endpoint_down_ends_within_the_budget() {
     b.stop();
     let t = std::time::Instant::now();
     match r.describe(None, None) {
-        Err(StoreError::Storage(m)) => assert!(m.contains("unavailable"), "{m}"),
+        // Refused (`unavailable`), or the last re-`Hello` cut short by the
+        // call's deadline (`connection lost: Hello to .. timed out`).
+        Err(StoreError::Storage(m)) => assert!(
+            m.contains("unavailable") || m.contains("Hello to") && m.contains("timed out"),
+            "{m}"
+        ),
         other => panic!("{other:?}"),
     }
-    let budget = r.config().retry.budget;
-    assert!(
-        t.elapsed() < budget + Duration::from_secs(10),
-        "{:?}",
-        t.elapsed()
-    );
+    // The last attempt may start just inside the budget and wait one
+    // connect timeout (for the re-Hello, then the call).
+    let bound = r.config().retry.budget + 2 * r.config().connect_timeout;
+    assert!(t.elapsed() < bound, "{:?} >= {bound:?}", t.elapsed());
+}
+
+/// Issue #343 review: a refusal for a missing capability is never made on
+/// a cached `Hello` alone. With `--server a,b` where only `a` lists
+/// `delete`: `a` stops, the client fails over to `b` (and caches its
+/// `Hello`), then `a` comes back and `b` stops. `delete` must not answer
+/// "upgrade it" from `b`'s cached answer: the fresh `Hello` to `b` fails,
+/// the call fails over to `a`, and the delete runs there.
+#[test]
+fn a_missing_capability_is_rechecked_before_refusing() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = TestServer::start(&d.path().join("a.redb"), rust());
+    let mut b = TestServer::start_with(&d.path().join("b.redb"), rust(), |c| {
+        c.testing.without_delete = true;
+    });
+    connect(&a)
+        .index_bytes("gone", "r", "a.rs", b"fn a() {}", None)
+        .unwrap();
+    let r = connect_both(&a, &b);
+    a.stop();
+    r.describe(None, None).unwrap();
+    assert_eq!(r.hello().endpoint, b.endpoint());
+    assert!(!lists(&r, graph_store::CAPABILITY_DELETE));
+
+    let a_addr = a.endpoint();
+    a.restart();
+    assert_eq!(a.endpoint(), a_addr, "a came back on its address");
+    b.stop();
+    let st = r.delete_scope("gone", None, false).expect("deleted on a");
+    assert!(st.org_removed, "{st:?}");
+    assert_eq!(r.hello().endpoint, a.endpoint());
+    assert!(connect(&a).describe(None, None).unwrap().is_empty());
+}
+
+/// Issue #343 review: after a definitive refusal (another protocol
+/// version) the call fails, but the connection moves past that node, so
+/// the next call of a long-lived client reaches the other one once it is
+/// back.
+#[test]
+fn a_protocol_refusal_moves_the_next_call_on() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = TestServer::start(&d.path().join("a.redb"), rust());
+    let b = TestServer::start_with(&d.path().join("b.redb"), rust(), |c| {
+        c.testing.hello_protocol_version = Some(PROTOCOL_VERSION + 1);
+    });
+    let r = connect_both(&a, &b);
+    let a_addr = a.endpoint();
+    a.stop();
+    assert!(matches!(
+        r.describe(None, None),
+        Err(StoreError::Protocol(_))
+    ));
+    a.restart();
+    assert_eq!(a.endpoint(), a_addr, "a came back on its address");
+    assert!(r.describe(None, None).unwrap().is_empty());
+    assert_eq!(r.hello().endpoint, a.endpoint());
 }
