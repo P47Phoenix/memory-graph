@@ -2368,6 +2368,213 @@ fn snapshot_now_answers_a_failed_build_at_once() {
     assert!(index > 0);
 }
 
+/// Issue #341: what the failing follower of
+/// [`a_follower_whose_snapshot_builds_fail_keeps_replicating_and_recovers`]
+/// must look like while its builds fail: still running, no snapshot of its
+/// own (so openraft never adopted the builder's `not built` answer and has
+/// nothing to stream), nothing purged, no temp or `not-built` file left
+/// behind, and the failure counted with its cause.
+fn assert_builds_failing(node: &graph_server::raft::node::RaftNode) {
+    let m = node.metrics();
+    assert!(m.running_state.is_ok(), "the Raft core runs on");
+    assert!(
+        m.snapshot.is_none(),
+        "no snapshot adopted: {:?}",
+        m.snapshot
+    );
+    assert!(m.purged.is_none(), "nothing purged: {:?}", m.purged);
+    assert!(node.snapshots.current().is_none(), "no snapshot on disk");
+    assert_eq!(node.snapshots.built(), 0);
+    assert_eq!(snapshot_temps(node), Vec::<String>::new());
+    assert!(
+        !node.snapshots.dir().join("not-built").exists(),
+        "the fallback is never written"
+    );
+    let st = node.snapshots.build_state();
+    assert!(st.failed >= 1 && st.consecutive_failures >= 1, "{st:?}");
+    assert!(
+        st.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("os error 28"),
+        "{st:?}"
+    );
+}
+
+/// Issue #341 (follow-up of #333, whose build-failure tests use one node):
+/// in a three-node cluster, every snapshot build on one follower fails
+/// (ENOSPC inside the export, after its temp file was written). The
+/// builder's fallback answer (the current snapshot, here none, so the empty
+/// `not-built` one) is never adopted, streamed or installed anywhere; the
+/// follower keeps replicating and answering, reports the failure (build
+/// counters, `last_error`, the `cluster status` reason), and still does
+/// after a restart with the builds failing on. Once the failure clears its
+/// next build succeeds and it purges its log. A laggard caught up by the
+/// leader afterwards shows that snapshots on the wire are recorded, and
+/// that every one sent was a real, built snapshot from the leader.
+#[test]
+fn a_follower_whose_snapshot_builds_fail_keeps_replicating_and_recovers() {
+    let _w = watchdog(
+        "a_follower_whose_snapshot_builds_fail_keeps_replicating_and_recovers",
+        TEST_LIMIT,
+    );
+    // Node 1 bootstraps and leads; node 3 is the failing follower, node 2
+    // the healthy one.
+    const F: u64 = 3;
+    const OTHER: u64 = 2;
+    let fail = Arc::new(AtomicBool::new(true));
+    let hook_failures = Arc::new(AtomicU64::new(0));
+    let (fail2, failures2) = (Arc::clone(&fail), Arc::clone(&hook_failures));
+    let mut tb = ClusterTestbed::with_config(3, exts(), move |id, c| {
+        c.raft = Some(recovery_raft());
+        if id == F {
+            let (fail, failures) = (Arc::clone(&fail2), Arc::clone(&failures2));
+            // On the config, not the running node's directory: it survives
+            // the restart below and covers any start-up build.
+            c.testing_snapshot_build_hook = Some(Arc::new(move |_: &Path| {
+                if !fail.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                failures.fetch_add(1, Ordering::SeqCst);
+                Err(StoreError::Storage(
+                    std::io::Error::from_raw_os_error(28).to_string(),
+                ))
+            }));
+        }
+    });
+    tb.form();
+    let leader = tb.leader();
+    assert_eq!(leader, 1, "node 1 bootstrapped and leads");
+    let c = tb.client(leader);
+    let status_blocked =
+        |tb: &ClusterTestbed| tb.client(F).admin_status().unwrap().snapshot_blocked;
+    let mut files = 0usize;
+    let mut write = |c: &RemoteStore, n: usize| {
+        for _ in 0..n {
+            let f = small_file(files);
+            c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+            files += 1;
+        }
+        files
+    };
+
+    // 1. The follower's builds fail; it replicates on, and says why.
+    write(&c, 6);
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    let node = tb.node(F).raft().unwrap().clone();
+    poll_until("two failed builds on the follower", || {
+        node.snapshots.build_state().failed >= 2
+    });
+    // The healthy nodes build and purge as usual.
+    for id in [leader, OTHER] {
+        let n = tb.node(id).raft().unwrap().clone();
+        poll_until("a snapshot and purge on a healthy node", || {
+            let m = n.metrics();
+            m.snapshot.is_some() && m.purged.is_some()
+        });
+        assert_eq!(n.snapshots.build_state().failed, 0, "node {id}");
+    }
+    assert_builds_failing(&node);
+    poll_until("the follower's status reports the failed build", || {
+        status_blocked(&tb).contains("os error 28")
+    });
+    let blocked = status_blocked(&tb);
+    assert!(
+        blocked.contains("bytes free") && blocked.contains("on the volume of"),
+        "{blocked}"
+    );
+    let total = write(&c, 3);
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    assert_eq!(tb.client(F).count_nodes(NodeKind::File).unwrap(), total);
+    assert_builds_failing(&node);
+    assert_eq!(tb.leader(), leader, "no election meanwhile");
+
+    // 2. Restarted with the builds still failing: it rejoins, replicates
+    //    and reports the failure again (its counters start afresh).
+    let before_restart = hook_failures.load(Ordering::SeqCst);
+    // The handle holds the node's store open; let it go first.
+    drop(node);
+    tb.node_mut(F).stop();
+    tb.node_mut(F).restart();
+    let node = tb.node(F).raft().unwrap().clone();
+    let total = write(&c, 6);
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    poll_until("a failed build after the restart", || {
+        node.snapshots.build_state().failed >= 1
+    });
+    assert!(hook_failures.load(Ordering::SeqCst) > before_restart);
+    assert_builds_failing(&node);
+    poll_until("the restarted follower's status reports it", || {
+        status_blocked(&tb).contains("os error 28")
+    });
+    assert_eq!(node.snapshots_installed(), 0, "caught up from the log");
+    assert_eq!(tb.client(F).count_nodes(NodeKind::File).unwrap(), total);
+    assert_eq!(tb.leader(), leader, "no election meanwhile");
+    // Nothing was streamed: no node needed a snapshot, and the follower
+    // has none to offer.
+    assert_eq!(tb.faults().snapshots_sent(), Vec::new());
+
+    // 3. The failure clears: the next retry builds, and the log is purged.
+    fail.store(false, Ordering::SeqCst);
+    poll_until("the follower's own snapshot and purge", || {
+        let m = node.metrics();
+        node.snapshots.built() >= 1 && m.snapshot.is_some() && m.purged.is_some()
+    });
+    let st = node.snapshots.build_state();
+    assert_eq!(st.consecutive_failures, 0, "{st:?}");
+    assert_eq!(node.snapshots_installed(), 0, "built, not installed");
+    let side = node.snapshots.current().expect("a snapshot on disk").0;
+    assert!(side.last_log_id.is_some(), "{side:?}");
+    poll_until("the follower's status no longer blocked", || {
+        status_blocked(&tb).is_empty()
+    });
+    write(&c, 1);
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    assert!(node.metrics().running_state.is_ok());
+    assert_eq!(snapshot_temps(&node), Vec::<String>::new());
+
+    // 4. A laggard (the healthy follower, stopped while the leader purges
+    //    past it) is caught up by a snapshot: what went on the wire was the
+    //    leader's real snapshot, never a `not-built` one, and the failing
+    //    follower sent nothing.
+    let behind = tb
+        .node(OTHER)
+        .raft()
+        .unwrap()
+        .metrics()
+        .last_log_index
+        .unwrap();
+    tb.node_mut(OTHER).stop();
+    let total = write(&c, 12);
+    let lead = tb.node(leader).raft().unwrap().clone();
+    poll_until("the leader purged past the laggard", || {
+        lead.metrics().purged.is_some_and(|p| p.index > behind)
+    });
+    tb.node_mut(OTHER).restart();
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    assert!(tb.node(OTHER).raft().unwrap().snapshots_installed() >= 1);
+    assert_eq!(tb.client(OTHER).count_nodes(NodeKind::File).unwrap(), total);
+    let sent = tb.faults().snapshots_sent();
+    assert!(!sent.is_empty(), "the laggard's snapshot was recorded");
+    for s in &sent {
+        assert_eq!((s.from, s.to), (leader, OTHER), "{s:?}");
+        assert!(s.last_log_id.is_some(), "an empty snapshot was sent: {s:?}");
+        assert_ne!(s.snapshot_id, "not-built", "{s:?}");
+    }
+    assert_eq!(node.snapshots_installed(), 0);
+    for id in tb.ids() {
+        let snaps = &tb.node(id).raft().unwrap().snapshots;
+        assert!(
+            !snaps.dir().join("not-built").exists(),
+            "node {id}: the fallback is never written"
+        );
+        if let Some((side, _)) = snaps.current() {
+            assert!(side.last_log_id.is_some(), "node {id}: {side:?}");
+        }
+    }
+    assert_eq!(tb.leader(), leader, "no election meanwhile");
+}
+
 /// Issues #330/#331 (QA on #333): a Raft log whose live part stays above
 /// the compaction cap is not compacted after its purge; a restart compacts
 /// it before the node joins Raft, and the node then serves.
