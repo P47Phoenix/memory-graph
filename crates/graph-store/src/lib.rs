@@ -62,7 +62,10 @@ pub use scope::{permission_denied, ReadOpts, ReadScope, ScopeRules, ScopedView};
 pub use v2::precheck_reads;
 pub use v2::UPGRADABLE_SCHEMA_VERSIONS;
 pub use v2::V2_SCHEMA_VERSION as SCHEMA_VERSION;
-pub use v2::{CompactStats, MarkedCommitHook, RaftMarker, V2Snapshot, V2Store, VacuumStats};
+pub use v2::{
+    CancelToken, CompactStats, ExportProgress, MarkedCommitHook, RaftMarker, V2Snapshot, V2Store,
+    VacuumStats, EXPORT_REPORT_BYTES,
+};
 
 /// Schema versions stamped by the retired per-node format. A file carrying
 /// one of these is refused with [`StoreError::LegacyFormat`]; the range is
@@ -185,6 +188,14 @@ pub enum StoreError {
     /// result is returned.
     #[error("deadline exceeded: {0}")]
     DeadlineExceeded(String),
+    /// A long operation stopped because its [`CancelToken`] was cancelled
+    /// (issue #337: a snapshot export stopped by a shutdown or a snapshot
+    /// install). Nothing it would have written was kept. Server-internal:
+    /// on the wire it travels as a `Storage` error (`INTERNAL`) with this
+    /// text, like [`AlreadyApplied`](Self::AlreadyApplied) travels as a
+    /// refusal.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
     /// The server requires a credential and this call had none that it
     /// accepts (ADR 0012 D1/D8: missing, malformed, unknown or expired; the
     /// server never says which). Never produced by the embedded store. The

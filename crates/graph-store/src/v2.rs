@@ -557,6 +557,106 @@ pub struct CompactStats {
     pub after_bytes: u64,
 }
 
+/// Cooperative cancellation for [`V2Store::export_snapshot_with`] (issue
+/// #337): clones share one flag; once [`cancel`](Self::cancel)led it stays
+/// cancelled. The export checks it every few rows, so a cancel is seen
+/// within a few rows' work even inside one large table.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<std::sync::atomic::AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask every holder to stop.
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Where a running [`V2Store::export_snapshot_with`] is (issue #337).
+/// Every count only grows during one export.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportProgress {
+    /// Key and value bytes copied so far (the rows' payload, not the copy's
+    /// file size: page overhead is left out).
+    pub bytes_written: u64,
+    /// Rows copied so far (a multimap value counts as one row).
+    pub rows_written: u64,
+    /// Rows the export copies in all (exact: read from the tables at the
+    /// start, in the export's own read transaction).
+    pub rows_total: u64,
+    /// Tables copied completely.
+    pub tables_done: u32,
+    /// Tables the export copies (`raft_sm` counts only when it exists).
+    pub tables_total: u32,
+    /// The table being copied (the last one once all are done).
+    pub table: String,
+}
+
+/// [`V2Store::export_snapshot_with`] reports at most once per this many
+/// copied bytes, and at the end of every table.
+pub const EXPORT_REPORT_BYTES: u64 = 1 << 20;
+
+/// An export checks its [`CancelToken`] at least once per this many rows.
+const EXPORT_CANCEL_ROWS: u64 = 64;
+
+/// The bookkeeping of one export: counts, the throttled callback and the
+/// cancel checks.
+struct ExportCtl<'a> {
+    cancel: &'a CancelToken,
+    progress: &'a mut dyn FnMut(&ExportProgress),
+    report_every: u64,
+    since_report: u64,
+    p: ExportProgress,
+}
+
+impl ExportCtl<'_> {
+    fn check(&self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(StoreError::Cancelled(format!(
+                "snapshot export cancelled after {} of {} tables ({} bytes copied); the partial \
+                 copy was removed",
+                self.p.tables_done, self.p.tables_total, self.p.bytes_written
+            )));
+        }
+        Ok(())
+    }
+
+    fn start_table(&mut self, name: &str) -> Result<()> {
+        self.p.table = name.to_string();
+        self.check()
+    }
+
+    fn row(&mut self, bytes: usize) -> Result<()> {
+        let bytes = bytes as u64;
+        self.p.rows_written += 1;
+        self.p.bytes_written += bytes;
+        self.since_report += bytes;
+        if self.since_report >= self.report_every {
+            self.since_report = 0;
+            (self.progress)(&self.p);
+            return self.check();
+        }
+        if self.p.rows_written.is_multiple_of(EXPORT_CANCEL_ROWS) {
+            return self.check();
+        }
+        Ok(())
+    }
+
+    fn end_table(&mut self) -> Result<()> {
+        self.p.tables_done += 1;
+        self.since_report = 0;
+        (self.progress)(&self.p);
+        self.check()
+    }
+}
+
 /// Default cap on the source bytes one `index_batch` write transaction
 /// takes in before it commits and starts the next (see [`V2Store::index_batch`]
 /// docs on the `Store` impl for the semantics).
@@ -2832,19 +2932,25 @@ impl<'t> W<'t> {
 }
 
 /// Copy every row of `def` from `rt` into the same-named table of `wt`
-/// (creating it), for [`V2Store::export_snapshot`].
+/// (creating it), for [`V2Store::export_snapshot`], counting each row in
+/// `ctl` (which may stop the copy: cancelled).
 fn copy_table<K: redb::Key + 'static, V: redb::Value + 'static>(
     rt: &ReadTransaction,
     wt: &redb::WriteTransaction,
     def: TableDefinition<K, V>,
+    ctl: &mut ExportCtl<'_>,
 ) -> Result<()> {
+    ctl.start_table(redb::TableHandle::name(&def))?;
     let src = rt.open_table(def)?;
     let mut dst = wt.open_table(def)?;
     for row in src.iter()? {
         let (k, v) = row?;
-        dst.insert(k.value(), v.value())?;
+        let (k, v) = (k.value(), v.value());
+        let n = K::as_bytes(&k).as_ref().len() + V::as_bytes(&v).as_ref().len();
+        dst.insert(k, v)?;
+        ctl.row(n)?;
     }
-    Ok(())
+    ctl.end_table()
 }
 
 /// [`copy_table`] for a multimap table.
@@ -2852,16 +2958,40 @@ fn copy_multimap<K: redb::Key + 'static, V: redb::Key + 'static>(
     rt: &ReadTransaction,
     wt: &redb::WriteTransaction,
     def: MultimapTableDefinition<K, V>,
+    ctl: &mut ExportCtl<'_>,
 ) -> Result<()> {
+    ctl.start_table(redb::MultimapTableHandle::name(&def))?;
     let src = rt.open_multimap_table(def)?;
     let mut dst = wt.open_multimap_table(def)?;
     for row in src.iter()? {
         let (k, vals) = row?;
+        let k = k.value();
+        let kn = K::as_bytes(&k).as_ref().len();
         for v in vals {
-            dst.insert(k.value(), v?.value())?;
+            let v = v?;
+            let v = v.value();
+            let n = kn + V::as_bytes(&v).as_ref().len();
+            dst.insert(&k, v)?;
+            ctl.row(n)?;
         }
     }
-    Ok(())
+    ctl.end_table()
+}
+
+/// The rows of `def` in `rt` (O(1): redb keeps the count in the root).
+fn table_len<K: redb::Key + 'static, V: redb::Value + 'static>(
+    rt: &ReadTransaction,
+    def: TableDefinition<K, V>,
+) -> Result<u64> {
+    Ok(rt.open_table(def)?.len()?)
+}
+
+/// [`table_len`] for a multimap table (its values).
+fn multimap_len<K: redb::Key + 'static, V: redb::Key + 'static>(
+    rt: &ReadTransaction,
+    def: MultimapTableDefinition<K, V>,
+) -> Result<u64> {
+    Ok(rt.open_multimap_table(def)?.len()?)
 }
 
 /// Bring the catalog up to [`CATALOG_VERSION`] 2 (ADR 0007 C6, epic story
@@ -4124,6 +4254,37 @@ impl V2Store {
     /// (`Rejected`) and is removed again if the copy fails. Returns the
     /// sizes of this file and of the copy.
     pub fn export_snapshot(&self, dest: &Path) -> Result<CompactStats> {
+        self.export_snapshot_with(dest, &CancelToken::new(), &mut |_| {})
+    }
+
+    /// [`export_snapshot`](Self::export_snapshot) with a progress callback
+    /// and cooperative cancellation (issue #337). `progress` is called on
+    /// the exporting thread at the end of every table and at most once per
+    /// [`EXPORT_REPORT_BYTES`] copied in between, with counts that only
+    /// grow. `cancel` is checked at every table, every few rows and just
+    /// before the copy commits: once it is cancelled the export stops with
+    /// [`StoreError::Cancelled`], the copy is never committed and `dest` is
+    /// removed, and this store is unchanged and stays usable. A cancel after
+    /// the commit is too late and the export succeeds.
+    pub fn export_snapshot_with(
+        &self,
+        dest: &Path,
+        cancel: &CancelToken,
+        progress: &mut dyn FnMut(&ExportProgress),
+    ) -> Result<CompactStats> {
+        self.export_snapshot_reporting(dest, cancel, EXPORT_REPORT_BYTES, progress)
+    }
+
+    /// [`export_snapshot_with`](Self::export_snapshot_with) reporting at most
+    /// once per `report_every_bytes` copied (at least 1; tests use 1 for a
+    /// report after every row) besides every table's end.
+    pub fn export_snapshot_reporting(
+        &self,
+        dest: &Path,
+        cancel: &CancelToken,
+        report_every_bytes: u64,
+        progress: &mut dyn FnMut(&ExportProgress),
+    ) -> Result<CompactStats> {
         let io = |e: std::io::Error| StoreError::Storage(e.to_string());
         if dest.exists() {
             return Err(StoreError::Rejected(format!(
@@ -4132,41 +4293,74 @@ impl V2Store {
             )));
         }
         let before_bytes = std::fs::metadata(&self.path).map_err(io)?.len();
-        let build = || -> Result<()> {
+        let mut build = || -> Result<()> {
             let new_db = Database::create(dest)?;
             let rt = self.db.begin_read()?;
-            let wt = new_db.begin_write()?;
-            copy_table(&rt, &wt, META)?;
-            copy_table(&rt, &wt, CATALOG)?;
-            copy_table(&rt, &wt, NODES)?;
-            copy_table(&rt, &wt, NAMES)?;
-            copy_multimap(&rt, &wt, CHILDREN)?;
-            copy_multimap(&rt, &wt, SYMBOLS)?;
-            copy_multimap(&rt, &wt, SYM_FOLD)?;
-            // Always present here: `open` creates `file_keys` on a new file
-            // and builds it on an older one before `self` exists.
-            copy_table(&rt, &wt, FILE_KEYS)?;
-            copy_table(&rt, &wt, DICT)?;
-            copy_table(&rt, &wt, DICT_REV)?;
-            copy_table(&rt, &wt, STREAMS)?;
-            copy_table(&rt, &wt, POST)?;
-            copy_table(&rt, &wt, REFS)?;
-            copy_multimap(&rt, &wt, CONTENT_FILES)?;
-            copy_table(&rt, &wt, OPEN_BATCH)?;
             // Lazily created by the marked writes (ADR 0004 D7): copied
             // when present, never created here, so an unreplicated store's
             // copy has no `raft_sm` either.
-            match rt.open_table(RAFT_SM) {
-                Ok(src) => {
-                    let mut dst = wt.open_table(RAFT_SM)?;
-                    for row in src.iter()? {
-                        let (k, v) = row?;
-                        dst.insert(k.value(), v.value())?;
-                    }
-                }
-                Err(redb::TableError::TableDoesNotExist(_)) => {}
+            let raft_rows = match rt.open_table(RAFT_SM) {
+                Ok(t) => Some(t.len()?),
+                Err(redb::TableError::TableDoesNotExist(_)) => None,
                 Err(e) => return Err(e.into()),
+            };
+            let rows_total = table_len(&rt, META)?
+                + table_len(&rt, CATALOG)?
+                + table_len(&rt, NODES)?
+                + table_len(&rt, NAMES)?
+                + multimap_len(&rt, CHILDREN)?
+                + multimap_len(&rt, SYMBOLS)?
+                + multimap_len(&rt, SYM_FOLD)?
+                + table_len(&rt, FILE_KEYS)?
+                + table_len(&rt, DICT)?
+                + table_len(&rt, DICT_REV)?
+                + table_len(&rt, STREAMS)?
+                + table_len(&rt, POST)?
+                + table_len(&rt, REFS)?
+                + multimap_len(&rt, CONTENT_FILES)?
+                + table_len(&rt, OPEN_BATCH)?
+                + raft_rows.unwrap_or(0);
+            let mut ctl = ExportCtl {
+                cancel,
+                progress: &mut *progress,
+                report_every: report_every_bytes.max(1),
+                since_report: 0,
+                p: ExportProgress {
+                    rows_total,
+                    tables_total: 15 + u32::from(raft_rows.is_some()),
+                    ..Default::default()
+                },
+            };
+            ctl.check()?;
+            let wt = new_db.begin_write()?;
+            let c = &mut ctl;
+            copy_table(&rt, &wt, META, c)?;
+            copy_table(&rt, &wt, CATALOG, c)?;
+            copy_table(&rt, &wt, NODES, c)?;
+            copy_table(&rt, &wt, NAMES, c)?;
+            copy_multimap(&rt, &wt, CHILDREN, c)?;
+            copy_multimap(&rt, &wt, SYMBOLS, c)?;
+            copy_multimap(&rt, &wt, SYM_FOLD, c)?;
+            // Always present here: `open` creates `file_keys` on a new file
+            // and builds it on an older one before `self` exists.
+            copy_table(&rt, &wt, FILE_KEYS, c)?;
+            copy_table(&rt, &wt, DICT, c)?;
+            copy_table(&rt, &wt, DICT_REV, c)?;
+            copy_table(&rt, &wt, STREAMS, c)?;
+            copy_table(&rt, &wt, POST, c)?;
+            copy_table(&rt, &wt, REFS, c)?;
+            copy_multimap(&rt, &wt, CONTENT_FILES, c)?;
+            copy_table(&rt, &wt, OPEN_BATCH, c)?;
+            if raft_rows.is_some() {
+                copy_table(&rt, &wt, RAFT_SM, c)?;
             }
+            debug_assert_eq!(
+                c.p.tables_done, c.p.tables_total,
+                "the table count is stale"
+            );
+            debug_assert_eq!(c.p.rows_written, c.p.rows_total, "the row count is stale");
+            // The last chance: past the commit the copy is complete.
+            c.check()?;
             wt.commit()?;
             drop(rt);
             drop(new_db);

@@ -673,3 +673,92 @@ fn an_org_wide_delete_acts_on_the_admission_time_repo_list() {
         "another org untouched"
     );
 }
+
+/// Issue #337: the export reports once per table end on a small store (well
+/// under `EXPORT_REPORT_BYTES`), with exact totals: 15 tables on an
+/// unreplicated store, 16 once `raft_sm` exists, and every row counted.
+#[test]
+fn export_progress_reports_each_table_with_exact_totals() {
+    let d = tempfile::tempdir().unwrap();
+    let s = V2Store::open(d.path().join("g.redb")).unwrap();
+    s.index_bytes("o", "r", "a.txt", b"alpha beta gamma", None)
+        .unwrap();
+    let export = |s: &V2Store, name: &str| {
+        let mut seen: Vec<ExportProgress> = Vec::new();
+        s.export_snapshot_with(&d.path().join(name), &CancelToken::new(), &mut |p| {
+            seen.push(p.clone())
+        })
+        .unwrap();
+        seen
+    };
+    let seen = export(&s, "a.redb");
+    assert_eq!(seen.len(), 15, "{seen:?}");
+    assert!(seen.iter().all(|p| p.tables_total == 15));
+    assert!(seen.iter().all(|p| p.table != "raft_sm"));
+    let last = seen.last().unwrap();
+    assert_eq!((last.tables_done, last.rows_written), (15, last.rows_total));
+    assert!(last.bytes_written > "alpha beta gamma".len() as u64);
+
+    s.mark_only(marker(1), Some(b"m")).unwrap();
+    let seen = export(&s, "b.redb");
+    assert_eq!(seen.len(), 16, "{seen:?}");
+    let last = seen.last().unwrap();
+    assert_eq!((last.tables_done, last.tables_total), (16, 16));
+    assert_eq!(last.table, "raft_sm");
+    assert_eq!(last.rows_written, last.rows_total);
+    let opened = V2Store::open(d.path().join("b.redb")).unwrap();
+    assert_eq!(opened.raft_marker().unwrap(), Some(marker(1)));
+}
+
+/// Issue #337: a cancel from another thread while the export runs stops it
+/// with `Cancelled`, removes the partial copy, and leaves the store
+/// writable and compactable (the next export of the same path works).
+#[test]
+fn an_export_cancelled_from_another_thread_leaves_nothing_behind() {
+    use std::time::{Duration, Instant};
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("g.redb");
+    let s = V2Store::open(&p).unwrap();
+    for i in 0..40 {
+        let body = format!("word{i} other{i} shared");
+        s.index_bytes("o", "r", &format!("f{i}.txt"), body.as_bytes(), None)
+            .unwrap();
+    }
+    let snap = d.path().join("snap.redb");
+    let token = CancelToken::new();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let canceller = {
+        let token = token.clone();
+        std::thread::spawn(move || {
+            rx.recv().unwrap();
+            token.cancel();
+        })
+    };
+    let mut first = Some(tx);
+    let r = s.export_snapshot_reporting(&snap, &token, 1, &mut |_| {
+        if let Some(tx) = first.take() {
+            tx.send(()).unwrap();
+            // Wait (bounded) for the other thread's cancel to land.
+            let until = Instant::now() + Duration::from_secs(10);
+            while !token.is_cancelled() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+    canceller.join().unwrap();
+    let e = r.unwrap_err();
+    assert!(matches!(e, StoreError::Cancelled(_)), "{e:?}");
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    assert!(!snap.exists(), "no partial copy");
+    s.index_bytes("o", "r", "late.txt", b"late", None).unwrap();
+    s.export_snapshot(&snap).unwrap();
+    let (s, _) = s.compact().unwrap();
+    assert_eq!(s.count_nodes(NodeKind::File).unwrap(), 41);
+    assert_eq!(
+        V2Store::open(&snap)
+            .unwrap()
+            .count_nodes(NodeKind::File)
+            .unwrap(),
+        41
+    );
+}

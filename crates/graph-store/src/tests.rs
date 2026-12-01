@@ -531,3 +531,44 @@ fn scoped_view_deleted_repos_and_snapshots() {
     conformance::run_scoped_deleted_and_snapshot(&*a);
     conformance::run_scoped_deleted_and_snapshot(&*b);
 }
+
+/// Issue #337: a snapshot export reports monotonic progress over every
+/// table and a cancelled one leaves no file and a usable store, on a plain
+/// store, on one with tiny chunks and cache, and on a replicated one (whose
+/// `raft_sm` table is one more table to copy).
+#[test]
+fn snapshot_export_progress_and_cancel() {
+    let run = |s: &V2Store, dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        conformance::run_export_progress_and_cancel(
+            s,
+            &|dest, cancel, every, progress| {
+                s.export_snapshot_reporting(dest, cancel, every, progress)
+                    .map(|_| ())
+            },
+            &|p| Box::new(V2Store::open(p).unwrap()),
+            dir,
+        );
+    };
+    let d = tempfile::tempdir().unwrap();
+    let plain = V2Store::open(d.path().join("plain.redb")).unwrap();
+    run(&plain, &d.path().join("plain"));
+
+    let mut tiny =
+        V2Store::open_with_cache_bytes(d.path().join("tiny.redb"), Some(1 << 20)).unwrap();
+    tiny.set_chunk_bytes(1);
+    run(&tiny, &d.path().join("tiny"));
+
+    let replicated = V2Store::open(d.path().join("raft.redb")).unwrap();
+    replicated
+        .mark_only(
+            RaftMarker {
+                term: 1,
+                index: 1,
+                node_id: 1,
+            },
+            Some(b"m"),
+        )
+        .unwrap();
+    run(&replicated, &d.path().join("raft"));
+}

@@ -2286,6 +2286,74 @@ fn a_long_snapshot_build_is_waited_for_and_the_node_keeps_answering() {
     node.snapshots.set_build_hook(None);
 }
 
+/// Issue #337: a graceful stop while a snapshot build is copying the store
+/// cancels the build (here one parked in the export for up to a minute,
+/// polling for the cancel like the export polls its token) instead of
+/// waiting for it: the node stops within seconds, the build counts as
+/// cancelled, not failed, and no temp file is left. The node restarts on
+/// the same directory and builds again.
+#[test]
+fn a_graceful_stop_cancels_a_running_snapshot_build() {
+    let _w = watchdog(
+        "a_graceful_stop_cancels_a_running_snapshot_build",
+        TEST_LIMIT,
+    );
+    let mut tb = ClusterTestbed::with_config(1, exts(), |_, c| {
+        c.raft = Some(recovery_raft());
+    });
+    let node = tb.node(1).raft().unwrap().clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let weak = Arc::downgrade(&node.snapshots);
+    node.snapshots
+        .set_build_hook(Some(Arc::new(move |_: &Path| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let until = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < until && !weak.upgrade().is_some_and(|s| s.cancel_requested()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })));
+    let c = tb.client(1);
+    for i in 0..6 {
+        let f = small_file(i);
+        c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+    }
+    entered_rx
+        .recv_timeout(CLUSTER_WAIT)
+        .expect("a build reached the export");
+    assert!(node.snapshots.build_state().running());
+    drop(c);
+    let t = Instant::now();
+    tb.node_mut(1).stop();
+    assert!(
+        t.elapsed() < Duration::from_secs(15),
+        "the stop waited {:?} for the build",
+        t.elapsed()
+    );
+    let st = node.snapshots.build_state();
+    assert_eq!(
+        (st.started, st.finished, st.cancelled, st.failed),
+        (1, 1, 1, 0),
+        "{st:?}"
+    );
+    assert_eq!(snapshot_temps(&node), Vec::<String>::new(), "temp removed");
+    drop(node);
+    tb.node_mut(1).restart();
+    let node = tb.node(1).raft().unwrap().clone();
+    let c = tb.client(1);
+    for i in 10..16 {
+        let f = small_file(i);
+        c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+    }
+    poll_until("a snapshot after the restart", || {
+        node.metrics().snapshot.is_some()
+    });
+    assert_eq!(node.snapshots.build_state().cancelled, 0);
+}
+
 /// Issue #330: with the disk guard off (the `--db` default) a build still
 /// needs room for a full copy of the store: without it, it is postponed
 /// (never started, so it cannot fill the disk), and built once space frees.

@@ -15,7 +15,7 @@
 //! | `Corrupt`                                                   | `DATA_LOSS`           |
 //! | `DeadlineExceeded`                                          | `DEADLINE_EXCEEDED`   |
 //! | `Storage` (disk full)                                       | `RESOURCE_EXHAUSTED`  |
-//! | `Storage` (other), `OpenFailed`                             | `INTERNAL`            |
+//! | `Storage` (other), `OpenFailed`, `Cancelled` (as `Storage`)  | `INTERNAL`            |
 //! | `Unauthenticated` (ADR 0012)                                | `UNAUTHENTICATED`     |
 //! | `PermissionDenied` (ADR 0012)                               | `PERMISSION_DENIED`   |
 //!
@@ -227,7 +227,7 @@ impl WireError {
                         Code::Internal
                     }
                 }
-                StoreError::OpenFailed { .. } => Code::Internal,
+                StoreError::OpenFailed { .. } | StoreError::Cancelled(_) => Code::Internal,
                 StoreError::NotLeader { .. } | StoreError::NoLeader { .. } => Code::Unavailable,
                 StoreError::Protocol(_) => Code::FailedPrecondition,
                 StoreError::DeadlineExceeded(_) => Code::DeadlineExceeded,
@@ -285,6 +285,10 @@ impl WireError {
                     })
                 }
                 StoreError::Storage(msg) => K::Storage(d::Storage { msg: msg.clone() }),
+                // Server-internal (issue #337: a snapshot build stopped by a
+                // shutdown or an install); should one ever leak it travels
+                // as the storage error it is, with its text.
+                StoreError::Cancelled(_) => K::Storage(d::Storage { msg: e.to_string() }),
                 StoreError::SnapshotExpired {
                     age_secs,
                     max_age_secs,
@@ -601,6 +605,7 @@ pub fn wire_view(e: &StoreError) -> WireError {
         }
         StoreError::Protocol(m) => return WireError::Protocol(m.clone()),
         StoreError::DeadlineExceeded(m) => StoreError::DeadlineExceeded(m.clone()),
+        StoreError::Cancelled(m) => StoreError::Cancelled(m.clone()),
     })
 }
 

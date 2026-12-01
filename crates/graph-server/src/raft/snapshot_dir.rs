@@ -32,10 +32,18 @@
 //! file, so a meta never describes a different file of the same name and a
 //! file being streamed is never replaced. The current pair is chosen by the
 //! meta's contents, not its name.
+//!
+//! Cancellation (issue #337): every build exports with its own
+//! [`CancelToken`]. A snapshot install ([`begin_install`](SnapshotDir::begin_install))
+//! and the node's shutdown ([`shut_down`](SnapshotDir::shut_down)) cancel
+//! the running builds, which stop within a few rows, release the store's
+//! read lock and remove their temp file; a build started meanwhile starts
+//! cancelled. A cancelled build is counted apart (`BuildState::cancelled`),
+//! not as a failure.
 use super::types::{LogId, SnapshotFile, SnapshotMeta, StoredMembership, TypeConfig};
 use crate::disk::DiskGuard;
 use crate::slot::StoreSlot;
-use graph_store::{StoreError, V2Store};
+use graph_store::{CancelToken, ExportProgress, StoreError, V2Store};
 use openraft::Snapshot;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -156,6 +164,60 @@ pub struct SnapshotDir {
     /// Why snapshots are blocked now (set by the snapshot policy; shown by
     /// `cluster status`).
     blocked: std::sync::Mutex<Option<String>>,
+    /// The running builds' cancel tokens, installs under way and the
+    /// shutdown flag (issue #337).
+    cancels: std::sync::Mutex<Cancels>,
+    /// The running builds' latest progress, by build (issue #337): fed by
+    /// the export's callback, read by the progress log and
+    /// [`build_progress`](Self::build_progress).
+    progress_now: ProgressMap,
+}
+
+/// The running builds' latest progress, by build id.
+type ProgressMap = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64, BuildProgress>>>;
+
+/// What cancels builds (issue #337).
+#[derive(Default)]
+struct Cancels {
+    next_id: u64,
+    running: Vec<(u64, CancelToken)>,
+    installs: u32,
+    shut_down: bool,
+}
+
+/// A running build's progress, from its export's callback (issue #337).
+#[derive(Debug, Clone)]
+pub struct BuildProgress {
+    /// The export's own counts (bytes, rows, tables, and their totals).
+    pub export: ExportProgress,
+    /// The store file's size when the build started.
+    pub store_bytes: u64,
+    pub started: std::time::Instant,
+}
+
+impl BuildProgress {
+    /// Copied bytes against the store file's size, clamped to 100. An
+    /// approximation: the copy leaves out free pages and page overhead
+    /// (issue #339 owns a better denominator).
+    pub fn approx_percent(&self) -> u64 {
+        self.export
+            .bytes_written
+            .saturating_mul(100)
+            .checked_div(self.store_bytes)
+            .unwrap_or(0)
+            .min(100)
+    }
+}
+
+/// Holds off builds while a snapshot install runs
+/// ([`SnapshotDir::begin_install`]).
+pub struct Installing<'a>(&'a SnapshotDir);
+
+impl Drop for Installing<'_> {
+    fn drop(&mut self) {
+        let mut c = self.0.lock_cancels();
+        c.installs = c.installs.saturating_sub(1);
+    }
 }
 
 /// A temp file removed when dropped (every error path); a no-op once the
@@ -191,6 +253,9 @@ pub struct BuildState {
     pub consecutive_failures: u32,
     /// The last failure's error.
     pub last_error: Option<String>,
+    /// Builds cancelled (by a snapshot install or the node's shutdown,
+    /// issue #337): ended, but neither failed nor successful.
+    pub cancelled: u64,
     /// How long the last successful build took.
     pub last_duration: Option<std::time::Duration>,
 }
@@ -263,7 +328,97 @@ impl SnapshotDir {
             progress_every: std::sync::Mutex::new(BUILD_PROGRESS_EVERY),
             progress_reports: AtomicU64::new(0),
             blocked: std::sync::Mutex::new(None),
+            cancels: Default::default(),
+            progress_now: Default::default(),
         })
+    }
+
+    fn lock_cancels(&self) -> std::sync::MutexGuard<'_, Cancels> {
+        self.cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A snapshot install is starting (issue #337): cancel the running
+    /// builds, whose read lock on the store would hold the install's swap
+    /// back for the rest of their copy, and start any build cancelled until
+    /// the returned guard is dropped. The installed snapshot supersedes
+    /// what they would have built.
+    pub fn begin_install(&self) -> Installing<'_> {
+        let mut c = self.lock_cancels();
+        c.installs += 1;
+        let n = c.running.len();
+        for (_, t) in &c.running {
+            t.cancel();
+        }
+        drop(c);
+        if n > 0 {
+            tracing::info!(
+                builds = n,
+                "a snapshot install cancels the running snapshot build"
+            );
+        }
+        Installing(self)
+    }
+
+    /// The node is shutting down (issue #337): cancel the running builds
+    /// and every later one, so the store can close without waiting for a
+    /// copy to finish. Never undone (a restart opens a new directory
+    /// handle).
+    pub fn shut_down(&self) {
+        let mut c = self.lock_cancels();
+        c.shut_down = true;
+        let n = c.running.len();
+        for (_, t) in &c.running {
+            t.cancel();
+        }
+        drop(c);
+        if n > 0 {
+            tracing::info!(builds = n, "shutdown cancels the running snapshot build");
+        }
+    }
+
+    /// Whether a running build was asked to stop (tests: a [`BuildHook`]
+    /// standing for a long export polls it like the export polls its
+    /// token).
+    pub fn cancel_requested(&self) -> bool {
+        self.lock_cancels()
+            .running
+            .iter()
+            .any(|(_, t)| t.is_cancelled())
+    }
+
+    /// The latest progress of the most recently started running build
+    /// (`None`: no build is copying).
+    pub fn build_progress(&self) -> Option<BuildProgress> {
+        self.progress_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .next_back()
+            .cloned()
+    }
+
+    /// Register a starting build's token (cancelled at once while an
+    /// install runs or after shutdown).
+    fn register_build(&self) -> (u64, CancelToken) {
+        let mut c = self.lock_cancels();
+        c.next_id += 1;
+        let id = c.next_id;
+        let token = CancelToken::new();
+        if c.shut_down || c.installs > 0 {
+            token.cancel();
+        }
+        c.running.push((id, token.clone()));
+        (id, token)
+    }
+
+    fn unregister_build(&self, id: u64) {
+        self.lock_cancels().running.retain(|(i, _)| *i != id);
+        self.progress_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
     }
 
     /// Set (or clear) the hook told about each new build.
@@ -580,9 +735,15 @@ impl SnapshotDir {
     /// an index that already has a complete pair reuses it.
     ///
     /// Every build is counted in [`build_state`](Self::build_state) (started,
-    /// then finished, or failed with its error), logs its progress every
-    /// [`BUILD_PROGRESS_EVERY`] while it runs (bytes written against the
-    /// store's size), and removes its temp file on every error path.
+    /// then finished, or failed with its error, or cancelled), logs its
+    /// progress every [`BUILD_PROGRESS_EVERY`] while it runs (from the
+    /// export's progress callback: bytes copied against the store's size,
+    /// tables and rows done), and removes its temp file on every error path.
+    ///
+    /// A build cancelled by an install or the shutdown (issue #337) stops
+    /// within a few rows of its copy and answers [`StoreError::Cancelled`];
+    /// it counts in `cancelled`, not `failed`, and does not touch
+    /// `consecutive_failures`.
     ///
     /// The disk guard ([`set_disk_guard`](Self::set_disk_guard)) is checked
     /// first: a build without room for one copy of the store is refused
@@ -594,6 +755,31 @@ impl SnapshotDir {
     pub fn build(&self, slot: &StoreSlot) -> Result<Snapshot<TypeConfig>, StoreError> {
         let started = std::time::Instant::now();
         self.with_state(|st| st.started += 1);
+        let (id, token) = self.register_build();
+        let r = self.build_registered(slot, started, id, &token);
+        self.unregister_build(id);
+        r
+    }
+
+    fn build_registered(
+        &self,
+        slot: &StoreSlot,
+        started: std::time::Instant,
+        id: u64,
+        token: &CancelToken,
+    ) -> Result<Snapshot<TypeConfig>, StoreError> {
+        if token.is_cancelled() {
+            let e = StoreError::Cancelled(
+                "snapshot build not started: the node is shutting down or installing a snapshot"
+                    .into(),
+            );
+            self.with_state(|st| {
+                st.finished += 1;
+                st.cancelled += 1;
+            });
+            tracing::info!(error = %e, "snapshot build cancelled before it started");
+            return Err(e);
+        }
         if let Err(e) = self.check_disk() {
             self.with_state(|st| {
                 st.finished += 1;
@@ -606,7 +792,7 @@ impl SnapshotDir {
             );
             return Err(e);
         }
-        let r = self.build_inner(slot, started);
+        let r = self.build_inner(slot, started, id, token);
         let took = started.elapsed();
         self.with_state(|st| {
             st.finished += 1;
@@ -615,6 +801,7 @@ impl SnapshotDir {
                     st.consecutive_failures = 0;
                     st.last_duration = Some(took);
                 }
+                Err(StoreError::Cancelled(_)) => st.cancelled += 1,
                 Err(e) => {
                     st.failed += 1;
                     st.consecutive_failures = st.consecutive_failures.saturating_add(1);
@@ -627,6 +814,11 @@ impl SnapshotDir {
                 index = s.meta.last_log_id.map_or(0, |l| l.index),
                 took_ms = took.as_millis() as u64,
                 "snapshot built"
+            ),
+            Err(e @ StoreError::Cancelled(_)) => tracing::info!(
+                error = %e,
+                took_ms = took.as_millis() as u64,
+                "snapshot build cancelled; its temp file was removed"
             ),
             Err(e) => tracing::error!(
                 error = %e,
@@ -650,35 +842,42 @@ impl SnapshotDir {
         }
     }
 
-    /// A thread logging a running build's progress every `progress_every`
-    /// until the returned guard is dropped.
-    fn progress(&self, tmp: &Path, store_bytes: u64, started: std::time::Instant) -> Progress<'_> {
+    /// A thread logging build `id`'s progress (as its export last reported
+    /// it, issue #337) every `progress_every` until the returned guard is
+    /// dropped. It keeps logging the last counts while the build is past
+    /// its export (a parked test hook, the promote).
+    fn progress(&self, id: u64) -> Progress<'_> {
         let every = *self
             .progress_every
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let tmp = tmp.to_path_buf();
+        let now = std::sync::Arc::clone(&self.progress_now);
         let thread = std::thread::Builder::new()
             .name("snapshot-progress".into())
             .spawn(move || {
                 let mut n = 0u64;
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(every) {
-                    let written = std::fs::metadata(&tmp).map_or(0, |m| m.len());
-                    // Approximate: the copy leaves out the store's free
-                    // pages, so it ends below 100; clamped in case not.
-                    let approx_percent = written
-                        .saturating_mul(100)
-                        .checked_div(store_bytes)
-                        .unwrap_or(0)
-                        .min(100);
+                    let Some(p) = now
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&id)
+                        .cloned()
+                    else {
+                        continue;
+                    };
                     tracing::info!(
-                        written,
-                        store_bytes,
-                        approx_percent,
-                        elapsed_s = started.elapsed().as_secs(),
-                        "snapshot build in progress (the copy is at most about as large as \
-                         the store file)"
+                        written = p.export.bytes_written,
+                        store_bytes = p.store_bytes,
+                        approx_percent = p.approx_percent(),
+                        tables_done = p.export.tables_done,
+                        tables_total = p.export.tables_total,
+                        rows_written = p.export.rows_written,
+                        rows_total = p.export.rows_total,
+                        table = %p.export.table,
+                        elapsed_s = p.started.elapsed().as_secs(),
+                        "snapshot build in progress (written: key and value bytes copied, \
+                         against the store file's size)"
                     );
                     n += 1;
                 }
@@ -696,6 +895,8 @@ impl SnapshotDir {
         &self,
         slot: &StoreSlot,
         started: std::time::Instant,
+        id: u64,
+        token: &CancelToken,
     ) -> Result<Snapshot<TypeConfig>, StoreError> {
         let tmp = TempFile(self.temp_path("snap-build"));
         let store_bytes = std::fs::metadata(slot.path()).map_or(0, |m| m.len());
@@ -705,19 +906,39 @@ impl SnapshotDir {
             "snapshot build started (a full copy of the store)"
         );
         {
-            let _progress = self.progress(&tmp.0, store_bytes, started);
+            let _progress = self.progress(id);
             let hook = self
                 .build_hook
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
+            let now = &self.progress_now;
+            let mut report = |p: &ExportProgress| {
+                now.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        id,
+                        BuildProgress {
+                            export: p.clone(),
+                            store_bytes,
+                            started,
+                        },
+                    );
+            };
             slot.with_store(|s| {
-                s.export_snapshot(&tmp.0)?;
+                s.export_snapshot_with(&tmp.0, token, &mut report)?;
                 match &hook {
                     Some(h) => h(&tmp.0),
                     None => Ok(()),
                 }
             })?;
+        }
+        // Cancelled after the copy committed (or while a test hook stood
+        // for a long export): the install or the shutdown supersedes it.
+        if token.is_cancelled() {
+            return Err(StoreError::Cancelled(
+                "snapshot build cancelled after its copy; the copy was removed".into(),
+            ));
         }
         let (last, membership) = {
             let copy = V2Store::open(&tmp.0)?;
