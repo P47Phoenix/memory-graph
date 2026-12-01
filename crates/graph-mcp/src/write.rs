@@ -120,10 +120,15 @@ pub struct WriteAccess {
     root: PathBuf,
     /// The root as given, made absolute but not canonicalised (symlinks
     /// kept). An absolute argument spelled through the same symlinked
-    /// folder (macOS `/var` -> `/private/var`, a Windows 8.3 short name)
+    /// folder (macOS `/var` -> `/private/var`, a Windows junction, or an
+    /// 8.3 short name when the root itself was typed with that short name)
     /// is lexically inside this one but not inside `root`; it is accepted
     /// by [`Self::lexical`] and then checked against `root` once
-    /// canonicalised, like any other path (#350).
+    /// canonicalised, like any other path (#350). In stdio `mcp` mode a
+    /// `WriteAccess` is built once, so if a symlink in the given root's
+    /// ancestry is retargeted later, paths spelled through `given` still
+    /// map to the old canonical `root`: they stay inside it, so that is no
+    /// escape. `serve` builds a new one per call.
     given: PathBuf,
     writer: Box<dyn McpWriter>,
     /// The database's own files, never indexed ([`Self::with_excluded`]).
@@ -263,8 +268,7 @@ impl WriteAccess {
             let plain_p = plain(p);
             [&self.root, &self.given]
                 .into_iter()
-                .flat_map(|r| [plain(r), r.clone()])
-                .find_map(|r| plain_p.strip_prefix(&r).ok().map(Path::to_path_buf))?
+                .find_map(|r| plain_p.strip_prefix(plain(r)).ok().map(Path::to_path_buf))?
         } else {
             p.to_path_buf()
         };
@@ -732,6 +736,48 @@ mod tests {
         let v = w.index_path("o", "r", ".", false).unwrap();
         assert_eq!(v["indexed"], 0, "{v}");
         assert_eq!(v["skipped"][0]["reason"], "symlink", "{v}");
+    }
+
+    /// #350 on Windows: a root given through a directory junction differs
+    /// from its canonical form by more than the `\\?\` prefix; absolute
+    /// paths through the junction and through its target are both accepted.
+    #[cfg(windows)]
+    #[test]
+    fn a_junctioned_index_root_accepts_paths_through_the_junction() {
+        let outer = tempfile::tempdir().unwrap();
+        let real = outer.path().join("real");
+        std::fs::create_dir_all(real.join("root/sub")).unwrap();
+        std::fs::create_dir_all(real.join("secret")).unwrap();
+        let alias = outer.path().join("alias");
+        let st = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&alias)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{st:?}");
+        let w = WriteAccess::new(&alias.join("root"), Box::new(Nothing)).unwrap();
+        assert!(plain(w.root()).starts_with(plain(&std::fs::canonicalize(&real).unwrap())));
+        assert!(
+            !plain(w.root()).starts_with(&alias),
+            "{}",
+            w.root().display()
+        );
+        for base in [alias.join("root"), real.join("root")] {
+            let sub = base.join("sub");
+            assert_eq!(
+                w.resolve("index_path", sub.to_str().unwrap()).unwrap().1,
+                "sub",
+                "{}",
+                sub.display()
+            );
+            assert!(w
+                .resolve("index_path", base.join(r"..\secret").to_str().unwrap())
+                .is_err());
+        }
+        assert!(w
+            .resolve("index_path", alias.join("secret").to_str().unwrap())
+            .is_err());
     }
 
     #[cfg(windows)]
