@@ -326,10 +326,7 @@ fn raft_log_gate(db_mode: bool) {
     let (log, snaps) = if db_mode {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("g.redb");
-        serve
-            .arg("--db")
-            .arg(&db)
-            .args(["--listen", "127.0.0.1:0"]);
+        serve.arg("--db").arg(&db).args(["--listen", "127.0.0.1:0"]);
         (dir.join("g.redb.raft.redb"), dir.join("g.redb.snapshots"))
     } else {
         serve.arg("--data-dir").arg(&dir).args([
@@ -433,7 +430,11 @@ fn raft_log_gate(db_mode: bool) {
         "raft size gate ({}): source={source_bytes} B, raft.redb before snapshot={before} B \
          ({:.2}x), after snapshot at {snap_index} + purge={after} B ({ratio:.2}x), snapshots \
          dir {snap_bytes} B",
-        if db_mode { "--db, reference" } else { "--data-dir, copy" },
+        if db_mode {
+            "--db, reference"
+        } else {
+            "--data-dir, copy"
+        },
         before as f64 / source_bytes as f64
     );
     if db_mode {
