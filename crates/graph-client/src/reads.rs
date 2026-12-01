@@ -3,7 +3,7 @@
 //! (view = its handle). Every function is one RPC, except the unbounded
 //! searches, which page to completion under a snapshot handle when the
 //! server applied its default limit.
-use crate::conn::{store_client, Conn, Kind};
+use crate::conn::{store_client, Conn, Kind, Requires};
 use graph_core::{Node, NodeId, NodeKind};
 use graph_proto::convert::enum_i32;
 use graph_proto::{pb, ConvertError, ReadMeta, View};
@@ -269,18 +269,18 @@ async fn search_symbols_page(
 ) -> Result<(Vec<SymbolHit>, bool)> {
     // ADR 0011 D6: an older server reads `*get*` as the prefix `*get` and
     // silently answers nothing, so an infix or suffix pattern goes only to
-    // a server that lists the capability.
-    if graph_store::parse_symbol_pattern(&q.pattern)?.needs_infix_capability()
-        && !c
-            .hello()
-            .capabilities
-            .iter()
-            .any(|k| k == graph_store::CAPABILITY_SYMBOL_INFIX)
-    {
-        return Err(StoreError::Rejected(
-            "this server does not support infix symbol search; upgrade it".into(),
-        ));
-    }
+    // a server that lists the capability (checked per attempt, so also
+    // after a failover to an older server, issue #343).
+    let requires = graph_store::parse_symbol_pattern(&q.pattern)?
+        .needs_infix_capability()
+        .then_some(Requires {
+            capability: graph_store::CAPABILITY_SYMBOL_INFIX,
+            missing: || {
+                StoreError::Rejected(
+                    "this server does not support infix symbol search; upgrade it".into(),
+                )
+            },
+        });
     let req = pb::SearchSymbolsRequest {
         view: view_of(view),
         query: Some(q.clone().into()),
@@ -290,7 +290,7 @@ async fn search_symbols_page(
     // before tonic's own detail-less timeout would fire).
     let deadline = std::time::Instant::now() + c.read_deadline();
     let r = c
-        .read_call(view, |ch| {
+        .read_call_requiring(view, requires, |ch| {
             let mut req = tonic::Request::new(req.clone());
             req.set_timeout(
                 deadline
@@ -308,8 +308,8 @@ async fn search_symbols_page(
 /// `OpenSnapshot`; `linearizable`: the server runs the read barrier first.
 /// The handle is pinned to the node that opened it: its reads go there.
 pub async fn open_snapshot(c: &Conn, linearizable: bool) -> Result<u64> {
-    let (r, endpoint) = c
-        .call_at(Kind::Read, None, |ch| async move {
+    let (r, hello) = c
+        .call_at(Kind::Read, None, None, |ch| async move {
             let mut req = tonic::Request::new(pb::OpenSnapshotRequest {});
             if linearizable {
                 req.metadata_mut().insert(
@@ -321,7 +321,7 @@ pub async fn open_snapshot(c: &Conn, linearizable: bool) -> Result<u64> {
         })
         .await?;
     let id = r.into_inner().snapshot_id;
-    c.pin(id, &endpoint)?;
+    c.pin(id, hello)?;
     Ok(id)
 }
 

@@ -62,7 +62,10 @@ pub use scope::{permission_denied, ReadOpts, ReadScope, ScopeRules, ScopedView};
 pub use v2::precheck_reads;
 pub use v2::UPGRADABLE_SCHEMA_VERSIONS;
 pub use v2::V2_SCHEMA_VERSION as SCHEMA_VERSION;
-pub use v2::{CompactStats, MarkedCommitHook, RaftMarker, V2Snapshot, V2Store, VacuumStats};
+pub use v2::{
+    estimate_compacted_bytes, CompactEstimate, CompactStats, MarkedCommitHook, RaftMarker,
+    V2Snapshot, V2Store, VacuumStats, DEFAULT_COMPACT_MIN_RECLAIM_PERCENT,
+};
 
 /// Schema versions stamped by the retired per-node format. A file carrying
 /// one of these is refused with [`StoreError::LegacyFormat`]; the range is

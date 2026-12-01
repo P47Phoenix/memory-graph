@@ -1036,9 +1036,20 @@ impl pb::admin_server::Admin for AdminService {
 
     async fn compact(
         &self,
-        _req: Request<pb::CompactRequest>,
+        req: Request<pb::CompactRequest>,
     ) -> Result<Response<pb::CompactResponse>, Status> {
-        let stats = self.ctx.blocking(|slot| slot.compact()).await?;
+        let req = req.into_inner();
+        // #349: no threshold (an older client) keeps the old behaviour, an
+        // unconditional compact; new clients always send one (15 by
+        // default).
+        let (min, force) = match req.min_reclaim_percent {
+            Some(min) => (min, req.force),
+            None => (0, true),
+        };
+        let stats = self
+            .ctx
+            .blocking(move |slot| slot.compact_with(min, force))
+            .await?;
         Ok(Response::new(pb::CompactResponse {
             stats: Some(stats.into()),
         }))

@@ -90,19 +90,54 @@ pub enum Kind {
     Write,
 }
 
+/// A capability (ADR 0011 D6) the server must list in `Hello` before a
+/// call is sent to it, and the error answered when it does not. Checked on
+/// every attempt against the `Hello` of the endpoint that attempt goes to,
+/// so a call that fails over to an older server (issue #343) is refused
+/// with that error instead of reaching it.
+#[derive(Debug, Clone, Copy)]
+pub struct Requires {
+    pub capability: &'static str,
+    pub missing: fn() -> StoreError,
+}
+
+impl Requires {
+    fn met_by(&self, hello: &HelloInfo) -> bool {
+        hello.capabilities.iter().any(|c| c == self.capability)
+    }
+}
+
+/// Where unpinned calls go. The endpoint, its channel and its `Hello` are
+/// swapped together under one lock, so no caller ever pairs an endpoint
+/// with another server's `Hello`.
 struct Active {
     endpoint: String,
     channel: Channel,
+    /// This endpoint's `Hello`; `None` right after a switch (rotation or a
+    /// `NotLeader` redirect) until the next call verifies it (issue #343).
+    hello: Option<Arc<HelloInfo>>,
+    /// The last `Hello` verified on any endpoint (what [`Conn::hello`]
+    /// reports while the active endpoint is not yet verified).
+    last_hello: Arc<HelloInfo>,
+    /// Bumped by every switch: a verification installs its `Hello` only if
+    /// no other switch happened while it was in flight.
+    epoch: u64,
+}
+
+/// A snapshot handle's node, with the `Hello` that node answered.
+struct Pinned {
+    endpoint: String,
+    channel: Channel,
+    hello: Arc<HelloInfo>,
 }
 
 pub struct Conn {
     cfg: ClientConfig,
     active: RwLock<Active>,
-    hello: HelloInfo,
     reads: Arc<ReadLog>,
     /// Open snapshot handles and the endpoint each was opened on: a handle
     /// is node-local (ADR 0004 D8), so its reads go there and never rotate.
-    pins: Mutex<HashMap<u64, Active>>,
+    pins: Mutex<HashMap<u64, Pinned>>,
 }
 
 /// The connect timeout of the first, no-retry pass over several endpoints.
@@ -320,7 +355,7 @@ impl Conn {
                 let channel = lazy(&ep, timeout, &cfg)?;
                 match Self::hello_on(&ep, &channel, &cfg, retry).await {
                     Ok(h) => {
-                        let hello = HelloInfo::from((h, ep.clone()));
+                        let hello = Arc::new(HelloInfo::from((h, ep.clone())));
                         // Later calls get the full connect timeout.
                         let channel = if retry {
                             channel
@@ -332,8 +367,10 @@ impl Conn {
                             active: RwLock::new(Active {
                                 endpoint: ep,
                                 channel,
+                                hello: Some(Arc::clone(&hello)),
+                                last_hello: hello,
+                                epoch: 0,
                             }),
-                            hello,
                             reads: Arc::default(),
                             pins: Mutex::default(),
                         });
@@ -369,37 +406,9 @@ impl Conn {
         let deadline = Instant::now() + cfg.retry.budget;
         let mut attempt = 0u32;
         loop {
-            let r = client
-                .hello(pb::HelloRequest {
-                    protocol_version: PROTOCOL_VERSION,
-                    client_version: cfg.client_version.clone(),
-                })
-                .await;
+            let r = client.hello(hello_request(cfg)).await;
             match r {
-                Ok(resp) => {
-                    let h = resp.into_inner();
-                    if h.protocol_version != PROTOCOL_VERSION {
-                        return Err(StoreError::Protocol(format!(
-                            "server speaks protocol version {}, this client speaks {PROTOCOL_VERSION}",
-                            h.protocol_version
-                        )));
-                    }
-                    // ADR 0012 D7: a trimmed answer (no server version)
-                    // means the server did not accept this client's
-                    // credential, or it sent none.
-                    if h.auth_required && h.server_version.is_empty() {
-                        return Err(StoreError::Unauthenticated(
-                            if cfg.credentials.is_none() {
-                                "server requires a token: set --token-file or \
-                                 MEMORY_GRAPH_TOKEN_FILE"
-                            } else {
-                                "the token was refused"
-                            }
-                            .into(),
-                        ));
-                    }
-                    return Ok(h);
-                }
+                Ok(resp) => return check_hello(resp.into_inner(), cfg),
                 Err(st) if retry && st.code() == Code::Unavailable && st.details().is_empty() => {
                     let delay = jitter(&cfg.retry, attempt);
                     if Instant::now() + delay > deadline {
@@ -413,8 +422,16 @@ impl Conn {
         }
     }
 
-    pub fn hello(&self) -> &HelloInfo {
-        &self.hello
+    /// The `Hello` of the active endpoint, or, right after a switch that
+    /// no call has verified yet, the last one verified (its `endpoint`
+    /// says which server it came from). Informational only: what a call
+    /// requires is checked per attempt ([`Requires`]).
+    pub fn hello(&self) -> Arc<HelloInfo> {
+        let a = self
+            .active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(a.hello.as_ref().unwrap_or(&a.last_hello))
     }
 
     pub fn config(&self) -> &ClientConfig {
@@ -448,17 +465,30 @@ impl Conn {
     /// every write is idempotent on a resend of the same request (ADR 0004
     /// D2/D7). Reads under a snapshot handle never rotate (see
     /// [`pin`](Self::pin)).
-    fn rotate(&self) {
+    ///
+    /// `from_epoch` is the epoch of the active endpoint the failed attempt
+    /// used: the rotation happens only if no other switch happened since
+    /// (a compare-and-swap), so several callers failing on the same node
+    /// at once move the connection one step, not back and forth.
+    fn rotate(&self, from_epoch: u64) {
         let eps = &self.cfg.endpoints;
         if eps.len() < 2 {
             return;
         }
-        let (cur, _) = self.channel();
+        let mut a = self
+            .active
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if a.epoch != from_epoch {
+            return;
+        }
         let next = eps
             .iter()
-            .position(|e| *e == cur)
+            .position(|e| *e == a.endpoint)
             .map_or(0, |i| (i + 1) % eps.len());
-        let _ = self.switch_to(&eps[next]);
+        if let Ok(channel) = lazy(&eps[next], self.cfg.connect_timeout, &self.cfg) {
+            switch_locked(&mut a, &eps[next], channel);
+        }
     }
 
     /// The active endpoint (where unpinned calls go now).
@@ -466,22 +496,25 @@ impl Conn {
         self.channel().0
     }
 
-    /// Pin snapshot handle `id` to `endpoint`, the node it was opened on.
-    pub fn pin(&self, id: u64, endpoint: &str) -> Result<(), StoreError> {
+    /// Pin snapshot handle `id` to the node it was opened on: the one
+    /// that answered `hello` (its reads are checked against it).
+    pub fn pin(&self, id: u64, hello: Arc<HelloInfo>) -> Result<(), StoreError> {
         let (cur, ch) = self.channel();
+        let endpoint = hello.endpoint.clone();
         let channel = if cur == endpoint {
             ch
         } else {
-            lazy(endpoint, self.cfg.connect_timeout, &self.cfg)?
+            lazy(&endpoint, self.cfg.connect_timeout, &self.cfg)?
         };
         self.pins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 id,
-                Active {
-                    endpoint: endpoint.to_string(),
+                Pinned {
+                    endpoint,
                     channel,
+                    hello,
                 },
             );
         Ok(())
@@ -495,13 +528,18 @@ impl Conn {
             .remove(&id);
     }
 
-    /// The endpoint (and channel) snapshot handle `id` is pinned to.
-    pub fn pinned(&self, id: u64) -> Option<(String, Channel)> {
+    /// The endpoint, channel and `Hello` snapshot handle `id` is pinned to.
+    fn pinned(&self, id: u64) -> Option<Target> {
         self.pins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&id)
-            .map(|a| (a.endpoint.clone(), a.channel.clone()))
+            .map(|p| Target {
+                endpoint: p.endpoint.clone(),
+                channel: p.channel.clone(),
+                hello: Some(Arc::clone(&p.hello)),
+                epoch: 0,
+            })
     }
 
     /// Run a read of `view`: [`call`](Self::call) with `Kind::Read`, except
@@ -512,11 +550,28 @@ impl Conn {
         F: Fn(Channel) -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
+        self.read_call_requiring(view, None, f).await
+    }
+
+    /// [`read_call`](Self::read_call), sent only to a server whose `Hello`
+    /// lists `requires` (checked on every attempt).
+    pub async fn read_call_requiring<T, F, Fut>(
+        &self,
+        view: View,
+        requires: Option<Requires>,
+        f: F,
+    ) -> Result<T, StoreError>
+    where
+        F: Fn(Channel) -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
         let pin = match view {
             View::Snapshot(id) => self.pinned(id),
             View::Local | View::Linearizable => None,
         };
-        self.call_at(Kind::Read, pin, f).await.map(|(v, _)| v)
+        self.call_at(Kind::Read, pin, requires, f)
+            .await
+            .map(|(v, _)| v)
     }
 
     /// The read deadline (the retry budget, `--read-deadline`), sent as a
@@ -542,18 +597,108 @@ impl Conn {
         (a.endpoint.clone(), a.channel.clone())
     }
 
+    /// The active endpoint, its channel and its `Hello` (if verified), read
+    /// together under one lock.
+    fn target(&self) -> Target {
+        let a = self
+            .active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Target {
+            endpoint: a.endpoint.clone(),
+            channel: a.channel.clone(),
+            hello: a.hello.clone(),
+            epoch: a.epoch,
+        }
+    }
+
+    /// Make `addr` the active endpoint. Its `Hello` is unknown until the
+    /// next attempt verifies it ([`verify`](Self::verify)): no RPC is sent
+    /// here, so a switch never fails over again by itself.
     fn switch_to(&self, addr: &str) -> Result<(), StoreError> {
         let channel = lazy(addr, self.cfg.connect_timeout, &self.cfg)?;
         let mut a = self
             .active
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracing::info!(from = %a.endpoint, to = %addr, "switching to the leader");
-        *a = Active {
-            endpoint: addr.to_string(),
-            channel,
-        };
+        switch_locked(&mut a, addr, channel);
         Ok(())
+    }
+
+    /// Send `Hello` once (no retry, no rotation) to `t`'s endpoint, bounded
+    /// by `deadline` (with a small floor): a node that accepts the
+    /// connection but never answers fails the attempt with a detail-less
+    /// `DEADLINE_EXCEEDED`, which the retry loop handles like any lost
+    /// call. `Err(Ok(status))`: the RPC failed, and the caller treats the
+    /// status like a failed call's (retry, rotate, or report, within the
+    /// same deadline); `Err(Err(e))`: the server answered but is unusable
+    /// (another protocol version, or it refused the credential), final for
+    /// this call as at connect.
+    async fn hello_once(
+        &self,
+        t: &Target,
+        deadline: Instant,
+    ) -> Result<Arc<HelloInfo>, Result<Status, StoreError>> {
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .max(HELLO_TIMEOUT_FLOOR);
+        let mut req = tonic::Request::new(hello_request(&self.cfg));
+        req.set_timeout(wait);
+        let mut client = store_client(t.channel.clone());
+        let resp = match tokio::time::timeout(wait, client.hello(req)).await {
+            Ok(r) => r.map_err(Ok)?,
+            Err(_) => {
+                return Err(Ok(Status::deadline_exceeded(format!(
+                    "Hello to {} timed out",
+                    t.endpoint
+                ))))
+            }
+        };
+        let h = check_hello(resp.into_inner(), &self.cfg).map_err(Err)?;
+        Ok(Arc::new(HelloInfo::from((h, t.endpoint.clone()))))
+    }
+
+    /// [`hello_once`](Self::hello_once) to `t`, the active endpoint, and
+    /// install the answer as its `Hello` unless another switch happened
+    /// meanwhile (`t.epoch` is no longer the active one). `replace`: also
+    /// over an already verified `Hello` (a fresh check of a cached one);
+    /// otherwise only while it is still unverified.
+    async fn verify(
+        &self,
+        t: &Target,
+        deadline: Instant,
+        replace: bool,
+    ) -> Result<Arc<HelloInfo>, Result<Status, StoreError>> {
+        let hello = self.hello_once(t, deadline).await?;
+        let mut a = self
+            .active
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if a.epoch == t.epoch && (replace || a.hello.is_none()) {
+            if a.last_hello.cluster_id != hello.cluster_id {
+                tracing::warn!(
+                    endpoint = %t.endpoint,
+                    from = %a.last_hello.cluster_id,
+                    to = %hello.cluster_id,
+                    "the new endpoint belongs to another cluster"
+                );
+            }
+            a.hello = Some(Arc::clone(&hello));
+            a.last_hello = Arc::clone(&hello);
+        }
+        Ok(hello)
+    }
+
+    /// A `Hello` refused definitively (`e`: another protocol version, or a
+    /// refused credential) ends this call with `e`; unpinned and with
+    /// several endpoints, the connection first moves past that node, so a
+    /// long-lived client's next call tries the next one instead of staying
+    /// on it.
+    fn refused(&self, pinned: bool, epoch: u64, e: StoreError) -> StoreError {
+        if !pinned {
+            self.rotate(epoch);
+        }
+        e
     }
 
     /// Run `f` (which builds and awaits one RPC on the channel it is
@@ -574,13 +719,34 @@ impl Conn {
         F: Fn(Channel) -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        self.call_at(kind, None, f).await.map(|(v, _)| v)
+        self.call_at(kind, None, None, f).await.map(|(v, _)| v)
+    }
+
+    /// [`call`](Self::call), sent only to a server whose `Hello` lists
+    /// `requires`: checked on every attempt against the endpoint that
+    /// attempt goes to, so a failover to an older server answers
+    /// `requires.missing` and never sends the request there.
+    pub async fn call_requiring<T, F, Fut>(
+        &self,
+        kind: Kind,
+        requires: Requires,
+        f: F,
+    ) -> Result<T, StoreError>
+    where
+        F: Fn(Channel) -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
+        self.call_at(kind, None, Some(requires), f)
+            .await
+            .map(|(v, _)| v)
     }
 
     /// Send `f` once to the active endpoint: no retry, no endpoint
     /// rotation, no resend after a lost connection (for a long, non-
     /// idempotent-looking call such as `Admin.UploadSnapshot`, whose server
-    /// forwards to the leader itself).
+    /// forwards to the leader itself). It may reach an active endpoint
+    /// whose `Hello` is not yet verified after a switch; no call sent this
+    /// way requires a capability.
     pub async fn call_once<T, F, Fut>(&self, f: F) -> Result<T, StoreError>
     where
         F: FnOnce(Channel) -> Fut,
@@ -590,15 +756,24 @@ impl Conn {
         f(channel).await.map_err(|st| map_status(&endpoint, &st))
     }
 
-    /// [`call`](Self::call), also returning the endpoint that answered.
+    /// [`call`](Self::call), also returning the `Hello` of the endpoint
+    /// that answered (its `endpoint` names it).
     /// `pin`: send only there (a snapshot handle's node): no rotation, no
     /// `NotLeader` switch, `UNAVAILABLE` retried on the same endpoint.
-    pub async fn call_at<T, F, Fut>(
+    /// `requires`: see [`call_requiring`](Self::call_requiring).
+    ///
+    /// After a switch the first attempt sends `Hello` to the new endpoint
+    /// before the call itself (issue #343). That `Hello` is one RPC of the
+    /// same loop: when it fails, its status is handled exactly like a
+    /// failed call's (so it may rotate again), and the loop stays bounded
+    /// by the one deadline of this call; nothing recurses.
+    pub(crate) async fn call_at<T, F, Fut>(
         &self,
         kind: Kind,
-        pin: Option<(String, Channel)>,
+        pin: Option<Target>,
+        requires: Option<Requires>,
         f: F,
-    ) -> Result<(T, String), StoreError>
+    ) -> Result<(T, Arc<HelloInfo>), StoreError>
     where
         F: Fn(Channel) -> Fut,
         Fut: Future<Output = Result<T, Status>>,
@@ -611,10 +786,51 @@ impl Conn {
         let mut attempt = 0u32;
         let mut switches = 0u32;
         loop {
-            let (endpoint, channel) = pin.clone().unwrap_or_else(|| self.channel());
-            let st = match f(channel).await {
-                Ok(v) => return Ok((v, endpoint)),
-                Err(st) => st,
+            let t = pin.clone().unwrap_or_else(|| self.target());
+            let endpoint = t.endpoint.clone();
+            let epoch = t.epoch;
+            let pinned = pin.is_some();
+            let st = 'attempt: {
+                let mut fresh = false;
+                let mut hello = match &t.hello {
+                    Some(h) => Arc::clone(h),
+                    None => match self.verify(&t, deadline, false).await {
+                        Ok(h) => {
+                            fresh = true;
+                            h
+                        }
+                        Err(Ok(st)) => break 'attempt st,
+                        Err(Err(e)) => return Err(self.refused(pinned, epoch, e)),
+                    },
+                };
+                if let Some(r) = requires {
+                    if !fresh && !r.met_by(&hello) {
+                        // A cached `Hello` may describe a server that has
+                        // since stopped (the endpoint now answers nothing)
+                        // or been replaced: ask once more before refusing,
+                        // so a dead endpoint fails over instead. Cost:
+                        // while the server really lacks the capability,
+                        // each such call pays one extra Hello round trip
+                        // before it is refused.
+                        let again = if pinned {
+                            self.hello_once(&t, deadline).await
+                        } else {
+                            self.verify(&t, deadline, true).await
+                        };
+                        hello = match again {
+                            Ok(h) => h,
+                            Err(Ok(st)) => break 'attempt st,
+                            Err(Err(e)) => return Err(self.refused(pinned, epoch, e)),
+                        };
+                    }
+                    if !r.met_by(&hello) {
+                        return Err((r.missing)());
+                    }
+                }
+                match f(t.channel).await {
+                    Ok(v) => return Ok((v, hello)),
+                    Err(st) => st,
+                }
             };
             let wire = WireError::from(&st);
             if pin.is_some() {
@@ -643,13 +859,13 @@ impl Conn {
                 }
                 WireError::NoLeader { retry_after_ms } => {
                     switches = 0;
-                    self.rotate();
+                    self.rotate(epoch);
                     Duration::from_millis(*retry_after_ms)
                         .clamp(self.cfg.retry.base, self.cfg.retry.cap)
                 }
                 _ if retryable(kind, &st) || read_moves_on(kind, self.cfg.endpoints.len(), &st) => {
                     switches = 0;
-                    self.rotate();
+                    self.rotate(epoch);
                     jitter(&self.cfg.retry, attempt)
                 }
                 // The leader (asked directly or through a forward) refused
@@ -688,6 +904,62 @@ fn deadline_error(kind: Kind, endpoint: &str, st: &Status, retry: &RetryConfig) 
         }
         (Kind::Read, e) => e,
     }
+}
+
+/// Where one attempt goes: the active endpoint (with its `Hello`, `None`
+/// until verified after a switch) or a snapshot handle's pinned node.
+#[derive(Clone)]
+pub(crate) struct Target {
+    endpoint: String,
+    channel: Channel,
+    hello: Option<Arc<HelloInfo>>,
+    epoch: u64,
+}
+
+/// The shortest wait for a re-`Hello` even when the call's deadline has
+/// (nearly) passed: the loop's own deadline check ends the call after it.
+const HELLO_TIMEOUT_FLOOR: Duration = Duration::from_millis(50);
+
+/// Make `addr` (on `channel`) the active endpoint, with its `Hello`
+/// unverified and a new epoch, in the caller's one write lock.
+fn switch_locked(a: &mut Active, addr: &str, channel: Channel) {
+    tracing::info!(from = %a.endpoint, to = %addr, "switching endpoint");
+    a.endpoint = addr.to_string();
+    a.channel = channel;
+    a.hello = None;
+    a.epoch += 1;
+}
+
+fn hello_request(cfg: &ClientConfig) -> pb::HelloRequest {
+    pb::HelloRequest {
+        protocol_version: PROTOCOL_VERSION,
+        client_version: cfg.client_version.clone(),
+    }
+}
+
+/// Whether a server's `Hello` answer is usable: the same protocol version
+/// (else `Protocol`, CLI exit 5), and not trimmed for a missing or refused
+/// credential (ADR 0012 D7, else `Unauthenticated`).
+fn check_hello(h: pb::HelloResponse, cfg: &ClientConfig) -> Result<pb::HelloResponse, StoreError> {
+    if h.protocol_version != PROTOCOL_VERSION {
+        return Err(StoreError::Protocol(format!(
+            "server speaks protocol version {}, this client speaks {PROTOCOL_VERSION}",
+            h.protocol_version
+        )));
+    }
+    // ADR 0012 D7: a trimmed answer (no server version) means the server
+    // did not accept this client's credential, or it sent none.
+    if h.auth_required && h.server_version.is_empty() {
+        return Err(StoreError::Unauthenticated(
+            if cfg.credentials.is_none() {
+                "server requires a token: set --token-file or MEMORY_GRAPH_TOKEN_FILE"
+            } else {
+                "the token was refused"
+            }
+            .into(),
+        ));
+    }
+    Ok(h)
 }
 
 #[cfg(test)]
@@ -801,6 +1073,135 @@ mod tests {
                 "{attempt}: {d:?}"
             );
         }
+    }
+
+    /// A `Conn` on `endpoints` (the first active, with a placeholder
+    /// verified `Hello`) that has sent nothing. Needs a runtime context
+    /// (a lazy channel spawns its worker there).
+    fn offline_conn(endpoints: &[&str]) -> Conn {
+        let mut cfg = ClientConfig::new(endpoints[0]);
+        cfg.endpoints = endpoints.iter().map(|e| e.to_string()).collect();
+        let hello = Arc::new(HelloInfo {
+            protocol_version: PROTOCOL_VERSION,
+            server_version: "test".into(),
+            store_format_version: 0,
+            extractors_hash: String::new(),
+            node_id: 1,
+            leader_id: None,
+            leader_addr: None,
+            cluster_id: "placeholder".into(),
+            capabilities: Vec::new(),
+            auth_required: false,
+            endpoint: endpoints[0].into(),
+        });
+        let channel = lazy(endpoints[0], cfg.connect_timeout, &cfg).unwrap();
+        Conn {
+            active: RwLock::new(Active {
+                endpoint: endpoints[0].into(),
+                channel,
+                hello: Some(Arc::clone(&hello)),
+                last_hello: hello,
+                epoch: 0,
+            }),
+            cfg,
+            reads: Arc::default(),
+            pins: Mutex::default(),
+        }
+    }
+
+    /// Issue #343 review: a rotation is a compare-and-swap on the epoch the
+    /// failed attempt used, so many callers failing on the same node at
+    /// once move the connection exactly one step (not a -> b -> a), and the
+    /// new endpoint starts unverified.
+    #[test]
+    fn concurrent_failures_on_one_epoch_rotate_once() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let eps = ["127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"];
+        let c = Arc::new(rt.block_on(async { offline_conn(&eps) }));
+        let e0 = c.target().epoch;
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let (c, barrier, handle) =
+                    (Arc::clone(&c), Arc::clone(&barrier), rt.handle().clone());
+                std::thread::spawn(move || {
+                    let _g = handle.enter();
+                    barrier.wait();
+                    c.rotate(e0);
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let t = c.target();
+        assert_eq!(t.endpoint, eps[1]);
+        assert_eq!(t.epoch, e0 + 1);
+        assert!(t.hello.is_none(), "the new endpoint is unverified");
+        let _g = rt.enter();
+        c.rotate(e0);
+        assert_eq!(c.active_endpoint(), eps[1], "a stale epoch moves nothing");
+        c.rotate(t.epoch);
+        assert_eq!(c.active_endpoint(), eps[2]);
+        c.rotate(c.target().epoch);
+        assert_eq!(c.active_endpoint(), eps[0], "wraps around");
+    }
+
+    /// Issue #343 review: a re-`Hello` that answers after another switch
+    /// (its target's epoch is stale) installs nothing; one for the current
+    /// epoch installs its answer.
+    #[test]
+    fn a_stale_verification_installs_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let ts = graph_server::testing::TestServer::start(
+            &d.path().join("g.redb"),
+            vec![Box::new(graph_lang_rust::RustExtractor)],
+        );
+        let live = ts.endpoint();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let c = offline_conn(&["127.0.0.1:1", &live]);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            c.switch_to(&live).unwrap();
+            let stale = c.target();
+            c.switch_to(&live).unwrap();
+            let h = c.verify(&stale, deadline, false).await.unwrap();
+            assert_eq!(h.endpoint, live);
+            assert!(c.target().hello.is_none(), "stale: nothing installed");
+            assert_eq!(c.hello().cluster_id, "placeholder");
+            let current = c.target();
+            c.verify(&current, deadline, false).await.unwrap();
+            let installed = c.target().hello.expect("installed");
+            assert_eq!(installed.endpoint, live);
+            assert_eq!(c.hello().endpoint, live);
+        });
+    }
+
+    /// Issue #343 review: a fresh check of a cached `Hello` (`replace`)
+    /// overwrites the one stored for the current epoch.
+    #[test]
+    fn a_fresh_verification_replaces_a_cached_hello() {
+        let d = tempfile::tempdir().unwrap();
+        let ts = graph_server::testing::TestServer::start(
+            &d.path().join("g.redb"),
+            vec![Box::new(graph_lang_rust::RustExtractor)],
+        );
+        let live = ts.endpoint();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let c = offline_conn(&[&live, "127.0.0.1:1"]);
+            let cached = c.target();
+            assert_eq!(cached.hello.as_ref().unwrap().cluster_id, "placeholder");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let fresh = c.verify(&cached, deadline, true).await.unwrap();
+            let stored = c.target().hello.expect("still verified");
+            assert!(
+                Arc::ptr_eq(&stored, &fresh),
+                "the cached Hello was replaced"
+            );
+            assert_ne!(stored.cluster_id, "placeholder");
+            assert_eq!(c.hello().endpoint, live);
+        });
     }
 
     #[test]

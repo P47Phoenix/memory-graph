@@ -398,6 +398,20 @@ pub struct CompactStats {
     pub before_bytes: u64,
     #[prost(uint64, tag = "2")]
     pub after_bytes: u64,
+    /// #349 (added later; an older server leaves them unset): the compact was
+    /// skipped (estimated reclaim below `min_reclaim_percent`, not forced; the
+    /// file is unchanged, `after_bytes == before_bytes`), or forced; the
+    /// allocated bytes and estimated reclaim the decision used; the threshold.
+    #[prost(bool, tag = "3")]
+    pub skipped: bool,
+    #[prost(bool, tag = "4")]
+    pub forced: bool,
+    #[prost(uint64, tag = "5")]
+    pub live_bytes: u64,
+    #[prost(uint64, tag = "6")]
+    pub estimated_reclaim_bytes: u64,
+    #[prost(uint32, tag = "7")]
+    pub min_reclaim_percent: u32,
 }
 /// graph_core::SymbolDecl: a symbol declared by an extractor.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -3713,8 +3727,24 @@ pub struct SysInfoResponse {
     #[prost(string, tag = "1")]
     pub json: ::prost::alloc::string::String,
 }
+/// #349: the server compacts only when it estimates the compact reclaims at
+/// least `min_reclaim_percent` of the store file, or when `force` is set.
+/// Both fields were added later. A request without a threshold (an older
+/// client) keeps the old behaviour: an unconditional compact (reported as
+/// `forced`). New clients always send one, by default 15
+/// (`DEFAULT_COMPACT_MIN_RECLAIM_PERCENT`). An older server ignores both
+/// and always compacts (its response reports `skipped = false` and no
+/// estimate).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CompactRequest {}
+pub struct CompactRequest {
+    /// Unset: compact unconditionally (the pre-#349 behaviour). 0: compact
+    /// whatever the estimate. New clients send 15 unless told otherwise.
+    #[prost(uint32, optional, tag = "1")]
+    pub min_reclaim_percent: ::core::option::Option<u32>,
+    /// Compact whatever the estimate (`vacuum --force-compact`).
+    #[prost(bool, tag = "2")]
+    pub force: bool,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CompactResponse {
     #[prost(message, optional, tag = "1")]

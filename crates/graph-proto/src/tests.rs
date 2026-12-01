@@ -601,8 +601,19 @@ proptest! {
     }
 
     #[test]
-    fn compact_stats_round_trips(a in any::<u64>(), b in any::<u64>()) {
-        let s = CompactStats { before_bytes: a, after_bytes: b };
+    fn compact_stats_round_trips(
+        a in any::<u64>(), b in any::<u64>(), skipped in any::<bool>(), forced in any::<bool>(),
+        live in any::<u64>(), reclaim in any::<u64>(), min in any::<u32>(),
+    ) {
+        let s = CompactStats {
+            before_bytes: a,
+            after_bytes: b,
+            skipped,
+            forced,
+            live_bytes: live,
+            estimated_reclaim_bytes: reclaim,
+            min_reclaim_percent: min,
+        };
         prop_assert_eq!(CompactStats::from(pb::CompactStats::from(s)), s);
     }
 
@@ -760,6 +771,39 @@ fn same_wire_error(a: &WireError, b: &WireError) -> bool {
         (WireError::Protocol(a), WireError::Protocol(b)) => a == b,
         _ => false,
     }
+}
+
+// ------------------------------------------------- compact (#349) wire --
+
+/// The #349 fields are additive: an older client's empty `CompactRequest`
+/// decodes with no threshold (the server then compacts unconditionally, as
+/// before) and no force,
+/// and an older server's `CompactStats` (fields 1 and 2 only) decodes as a
+/// compact that ran, with no estimate.
+#[test]
+fn compact_fields_are_wire_compatible_with_older_peers() {
+    let req = pb::CompactRequest::decode(&[][..]).unwrap();
+    assert_eq!(req.min_reclaim_percent, None);
+    assert!(!req.force);
+    // An explicit 0 stays distinguishable from unset.
+    let zero = pb::CompactRequest {
+        min_reclaim_percent: Some(0),
+        force: false,
+    };
+    let back = pb::CompactRequest::decode(zero.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(back.min_reclaim_percent, Some(0));
+
+    // Field 1 = 100, field 2 = 40, as an older server encodes them.
+    let old = [0x08, 100, 0x10, 40];
+    let s = CompactStats::from(pb::CompactStats::decode(&old[..]).unwrap());
+    assert_eq!(
+        s,
+        CompactStats {
+            before_bytes: 100,
+            after_bytes: 40,
+            ..CompactStats::default()
+        }
+    );
 }
 
 // ------------------------------------------------------- code mapping --
