@@ -3903,15 +3903,25 @@ fn compact_with_skips_below_the_threshold_unless_forced() {
 fn estimate_compacted_bytes_follows_redb_growth() {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
+    const KIB: u64 = 1 << 10;
+    // Per region: 1 MiB + 64 KiB of header allowance; plus 64 KiB fixed.
+    let hdr = |regions: u64| regions * (MIB + 64 * KIB) + 64 * KIB;
     let est = estimate_compacted_bytes;
     assert_eq!(est(0), 4 * MIB, "the floor");
-    assert_eq!(est(3 * MIB), 4 * MIB + MIB);
-    assert_eq!(est(4 * MIB + 1), 8 * MIB + MIB);
-    assert_eq!(est(3 * GIB), 4 * GIB + MIB);
-    assert_eq!(est(4 * GIB), 4 * GIB + MIB);
-    assert_eq!(est(4 * GIB + 1), 8 * GIB + MIB);
-    assert_eq!(est(25 * GIB), 28 * GIB + MIB);
+    assert_eq!(est(3 * MIB), 4 * MIB + hdr(1));
+    assert_eq!(est(4 * MIB + 1), 8 * MIB + hdr(1));
+    assert_eq!(est(3 * GIB), 4 * GIB + hdr(1));
+    assert_eq!(est(4 * GIB), 4 * GIB + hdr(1));
+    assert_eq!(est(4 * GIB + 1), 8 * GIB + hdr(2));
+    assert_eq!(est(25 * GIB), 28 * GIB + hdr(7));
     assert_eq!(est(u64::MAX), u64::MAX, "saturates");
+    // The 135 MB fresh store QA measured (128 MiB usable, 12 KiB of header
+    // over 1 MiB) is not reclaimable.
+    let fresh = CompactEstimate::new(crate::SpaceUsage {
+        file_bytes: 135_278_592,
+        live_bytes: 110_194_688,
+    });
+    assert_eq!(fresh.reclaim_bytes, 0, "{fresh:?}");
 
     // The issue's runs: a 28 GiB file (7 regions) whose compact gained
     // nothing is not worth it; a 36 GiB file that compacted to 24 GiB is.
@@ -3926,7 +3936,7 @@ fn estimate_compacted_bytes_follows_redb_growth() {
     assert!(!quiet.should_compact(DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, false));
     assert!(quiet.should_compact(DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, true));
     let pruned = e(38_659_502_080, 23 * GIB);
-    assert_eq!(pruned.after_bytes, 24 * GIB + MIB);
+    assert_eq!(pruned.after_bytes, 24 * GIB + hdr(6));
     assert!(pruned.should_compact(DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, false));
     assert_eq!(pruned.reclaim_percent(), 33);
 
@@ -3940,6 +3950,10 @@ fn estimate_compacted_bytes_follows_redb_growth() {
     assert!(!x.should_compact(16, false));
     assert!(x.should_compact(0, false));
     assert_eq!(CompactEstimate::default().reclaim_percent(), 0);
+    // No file size measured: never "compact", whatever the threshold,
+    // unless forced.
+    assert!(!CompactEstimate::default().should_compact(0, false));
+    assert!(CompactEstimate::default().should_compact(0, true));
 }
 
 /// Prints the estimate against real compacts on larger stores (#349).

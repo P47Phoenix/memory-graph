@@ -776,7 +776,8 @@ fn same_wire_error(a: &WireError, b: &WireError) -> bool {
 // ------------------------------------------------- compact (#349) wire --
 
 /// The #349 fields are additive: an older client's empty `CompactRequest`
-/// decodes with no threshold (the server's default applies) and no force,
+/// decodes with no threshold (the server then compacts unconditionally, as
+/// before) and no force,
 /// and an older server's `CompactStats` (fields 1 and 2 only) decodes as a
 /// compact that ran, with no estimate.
 #[test]

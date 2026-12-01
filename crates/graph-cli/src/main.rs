@@ -2643,40 +2643,49 @@ fn run() -> Result<i32> {
             compact_min_reclaim,
             force_compact,
         } => {
-            let (vst, cst) = match &target {
-                Target::Remote { addr, read } => {
-                    let s = remote(addr, *read, overrides)?;
-                    let vst = s.vacuum()?;
-                    // The server's own vacuum --compact (`Admin.Compact`):
-                    // the server estimates and decides (#349).
-                    let cst = if compact {
-                        Some(s.admin_compact_with(compact_min_reclaim, force_compact)?)
-                    } else {
-                        None
-                    };
-                    (vst, cst)
-                }
-                Target::Embedded(db) => {
-                    if !db.is_file() {
-                        bail!("database `{}` does not exist", db.display());
+            let (vst, cst) =
+                match &target {
+                    Target::Remote { addr, read } => {
+                        let s = remote(addr, *read, overrides)?;
+                        let vst = s.vacuum()?;
+                        // The server's own vacuum --compact (`Admin.Compact`):
+                        // the server estimates and decides (#349).
+                        let cst =
+                            if compact {
+                                // Always an explicit threshold: none would mean
+                                // the pre-#349 unconditional compact.
+                                Some(s.admin_compact_with(
+                                    Some(compact_min_reclaim.unwrap_or(
+                                        graph_store::DEFAULT_COMPACT_MIN_RECLAIM_PERCENT,
+                                    )),
+                                    force_compact,
+                                )?)
+                            } else {
+                                None
+                            };
+                        (vst, cst)
                     }
-                    // `compact` is `V2Store`-only (it consumes and replaces
-                    // `self`, which `Store`'s `&self`-only shape can't
-                    // express), so this needs a concrete, owned `V2Store`
-                    // rather than the `Box<dyn Store>` the other arms use.
-                    let s = graph_cli::target::open_embedded(db, || open_v2(db, overrides))
-                        .with_context(|| format!("opening database `{}`", db.display()))?;
-                    let vst = s.vacuum()?;
-                    let cst = if compact {
-                        let min = compact_min_reclaim
-                            .unwrap_or(graph_store::DEFAULT_COMPACT_MIN_RECLAIM_PERCENT);
-                        Some(s.compact_with(min, force_compact)?.1)
-                    } else {
-                        None
-                    };
-                    (vst, cst)
-                }
-            };
+                    Target::Embedded(db) => {
+                        if !db.is_file() {
+                            bail!("database `{}` does not exist", db.display());
+                        }
+                        // `compact` is `V2Store`-only (it consumes and replaces
+                        // `self`, which `Store`'s `&self`-only shape can't
+                        // express), so this needs a concrete, owned `V2Store`
+                        // rather than the `Box<dyn Store>` the other arms use.
+                        let s = graph_cli::target::open_embedded(db, || open_v2(db, overrides))
+                            .with_context(|| format!("opening database `{}`", db.display()))?;
+                        let vst = s.vacuum()?;
+                        let cst = if compact {
+                            let min = compact_min_reclaim
+                                .unwrap_or(graph_store::DEFAULT_COMPACT_MIN_RECLAIM_PERCENT);
+                            Some(s.compact_with(min, force_compact)?.1)
+                        } else {
+                            None
+                        };
+                        (vst, cst)
+                    }
+                };
             out!(
                 "vacuum: removed {} unused dictionary terms, kept {}",
                 vst.terms_removed,

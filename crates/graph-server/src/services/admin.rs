@@ -973,11 +973,13 @@ impl pb::admin_server::Admin for AdminService {
         req: Request<pb::CompactRequest>,
     ) -> Result<Response<pb::CompactResponse>, Status> {
         let req = req.into_inner();
-        // #349: an older client sends no threshold and gets the default.
-        let min = req
-            .min_reclaim_percent
-            .unwrap_or(graph_store::DEFAULT_COMPACT_MIN_RECLAIM_PERCENT);
-        let force = req.force;
+        // #349: no threshold (an older client) keeps the old behaviour, an
+        // unconditional compact; new clients always send one (15 by
+        // default).
+        let (min, force) = match req.min_reclaim_percent {
+            Some(min) => (min, req.force),
+            None => (0, true),
+        };
         let stats = self
             .ctx
             .blocking(move |slot| slot.compact_with(min, force))

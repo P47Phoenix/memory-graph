@@ -618,10 +618,16 @@ impl CompactEstimate {
     /// Whether a compact should run: forced, or the estimated reclaim is at
     /// least `min_reclaim_percent` of the file (so 0 always runs, and a
     /// threshold above 100 never does unless forced). Compared exactly
-    /// (`reclaim * 100 >= min * file`), not on the rounded percentage.
+    /// (`reclaim * 100 >= min * file`), not on the rounded percentage. An
+    /// estimate with no file size (`file_bytes == 0`, nothing measured)
+    /// never says yes unless forced; [`V2Store::compact_estimate`] refuses
+    /// to produce one.
     pub fn should_compact(&self, min_reclaim_percent: u32, force: bool) -> bool {
-        force
-            || u128::from(self.reclaim_bytes) * 100
+        if force {
+            return true;
+        }
+        self.file_bytes > 0
+            && u128::from(self.reclaim_bytes) * 100
                 >= u128::from(min_reclaim_percent) * u128::from(self.file_bytes)
     }
 }
@@ -631,9 +637,12 @@ const REDB_MIN_USABLE_BYTES: u64 = 1 << 20;
 /// redb 2.x's region size (`MAX_USABLE_REGION_SPACE`): a file grows by
 /// doubling until it is one region, then a region at a time.
 const REDB_REGION_BYTES: u64 = 4 << 30;
-/// A fixed allowance on top of the data pages for redb's super-header and
-/// region headers (allocator state): about 0.6 MiB for a one-region file.
-const REDB_HEADER_ALLOWANCE: u64 = 1 << 20;
+/// The allowance per region for its header (allocator state, sized for a
+/// full region, so the same for every region): measured 1 MiB + 12 KiB on
+/// a one-region file; 1 MiB + 64 KiB leaves a margin.
+const REDB_REGION_HEADER_ALLOWANCE: u64 = (1 << 20) + (64 << 10);
+/// A fixed allowance for the super-header and the region tracker.
+const REDB_FIXED_HEADER_ALLOWANCE: u64 = 64 << 10;
 /// The least a compacted file is estimated at: a store with a few hundred
 /// KiB live compacts to about 3.5 MiB, more than a fresh index of the same
 /// data, so a small store never looks reclaimable and a compact that would
@@ -648,8 +657,13 @@ const COMPACTED_FLOOR: u64 = 4 << 20;
 /// time. So a fresh or just-compacted store is up to twice its live data
 /// under 4 GiB (1.65x measured on the corpus) and up to a region more above
 /// it, and a compact cannot go below that: the estimate is that length plus
-/// a header allowance, at least 4 MiB, and it errs high (a skipped compact
-/// can still be forced). Tested against real compacts in `v2_policy_tests`.
+/// a header allowance per region and a fixed one, at least 4 MiB. It aims
+/// to err high (measured above the real compact in every case tested, by
+/// up to about a third on small stores), so it can skip a compact that
+/// would gain a little; such a compact can still be forced. It models redb
+/// 2.x and is approximate: allocator rounding and commit timing move the
+/// real length a few percent either way. Tested against real compacts in
+/// `v2_policy_tests`.
 pub fn estimate_compacted_bytes(live_bytes: u64) -> u64 {
     let usable = if live_bytes <= REDB_REGION_BYTES {
         let mut u = REDB_MIN_USABLE_BYTES;
@@ -662,8 +676,10 @@ pub fn estimate_compacted_bytes(live_bytes: u64) -> u64 {
             .div_ceil(REDB_REGION_BYTES)
             .saturating_mul(REDB_REGION_BYTES)
     };
+    let regions = usable.div_ceil(REDB_REGION_BYTES).max(1);
     usable
-        .saturating_add(REDB_HEADER_ALLOWANCE)
+        .saturating_add(regions.saturating_mul(REDB_REGION_HEADER_ALLOWANCE))
+        .saturating_add(REDB_FIXED_HEADER_ALLOWANCE)
         .max(COMPACTED_FLOOR)
 }
 
@@ -4229,11 +4245,29 @@ impl V2Store {
 
     /// What [`compact`](Self::compact) would reclaim now (#349), from
     /// [`Store::space_usage`] (two empty commits release the pages the last
-    /// commit freed, so `live_bytes` is exact) and
-    /// [`estimate_compacted_bytes`].
+    /// commit freed, so `live_bytes` is exact unless an older read
+    /// transaction, such as an open snapshot, still pins them) and
+    /// [`estimate_compacted_bytes`]. An unreadable or empty file size is an
+    /// error, never an estimate that says "compact".
     pub fn compact_estimate(&self) -> Result<CompactEstimate> {
-        let u = Store::space_usage(self)?
+        let mut u = Store::space_usage(self)?
             .ok_or_else(|| StoreError::Storage("this store reports no space usage".to_string()))?;
+        // `space_usage` maps a metadata error to 0; read it again here so
+        // the error surfaces.
+        u.file_bytes = std::fs::metadata(&self.path)
+            .map_err(|e| {
+                StoreError::Storage(format!(
+                    "cannot read the size of `{}` to estimate a compact: {e}",
+                    self.path.display()
+                ))
+            })?
+            .len();
+        if u.file_bytes == 0 {
+            return Err(StoreError::Storage(format!(
+                "`{}` reports a size of 0 bytes; not estimating a compact",
+                self.path.display()
+            )));
+        }
         Ok(CompactEstimate::new(u))
     }
 

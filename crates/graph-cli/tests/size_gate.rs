@@ -293,6 +293,12 @@ fn reindex_with_compact_ends_within_bounds_of_a_fresh_index() {
         (out, err)
     };
     index(&[]);
+    // #302: how far redb grew the fresh file depends on commit timing (it
+    // can come out already doubled, leaving the re-index room to fit and
+    // nothing to reclaim), so the baseline is the fresh index compacted
+    // down to its live data, as in the sibling test.
+    let (ok, out, err) = run(&["--db", db, "vacuum", "--compact", "--force-compact"]);
+    assert!(ok, "{out}{err}");
     let fresh = std::fs::metadata(db).unwrap().len();
     let (out, err) = index(&["--reindex", "--compact"]);
     let compacted = std::fs::metadata(db).unwrap().len();

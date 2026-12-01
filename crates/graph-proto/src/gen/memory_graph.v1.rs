@@ -3724,13 +3724,16 @@ pub struct SysInfoResponse {
 }
 /// #349: the server compacts only when it estimates the compact reclaims at
 /// least `min_reclaim_percent` of the store file, or when `force` is set.
-/// Both fields were added later: a request without them (an older client)
-/// gets the default threshold, 15% (`DEFAULT_COMPACT_MIN_RECLAIM_PERCENT`),
-/// and an older server ignores them and always compacts (its response then
-/// reports `skipped = false` and no estimate).
+/// Both fields were added later. A request without a threshold (an older
+/// client) keeps the old behaviour: an unconditional compact (reported as
+/// `forced`). New clients always send one, by default 15
+/// (`DEFAULT_COMPACT_MIN_RECLAIM_PERCENT`). An older server ignores both
+/// and always compacts (its response reports `skipped = false` and no
+/// estimate).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CompactRequest {
-    /// Unset: the server's default (15). 0: compact whatever the estimate.
+    /// Unset: compact unconditionally (the pre-#349 behaviour). 0: compact
+    /// whatever the estimate. New clients send 15 unless told otherwise.
     #[prost(uint32, optional, tag = "1")]
     pub min_reclaim_percent: ::core::option::Option<u32>,
     /// Compact whatever the estimate (`vacuum --force-compact`).

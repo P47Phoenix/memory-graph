@@ -635,10 +635,14 @@ fn admin_and_health_surface() {
         stats.skipped && stats.min_reclaim_percent == 101,
         "{stats:?}"
     );
-    // Forced, or a threshold of 0: it runs.
-    let stats = remote.admin_compact_with(None, true).unwrap();
+    // Forced, a threshold of 0, or no threshold at all (a pre-#349 client:
+    // the old unconditional compact): it runs.
+    let stats = remote.admin_compact_with(Some(15), true).unwrap();
     assert!(!stats.skipped && stats.forced, "{stats:?}");
     assert!(stats.after_bytes > 0);
+    assert_eq!(stats.after_bytes, size());
+    let stats = remote.admin_compact_with(None, false).unwrap();
+    assert!(!stats.skipped && stats.forced, "unset runs: {stats:?}");
     assert_eq!(stats.after_bytes, size());
     let stats = remote.admin_compact_with(Some(0), false).unwrap();
     assert!(!stats.skipped && !stats.forced, "{stats:?}");
