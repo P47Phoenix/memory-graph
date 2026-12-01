@@ -799,6 +799,22 @@ impl GrpcConnection {
     ) -> Result<SnapshotResponse<NodeId>, StreamingError<TypeConfig, Fatal<NodeId>>> {
         let path = snapshot.snapshot.path.clone();
         let side = read_sidecar(&path).map_err(|e| self.failed(e))?;
+        // ADR 0014: a reference has no data file, and the live store must
+        // never be streamed in its place (it changes under the stream).
+        // Unreachable while `--db` servers refuse every membership change;
+        // refused here too, non-fatally (openraft retries an unreachable
+        // peer), so a bug elsewhere cannot ship a torn store.
+        if side.is_reference() {
+            return Err(self
+                .failed(format!(
+                "snapshot `{}` is a reference snapshot (ADR 0014: metadata only, a single-node \
+                 --db server's): it cannot be sent to node {}; a node with followers must make \
+                 copies (--data-dir)",
+                path.display(),
+                self.target
+            ))
+                .into());
+        }
         // Open before streaming: a newer build may remove the file later,
         // and an open handle keeps its bytes readable.
         let file = std::fs::File::open(&path).map_err(|e| self.failed(e))?;

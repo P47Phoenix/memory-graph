@@ -10,7 +10,7 @@
 //! sidecar, then writes the `.meta` (the commit), then applies retention.
 use super::{parse_stem, BackupConfig, BackupOn, BackupSink, ObjectInfo, UPLOAD_RETRIES};
 use crate::paths::ClusterIdentity;
-use crate::raft::snapshot_dir::{hex, SnapshotSidecar};
+use crate::raft::snapshot_dir::{hex, SnapshotSidecar, TempFile};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -81,6 +81,10 @@ struct Job {
     side: SnapshotSidecar,
     path: PathBuf,
     waiters: Vec<Waiter>,
+    /// An on-demand copy this job owns (ADR 0014, a reference node's
+    /// `cluster snapshot --upload`): removed when the job is dropped,
+    /// whether it committed, failed, was superseded or stopped.
+    owned: Option<TempFile>,
 }
 
 /// How one job ended, for its waiters.
@@ -182,16 +186,29 @@ impl Backup {
         if !upload {
             return;
         }
-        let _ = self.enqueue(side, path, None);
+        if side.is_reference() {
+            // Never reached (references are not reported as builds), and
+            // never queued: there is no file, and the upload would count as
+            // replaced, so backups would silently stop (ADR 0014).
+            tracing::error!(
+                index = side.index,
+                "backup: a reference snapshot has no data to upload; not queued"
+            );
+            return;
+        }
+        let _ = self.enqueue(side, path, None, None);
     }
 
     /// Queue `side` (replacing a queued job, whose waiters then wait for
     /// this one); once stopped, the waiter comes back.
+    /// An owned copy (`owned`) goes with the job, and is removed if the job
+    /// is not queued (stopped, or a newer one stands).
     fn enqueue(
         &self,
         side: &SnapshotSidecar,
         path: &Path,
         waiter: Option<Waiter>,
+        owned: Option<TempFile>,
     ) -> Result<(), Option<Waiter>> {
         let i = &self.inner;
         let mut q = lock(&i.queue);
@@ -221,6 +238,7 @@ impl Backup {
             side: side.clone(),
             path: path.to_path_buf(),
             waiters,
+            owned,
         });
         i.cv.notify_all();
         Ok(())
@@ -246,7 +264,32 @@ impl Backup {
         path: &Path,
     ) -> tokio::sync::oneshot::Receiver<UploadResult> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        if let Err(Some(tx)) = self.enqueue(side, path, Some(tx)) {
+        if side.is_reference() {
+            let _ = tx.send(Err(UploadError::Failed(format!(
+                "snapshot {} is a reference (ADR 0014: no data file); upload a copy made on \
+                 demand",
+                side.index
+            ))));
+            return rx;
+        }
+        if let Err(Some(tx)) = self.enqueue(side, path, Some(tx), None) {
+            let _ = tx.send(Err(UploadError::Stopped));
+        }
+        rx
+    }
+
+    /// [`upload_now`](Self::upload_now) of an on-demand copy (ADR 0014):
+    /// the job owns `copy`, which `side` describes, and removes it when it
+    /// ends (committed, failed, superseded by a newer snapshot, or the
+    /// uploader stopped).
+    pub fn upload_now_owned(
+        &self,
+        side: &SnapshotSidecar,
+        copy: TempFile,
+    ) -> tokio::sync::oneshot::Receiver<UploadResult> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let path = copy.path().to_path_buf();
+        if let Err(Some(tx)) = self.enqueue(side, &path, Some(tx), Some(copy)) {
             let _ = tx.send(Err(UploadError::Stopped));
         }
         rx
@@ -332,6 +375,10 @@ impl Inner {
                 q.pending.take().expect("woken with a job")
             };
             let end = self.upload_with_retries(&job);
+            // An owned copy is removed before anyone hears the outcome, so
+            // a caller told "committed" finds no temp file left.
+            let mut job = job;
+            drop(job.owned.take());
             let mut q = lock(&self.queue);
             q.busy = false;
             match end {
@@ -676,6 +723,8 @@ mod tests {
             size,
             extractors_hash: "h".into(),
             store_format_version: graph_store::SCHEMA_VERSION,
+            kind: Default::default(),
+            format: crate::raft::snapshot_dir::SIDECAR_FORMAT_COPY,
         };
         (side, path)
     }

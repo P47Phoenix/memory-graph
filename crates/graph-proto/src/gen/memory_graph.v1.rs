@@ -3657,6 +3657,11 @@ pub struct StatusResponse {
     /// predates the field). The Raft log is not purged meanwhile.
     #[prost(string, tag = "37")]
     pub snapshot_blocked: ::prost::alloc::string::String,
+    /// ADR 0014: the kind of this node's current snapshot, `copy` or
+    /// `reference` (a single-node `--db` server's metadata-only snapshot);
+    /// empty: no snapshot yet (or the server predates the field).
+    #[prost(string, tag = "38")]
+    pub snapshot_kind: ::prost::alloc::string::String,
 }
 /// This node's snapshot backups since it started.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -3886,6 +3891,13 @@ pub struct SnapshotInfo {
     pub extractors_hash: ::prost::alloc::string::String,
     #[prost(uint64, tag = "6")]
     pub store_format_version: u64,
+    /// ADR 0014: what the snapshot described is, `copy` or `reference`. A
+    /// reference (a single-node `--db` server's metadata-only snapshot: the
+    /// live store is the snapshot) has no size and no sha256; a download
+    /// (`cluster snapshot --out`) from such a server streams a copy made on
+    /// demand, and says `copy`. Empty: a server older than the field (a copy).
+    #[prost(string, tag = "7")]
+    pub kind: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TriggerSnapshotResponse {

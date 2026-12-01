@@ -696,9 +696,18 @@ enum Cmd {
         #[arg(long, value_name = "SIZE", value_parser = graph_cli::sysinfo::parse_size)]
         snapshot_log_bytes: Option<u64>,
         /// Log entries kept below a snapshot, so a briefly lagging follower catches up from the
-        /// log rather than by a snapshot (default 1000)
+        /// log rather than by a snapshot (default 1000; 0 for a --db server making reference
+        /// snapshots, which has no follower)
         #[arg(long, value_name = "N")]
         log_keep_entries: Option<u64>,
+        /// What a snapshot is: `reference` (metadata only: the live store is the snapshot, so it
+        /// costs no disk and no copy time) or `copy` (a full copy of the store). Default:
+        /// reference for --db, copy for --data-dir (which refuses reference: followers need
+        /// copies) and for --db with --backup-url and --backup-on leader or all (a backup of each
+        /// snapshot needs a copy). `cluster snapshot --out` and `--upload` make a copy on demand
+        /// in either mode (ADR 0014)
+        #[arg(long, value_name = "MODE")]
+        snapshot_mode: Option<graph_server::SnapshotMode>,
         /// Election timeout lower bound, ms (default: --data-dir 1000, --db 2000)
         #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..))]
         election_timeout_min: Option<u64>,
@@ -1468,6 +1477,7 @@ fn run() -> Result<i32> {
         snapshot_log_entries,
         snapshot_log_bytes,
         log_keep_entries,
+        snapshot_mode,
         election_timeout_min,
         election_timeout_max,
         heartbeat_interval,
@@ -1643,6 +1653,16 @@ fn run() -> Result<i32> {
             }
         };
         let cluster_mode = data_dir.is_some();
+        // ADR 0014: refused here (before anything starts) as the server
+        // would; the resolved mode also picks the --log-keep-entries
+        // default below.
+        let resolved_mode = graph_server::resolve_snapshot_mode(
+            *snapshot_mode,
+            cluster_mode,
+            backup_url.as_ref().map(|_| *backup_on),
+        )
+        .map_err(anyhow::Error::msg)?;
+        cfg.snapshot_mode = *snapshot_mode;
         let tuned = snapshot_log_entries.is_some()
             || snapshot_log_bytes.is_some()
             || log_keep_entries.is_some()
@@ -1653,6 +1673,8 @@ fn run() -> Result<i32> {
         if tuned {
             let mut r = if cluster_mode {
                 graph_server::RaftSettings::cluster()
+            } else if resolved_mode == graph_server::SnapshotMode::Reference {
+                graph_server::RaftSettings::standalone_reference()
             } else {
                 graph_server::RaftSettings::standalone()
             };
@@ -2050,6 +2072,7 @@ fn run() -> Result<i32> {
                                     "disk_stalled": st.disk_stalled,
                                     "disk_stall_message": st.disk_stall_message,
                                     "snapshot_blocked": st.snapshot_blocked,
+                                    "snapshot_kind": st.snapshot_kind,
                                     "members": st.members.iter().map(|m| serde_json::json!({
                                         "node_id": m.node_id,
                                         "addr": m.addr,
@@ -2136,8 +2159,10 @@ fn run() -> Result<i32> {
                             "  snapshot  {}, purged {}, log file {} bytes, store file {} bytes",
                             if st.snapshot_index == 0 {
                                 "none".to_string()
-                            } else {
+                            } else if st.snapshot_kind.is_empty() {
                                 format!("at {}", st.snapshot_index)
+                            } else {
+                                format!("at {} ({})", st.snapshot_index, st.snapshot_kind)
                             },
                             st.purged_index,
                             st.log_bytes,
@@ -2300,8 +2325,17 @@ fn run() -> Result<i32> {
                                 "sha256": info.sha256,
                                 "extractors_hash": info.extractors_hash,
                                 "store_format_version": info.store_format_version,
+                                "kind": if info.kind.is_empty() { "copy" } else { info.kind.as_str() },
                                 "out": out.as_ref().map(|p| p.display().to_string()),
                             })
+                        );
+                    } else if info.kind == "reference" {
+                        out!(
+                            "snapshot of node {} at log index {} (term {}): a reference snapshot \
+                             (metadata only; --out writes a full copy made on demand)",
+                            st.node_id,
+                            info.last_applied_index,
+                            info.last_applied_term
                         );
                     } else {
                         out!(
@@ -3321,6 +3355,8 @@ mod serve_config_tests {
                 "64M",
                 "--log-keep-entries",
                 "10",
+                "--snapshot-mode",
+                "copy",
                 "--election-timeout-min",
                 "600",
                 "--election-timeout-max",
@@ -3393,6 +3429,7 @@ ready-max-lag = 50
 snapshot-log-entries = 500
 snapshot-log-bytes = "64M"
 log-keep-entries = 10
+snapshot-mode = "copy"
 election-timeout-min = 600
 election-timeout-max = 1200
 heartbeat-interval = 100
