@@ -341,6 +341,8 @@ pub struct RaftNode {
     elect_on: Arc<AtomicBool>,
     /// Serializes [`sync_elect`](Self::sync_elect).
     elect_lock: Arc<std::sync::Mutex<()>>,
+    /// Elections are off because of the gap (for the "back on" log line).
+    gap_off: Arc<AtomicBool>,
     /// Proposals (writes and membership changes) between their check of
     /// `transferring` and their end: a transfer waits for zero after it
     /// set the flag, so no entry can be appended behind its back.
@@ -764,6 +766,7 @@ impl RaftNode {
             transferring: Arc::new(AtomicBool::new(false)),
             elect_on: Arc::new(AtomicBool::new(elect_at_start)),
             elect_lock: Arc::default(),
+            gap_off: Arc::new(AtomicBool::new(!elect_at_start)),
             in_flight: Arc::new(AtomicUsize::new(0)),
             hold_proposal: None,
             read_index_waits: Arc::default(),
@@ -938,8 +941,10 @@ impl RaftNode {
             && (self.snapshot_gap().is_none() || self.sole_voter())
     }
 
-    /// Switch openraft's elections to [`may_campaign`](Self::may_campaign),
-    /// logging a change.
+    /// Switch openraft's elections to [`may_campaign`](Self::may_campaign)
+    /// when that changes, logging a change the gap caused. Only a change is
+    /// written: the snapshot policy calls this on every metrics change, and
+    /// must not undo an `elect(false)` someone else set on a healthy node.
     pub(crate) fn sync_elect(&self) {
         // One at a time: a transfer starting between the read and the
         // switch must not have its "off" overwritten.
@@ -948,19 +953,26 @@ impl RaftNode {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let on = self.may_campaign();
-        if self.elect_on.swap(on, Ordering::SeqCst) != on {
-            if on {
-                tracing::info!("elections back on: a snapshot covers the purged Raft log");
-            } else {
-                tracing::warn!(
-                    purged = self.snapshot_gap().unwrap_or(0),
-                    "not campaigning: the Raft log is purged and no snapshot covers it \
-                     (the disk guard refused the build); this node could not send a lagging \
-                     member a snapshot. Free disk space so the snapshot policy can build one"
-                );
-            }
+        if self.elect_on.swap(on, Ordering::SeqCst) == on {
+            return;
         }
         self.raft.runtime_config().elect(on);
+        if self.transferring.load(Ordering::SeqCst) {
+            return;
+        }
+        if on {
+            if self.gap_off.swap(false, Ordering::SeqCst) {
+                tracing::info!("elections back on: a snapshot covers the purged Raft log");
+            }
+        } else {
+            self.gap_off.store(true, Ordering::SeqCst);
+            tracing::warn!(
+                purged = self.snapshot_gap().unwrap_or(0),
+                "not campaigning: the Raft log is purged and no snapshot covers it \
+                 (the disk guard refused the build); this node could not send a lagging \
+                 member a snapshot. Free disk space so the snapshot policy can build one"
+            );
+        }
     }
 
     /// The refusal of a change that adds a member (or a voter) while
