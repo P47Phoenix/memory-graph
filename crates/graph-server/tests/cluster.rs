@@ -1912,6 +1912,76 @@ fn the_log_bytes_trigger_scales_with_the_store_size() {
     });
 }
 
+/// Issue #338: the scaled byte trigger is capped at half the volume's free
+/// headroom above `--min-free-disk` plus one snapshot copy. At 100% of the
+/// store with free space to spare nothing is built; once the (fake) volume
+/// has only 64 KiB of headroom, the trigger drops to 32 KiB (above the
+/// 16 KiB floor) and the log, far past that, is snapshotted and purged
+/// rather than growing into the room a build needs.
+#[test]
+fn the_scaled_trigger_is_capped_by_the_free_headroom() {
+    let _w = watchdog(
+        "the_scaled_trigger_is_capped_by_the_free_headroom",
+        TEST_LIMIT,
+    );
+    const FLOOR: u64 = 16 << 10;
+    const MIN_FREE: u64 = 1 << 20;
+    // Headroom above MIN_FREE + the store; u64::MAX: unlimited free space.
+    let headroom = Arc::new(AtomicU64::new(u64::MAX));
+    let h = Arc::clone(&headroom);
+    let tb = ClusterTestbed::with_config(1, exts(), move |_, c| {
+        c.raft = Some(RaftSettings {
+            snapshot_log_entries: u64::MAX,
+            snapshot_log_bytes: FLOOR,
+            snapshot_log_percent: 100,
+            ..TEST_RAFT
+        });
+        c.min_free_disk = MIN_FREE;
+        let h = Arc::clone(&h);
+        c.free_space_probe = Some(Arc::new(move |dir: &Path| {
+            let h = h.load(Ordering::SeqCst);
+            if h == u64::MAX {
+                return Some(u64::MAX);
+            }
+            let store = std::fs::metadata(dir.join("graph.redb")).map_or(0, |m| m.len());
+            Some(MIN_FREE + store + h)
+        }));
+    });
+    let c = tb.client(1);
+    for i in 0..8 {
+        let (path, bytes) = rust_file_of(i, 4 * FLOOR as usize);
+        c.index_bytes("o", "r", &path, &bytes, None).unwrap();
+    }
+    let node = tb.node(1).raft().unwrap().clone();
+    let until = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < until {
+        assert!(
+            node.metrics().snapshot.is_none(),
+            "a snapshot with free space to spare"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    headroom.store(64 << 10, Ordering::SeqCst);
+    // Past the policy's next reading, then a write wakes it.
+    std::thread::sleep(Duration::from_millis(1200)); // POLICY_TICK is 1 s
+    let (path, bytes) = rust_file_of(100, 512);
+    c.index_bytes("o", "r", &path, &bytes, None).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        node.raft
+            .wait(Some(CLUSTER_WAIT))
+            .metrics(
+                |m| m.snapshot.is_some(),
+                "a snapshot once the headroom caps the trigger",
+            )
+            .await
+            .unwrap();
+    });
+}
+
 /// Poll `probe` until it holds; fail with `what` after [`CLUSTER_WAIT`].
 fn poll_until(what: &str, mut probe: impl FnMut() -> bool) {
     let deadline = Instant::now() + CLUSTER_WAIT;

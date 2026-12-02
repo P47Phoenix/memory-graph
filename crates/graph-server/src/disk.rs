@@ -84,6 +84,16 @@ impl DiskGuard {
         Self::size(&self.store)
     }
 
+    /// The free space above what writes and a snapshot build keep free
+    /// (`min_free` plus one copy of a `store_bytes` store; with the guard
+    /// off, `min_free` 0, the copy alone), saturating at 0; `None` when the
+    /// platform cannot say. The snapshot policy caps its scaled byte trigger
+    /// at half of it (issue #338).
+    pub fn snapshot_headroom(&self, store_bytes: u64) -> Option<u64> {
+        (self.probe)(&self.dir)
+            .map(|free| free.saturating_sub(self.min_free.saturating_add(store_bytes)))
+    }
+
     /// `Ok` when the volume has `min_free` plus one snapshot copy (the
     /// store's size) free; an unreadable volume passes (never refuse on a
     /// platform that cannot say).
