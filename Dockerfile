@@ -61,7 +61,14 @@ COPY --from=build --chown=65532:65532 /data /data
 USER 65532:65532
 WORKDIR /data
 VOLUME ["/data"]
-# Server mode (ADR 0004): `serve --db /data/graph.redb --listen 0.0.0.0:7000`.
+# Server mode (ADR 0004), two setups (docs/guide/server.md, "Which should I
+# run?"):
+#   local / single machine, reference snapshots, smallest disk; back it up
+#   yourself (`cluster snapshot --out`):
+#     serve --db /data/graph.redb --listen 0.0.0.0:7000
+#   real server, copy snapshots, can grow to a cluster; backups with
+#   --backup-url:
+#     serve --data-dir /data --bootstrap --node-id 1 --listen 0.0.0.0:7000
 # The health check asks the server itself over gRPC (grpc.health.v1); in a
 # container that runs a one-shot command instead, there is nothing on 7000
 # and the check simply fails, which a one-shot run never waits for.

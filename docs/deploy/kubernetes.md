@@ -5,7 +5,9 @@
 stable DNS name, a client Service over the ready pods, and a PodDisruptionBudget of
 `minAvailable: 2`. Pod `memory-graph-N` is node N+1; pod 0 bootstraps the cluster and the others
 join it. Readiness is the gRPC health service `memory-graph.ready`. Before scaling down, remove
-the member with `cluster remove`. Design: ADR 0004 D10, epic story 24. The manifests are checked
+the member with `cluster remove`. This is the real-server setup (`serve --data-dir`, copy
+snapshots); a single-machine `serve --db` store is for personal or development use ([which should
+I run?](../guide/server.md#which-should-i-run)). Design: ADR 0004 D10, epic story 24. The manifests are checked
 by `crates/graph-cli/tests/deploy_manifests.rs` (YAML parse, flags against `serve --help`); no
 cluster runs in CI.
 

@@ -7,6 +7,11 @@ snapshot (`snapshots/`) and a `LOCK` file. Back up a cluster with
 from it with `serve --data-dir <empty dir> --bootstrap --restore backup.redb`. Design: ADR 0004
 D6, D7.
 
+A data directory is the real-server setup: copy snapshots (plan for about twice the store plus
+the log), and room to grow to a cluster. A personal or development store on one machine can use
+`serve --db` instead (reference snapshots: the store plus a tiny log, no independent copy, so back
+it up yourself); see [which should I run?](../guide/server.md#which-should-i-run).
+
 ## Layout
 
 | Path | What | Notes |

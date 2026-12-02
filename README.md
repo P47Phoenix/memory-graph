@@ -72,7 +72,7 @@ Run the same `index` again and every file is reported as `unchanged`: nothing is
 | `delete --org O [--repo R] (--dry-run \| --yes) [--compact]` | Remove a repo, or a whole org with every repo in it, so `describe` and every query stop showing it. `--dry-run` prints what would go; without it `--yes` is required. `--compact` reclaims the space afterwards. A missing org or repo is a no-op (exit 0). On `--db` and `--server` ([details](docs/guide/storage.md#deleting-an-org-or-a-repo)). |
 | `export [--out FILE]` | Dump every node (org, repo, file, symbol, token, with spans) as newline-delimited JSON. An escape hatch; there is no importer yet. |
 | `mcp` | Serve the queries as read-only MCP tools over stdio for AI assistants, plus opt-in `index_path`/`prune` write tools with `--allow-writes` ([docs/mcp.md](docs/mcp.md)). |
-| `serve --db FILE` / `serve --data-dir DIR [--bootstrap \| --join PEER [--auto-promote \| --standby]]` `[--listen HOST:PORT]` | Serve a database file, or a cluster node's data directory, over gRPC for `--server` clients ([server](docs/guide/server.md), [cluster](docs/guide/cluster.md)). |
+| `serve --db FILE` / `serve --data-dir DIR [--bootstrap \| --join PEER [--auto-promote \| --standby]]` `[--listen HOST:PORT]` | Serve a database file, or a cluster node's data directory, over gRPC for `--server` clients ([server](docs/guide/server.md), [cluster](docs/guide/cluster.md)). `--db` is for a local, single-machine store (reference snapshots, smallest disk, back it up yourself); `--data-dir` is the real server (copy snapshots, can grow to a cluster): see [which should I run?](docs/guide/server.md#which-should-i-run). |
 | `health [--ready]` | With `--server`: exit 0 when the server is serving (`--ready`: and has a leader), 1 when not. |
 | `cluster status` / `cluster leader` / `cluster snapshot [--out FILE]` | With `--server`: the node's role, term, leader, log indexes, members and replication lag; `leader` exits 3 when there is none; `snapshot` builds a Raft snapshot and can download it. |
 | `cluster members` / `add-learner ID ADDR` / `promote ID` / `remove ID [--force]` / `transfer-leader ID` | With `--server` (any node; forwarded to the leader): list, grow and shrink the membership, with guards ([membership](docs/guide/cluster.md#more-nodes-join-promote-remove)). |
@@ -111,7 +111,7 @@ Logs, Prometheus metrics, health and readiness probes: [docs/guide/observability
 |---|---|
 | [Indexing](docs/guide/indexing.md) | Incremental rules, `--prune`/`--force`, paths, per-file failures, source encodings, sizing (threads, memory, disk), progress and traces |
 | [Querying](docs/guide/querying.md) | Grains, `--kind`, symbol patterns, paging, `--json`, MCP |
-| [Server mode](docs/guide/server.md) | `serve --db`, choosing the target, LOCK, exit codes, retries and write deadlines |
+| [Server mode](docs/guide/server.md) | `serve --db`, choosing the target, LOCK, exit codes, retries and write deadlines; [which should I run?](docs/guide/server.md#which-should-i-run) (a local `--db` server vs a real `--data-dir` server) |
 | [Cluster](docs/guide/cluster.md) | Bootstrap, tuning, TOML config, backups (S3 walkthrough), join/promote/remove, read modes |
 | [Observability](docs/guide/observability.md) | Logs, metrics, health and readiness |
 | [Docker](docs/guide/docker.md) | The container image: first run, Windows, mounts, Compose, serving, troubleshooting, tags |

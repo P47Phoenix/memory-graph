@@ -1662,3 +1662,69 @@ fn reference_mode_defaults_snapshot_log_percent_to_0() {
         let _ = s.child.wait();
     }
 }
+
+/// ADR 0014 (the owner's condition for accepting it): a server making
+/// reference snapshots warns once at start-up about the risks; more
+/// strongly when it has no backup location; a copy server does not.
+#[test]
+fn reference_mode_warns_about_its_risks_at_start() {
+    let d = tempfile::tempdir().unwrap();
+    let backups = d.path().join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    let url = format!("file://{}", backups.display()).replace('\\', "/");
+    let with_backup: Vec<&str> = vec!["--backup-url", &url, "--backup-on", "none"];
+    // (extra flags, the warning's marker, whether a warning is expected)
+    let cases: [(&[&str], &str, bool); 3] = [
+        (&[], "reference snapshots WITHOUT ANY BACKUP LOCATION", true),
+        (
+            &with_backup,
+            "reference snapshots: no independent local copy",
+            true,
+        ),
+        (&["--snapshot-mode", "copy"], "reference snapshots", false),
+    ];
+    for (i, (extra, marker, expected)) in cases.into_iter().enumerate() {
+        let mut c = cmd();
+        c.arg("serve")
+            .arg("--db")
+            .arg(d.path().join(format!("w{i}.redb")))
+            .args(["--log-format", "json", "--listen", "127.0.0.1:0"])
+            .args(extra);
+        let mut s = start_serve(
+            c,
+            StartOptions {
+                echo_stderr: false,
+                ..StartOptions::default()
+            },
+        );
+        // Every start-up line (they come before `listening on`), and a
+        // moment for the pipe to deliver them.
+        let mut lines = Vec::new();
+        while let Ok(l) = s.stderr.recv_timeout(Duration::from_millis(1500)) {
+            lines.push(l);
+        }
+        let _ = s.child.kill();
+        let _ = s.child.wait();
+        let warns: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("reference snapshots"))
+            .collect();
+        if expected {
+            assert_eq!(warns.len(), 1, "{extra:?}: once: {lines:#?}");
+            let w = warns[0];
+            assert!(
+                w.contains(marker)
+                    && w.contains("\"level\":\"WARN\"")
+                    && w.contains("\"log_keep_entries\":0")
+                    && w.contains(&format!("\"backup_configured\":{}", !extra.is_empty()))
+                    && w.contains("--snapshot-mode copy"),
+                "{extra:?}: {w}"
+            );
+        } else {
+            assert!(
+                warns.is_empty(),
+                "{extra:?}: no warning in copy mode: {warns:#?}"
+            );
+        }
+    }
+}

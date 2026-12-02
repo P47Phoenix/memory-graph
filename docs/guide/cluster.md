@@ -2,6 +2,8 @@
 
 `serve --data-dir` runs a node that replicates through Raft (ADR 0004 D5-D9). Every write is a log entry that a majority fsyncs before it is acknowledged, and every node answers reads from its own copy. Nodes join with `--join`, and any node takes writes and membership commands (forwarding them to the leader).
 
+A `--data-dir` node is the real-server setup: copy snapshots always, about twice the store on disk plus the log, and room to grow to a cluster. For a personal or development store on one machine, `serve --db` is lighter; see [which should I run?](server.md#which-should-i-run).
+
 Everything in the [server guide](server.md) (targets, exit codes, write deadlines) applies here too. The data directory itself (layout, disk planning, backup, restore, moving a node) is documented once, in [docs/deploy/data-dir.md](../deploy/data-dir.md).
 
 ```sh

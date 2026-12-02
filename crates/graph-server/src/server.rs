@@ -389,6 +389,56 @@ pub fn resolve_snapshot_mode(
     }
 }
 
+/// The start-up warning of a server making reference snapshots (ADR 0014,
+/// required by the owner when accepting it): the risks, once, at warn.
+/// Reference mode keeps no independent local copy of the store: the
+/// snapshot is metadata pointing at the live store, and the Raft log is
+/// purged up to it (`log_keep_entries` 0 by default), so the log entries
+/// that would otherwise let an operator check or replay recent writes
+/// before a backup are gone, and a damaged store file has no local copy or
+/// log to recover from. Stronger (a separate message) when no backup
+/// location is configured. Messages are constant (ADR 0009 D9); the
+/// values are fields, and the backup URL itself is not logged.
+pub fn warn_reference_mode(
+    mode: SnapshotMode,
+    settings: &RaftSettings,
+    backup: Option<&crate::backup::BackupConfig>,
+) {
+    if mode != SnapshotMode::Reference {
+        return;
+    }
+    let backup_configured = backup.is_some();
+    let backup_on = backup.map(|b| b.on.to_string()).unwrap_or_default();
+    if backup_configured {
+        tracing::warn!(
+            mode = %mode,
+            log_keep_entries = settings.log_keep_entries,
+            backup_configured,
+            backup_on = %backup_on,
+            "reference snapshots: no independent local copy of the store is kept (the \
+             snapshot is metadata pointing at the live store) and the Raft log is purged up to \
+             it, so recent writes cannot be checked or replayed from the log before a backup, \
+             and a damaged store file has no local copy or log to recover from; take backups \
+             regularly (cluster snapshot --upload or --out), or use --snapshot-mode copy or a \
+             larger --log-keep-entries"
+        );
+    } else {
+        tracing::warn!(
+            mode = %mode,
+            log_keep_entries = settings.log_keep_entries,
+            backup_configured,
+            "reference snapshots WITHOUT ANY BACKUP LOCATION: no independent local copy of the \
+             store is kept (the snapshot is metadata pointing at the live store) and the Raft \
+             log is purged up to it, so recent writes cannot be checked or replayed from the \
+             log before a backup, and if the store file is damaged there is nothing local to \
+             recover from and no backup either; take backups (cluster snapshot --out, \
+             --backup-url with --snapshot-mode copy, or --backup-url --backup-on none with \
+             cluster snapshot --upload), or use --snapshot-mode copy or a larger \
+             --log-keep-entries"
+        );
+    }
+}
+
 /// Asks a running server to stop; cloneable, usable from any task.
 #[derive(Clone, Default)]
 pub struct ShutdownHandle {
@@ -881,6 +931,7 @@ pub async fn start(
         log_keep_entries = settings.log_keep_entries,
         "snapshot policy"
     );
+    warn_reference_mode(snapshot_mode, &settings, cfg.backup.as_ref());
     let obs = crate::observe::Observability::new();
     // Before the Raft core runs (nothing appends, so nothing stalls): shrink
     // a log file a past purge left mostly empty, however large its live
