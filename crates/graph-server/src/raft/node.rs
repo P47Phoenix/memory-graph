@@ -139,18 +139,26 @@ pub fn snapshot_bytes_trigger(
     store_bytes: u64,
     headroom: Option<u64>,
 ) -> u64 {
-    floor.max(capped_scaled(percent, store_bytes, headroom).0)
+    trigger_and_capped(floor, percent, store_bytes, headroom).0
 }
 
-/// The scaled part of [`snapshot_bytes_trigger`], and whether the
-/// headroom cap lowered it.
-fn capped_scaled(percent: u64, store_bytes: u64, headroom: Option<u64>) -> (u64, bool) {
+/// [`snapshot_bytes_trigger`], and whether the headroom cap lowered it:
+/// only when the trigger is below what it would be without the cap (a cap
+/// under the floor that the floor overrides anyway is not one).
+fn trigger_and_capped(
+    floor: u64,
+    percent: u64,
+    store_bytes: u64,
+    headroom: Option<u64>,
+) -> (u64, bool) {
     // At most `store_bytes`, so it fits.
     let scaled = (u128::from(store_bytes) * u128::from(percent.min(100)) / 100) as u64;
-    match headroom.map(|h| h / 2) {
-        Some(cap) if cap < scaled => (cap, true),
-        _ => (scaled, false),
-    }
+    let uncapped = floor.max(scaled);
+    let trigger = match headroom.map(|h| h / 2) {
+        Some(cap) => floor.max(cap.min(scaled)),
+        None => uncapped,
+    };
+    (trigger, trigger < uncapped)
 }
 
 /// A leader transfer's in-flight drain waits at most this many
@@ -1493,7 +1501,7 @@ macro_rules! trigger_log_capped {
 /// apply), and not at all with scaling off. The effective trigger is
 /// logged at the first reading (with scaling off, the floor once), and
 /// again whenever it moves by an eighth or more since it was last logged
-/// or the headroom cap starts or stops applying.
+/// or the headroom cap starts applying (not on every flip at its edge).
 #[derive(Debug, Clone)]
 struct BytesTrigger {
     floor: u64,
@@ -1544,11 +1552,14 @@ impl BytesTrigger {
         }
         let (store, headroom) = read();
         self.read_at = Some(now);
-        let (scaled, capped) = capped_scaled(self.percent, store, headroom);
-        self.trigger = self.floor.max(scaled);
+        let (trigger, capped) = trigger_and_capped(self.floor, self.percent, store, headroom);
+        self.trigger = trigger;
+        // A cap that starts applying is always said; one that stops, or
+        // flips back and forth near the boundary, only with a material move
+        // (no warn/info pair every tick).
         if self
             .logged
-            .is_none_or(|(l, c)| c != capped || moved_materially(l, self.trigger))
+            .is_none_or(|(l, c)| (capped && !c) || moved_materially(l, trigger))
         {
             if capped {
                 tracing::warn!(
@@ -1980,14 +1991,32 @@ mod tests {
             snapshot_bytes_trigger(GIB, 10, store, Some(28 * GIB)),
             14 * GIB
         );
-        assert_eq!(capped_scaled(10, store, Some(28 * GIB)), (14 * GIB, false));
+        assert_eq!(
+            trigger_and_capped(GIB, 10, store, Some(28 * GIB)),
+            (14 * GIB, false)
+        );
         assert_eq!(snapshot_bytes_trigger(GIB, 10, store, None), 14 * GIB);
         // Tight: half the headroom.
         assert_eq!(
             snapshot_bytes_trigger(GIB, 10, store, Some(10 * GIB)),
             5 * GIB
         );
-        assert_eq!(capped_scaled(10, store, Some(10 * GIB)), (5 * GIB, true));
+        assert_eq!(
+            trigger_and_capped(GIB, 10, store, Some(10 * GIB)),
+            (5 * GIB, true)
+        );
+        // Capped down to the floor is still capped (the scaled share was
+        // higher); a floor above both is not capped at all.
+        assert_eq!(trigger_and_capped(GIB, 10, store, Some(0)), (GIB, true));
+        assert_eq!(
+            trigger_and_capped(20 * GIB, 10, store, Some(10 * GIB)),
+            (20 * GIB, false)
+        );
+        assert_eq!(
+            trigger_and_capped(20 * GIB, 10, store, Some(0)),
+            (20 * GIB, false)
+        );
+        assert_eq!(trigger_and_capped(GIB, 0, store, Some(0)), (GIB, false));
         assert_eq!(
             snapshot_bytes_trigger(GIB, 10, store, Some(28 * GIB - 2)),
             14 * GIB - 1
@@ -2051,6 +2080,36 @@ mod tests {
         assert_eq!(t.logged, Some((10_000, false)));
     }
 
+    /// Issue #338: near the cap's boundary the trigger flips between capped
+    /// and not with almost no change; the start of the cap is logged once,
+    /// not a warn/info pair every tick. A material move is still logged.
+    #[test]
+    fn a_cap_flapping_at_its_boundary_logs_once() {
+        let s = RaftSettings {
+            snapshot_log_bytes: 1000,
+            snapshot_log_percent: 10,
+            ..RaftSettings::cluster()
+        };
+        let mut t = BytesTrigger::new(&s);
+        let t0 = std::time::Instant::now();
+        let at = |i: u32| t0 + POLICY_TICK * i;
+        assert_eq!(t.current(at(0), || (100_000, Some(u64::MAX))), 10_000);
+        assert_eq!(t.logged, Some((10_000, false)));
+        // The cap starts (9998): logged.
+        assert_eq!(t.current(at(1), || (100_000, Some(19_996))), 9998);
+        assert_eq!(t.logged, Some((9998, true)));
+        // Flapping: uncapped 10 000, capped 9998, ... nothing more.
+        for i in 2..12 {
+            let headroom = if i % 2 == 0 { 20_000 } else { 19_996 };
+            let want = if i % 2 == 0 { 10_000 } else { 9998 };
+            assert_eq!(t.current(at(i), || (100_000, Some(headroom))), want);
+            assert_eq!(t.logged, Some((9998, true)), "tick {i}");
+        }
+        // A material move (the store grew) is logged, uncapped.
+        assert_eq!(t.current(at(12), || (200_000, None)), 20_000);
+        assert_eq!(t.logged, Some((20_000, false)));
+    }
+
     /// Issue #338: the policy's log messages read as one line (no runs of
     /// spaces from a broken string continuation).
     #[test]
@@ -2058,6 +2117,8 @@ mod tests {
         for m in [trigger_log!(), trigger_log_fixed!(), trigger_log_capped!()] {
             assert!(!m.contains("  ") && !m.contains('\n'), "{m:?}");
             assert!(m.starts_with("snapshot policy: "), "{m:?}");
+            // Constant: the log_messages gate cannot see macro messages.
+            assert!(!m.contains('{') && !m.contains('}'), "{m:?}");
         }
     }
 
