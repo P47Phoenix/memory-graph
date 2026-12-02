@@ -93,11 +93,17 @@ non-loopback address:
   them do not depend on the OS.
 - **The gate**: `scripts/check-test-binds.py` (run by `test_gate.py`) scans
   every Rust source under `crates/` and `examples/` for wildcard and
-  private-network literals (`0.0.0.0`, `[::]`, `Ipv4Addr::UNSPECIFIED`,
-  `[0, 0, 0, 0]`, `10.x`, `172.16-31.x`, `192.168.x`). Each must carry a
-  `wildcard-ok: <why>` comment on its line, or be in a file its `ALLOWED`
-  table pins to an exact count with a reason (config parsing, doc comments,
-  addresses only compared). A new one anywhere else fails CI.
+  private-network literals (`0.0.0.0`, `[::]` and its longer zero
+  spellings, `Ipv4Addr`/`Ipv6Addr::UNSPECIFIED` and all-zero constructors,
+  `10.x`, `172.16-31.x`, `192.168.x`, IPv6 unique-local and link-local).
+  Each must carry a `wildcard-ok: <why>` comment on its line (the reason is
+  required), or be in a file its `ALLOWED` table pins to an exact count with
+  a reason. Count-pinning is only for files that never start a server
+  (config parsing, doc comments, addresses only compared); a file that does,
+  like an integration test, marks every line, so a swapped literal cannot
+  hide behind an unchanged count. A new one anywhere else fails CI. The gate
+  is best-effort: a literal scan cannot see an address computed at run time,
+  read from a file or the environment, or given as a host name.
 
 To run the skipped starts on a Windows machine anyway (and answer the
 prompt once per binary): `$env:MEMORY_GRAPH_TEST_WILDCARD_BIND='1'` before

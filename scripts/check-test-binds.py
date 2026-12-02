@@ -10,17 +10,29 @@ MEMORY_GRAPH_TEST_WILDCARD_BIND=1 (docs/testing.md).
 
 This scans every Rust source under crates/ and examples/ (tests, test modules
 and production code alike; the generated proto code is skipped) for wildcard
-and private-network address literals. Each one must either
+and private-network address literals: 0.0.0.0, [::] and its longer zero
+spellings, Ipv4Addr/Ipv6Addr::UNSPECIFIED and their all-zero constructors,
+10/8, 172.16/12, 192.168/16, and IPv6 ULA (fc00::/7) and link-local
+(fe80::/10). Each one must either
 
-  * carry a `wildcard-ok: <why>` marker comment on its line (a guard that
-    refuses the address before any socket is bound, or the gated helper), or
+  * carry a `wildcard-ok: <why>` marker comment on its line, with a
+    non-empty reason (a guard that refuses the address before any socket is
+    bound, a pure check that never binds, or the gated helper), or
   * be in a file of ALLOWED below, which pins how many such literals the file
-    has and why they never reach a bind (config parsing, doc comments, an
-    address that is only compared or dialled).
+    has and why they never reach a bind. Count-pinning is only for files that
+    never start a server (config parsing tests, doc comments, an address that
+    is only compared or formatted). A file that starts servers, such as an
+    integration test, marks every line instead, so a literal swapped for
+    another cannot hide behind an unchanged count.
 
 A new literal anywhere else, or one more in an ALLOWED file, fails: look at
 whether it binds, then route it through `wildcard_listen`, mark it, or raise
-the pinned count with a reason. Pure stdlib:
+the pinned count with a reason.
+
+The gate is best-effort: a literal scan cannot see an address computed at
+run time, read from a config file or the environment, or given as a host
+name. It catches the common way a test ends up listening on all interfaces,
+not every way. Pure stdlib:
 python3 scripts/check-test-binds.py [--self-test]
 """
 import os
@@ -35,14 +47,24 @@ MARKER = "wildcard-ok:"
 
 ADDRESS = re.compile(
     r"0\.0\.0\.0"
-    r"|\[::\]"
+    r"|\[?(?:0{1,4}:){7}0{1,4}\]?"  # 0:0:0:0:0:0:0:0
+    r"|\[(?:0{0,4}:){1,7}0{0,4}\]"  # [::], [::0], [0::0]
     r"|Ipv[46]Addr::UNSPECIFIED"
     r"|\[0, ?0, ?0, ?0\]"
+    r"|\[0u8; ?4\]"
     r"|Ipv4Addr::new\(0, ?0, ?0, ?0\)"
+    r"|Ipv6Addr::new\(0(?:, ?0){7}\)"
+    r"|Ipv[46]Addr::from\(0u"
+    r"|Ipv4Addr::new\((?:192, ?168|10,|172, ?(?:1[6-9]|2\d|3[01]))"
     r"|\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"
     r"|\b192\.168\.\d{1,3}\.\d{1,3}\b"
     r"|\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b"
+    r"|\[f[cd][0-9a-f]{2}:"  # IPv6 unique local, fc00::/7
+    r"|\[fe80:",  # IPv6 link-local
+    re.IGNORECASE,
 )
+MARKED = re.compile(re.escape(MARKER) + r"\s*\S")
+
 
 # path (forward slashes, from the repo root) -> (literals, why none is bound)
 ALLOWED = {
@@ -67,10 +89,6 @@ ALLOWED = {
         "`wildcard_listen` itself: its doc comment and skip note (the bind line is marked)",
     ),
     "crates/graph-server/src/telemetry/logs.rs": (1, "a log attribute value"),
-    "crates/graph-server/tests/auth.rs": (
-        7,
-        "`insecure_transport_matrix` calls the pure `check_transport`, no socket",
-    ),
 }
 
 
@@ -96,7 +114,13 @@ def check(root, allowed):
         with open(path, encoding="utf-8", errors="replace") as fh:
             for n, line in enumerate(fh, 1):
                 hits = ADDRESS.findall(line)
-                if not hits or MARKER in line:
+                if not hits or MARKED.search(line):
+                    continue
+                if MARKER in line:
+                    problems.append(
+                        f"{rel}:{n}: `{MARKER}` needs a reason after it (why this "
+                        f"address never reaches a bind)"
+                    )
                     continue
                 if rel in allowed:
                     counts[rel] = counts.get(rel, 0) + len(hits)
@@ -128,11 +152,31 @@ def self_test():
         write(d, "crates/a/tests/t.rs", 'fn t() { bind("127.0.0.1:0"); bind("[::1]:0"); }\n')
         assert check(d, {}) == [], check(d, {})
         # An unmarked wildcard bind fails, in tests and in src alike...
-        for lit in ['"0.0.0.0:0"', '"[::]:0"', "Ipv4Addr::UNSPECIFIED", "[0, 0, 0, 0]",
-                    '"192.168.1.10:7000"', '"10.0.0.1:1"', '"172.20.0.1:1"']:
+        for lit in ['"0.0.0.0:0"', '"[::]:0"', "Ipv4Addr::UNSPECIFIED", "Ipv6Addr::UNSPECIFIED",
+                    "[0, 0, 0, 0]", "[0u8; 4]", "[0u8;4]",
+                    '"0:0:0:0:0:0:0:0"', '"[0:0:0:0:0:0:0:0]:1"', '"[::0]:1"', '"[0::0]:1"',
+                    '"[0000::]:1"', "Ipv4Addr::new(0, 0, 0, 0)",
+                    "Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)", "Ipv6Addr::new(0,0,0,0,0,0,0,0)",
+                    "Ipv4Addr::from(0u32)", "Ipv6Addr::from(0u128)",
+                    "Ipv4Addr::new(192, 168, 1, 2)", "Ipv4Addr::new(10, 0, 0, 1)",
+                    "Ipv4Addr::new(172, 20, 0, 1)", "Ipv4Addr::new(172,31,0,1)",
+                    '"192.168.1.10:7000"', '"10.0.0.1:1"', '"172.20.0.1:1"',
+                    '"[fd12:3456::1]:1"', '"[fc00::1]:1"', '"[FE80::1]:1"', '"[fe80::1%3]:1"']:
             write(d, "crates/a/tests/t.rs", f"fn t() {{ bind({lit}); }}\n")
             p = check(d, {})
             assert len(p) == 1 and "crates/a/tests/t.rs:1" in p[0], (lit, p)
+        # ...ordinary code is not flagged...
+        write(d, "crates/a/tests/t.rs",
+              "let a = v[0]; let b = &s[..]; let z = [0u8; 16]; let m = [0, 0, 0];\n"
+              "Ipv4Addr::new(127, 0, 0, 1); Ipv4Addr::new(172, 32, 0, 1); Ipv4Addr::new(100, 1, 1, 1);\n"
+              "Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1); Ipv4Addr::from(0x7f000001u32);\n"
+              'bind("[::1]:0"); let f = "[fe8:1]"; let x = "[fb00::1]"; matches!(t, [0, 0]);\n')
+        assert check(d, {}) == [], check(d, {})
+        # ...a marker needs a reason...
+        for bare in ["// wildcard-ok:", "// wildcard-ok:   "]:
+            write(d, "crates/a/tests/t.rs", f'bind("0.0.0.0:0"); {bare}\n')
+            p = check(d, {})
+            assert len(p) == 1 and "needs a reason" in p[0], (bare, p)
         # ...a marker passes it...
         write(d, "crates/a/tests/t.rs", 'bind("0.0.0.0:0"); // wildcard-ok: refused first\n')
         assert check(d, {}) == []
