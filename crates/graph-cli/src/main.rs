@@ -703,9 +703,18 @@ enum Cmd {
         #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u64).range(0..=100))]
         snapshot_log_percent: Option<u64>,
         /// Log entries kept below a snapshot, so a briefly lagging follower catches up from the
-        /// log rather than by a snapshot (default 1000)
+        /// log rather than by a snapshot (default 1000; 0 for a --db server making reference
+        /// snapshots, which has no follower)
         #[arg(long, value_name = "N")]
         log_keep_entries: Option<u64>,
+        /// What a snapshot is: `reference` (metadata only: the live store is the snapshot, so it
+        /// costs no disk and no copy time) or `copy` (a full copy of the store). Default:
+        /// reference for --db, copy for --data-dir (which refuses reference: followers need
+        /// copies) and for --db with --backup-url and --backup-on leader or all (a backup of each
+        /// snapshot needs a copy). `cluster snapshot --out` and `--upload` make a copy on demand
+        /// in either mode (ADR 0014)
+        #[arg(long, value_name = "MODE")]
+        snapshot_mode: Option<graph_server::SnapshotMode>,
         /// Election timeout lower bound, ms (default: --data-dir 1000, --db 2000)
         #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..))]
         election_timeout_min: Option<u64>,
@@ -723,10 +732,11 @@ enum Cmd {
         /// not mean the write was not applied; retries are idempotent
         #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..))]
         quorum_loss_timeout: Option<u64>,
-        /// Refuse writes and snapshot builds (RESOURCE_EXHAUSTED) while the volume has less than
-        /// this free plus one snapshot copy: a size (K/M/G) or a percentage of the volume such as
-        /// 5%. --data-dir default: 5% of the volume, clamped to 2-32 GiB. --db default: off (a
-        /// snapshot build still waits for room for one copy of the store)
+        /// Refuse writes and copies of the store (RESOURCE_EXHAUSTED) while the volume has less
+        /// than this free plus one snapshot copy: a size (K/M/G) or a percentage of the volume
+        /// such as 5%. --data-dir default: 5% of the volume, clamped to 2-32 GiB. --db default:
+        /// off (a copy, a --snapshot-mode copy build or `cluster snapshot --out`/`--upload`,
+        /// still waits for room for one copy of the store; a reference snapshot needs none)
         #[arg(long, value_parser = graph_cli::diskinfo::parse_min_free)]
         min_free_disk: Option<graph_cli::diskinfo::MinFree>,
         /// How long an open snapshot handle (a paging client's frozen view) may live: seconds, or with
@@ -1535,6 +1545,7 @@ fn run() -> Result<i32> {
         snapshot_log_bytes,
         snapshot_log_percent,
         log_keep_entries,
+        snapshot_mode,
         election_timeout_min,
         election_timeout_max,
         heartbeat_interval,
@@ -1711,6 +1722,16 @@ fn run() -> Result<i32> {
             }
         };
         let cluster_mode = data_dir.is_some();
+        // ADR 0014: refused here (before anything starts) as the server
+        // would; the resolved mode also picks the --log-keep-entries
+        // default below.
+        let resolved_mode = graph_server::resolve_snapshot_mode(
+            *snapshot_mode,
+            cluster_mode,
+            backup_url.as_ref().map(|_| *backup_on),
+        )
+        .map_err(anyhow::Error::msg)?;
+        cfg.snapshot_mode = *snapshot_mode;
         let tuned = snapshot_log_entries.is_some()
             || snapshot_log_bytes.is_some()
             || snapshot_log_percent.is_some()
@@ -1722,6 +1743,8 @@ fn run() -> Result<i32> {
         if tuned {
             let mut r = if cluster_mode {
                 graph_server::RaftSettings::cluster()
+            } else if resolved_mode == graph_server::SnapshotMode::Reference {
+                graph_server::RaftSettings::standalone_reference()
             } else {
                 graph_server::RaftSettings::standalone()
             };
@@ -2123,6 +2146,7 @@ fn run() -> Result<i32> {
                                     "disk_stalled": st.disk_stalled,
                                     "disk_stall_message": st.disk_stall_message,
                                     "snapshot_blocked": st.snapshot_blocked,
+                                    "snapshot_kind": st.snapshot_kind,
                                     "snapshot_build": st.snapshot_build.as_ref().map(|b| serde_json::json!({
                                         "written_bytes": b.written_bytes,
                                         "store_bytes": b.store_bytes,
@@ -2222,8 +2246,10 @@ fn run() -> Result<i32> {
                             "  snapshot  {}, purged {}, log file {} bytes, store file {} bytes",
                             if st.snapshot_index == 0 {
                                 "none".to_string()
-                            } else {
+                            } else if st.snapshot_kind.is_empty() {
                                 format!("at {}", st.snapshot_index)
+                            } else {
+                                format!("at {} ({})", st.snapshot_index, st.snapshot_kind)
                             },
                             st.purged_index,
                             st.log_bytes,
@@ -2378,6 +2404,10 @@ fn run() -> Result<i32> {
                     let info = s
                         .admin_trigger_snapshot(out.as_deref())
                         .context("cluster snapshot")?;
+                    // Where the log is purged to now: a snapshot does not
+                    // always purge (`--log-keep-entries`, or a log a peer
+                    // still needs), and that must not look like it did.
+                    let purged = s.admin_status().map(|st| st.purged_index).ok();
                     if json {
                         out!(
                             "{}",
@@ -2389,8 +2419,18 @@ fn run() -> Result<i32> {
                                 "sha256": info.sha256,
                                 "extractors_hash": info.extractors_hash,
                                 "store_format_version": info.store_format_version,
+                                "kind": if info.kind.is_empty() { "copy" } else { info.kind.as_str() },
+                                "purged_index": purged,
                                 "out": out.as_ref().map(|p| p.display().to_string()),
                             })
+                        );
+                    } else if info.kind == "reference" {
+                        out!(
+                            "snapshot of node {} at log index {} (term {}): a reference snapshot \
+                             (metadata only; --out writes a full copy made on demand)",
+                            st.node_id,
+                            info.last_applied_index,
+                            info.last_applied_term
                         );
                     } else {
                         out!(
@@ -2403,6 +2443,13 @@ fn run() -> Result<i32> {
                         );
                         if let Some(p) = &out {
                             out!("  written to {} (sha256 and size verified)", p.display());
+                        }
+                    }
+                    if !json {
+                        match purged {
+                            Some(0) => out!("  log not purged (purged 0)"),
+                            Some(p) => out!("  log purged up to {p}"),
+                            None => {}
                         }
                     }
                 }
@@ -3441,6 +3488,8 @@ mod serve_config_tests {
                 "5",
                 "--log-keep-entries",
                 "10",
+                "--snapshot-mode",
+                "copy",
                 "--election-timeout-min",
                 "600",
                 "--election-timeout-max",
@@ -3516,6 +3565,7 @@ snapshot-log-entries = 500
 snapshot-log-bytes = "64M"
 snapshot-log-percent = 5
 log-keep-entries = 10
+snapshot-mode = "copy"
 election-timeout-min = 600
 election-timeout-max = 1200
 heartbeat-interval = 100
@@ -3723,6 +3773,11 @@ mod snapshot_log_percent_tests {
         assert_eq!(
             graph_server::RaftSettings::standalone().snapshot_log_percent,
             10
+        );
+        // ADR 0014: a reference --db server's default (the flag still wins).
+        assert_eq!(
+            graph_server::RaftSettings::standalone_reference().snapshot_log_percent,
+            0
         );
     }
 }

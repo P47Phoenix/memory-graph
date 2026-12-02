@@ -6,6 +6,12 @@ use `127.0.0.1:7001`, `:7002` or `:7003` (any node: writes are forwarded to the 
 `down -v` deletes everything. The same file is exercised end to end in CI by
 `deploy/compose/check.sh` (`.github/workflows/compose.yml`). Design: ADR 0004 D10, epic story 24.
 
+This file is the real-server setup (`serve --data-dir`, copy snapshots, a cluster). For a personal
+or development store on one machine, a single `serve --db` container is lighter (reference
+snapshots: smallest disk, but back it up yourself); [which should I run?](../guide/server.md#which-should-i-run)
+compares the two, and the [Docker guide](../guide/docker.md#serving-from-a-container) shows both
+`docker run` lines.
+
 ## Start, use, stop
 
 ```sh

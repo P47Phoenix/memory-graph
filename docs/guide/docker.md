@@ -108,11 +108,23 @@ Add `-t` to see the live view while indexing, but not when piping or redirecting
 
 ## Serving from a container
 
-The image exposes port 7000 and has a `HEALTHCHECK` that asks the server itself (`health --server 127.0.0.1:7000`), so a served container reports `healthy`:
+The image exposes port 7000 and has a `HEALTHCHECK` that asks the server itself (`health --server 127.0.0.1:7000`), so a served container reports `healthy`. There are two ways to serve, and they are alternatives: run one or the other (both publish port 7000; each keeps its data on its own volume). [Which should I run?](server.md#which-should-i-run) compares them.
+
+**Local / single machine** (`serve --db`): a personal or development store, one container, the smallest disk (the store plus a tiny log). Its snapshots are references, so there is no independent copy: back it up regularly (the server warns about this at start-up).
+
+```sh
+docker run -d --name mg-local -p 127.0.0.1:7000:7000 -v mg-local:/data \
+  ghcr.io/p47phoenix/memory-graph:main serve --db /data/graph.redb --listen 0.0.0.0:7000
+memory-graph --server 127.0.0.1:7000 cluster snapshot --out backup.redb   # a full copy, made on demand
+```
+
+To move a local store to a real server later: take `cluster snapshot --out backup.redb`, stop `mg-local`, and start the real server below once with `--restore` (mount the file, e.g. `-v "$PWD/backup.redb:/backup.redb:ro"`, and add `--restore /backup.redb` to its `serve` line; [cluster guide](cluster.md#backups)).
+
+**Real server** (`serve --data-dir`): production or shared use, room to grow to a cluster (`--join`), copy snapshots (about twice the store on disk plus the log), and backups with `--backup-url`:
 
 ```sh
 docker network create mg
-docker run -d --name mg-server --network mg -p 127.0.0.1:7000:7000 -v mg-data:/data \
+docker run -d --name mg-server --network mg -p 127.0.0.1:7000:7000 -v mg-server:/data \
   ghcr.io/p47phoenix/memory-graph:main serve --data-dir /data --bootstrap --node-id 1 --listen 0.0.0.0:7000
 docker run --rm --network mg -v "$PWD:/src:ro" ghcr.io/p47phoenix/memory-graph:main \
   --server mg-server:7000 index --org acme --repo api /src

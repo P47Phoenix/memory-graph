@@ -187,6 +187,21 @@ impl TestServer {
         }
     }
 
+    /// Die without a graceful stop (a crash, or the power going out with
+    /// a [`crate::powercut::PowerCutDisk`]): the runtime is shut down under
+    /// the server, so nothing more is written. [`restart`](Self::restart)
+    /// starts it again.
+    pub fn kill(&mut self) {
+        if let Some(r) = self.running.take() {
+            // A disk-full retry on the blocking pool would outlive the
+            // runtime (and keep the files open): end it first.
+            r.raft.disk_stall.stop();
+            drop(r);
+            let old = std::mem::replace(&mut self.rt, runtime());
+            old.shutdown_timeout(Duration::from_secs(5));
+        }
+    }
+
     /// Stop, then start again on the same address with the same
     /// extractors (a client's endpoint stays valid). Falls back to a free
     /// port if the old one cannot be rebound in time.

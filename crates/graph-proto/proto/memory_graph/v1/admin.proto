@@ -137,9 +137,13 @@ message StatusResponse {
   // build needs and the volume's path; empty: not blocked (or the server
   // predates the field). The Raft log is not purged meanwhile.
   string snapshot_blocked = 37;
+  // ADR 0014: the kind of this node's current snapshot, `copy` or
+  // `reference` (a single-node `--db` server's metadata-only snapshot);
+  // empty: no snapshot yet (or the server predates the field).
+  string snapshot_kind = 38;
   // Issue #337: the progress of the snapshot build running on this node,
   // from the export's own counts; absent when no build is copying (or the
-  // server predates the field). Field 38 is left for #347.
+  // server predates the field).
   optional SnapshotBuildProgress snapshot_build = 39;
 }
 
@@ -340,6 +344,12 @@ message SnapshotInfo {
   string sha256 = 4;
   string extractors_hash = 5;
   uint64 store_format_version = 6;
+  // ADR 0014: what the snapshot described is, `copy` or `reference`. A
+  // reference (a single-node `--db` server's metadata-only snapshot: the
+  // live store is the snapshot) has no size and no sha256; a download
+  // (`cluster snapshot --out`) from such a server streams a copy made on
+  // demand, and says `copy`. Empty: a server older than the field (a copy).
+  string kind = 7;
 }
 message TriggerSnapshotResponse {
   oneof msg {

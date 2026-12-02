@@ -10,7 +10,7 @@
 //! sidecar, then writes the `.meta` (the commit), then applies retention.
 use super::{parse_stem, BackupConfig, BackupOn, BackupSink, ObjectInfo, UPLOAD_RETRIES};
 use crate::paths::ClusterIdentity;
-use crate::raft::snapshot_dir::{hex, SnapshotSidecar};
+use crate::raft::snapshot_dir::{hex, SnapshotSidecar, TempFile};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -81,6 +81,10 @@ struct Job {
     side: SnapshotSidecar,
     path: PathBuf,
     waiters: Vec<Waiter>,
+    /// An on-demand copy this job owns (ADR 0014, a reference node's
+    /// `cluster snapshot --upload`): removed when the job is dropped,
+    /// whether it committed, failed, was superseded or stopped.
+    owned: Option<Arc<TempFile>>,
 }
 
 /// How one job ended, for its waiters.
@@ -170,6 +174,15 @@ impl Backup {
         lock(&self.inner.stats).clone()
     }
 
+    /// Count a backup that failed before it reached the uploader (an
+    /// on-demand copy that could not be made, ADR 0014), so `cluster
+    /// status` and `/metrics` show it like a failed upload.
+    pub fn record_failure(&self, msg: String) {
+        let mut s = lock(&self.inner.stats);
+        s.failures_total += 1;
+        s.last_error = msg;
+    }
+
     /// A snapshot build completed (called on the build's thread): queue it
     /// if this node uploads, replacing any queued one. Never blocks.
     pub fn snapshot_built(&self, side: &SnapshotSidecar, path: &Path) {
@@ -182,16 +195,29 @@ impl Backup {
         if !upload {
             return;
         }
-        let _ = self.enqueue(side, path, None);
+        if side.is_reference() {
+            // Never reached (references are not reported as builds), and
+            // never queued: there is no file, and the upload would count as
+            // replaced, so backups would silently stop (ADR 0014).
+            tracing::error!(
+                index = side.index,
+                "backup: a reference snapshot has no data to upload; not queued"
+            );
+            return;
+        }
+        let _ = self.enqueue(side, path, None, None);
     }
 
     /// Queue `side` (replacing a queued job, whose waiters then wait for
     /// this one); once stopped, the waiter comes back.
+    /// An owned copy (`owned`) goes with the job, and is removed if the job
+    /// is not queued (stopped, or a newer one stands).
     fn enqueue(
         &self,
         side: &SnapshotSidecar,
         path: &Path,
         waiter: Option<Waiter>,
+        owned: Option<Arc<TempFile>>,
     ) -> Result<(), Option<Waiter>> {
         let i = &self.inner;
         let mut q = lock(&i.queue);
@@ -221,6 +247,7 @@ impl Backup {
             side: side.clone(),
             path: path.to_path_buf(),
             waiters,
+            owned,
         });
         i.cv.notify_all();
         Ok(())
@@ -246,7 +273,32 @@ impl Backup {
         path: &Path,
     ) -> tokio::sync::oneshot::Receiver<UploadResult> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        if let Err(Some(tx)) = self.enqueue(side, path, Some(tx)) {
+        if side.is_reference() {
+            let _ = tx.send(Err(UploadError::Failed(format!(
+                "snapshot {} is a reference (ADR 0014: no data file); upload a copy made on \
+                 demand",
+                side.index
+            ))));
+            return rx;
+        }
+        if let Err(Some(tx)) = self.enqueue(side, path, Some(tx), None) {
+            let _ = tx.send(Err(UploadError::Stopped));
+        }
+        rx
+    }
+
+    /// [`upload_now`](Self::upload_now) of an on-demand copy (ADR 0014):
+    /// the job holds `copy`, which `side` describes, until it ends
+    /// (committed, failed, superseded by a newer snapshot, or the uploader
+    /// stopped); the file is removed once its last holder lets go.
+    pub fn upload_now_owned(
+        &self,
+        side: &SnapshotSidecar,
+        copy: Arc<TempFile>,
+    ) -> tokio::sync::oneshot::Receiver<UploadResult> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let path = copy.path().to_path_buf();
+        if let Err(Some(tx)) = self.enqueue(side, &path, Some(tx), Some(copy)) {
             let _ = tx.send(Err(UploadError::Stopped));
         }
         rx
@@ -332,6 +384,10 @@ impl Inner {
                 q.pending.take().expect("woken with a job")
             };
             let end = self.upload_with_retries(&job);
+            // An owned copy is removed before anyone hears the outcome, so
+            // a caller told "committed" finds no temp file left.
+            let mut job = job;
+            drop(job.owned.take());
             let mut q = lock(&self.queue);
             q.busy = false;
             match end {
@@ -676,6 +732,8 @@ mod tests {
             size,
             extractors_hash: "h".into(),
             store_format_version: graph_store::SCHEMA_VERSION,
+            kind: Default::default(),
+            format: crate::raft::snapshot_dir::SIDECAR_FORMAT_COPY,
         };
         (side, path)
     }
@@ -812,6 +870,71 @@ mod tests {
             .collect();
         assert_eq!(metas, ["c/snap-1-10.meta", "c/snap-1-30.meta"]);
         assert_eq!(b.stats().failures_total, 0);
+    }
+
+    /// ADR 0014: a reference (no data file) is never queued: `upload_now`
+    /// answers it as failed at once, and `snapshot_built` drops it.
+    #[test]
+    fn a_reference_is_never_queued_for_upload() {
+        let d = tempfile::tempdir().unwrap();
+        let sink = Arc::new(FileSink::new(d.path().join("b")));
+        let b = start(sink.clone());
+        let (mut side, path) = snapshot(d.path(), 10, b"x");
+        side.kind = crate::raft::snapshot_dir::SnapshotMode::Reference;
+        side.format = crate::raft::snapshot_dir::SIDECAR_FORMAT_REFERENCE;
+        b.snapshot_built(&side, &path);
+        assert!(b.wait_idle(WAIT));
+        let rx = b.upload_now(&side, &path);
+        let r = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(rx)
+            .unwrap();
+        assert!(
+            matches!(&r, Err(UploadError::Failed(m)) if m.contains("reference")),
+            "{r:?}"
+        );
+        assert!(
+            sink.list("c/").unwrap_or_default().is_empty(),
+            "nothing uploaded"
+        );
+        assert_eq!(b.stats().uploads_total, 0);
+    }
+
+    /// An owned copy (`upload_now_owned`) is removed as soon as its job is
+    /// superseded by a newer one while queued, and when the uploader stops
+    /// with it still queued.
+    #[test]
+    fn an_owned_copy_is_removed_when_superseded_or_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let sink = Arc::new(Gated(
+            FileSink::new(d.path().join("b")),
+            Mutex::new(false),
+            Condvar::new(),
+            AtomicUsize::new(0),
+        ));
+        let b = start(sink.clone());
+        // One upload in flight, held by the gate.
+        let first = snapshot(d.path(), 10, b"s1");
+        b.snapshot_built(&first.0, &first.1);
+        while sink.3.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let owned = |i: u64| {
+            let (side, path) = snapshot(d.path(), i, format!("o{i}").as_bytes());
+            let copy = Arc::new(crate::raft::snapshot_dir::TempFile::new(path.clone()));
+            (side, copy, path)
+        };
+        let (s20, c20, p20) = owned(20);
+        let _rx20 = b.upload_now_owned(&s20, c20);
+        assert!(p20.exists(), "queued: kept");
+        let (s30, c30, p30) = owned(30);
+        let _rx30 = b.upload_now_owned(&s30, c30);
+        assert!(!p20.exists(), "superseded while queued: removed");
+        assert!(p30.exists());
+        b.stop();
+        assert!(!p30.exists(), "stopped while queued: removed");
+        *sink.1.lock().unwrap() = true;
+        sink.2.notify_all();
     }
 
     /// Stop during a retry backoff ends the job at once, uncounted.

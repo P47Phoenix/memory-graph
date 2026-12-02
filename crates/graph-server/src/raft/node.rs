@@ -5,7 +5,7 @@
 use super::disk_stall::DiskStall;
 use super::log_store::{AppendObserver, RedbLogStore};
 use super::network::{FaultPlan, FaultyNetwork, GrpcNetwork, NetStats, Prober};
-use super::snapshot_dir::SnapshotDir;
+use super::snapshot_dir::{SnapshotDir, SnapshotMode};
 use super::state_machine::{SmFailpoints, StoreStateMachine};
 use super::types::{LogRequest, LogResponse, NodeId, TypeConfig};
 use crate::disk::DiskGuard;
@@ -22,6 +22,10 @@ use std::time::Duration;
 
 /// The suggested client back-off when no leader is known (`NoLeader`).
 pub const NO_LEADER_RETRY_MS: u64 = 200;
+
+/// The refusal of a membership change on a `--db` server (ADR 0014).
+pub const SINGLE_NODE_REFUSAL: &str =
+    "a --db server is a cluster of one; use --data-dir to add nodes";
 
 /// How long a blocking `AddLearner` waits for the learner to catch up.
 pub const ADD_LEARNER_CATCH_UP: Duration = Duration::from_secs(60);
@@ -115,6 +119,22 @@ impl RaftSettings {
             election_min_ms: 2000,
             election_max_ms: 4000,
             ..Self::cluster()
+        }
+    }
+
+    /// [`standalone`](Self::standalone) for a `--db` server making
+    /// reference snapshots (ADR 0014): `log_keep_entries` 0, as a cluster
+    /// of one has no follower to catch up from the log, so the log is
+    /// purged right up to each snapshot; and `snapshot_log_percent` 0, as a
+    /// reference build is free (a few hundred bytes), so scaling the byte
+    /// trigger with the store (issue #338) would only let the Raft log grow
+    /// to a tenth of the store. An explicit `--log-keep-entries` or
+    /// `--snapshot-log-percent` still wins.
+    pub const fn standalone_reference() -> Self {
+        Self {
+            log_keep_entries: 0,
+            snapshot_log_percent: 0,
+            ..Self::standalone()
         }
     }
 }
@@ -274,6 +294,9 @@ pub struct NodeStart {
     pub testing_apply_gate: Option<crate::raft::state_machine::TestingApplyGate>,
     /// The cluster secret the node's Raft client sends (ADR 0012 D3).
     pub auth: Arc<crate::auth::Auth>,
+    /// A `--db` server: a cluster of one by construction, whose membership
+    /// never changes (ADR 0014; the backstop in every membership mutator).
+    pub single_node: bool,
 }
 
 #[derive(Clone)]
@@ -323,6 +346,9 @@ pub struct RaftNode {
     /// Whether openraft's tick is suspended because this node leads alone
     /// ([`TickControl`], issue #205), and what holds it on.
     pub ticks: Arc<TickControl>,
+    /// A `--db` server ([`NodeStart::single_node`]): every membership
+    /// change is refused.
+    pub single_node: bool,
 }
 
 /// openraft's tick (elections, heartbeats) suspended while this node is the
@@ -604,6 +630,7 @@ impl RaftNode {
         log_store.set_disk_stall(disk_stall.clone());
         log_store.set_reopen_backend(p.storage_backend.clone());
         {
+            let single_node = p.single_node;
             let (slot, snaps, log, disk) = (
                 Arc::clone(&p.slot),
                 Arc::clone(&p.snapshots),
@@ -611,11 +638,19 @@ impl RaftNode {
                 p.disk.clone(),
             );
             tokio::task::spawn_blocking(move || {
+                // ADR 0014: a reference above the store (an older store
+                // file put back) would let openraft skip entries it purged.
+                check_reference_behind_store(&slot, &snaps, &log, single_node)?;
                 repair_stale_snapshot(&slot, &snaps, &log)?;
                 // Best effort: an outdated snapshot only delays a laggard
                 // (the policy's next build replaces it), so a failed or
-                // disk-refused rebuild is logged and serve goes on.
-                if let Err(e) = repair_outdated_snapshot(&slot, &snaps, || disk.check_snapshot()) {
+                // disk-refused rebuild is logged and serve goes on. A
+                // reference build needs no room (ADR 0014): no guard.
+                let mode = snaps.mode();
+                if let Err(e) = repair_outdated_snapshot(&slot, &snaps, || match mode {
+                    SnapshotMode::Copy => disk.check_snapshot(),
+                    SnapshotMode::Reference => Ok(()),
+                }) {
                     tracing::warn!(
                         error = %e,
                         "could not replace a snapshot made by another build at start-up; \
@@ -678,6 +713,7 @@ impl RaftNode {
             disk_stall: disk_stall.clone(),
             obs: p.obs,
             ticks: Arc::default(),
+            single_node: p.single_node,
         };
         // The metrics are published by the Raft task, so right after
         // `Raft::new`/`initialize` they may not show the membership yet:
@@ -718,6 +754,16 @@ impl RaftNode {
                 )
                 .await
                 .map_err(|e| fatal(format!("waiting to become leader: {e}")))?;
+        }
+        // ADR 0014: a reference written before openraft ran (the start-up
+        // move from a copy, or after an upgrade) is at the store's applied
+        // index, so the policy never finds a build due and a build at that
+        // index is reused: nothing would ever purge the log below it on an
+        // idle server. Purge it now.
+        if node.snapshots.mode() == SnapshotMode::Reference {
+            if let Err(e) = node.purge_to_snapshot(Duration::from_secs(30)).await {
+                tracing::warn!(error = %e, "could not purge the log up to the snapshot at start-up");
+            }
         }
         tokio::spawn(snapshot_policy(node.clone(), s));
         tokio::spawn(idle_ticks(node.clone()));
@@ -802,6 +848,18 @@ impl RaftNode {
     /// Enter a proposal: counted in [`in_flight`](Self::in_flight) first,
     /// then refused (`NoLeader`) while a transfer runs. The count drops
     /// when the returned guard does.
+    /// The backstop of the single-node rule (ADR 0014): a `--db` server
+    /// is a cluster of one, so no membership change reaches Raft there
+    /// (the Admin service refuses them first, `FAILED_PRECONDITION`). A
+    /// reference snapshot can never be streamed, so a second member must
+    /// never exist.
+    fn membership_change_allowed(&self) -> Result<(), StoreError> {
+        if self.single_node {
+            return Err(StoreError::Rejected(SINGLE_NODE_REFUSAL.into()));
+        }
+        Ok(())
+    }
+
     fn proposal(&self) -> Result<InFlight, StoreError> {
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         let guard = InFlight(Arc::clone(&self.in_flight));
@@ -1021,6 +1079,7 @@ impl RaftNode {
         addr: &str,
         blocking: bool,
     ) -> Result<u64, StoreError> {
+        self.membership_change_allowed()?;
         let hold = (self.proposal()?, self.tick_hold());
         // openraft's own `blocking` waits only its default half second and
         // then answers success whatever the learner's state, so the wait
@@ -1061,6 +1120,7 @@ impl RaftNode {
     /// Make exactly `voters` the voters (joint consensus, learners kept).
     /// Returns the final membership entry's index.
     pub async fn change_membership(&self, voters: BTreeSet<NodeId>) -> Result<u64, StoreError> {
+        self.membership_change_allowed()?;
         let hold = (self.proposal()?, self.tick_hold());
         let r = committed(self.spawn_holding(hold, |raft| async move {
             raft.change_membership(voters, true).await
@@ -1074,6 +1134,7 @@ impl RaftNode {
     /// replacement of the voter set, so two promotes racing each other
     /// both take effect. Returns the final membership entry's index.
     pub async fn promote(&self, id: NodeId) -> Result<u64, StoreError> {
+        self.membership_change_allowed()?;
         let hold = (self.proposal()?, self.tick_hold());
         let change = openraft::ChangeMembers::AddVoterIds(BTreeSet::from([id]));
         let r = committed(self.spawn_holding(hold, |raft| async move {
@@ -1087,6 +1148,7 @@ impl RaftNode {
     /// is not kept as a learner). The guards are the caller's
     /// (`Admin.Remove`). Returns the final membership entry's index.
     pub async fn remove(&self, id: NodeId, voter: bool) -> Result<u64, StoreError> {
+        self.membership_change_allowed()?;
         let hold = (self.proposal()?, self.tick_hold());
         let ids = BTreeSet::from([id]);
         let change = if voter {
@@ -1107,6 +1169,7 @@ impl RaftNode {
     /// the new address). The guards are the caller's
     /// (`Admin.UpdateAdvertise`). Returns the entry's index.
     pub async fn set_node_addr(&self, id: NodeId, addr: &str) -> Result<u64, StoreError> {
+        self.membership_change_allowed()?;
         let hold = (self.proposal()?, self.tick_hold());
         let change = openraft::ChangeMembers::SetNodes(std::collections::BTreeMap::from([(
             id,
@@ -1127,19 +1190,33 @@ impl RaftNode {
     /// full disk as `disk full ...`, `RESOURCE_EXHAUSTED` on the wire), not a
     /// timeout (issues #330, #331).
     pub async fn snapshot_now(&self, timeout: Duration) -> Result<(u64, u64), StoreError> {
-        self.disk.check_snapshot()?;
+        // A reference build writes no copy (ADR 0014): no guard.
+        if self.snapshots.mode() == SnapshotMode::Copy {
+            self.disk.check_snapshot()?;
+        }
         let applied = self.metrics().last_applied.map_or(0, |l| l.index);
         let before = self.snapshots.build_state();
         self.raft.trigger().snapshot().await.map_err(fatal)?;
         let deadline = tokio::time::Instant::now() + timeout;
         let mut rx = self.raft.metrics();
         loop {
-            if let Some(s) = rx.borrow().snapshot.filter(|s| s.index >= applied) {
+            let done = rx.borrow().snapshot.filter(|s| s.index >= applied);
+            if let Some(s) = done {
+                // A reference at the applied index is reused, and openraft
+                // purges only after a new one: purge here, so `cluster
+                // snapshot` on an idle reference server never leaves an
+                // unpurged log behind (ADR 0014).
+                // This also purges where openraft's own purge waits for
+                // `purge_batch_size` entries: an explicit request purges.
+                if self.snapshots.mode() == SnapshotMode::Reference {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    self.purge_to_snapshot(left).await?;
+                }
                 return Ok((s.index, s.leader_id.term));
             }
             let now = self.snapshots.build_state();
             if now.failed > before.failed {
-                return Err(build_failed_error(&self.disk, &now));
+                return Err(build_failed_error(&self.disk, self.snapshots.mode(), &now));
             }
             if now.cancelled > before.cancelled {
                 return Err(fatal(
@@ -1157,6 +1234,46 @@ impl RaftNode {
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
         }
+    }
+
+    /// Purge the log up to the current snapshot, keeping
+    /// `log_keep_entries`, if it is not purged that far yet, and wait (up to
+    /// `wait`) until it is. openraft purges only right after a new snapshot,
+    /// so a snapshot that was already current (a reference written at
+    /// start-up, or reused at the same index) would otherwise leave the log
+    /// as it was (ADR 0014).
+    pub async fn purge_to_snapshot(&self, wait: Duration) -> Result<(), StoreError> {
+        let m = self.metrics();
+        let Some(snap) = m.snapshot else {
+            return Ok(());
+        };
+        let upto = snap.index.saturating_sub(self.settings.log_keep_entries);
+        if upto == 0 || m.purged.map_or(0, |p| p.index) >= upto {
+            return Ok(());
+        }
+        tracing::info!(
+            upto,
+            snapshot = snap.index,
+            "purging the log up to the snapshot"
+        );
+        self.raft.trigger().purge_log(upto).await.map_err(fatal)?;
+        let waited = self
+            .raft
+            .wait(Some(wait))
+            .metrics(
+                |m| m.purged.map_or(0, |p| p.index) >= upto,
+                "the log purged up to the snapshot",
+            )
+            .await;
+        if let Err(e) = waited {
+            tracing::warn!(
+                upto,
+                wait_ms = wait.as_millis() as u64,
+                error = %e,
+                "the log purge up to the snapshot did not finish in time; it goes on"
+            );
+        }
+        Ok(())
     }
 
     /// openraft's read barrier (ADR 0004 D8, `LINEARIZABLE`): confirms
@@ -1370,7 +1487,7 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
             if builds.failed > p.builds.failed {
                 let n = builds.consecutive_failures.max(1);
                 let wait = snapshot_backoff(retry, n);
-                let why = build_failed_message(&node.disk, &builds);
+                let why = build_failed_message(&node.disk, node.snapshots.mode(), &builds);
                 let (need, dir) = node.disk.snapshot_need();
                 // Every failure is an error: the Raft log is not purged
                 // until a build succeeds, and keeps growing.
@@ -1435,7 +1552,14 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
             disk_refused = false;
         }
         if due && pending.is_none() && not_before.is_none() {
-            match node.disk.check_snapshot() {
+            // A reference build writes no copy (ADR 0014): never postponed
+            // for lack of room, so the log is purged however full the
+            // volume is.
+            let room = match node.snapshots.mode() {
+                SnapshotMode::Copy => node.disk.check_snapshot(),
+                SnapshotMode::Reference => Ok(()),
+            };
+            match room {
                 Ok(()) => {
                     if disk_refused {
                         // The postponement is over (space freed).
@@ -1611,7 +1735,19 @@ struct Pending {
 /// its error, and the space a build needs (one copy of the store,
 /// estimated from the store file's length, an overestimate, plus
 /// `--min-free-disk`) on which volume.
-fn build_failed_message(disk: &DiskGuard, st: &super::snapshot_dir::BuildState) -> String {
+fn build_failed_message(
+    disk: &DiskGuard,
+    mode: SnapshotMode,
+    st: &super::snapshot_dir::BuildState,
+) -> String {
+    if mode == SnapshotMode::Reference {
+        return format!(
+            "snapshot build failed ({} in a row): {} (a reference snapshot: no copy of the \
+             store is written)",
+            st.consecutive_failures.max(1),
+            st.last_error.as_deref().unwrap_or("unknown error"),
+        );
+    }
     let (need, dir) = disk.snapshot_need();
     format!(
         "snapshot build failed ({} in a row): {}; a build needs about {need} bytes free \
@@ -1624,8 +1760,12 @@ fn build_failed_message(disk: &DiskGuard, st: &super::snapshot_dir::BuildState) 
 
 /// [`build_failed_message`] as an error: a full disk is `disk full ...`
 /// (`RESOURCE_EXHAUSTED` on the wire).
-fn build_failed_error(disk: &DiskGuard, st: &super::snapshot_dir::BuildState) -> StoreError {
-    let msg = build_failed_message(disk, st);
+fn build_failed_error(
+    disk: &DiskGuard,
+    mode: SnapshotMode,
+    st: &super::snapshot_dir::BuildState,
+) -> StoreError {
+    let msg = build_failed_message(disk, mode, st);
     if graph_proto::error::is_disk_full(st.last_error.as_deref().unwrap_or("")) {
         StoreError::Storage(format!("disk full: {msg}"))
     } else {
@@ -1774,6 +1914,81 @@ pub fn repair_stale_snapshot(
     Ok(true)
 }
 
+/// Start-up refusal (ADR 0014): the store is older than its Raft log. The
+/// store's marker must be at or above the log's purge point (the entries
+/// below it are gone, so a store behind it can never get them) and at or
+/// above a current reference snapshot (which says "the store holds
+/// everything up to here", and lets openraft purge up to it). An older
+/// `graph.redb` copied back over the live one breaks that; refused before
+/// openraft starts (which would otherwise fail with an opaque re-apply
+/// error, or skip entries), in either mode, with what to do.
+///
+/// The advice depends on the mode: a `--db` server (`single_node`) may drop
+/// its log and snapshots and start a new log from the store; a `--data-dir`
+/// member must not (its log holds its vote and membership), so it is told
+/// to restore the node or remove it and join again. (Under `--data-dir`
+/// the purge-point case can follow a crash inside a snapshot install.)
+pub fn check_reference_behind_store(
+    slot: &StoreSlot,
+    snaps: &SnapshotDir,
+    log: &RedbLogStore,
+    single_node: bool,
+) -> Result<(), StoreError> {
+    let marker = slot.with_store(|s| s.raft_marker())?.map_or(0, |m| m.index);
+    let purged = log.last_purged_index()?.unwrap_or(0);
+    let reference = snaps
+        .current()
+        .filter(|(side, _)| side.is_reference())
+        .map(|(side, path)| (side.index, super::snapshot_dir::meta_path_of(&path)));
+    let (needed, why) = match &reference {
+        Some((index, meta)) if *index >= purged => (
+            *index,
+            format!(
+                "the reference snapshot `{}` says it holds everything up to {index}",
+                meta.display()
+            ),
+        ),
+        _ => (
+            purged,
+            format!("the Raft log was purged up to index {purged}"),
+        ),
+    };
+    if marker >= needed {
+        return Ok(());
+    }
+    Err(StoreError::Rejected(behind_store_message(
+        slot.path(),
+        marker,
+        &why,
+        single_node,
+    )))
+}
+
+/// The refusal of [`check_reference_behind_store`], with the advice for
+/// a `--db` server (`single_node`) or a `--data-dir` member.
+pub fn behind_store_message(
+    store: &std::path::Path,
+    marker: u64,
+    why: &str,
+    single_node: bool,
+) -> String {
+    let advice = if single_node {
+        "Put back the store file that matches, or, to keep this store as it is, stop and \
+         remove the Raft log and the snapshots directory next to it (`<db>.raft.redb` and \
+         `<db>.snapshots`); the server then starts a new log from the store"
+    } else {
+        "Do not delete raft.redb: it holds this member's vote and membership. Restore this \
+         node's data directory from a matching backup, or remove the node from the cluster \
+         (`cluster remove`), clear its data directory and join it again (`serve --join`)"
+    };
+    format!(
+        "the store `{}` has applied the Raft log up to index {marker}, but {why}, and the log \
+         entries below that may be gone: the store file is older than its Raft log (was it \
+         restored or copied back, or did a snapshot install crash?). {advice}",
+        store.display()
+    )
+}
+
 /// Start-up replacement of a current snapshot made by another build (#151):
 /// one in an older store format (taken before this binary's upgrade) or
 /// with another extractor version set hash. Its sidecar is what a leader
@@ -1808,9 +2023,12 @@ pub fn repair_outdated_snapshot(
     }
     tracing::info!(
         snapshot = side.index,
+        kind = %side.kind,
+        mode = %snaps.mode(),
         format = side.store_format_version,
         extractors_hash = %side.extractors_hash,
-        "the current snapshot was made by another build; building a fresh one"
+        "the current snapshot was made by another build or is of the other kind; building a \
+         fresh one"
     );
     disk_check()?;
     snaps.build(slot)?;
@@ -1928,6 +2146,18 @@ mod tests {
         assert_eq!(s.snapshot_log_percent, 10);
         assert_eq!(s.snapshot_log_bytes, GIB);
         assert_eq!(RaftSettings::standalone().snapshot_log_percent, 10);
+        // ADR 0014: builds are free in reference mode, so no scaling.
+        let r = RaftSettings::standalone_reference();
+        assert_eq!((r.snapshot_log_percent, r.log_keep_entries), (0, 0));
+        assert_eq!(
+            RaftSettings {
+                snapshot_log_percent: 0,
+                log_keep_entries: 0,
+                ..RaftSettings::standalone()
+            },
+            r,
+            "nothing else differs from --db's defaults"
+        );
     }
 
     /// Issue #338: the policy reads the store size at most once per

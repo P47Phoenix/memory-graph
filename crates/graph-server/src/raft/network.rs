@@ -799,6 +799,22 @@ impl GrpcConnection {
     ) -> Result<SnapshotResponse<NodeId>, StreamingError<TypeConfig, Fatal<NodeId>>> {
         let path = snapshot.snapshot.path.clone();
         let side = read_sidecar(&path).map_err(|e| self.failed(e))?;
+        // ADR 0014: a reference has no data file, and the live store must
+        // never be streamed in its place (it changes under the stream).
+        // Unreachable while `--db` servers refuse every membership change;
+        // refused here too, non-fatally (openraft retries an unreachable
+        // peer), so a bug elsewhere cannot ship a torn store.
+        if side.is_reference() {
+            return Err(self
+                .failed(format!(
+                "snapshot `{}` is a reference snapshot (ADR 0014: metadata only, a single-node \
+                 --db server's): it cannot be sent to node {}; a node with followers must make \
+                 copies (--data-dir)",
+                path.display(),
+                self.target
+            ))
+                .into());
+        }
         // Open before streaming: a newer build may remove the file later,
         // and an open handle keeps its bytes readable.
         let file = std::fs::File::open(&path).map_err(|e| self.failed(e))?;
@@ -1343,5 +1359,53 @@ mod tests {
         p.drop_append_entries_to(3);
         assert!(!p.allows(1, 3, RpcKind::AppendEntries));
         assert!(p.allows(1, 3, RpcKind::Vote));
+    }
+
+    /// ADR 0014: a reference snapshot is never streamed (the live store
+    /// must never stand in for a file): `send_snapshot` refuses it before
+    /// connecting or opening anything, as an unreachable peer (non-fatal,
+    /// openraft retries), with a message naming the reason.
+    #[tokio::test]
+    async fn a_reference_snapshot_is_never_sent() {
+        use super::super::snapshot_dir::{
+            meta_path_of, reference_path, SnapshotMode, SnapshotSidecar, SIDECAR_FORMAT_REFERENCE,
+        };
+        let d = tempfile::tempdir().unwrap();
+        let last = LogId::new(openraft::CommittedLeaderId::new(1, 0), 3);
+        let side = SnapshotSidecar {
+            term: 1,
+            index: 3,
+            last_log_id: Some(last),
+            membership: Default::default(),
+            snapshot_id: "r".into(),
+            sha256: String::new(),
+            size: 0,
+            extractors_hash: "h".into(),
+            store_format_version: graph_store::SCHEMA_VERSION,
+            kind: SnapshotMode::Reference,
+            format: SIDECAR_FORMAT_REFERENCE,
+        };
+        let path = reference_path(d.path(), Some(&last));
+        std::fs::write(meta_path_of(&path), serde_json::to_string(&side).unwrap()).unwrap();
+        let stats = NetStats::default();
+        let mut c = connection("127.0.0.1:1", &stats);
+        let snap = Snapshot {
+            meta: side.meta(),
+            snapshot: Box::new(super::super::types::SnapshotFile { path: path.clone() }),
+        };
+        let r = c
+            .send_snapshot(
+                Vote::new(1, 1),
+                snap,
+                std::future::pending::<openraft::error::ReplicationClosed>(),
+                &tracing::Span::none(),
+            )
+            .await;
+        let e = r.expect_err("refused").to_string();
+        assert!(
+            e.contains("reference snapshot") && e.contains("cannot be sent"),
+            "{e}"
+        );
+        assert!(!path.exists(), "nothing was created");
     }
 }

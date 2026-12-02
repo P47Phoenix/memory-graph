@@ -41,6 +41,23 @@ fn refuse(msg: String) -> StoreError {
 
 /// The version checks of a sidecar against this binary.
 pub fn check_versions(side: &SnapshotSidecar, c: &RestoreChecks) -> Result<(), StoreError> {
+    // ADR 0014: a newer binary's sidecar, or a reference (metadata only,
+    // never uploaded by this binary), describes no restorable bytes.
+    if side.format > crate::raft::snapshot_dir::SIDECAR_FORMAT_MAX {
+        return Err(refuse(format!(
+            "the backup's .meta is sidecar format {}, and this binary reads formats up to {}: \
+             restore it with the memory-graph version that made it (or newer)",
+            side.format,
+            crate::raft::snapshot_dir::SIDECAR_FORMAT_MAX
+        )));
+    }
+    if side.is_reference() {
+        return Err(refuse(
+            "the .meta describes a reference snapshot (metadata only, no store bytes); \
+             restore a copy made by `cluster snapshot --out` or a backup upload"
+                .into(),
+        ));
+    }
     // A backup in a format this binary upgrades on open (e.g. 11 -> 12) is
     // restored as it is and upgraded when the store opens it.
     if side.store_format_version != graph_store::SCHEMA_VERSION

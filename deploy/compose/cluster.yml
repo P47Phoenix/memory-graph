@@ -1,5 +1,13 @@
 # A three-node memory-graph cluster (ADR 0004 D10, epic story 24).
 #
+# This is the real-server setup: `serve --data-dir`, copy snapshots (about
+# twice the store on disk plus the log per node), room to grow. For a
+# personal or development store on one machine, one container with
+# `serve --db /data/graph.redb --listen 0.0.0.0:7000` is lighter (reference
+# snapshots: the store plus a tiny log, but no independent copy, so back it
+# up with `cluster snapshot --out`). See docs/guide/server.md, "Which should
+# I run?".
+#
 #   docker compose -f deploy/compose/cluster.yml up -d --wait
 #   memory-graph --server 127.0.0.1:7001 cluster members
 #

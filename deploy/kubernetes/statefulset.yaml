@@ -1,4 +1,7 @@
 # A three-member memory-graph cluster (ADR 0004 D10; docs/deploy/kubernetes.md).
+# The real-server setup: `serve --data-dir`, copy snapshots. (`serve --db`
+# is for a personal or development store on one machine: docs/guide/server.md,
+# "Which should I run?".)
 #
 # Identity comes from the pod name, without a shell (the image is scratch):
 #   --node-id-from-hostname      memory-graph-N is node N+1

@@ -33,6 +33,21 @@
 //! file being streamed is never replaced. The current pair is chosen by the
 //! meta's contents, not its name.
 //!
+//! Reference snapshots (ADR 0014, issue #347): a single-node `--db` server
+//! in reference mode ([`SnapshotMode`]) writes no data file. A build reads
+//! the live store's marker and membership and writes only
+//! `snap-<term>-<index>.ref.meta` (sidecar `kind: reference`, format 2, no
+//! sha256, size 0), then prunes every other pair, a copy included. Its
+//! phantom data path `snap-<term>-<index>.ref.redb` is never created; it
+//! keeps [`meta_path_of`] and [`read_sidecar`] working. The store's marker
+//! is at or above a reference's index, durably (every apply commits its
+//! marker with its data), so openraft can purge the log up to it. Such a
+//! build takes no disk guard: it writes a few hundred bytes. A real copy is
+//! made only on demand ([`SnapshotDir::export_copy`], for `cluster snapshot
+//! --out` and `--upload`), into a temp file outside the pairs, behind the
+//! disk guard. A reference is never streamed to a follower
+//! (`network::send_snapshot` refuses it) nor handed to the backup uploader.
+//!
 //! Cancellation (issue #337): every build exports with its own
 //! [`CancelToken`]. A snapshot install ([`begin_install`](SnapshotDir::begin_install))
 //! and the node's shutdown ([`shut_down`](SnapshotDir::shut_down)) cancel
@@ -53,6 +68,65 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// What a snapshot is (ADR 0014, issue #347), and what a node's builds
+/// make (`serve --snapshot-mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SnapshotMode {
+    /// A full copy of the store in its own file (ADR 0004 D7): what a
+    /// follower is sent and what a backup uploads. The only kind before
+    /// ADR 0014, so a sidecar without a `kind` is one.
+    #[default]
+    Copy,
+    /// Metadata only: the live store is the snapshot. Its marker is at or
+    /// above the recorded index, durably, so openraft can purge the log up
+    /// to it. Only a single-node `--db` server makes them; there is no data
+    /// file, so it can never be streamed or uploaded.
+    Reference,
+}
+
+impl SnapshotMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Reference => "reference",
+        }
+    }
+}
+
+impl std::str::FromStr for SnapshotMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "copy" => Ok(Self::Copy),
+            "reference" => Ok(Self::Reference),
+            other => Err(format!("`{other}`: expected reference or copy")),
+        }
+    }
+}
+
+impl std::fmt::Display for SnapshotMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The sidecar format of a copy: the format every binary before ADR 0014
+/// wrote, so a copy's sidecar (and a backup's `.meta`) stays readable by
+/// them (they ignore the new `kind` and `format` fields).
+pub const SIDECAR_FORMAT_COPY: u32 = 1;
+/// The sidecar format of a reference (ADR 0014).
+pub const SIDECAR_FORMAT_REFERENCE: u32 = 2;
+/// The highest sidecar format this binary reads. A snapshot directory
+/// holding a higher one (a newer binary's) is refused at start-up, and a
+/// backup with one is refused by `--restore`.
+pub const SIDECAR_FORMAT_MAX: u32 = SIDECAR_FORMAT_REFERENCE;
+
+fn sidecar_format_default() -> u32 {
+    SIDECAR_FORMAT_COPY
+}
 
 /// The `.meta` next to a snapshot file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,11 +136,20 @@ pub struct SnapshotSidecar {
     pub last_log_id: Option<LogId>,
     pub membership: StoredMembership,
     pub snapshot_id: String,
-    /// Lowercase hex SHA-256 of the data file.
+    /// Lowercase hex SHA-256 of the data file (empty for a reference).
     pub sha256: String,
+    /// The data file's length (0 for a reference).
     pub size: u64,
     pub extractors_hash: String,
     pub store_format_version: u64,
+    /// A copy or a reference (ADR 0014); absent (a sidecar written before
+    /// it existed): a copy.
+    #[serde(default)]
+    pub kind: SnapshotMode,
+    /// The sidecar format ([`SIDECAR_FORMAT_COPY`] or
+    /// [`SIDECAR_FORMAT_REFERENCE`]); absent: 1.
+    #[serde(default = "sidecar_format_default")]
+    pub format: u32,
 }
 
 impl SnapshotSidecar {
@@ -77,6 +160,11 @@ impl SnapshotSidecar {
             snapshot_id: self.snapshot_id.clone(),
         }
     }
+
+    /// Whether this is a reference (no data file).
+    pub fn is_reference(&self) -> bool {
+        self.kind == SnapshotMode::Reference
+    }
 }
 
 /// `snap-<term>-<index>` for a last log id (`snap-0-0` for an empty one).
@@ -85,6 +173,23 @@ pub fn stem(last: Option<&LogId>) -> String {
         Some(id) => format!("snap-{}-{}", id.leader_id.term, id.index),
         None => "snap-0-0".into(),
     }
+}
+
+/// The phantom data path of a reference at `last`
+/// (`snap-<term>-<index>.ref.redb`, never created): its meta is
+/// `snap-<term>-<index>.ref.meta`, so [`meta_path_of`] and [`read_sidecar`]
+/// work on it as on a copy's data file.
+pub fn reference_path(dir: &Path, last: Option<&LogId>) -> PathBuf {
+    dir.join(format!("{}.ref.redb", stem(last)))
+}
+
+/// The sidecar format recorded in a `.meta` file's text (1 when absent or
+/// unreadable as JSON: the latter is warned about and skipped elsewhere).
+fn format_of(text: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("format").and_then(serde_json::Value::as_u64))
+        .unwrap_or(SIDECAR_FORMAT_COPY as u64)
 }
 
 /// The `.meta` path of a snapshot data file.
@@ -138,10 +243,17 @@ pub fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
 pub struct SnapshotDir {
     dir: PathBuf,
     extractors_hash: String,
+    /// What this node's builds make (ADR 0014), set at open.
+    mode: SnapshotMode,
     /// Snapshots installed from a leader since start (tests, status).
     installed: AtomicU64,
-    /// Snapshots built since start.
+    /// Full copies built since start (not references, not on-demand
+    /// exports).
     built: AtomicU64,
+    /// References written since start.
+    references: AtomicU64,
+    /// On-demand copies exported since start ([`SnapshotDir::export_copy`]).
+    exports: AtomicU64,
     /// Told about every new build (the backup uploader); must not block.
     on_built: std::sync::RwLock<Option<OnBuilt>>,
     /// Test failpoint: fail a promotion after the data file's rename and
@@ -167,6 +279,11 @@ pub struct SnapshotDir {
     /// Why snapshots are blocked now (set by the snapshot policy; shown by
     /// `cluster status`).
     blocked: std::sync::Mutex<Option<String>>,
+    /// Test hook run inside every on-demand export.
+    export_hook: std::sync::RwLock<Option<BuildHook>>,
+    /// The single-flight on-demand copy.
+    shared: Arc<std::sync::Mutex<SharedExport>>,
+    shared_cv: std::sync::Condvar,
     /// The running builds' cancel tokens, installs under way and the
     /// shutdown flag (issue #337).
     cancels: std::sync::Mutex<Cancels>,
@@ -275,8 +392,23 @@ impl Drop for Installing<'_> {
 }
 
 /// A temp file removed when dropped (every error path); a no-op once the
-/// file has been renamed into place.
-struct TempFile(PathBuf);
+/// file has been renamed into place. An on-demand copy
+/// ([`SnapshotDir::export_copy`]) hands one to whoever streams or uploads
+/// it, and the copy is removed when they drop it.
+#[derive(Debug)]
+pub struct TempFile(PathBuf);
+
+impl TempFile {
+    /// Take ownership of the file at `path`: it is removed when this is
+    /// dropped.
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
 
 impl Drop for TempFile {
     fn drop(&mut self) {
@@ -342,6 +474,147 @@ impl Drop for Progress<'_> {
     }
 }
 
+/// An on-demand copy of the store shared by everyone who asked for it
+/// while it was made ([`SnapshotDir::export_copy_shared`]): its sidecar and
+/// its temp file, removed when the last holder drops it.
+#[derive(Debug, Clone)]
+pub struct SharedCopy {
+    pub side: SnapshotSidecar,
+    pub file: Arc<TempFile>,
+}
+
+/// A finished on-demand copy is kept this long for a later caller.
+pub const EXPORT_KEEP: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The single-flight state of on-demand copies.
+struct SharedExport {
+    running: bool,
+    /// Exports finished since start.
+    gen: u64,
+    /// The last export's copy, while it is kept.
+    cached: Option<SharedCopy>,
+    /// The last export's error, for its waiters.
+    last_error: Option<SharedError>,
+    keep: std::time::Duration,
+    /// Set by [`SnapshotDir::shut_down`]: nothing is kept or reused from
+    /// then on.
+    shut_down: bool,
+}
+
+/// Ends a single-flight export when dropped
+/// ([`SnapshotDir::export_copy_shared`]): clears `running`, records the
+/// copy (kept for its keep) or the error (a panic when no result was set),
+/// and wakes the waiters.
+struct ExportFinish<'a> {
+    shared: &'a Arc<std::sync::Mutex<SharedExport>>,
+    cv: &'a std::sync::Condvar,
+    result: Option<Result<SharedCopy, SharedError>>,
+}
+
+impl Drop for ExportFinish<'_> {
+    fn drop(&mut self) {
+        let mut st = lock_unpoisoned(self.shared);
+        st.running = false;
+        st.gen += 1;
+        let gen = st.gen;
+        match self.result.take() {
+            // After shutdown the copy goes to its holders only, never into
+            // the keep (an export that passed its cancel check just before
+            // the shutdown would otherwise outlive it).
+            Some(Ok(_)) if st.shut_down => {
+                st.cached = None;
+                st.last_error = None;
+            }
+            Some(Ok(c)) => {
+                st.cached = Some(c);
+                st.last_error = None;
+                // Drop the kept copy once the keep runs out (its holders
+                // keep the file until they are done).
+                let shared = Arc::clone(self.shared);
+                let keep = st.keep;
+                let _ = std::thread::Builder::new()
+                    .name("snapshot-export-keep".into())
+                    .spawn(move || {
+                        std::thread::sleep(keep);
+                        let mut st = lock_unpoisoned(&shared);
+                        if st.gen == gen {
+                            st.cached = None;
+                        }
+                    });
+            }
+            Some(Err(e)) => {
+                st.cached = None;
+                st.last_error = Some(e);
+            }
+            None => {
+                st.cached = None;
+                st.last_error = Some(SharedError {
+                    cancelled: false,
+                    msg: "the on-demand snapshot copy failed (it panicked)".into(),
+                });
+            }
+        }
+        drop(st);
+        self.cv.notify_all();
+    }
+}
+
+/// The error of a cancelled on-demand copy, with its cause, for the
+/// `--out` / `--upload` caller.
+fn export_cancelled() -> StoreError {
+    StoreError::Cancelled(
+        "on-demand snapshot copy cancelled: the server is shutting down, or the store file is \
+         being swapped (a `vacuum --compact`, a reopen after an I/O error, or a snapshot \
+         install); the copy was removed"
+            .into(),
+    )
+}
+
+/// An on-demand export's registration in the cancel bookkeeping
+/// ([`SnapshotDir::export_copy`]); removed when dropped.
+struct Registered<'a>(&'a SnapshotDir, u64);
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.0.unregister_build(self.1);
+    }
+}
+
+/// An export's error as its waiters get it (`StoreError` is not `Clone`):
+/// a cancel stays a cancel.
+#[derive(Debug, Clone)]
+struct SharedError {
+    cancelled: bool,
+    msg: String,
+}
+
+impl SharedError {
+    fn of(e: &StoreError) -> Self {
+        match e {
+            StoreError::Cancelled(m) => Self {
+                cancelled: true,
+                msg: m.clone(),
+            },
+            e => Self {
+                cancelled: false,
+                msg: e.to_string(),
+            },
+        }
+    }
+
+    fn to_error(&self) -> StoreError {
+        if self.cancelled {
+            StoreError::Cancelled(self.msg.clone())
+        } else {
+            StoreError::Storage(self.msg.clone())
+        }
+    }
+}
+
+fn lock_unpoisoned<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// What a promotion did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Promoted {
@@ -359,22 +632,56 @@ pub(super) enum Promoted {
 pub type OnBuilt = std::sync::Arc<dyn Fn(&SnapshotSidecar, &Path) + Send + Sync>;
 
 impl SnapshotDir {
-    /// Create the directory if needed and drop leftover temp files.
+    /// [`open_with_mode`](Self::open_with_mode) making copies.
     pub fn open(dir: &Path, extractors_hash: &str) -> Result<Self, StoreError> {
+        Self::open_with_mode(dir, extractors_hash, SnapshotMode::Copy)
+    }
+
+    /// Create the directory if needed and drop leftover temp files (an
+    /// interrupted build, install or on-demand export). Refuses a directory
+    /// holding a sidecar in a format above [`SIDECAR_FORMAT_MAX`] (written
+    /// by a newer binary): skipping it would leave openraft without a
+    /// snapshot over a purged log.
+    pub fn open_with_mode(
+        dir: &Path,
+        extractors_hash: &str,
+        mode: SnapshotMode,
+    ) -> Result<Self, StoreError> {
         std::fs::create_dir_all(dir)
             .map_err(|e| StoreError::Storage(format!("creating `{}`: {e}", dir.display())))?;
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
-                if e.file_name().to_string_lossy().ends_with(".tmp") {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.ends_with(".tmp") {
                     let _ = std::fs::remove_file(e.path());
+                    continue;
+                }
+                if !(name.starts_with("snap-") && name.ends_with(".meta")) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(e.path()) else {
+                    continue;
+                };
+                let format = format_of(&text);
+                if format > SIDECAR_FORMAT_MAX as u64 {
+                    return Err(StoreError::Rejected(format!(
+                        "snapshot meta `{}` is sidecar format {format}, and this binary reads \
+                         formats up to {SIDECAR_FORMAT_MAX}: a newer memory-graph wrote it. Run \
+                         that version (or newer), or remove this snapshots directory (the \
+                         server then builds a fresh snapshot of its store when it starts)",
+                        e.path().display()
+                    )));
                 }
             }
         }
         Ok(Self {
             dir: dir.to_path_buf(),
             extractors_hash: extractors_hash.to_string(),
+            mode,
             installed: AtomicU64::new(0),
             built: AtomicU64::new(0),
+            references: AtomicU64::new(0),
+            exports: AtomicU64::new(0),
             on_built: std::sync::RwLock::new(None),
             #[cfg(test)]
             fail_before_meta: Default::default(),
@@ -386,6 +693,16 @@ impl SnapshotDir {
             progress_every: std::sync::Mutex::new(BUILD_PROGRESS_EVERY),
             progress_reports: AtomicU64::new(0),
             blocked: std::sync::Mutex::new(None),
+            export_hook: std::sync::RwLock::new(None),
+            shared: Arc::new(std::sync::Mutex::new(SharedExport {
+                running: false,
+                gen: 0,
+                cached: None,
+                last_error: None,
+                keep: EXPORT_KEEP,
+                shut_down: false,
+            })),
+            shared_cv: std::sync::Condvar::new(),
             cancels: Default::default(),
             progress_now: Default::default(),
             stall_warn: std::sync::Mutex::new(super::build_stall::DEFAULT_SNAPSHOT_STALL_WARN),
@@ -437,6 +754,13 @@ impl SnapshotDir {
         if n > 0 {
             tracing::info!(builds = n, "shutdown cancels the running snapshot build");
         }
+        // A kept on-demand copy (ADR 0014) is not kept past shutdown: its
+        // file goes once its last holder lets go, and nothing is kept or
+        // reused from now on. (Reference builds are never registered here:
+        // they copy nothing and stay instant.)
+        let mut sh = lock_unpoisoned(&self.shared);
+        sh.shut_down = true;
+        sh.cached = None;
     }
 
     /// Whether a running build was asked to stop (tests: a [`BuildHook`]
@@ -503,8 +827,25 @@ impl SnapshotDir {
         self.installed.load(Ordering::SeqCst)
     }
 
+    /// Full copies built since start (references and on-demand exports are
+    /// not counted here).
     pub fn built(&self) -> u64 {
         self.built.load(Ordering::SeqCst)
+    }
+
+    /// References written since start.
+    pub fn references_built(&self) -> u64 {
+        self.references.load(Ordering::SeqCst)
+    }
+
+    /// On-demand copies exported since start.
+    pub fn exports(&self) -> u64 {
+        self.exports.load(Ordering::SeqCst)
+    }
+
+    /// What this node's builds make.
+    pub fn mode(&self) -> SnapshotMode {
+        self.mode
     }
 
     /// What the builds did so far.
@@ -637,11 +978,23 @@ impl SnapshotDir {
             if !(name.starts_with("snap-") && name.ends_with(".meta")) {
                 continue;
             }
+            // `snap-T-I.ref.meta` -> `snap-T-I.ref.redb`: a reference's
+            // phantom data path, which lines up with `meta_path_of`.
             let data = e.path().with_extension("redb");
             let Ok(side) = read_sidecar(&data) else {
                 tracing::warn!(meta = %e.path().display(), "unreadable snapshot meta; ignored");
                 continue;
             };
+            if side.format > SIDECAR_FORMAT_MAX {
+                // Refused at open; one written since is skipped.
+                tracing::warn!(meta = %e.path().display(), format = side.format, "snapshot meta in a newer format; ignored");
+                continue;
+            }
+            if side.is_reference() {
+                // No data file: the live store is the snapshot.
+                out.push((side, data));
+                continue;
+            }
             match std::fs::metadata(&data) {
                 Ok(m) if m.len() == side.size => out.push((side, data)),
                 _ => tracing::warn!(
@@ -650,9 +1003,16 @@ impl SnapshotDir {
                 ),
             }
         }
-        // At one index (a rebuild that crashed before pruning), a pair made
-        // by this build comes first.
-        out.sort_by_key(|a| (std::cmp::Reverse(a.0.index), self.is_outdated(&a.0)));
+        // At one index (a rebuild that crashed before pruning, or a copy
+        // and the reference that replaces it), a pair made by this build
+        // comes first, then one of the kind this node makes.
+        out.sort_by_key(|a| {
+            (
+                std::cmp::Reverse(a.0.index),
+                self.is_outdated(&a.0),
+                a.0.kind != self.mode,
+            )
+        });
         out
     }
 
@@ -665,9 +1025,23 @@ impl SnapshotDir {
     /// snapshot from before an upgrade) or another extractor version set.
     /// Such a pair is never reused by a build, and is replaced at start-up
     /// (`node::repair_outdated_snapshot`) so no follower is sent it (#151).
+    ///
+    /// A snapshot of the other kind than this node makes (ADR 0014) is
+    /// outdated too, so it is replaced at start-up the same way: a copy on
+    /// a reference node (the old copy is pruned at once, freeing its disk),
+    /// a reference on a copy node (a copy is built, after the disk guard).
+    /// A reference on a reference node is never outdated: it holds no
+    /// store bytes, so the format and the extractors do not apply to it.
     pub fn is_outdated(&self, side: &SnapshotSidecar) -> bool {
-        side.store_format_version != graph_store::SCHEMA_VERSION
-            || side.extractors_hash != self.extractors_hash
+        match (side.kind, self.mode) {
+            (SnapshotMode::Reference, SnapshotMode::Reference) => false,
+            (SnapshotMode::Reference, SnapshotMode::Copy)
+            | (SnapshotMode::Copy, SnapshotMode::Reference) => true,
+            (SnapshotMode::Copy, SnapshotMode::Copy) => {
+                side.store_format_version != graph_store::SCHEMA_VERSION
+                    || side.extractors_hash != self.extractors_hash
+            }
+        }
     }
 
     pub fn current_snapshot(&self) -> Option<Snapshot<TypeConfig>> {
@@ -802,6 +1176,8 @@ impl SnapshotDir {
             size,
             extractors_hash: self.extractors_hash.clone(),
             store_format_version,
+            kind: SnapshotMode::Copy,
+            format: SIDECAR_FORMAT_COPY,
         };
         let meta = meta_path_of(&final_path);
         // Durable: the data file is synced before its meta exists, and the
@@ -821,6 +1197,74 @@ impl SnapshotDir {
         .map_err(io)?;
         self.prune_except(&final_path);
         Ok((side, final_path, Promoted::New))
+    }
+
+    /// Make a reference at `last` (the live store's marker, read by the
+    /// caller) the current snapshot (ADR 0014): write its meta durably,
+    /// then remove every other pair (a copy it replaces among them), under
+    /// `promote_lock` like a copy's promotion. A current reference at the
+    /// same log id is reused; a newer pair wins (`Stale`). A copy at the
+    /// same log id is replaced, so a node moves from copies to references
+    /// without waiting for a new entry.
+    fn promote_reference(
+        &self,
+        last: Option<LogId>,
+        membership: StoredMembership,
+        snapshot_id: String,
+    ) -> Result<(SnapshotSidecar, PathBuf, Promoted), StoreError> {
+        let _guard = self
+            .promote_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((side, path)) = self.current() {
+            if last.is_some()
+                && side.last_log_id == last
+                && side.is_reference()
+                && !self.is_outdated(&side)
+            {
+                return Ok((side, path, Promoted::Reused));
+            }
+            if side.last_log_id > last {
+                tracing::info!(
+                    current = ?side.last_log_id,
+                    incoming = ?last,
+                    "reference older than the current snapshot; not written"
+                );
+                return Ok((side, path, Promoted::Stale));
+            }
+        }
+        #[cfg(test)]
+        if self.fail_before_meta.load(Ordering::SeqCst) {
+            return Err(StoreError::Storage("failpoint: before the meta".into()));
+        }
+        let data = reference_path(&self.dir, last.as_ref());
+        let side = SnapshotSidecar {
+            term: last.map_or(0, |l| l.leader_id.term),
+            index: last.map_or(0, |l| l.index),
+            last_log_id: last,
+            membership,
+            snapshot_id,
+            sha256: String::new(),
+            size: 0,
+            // The binary that wrote it; not compared for a reference
+            // (`is_outdated`), recorded for the operator.
+            extractors_hash: self.extractors_hash.clone(),
+            store_format_version: graph_store::SCHEMA_VERSION,
+            kind: SnapshotMode::Reference,
+            format: SIDECAR_FORMAT_REFERENCE,
+        };
+        let io = |e: std::io::Error| StoreError::Storage(format!("snapshot: {e}"));
+        // Durable before openraft hears of it: a purge up to this index
+        // must never outlive the meta that allowed it.
+        crate::paths::durable_write(
+            &meta_path_of(&data),
+            serde_json::to_string_pretty(&side)
+                .expect("sidecar serializes")
+                .as_bytes(),
+        )
+        .map_err(io)?;
+        self.prune_except(&data);
+        Ok((side, data, Promoted::New))
     }
 
     /// Build a snapshot of the store in `slot` (blocking): export in one
@@ -847,7 +1291,75 @@ impl SnapshotDir {
     /// `cluster snapshot` answers it at once), but not in
     /// `consecutive_failures`: nothing was attempted, so a refusal does not
     /// lengthen the snapshot policy's back-off after real failures.
+    ///
+    /// In reference mode (ADR 0014) a build writes only a meta at the live
+    /// store's marker ([`build_reference`](Self::build_reference)): no copy,
+    /// so no disk guard (a full volume must never stop the log from being
+    /// purged) and no `on_built` (there is nothing to upload).
     pub fn build(&self, slot: &StoreSlot) -> Result<Snapshot<TypeConfig>, StoreError> {
+        match self.mode {
+            SnapshotMode::Reference => self.build_reference(slot),
+            SnapshotMode::Copy => self.build_copy(slot),
+        }
+    }
+
+    /// A reference build: the live store's marker and membership
+    /// (`read_applied`), a durable meta, then the prune of every other
+    /// pair. Counted in [`build_state`](Self::build_state) like a copy, so
+    /// the snapshot policy follows it the same way.
+    pub fn build_reference(&self, slot: &StoreSlot) -> Result<Snapshot<TypeConfig>, StoreError> {
+        let started = std::time::Instant::now();
+        self.with_state(|st| st.started += 1);
+        let r: Result<Snapshot<TypeConfig>, StoreError> = (|| {
+            let (last, membership) =
+                slot.with_store(super::state_machine::StoreStateMachine::read_applied)?;
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default();
+            let snapshot_id = format!("{}-ref-{nanos}", stem(last.as_ref()));
+            let (side, path, promoted) = self.promote_reference(last, membership, snapshot_id)?;
+            if promoted == Promoted::New {
+                self.references.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(Snapshot {
+                meta: side.meta(),
+                snapshot: Box::new(SnapshotFile { path }),
+            })
+        })();
+        let took = started.elapsed();
+        self.with_state(|st| {
+            st.finished += 1;
+            match &r {
+                Ok(_) => {
+                    st.consecutive_failures = 0;
+                    st.last_duration = Some(took);
+                }
+                Err(e) => {
+                    st.failed += 1;
+                    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                    st.last_error = Some(e.to_string());
+                }
+            }
+        });
+        match &r {
+            Ok(s) => tracing::info!(
+                index = s.meta.last_log_id.map_or(0, |l| l.index),
+                took_ms = took.as_millis() as u64,
+                kind = "reference",
+                "snapshot built"
+            ),
+            Err(e) => tracing::error!(
+                error = %e,
+                kind = "reference",
+                "snapshot build failed"
+            ),
+        }
+        r
+    }
+
+    /// A full-copy build (the disk guard first, then the export).
+    fn build_copy(&self, slot: &StoreSlot) -> Result<Snapshot<TypeConfig>, StoreError> {
         let started = std::time::Instant::now();
         self.with_state(|st| st.started += 1);
         let (id, token) = self.register_build();
@@ -940,15 +1452,103 @@ impl SnapshotDir {
 
     /// The disk guard's verdict on a build now (`Ok` without a guard).
     fn check_disk(&self) -> Result<(), StoreError> {
-        let guard = self
-            .disk_guard
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        match guard {
+        match self.guard() {
             Some(g) => g.check_snapshot(),
             None => Ok(()),
         }
+    }
+
+    fn guard(&self) -> Option<DiskGuard> {
+        self.disk_guard
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Set (or clear) the test hook run inside every on-demand export,
+    /// after the copy is written and while its export lease is held (no
+    /// slot lock: a blocking hook stands for a long export, which a store
+    /// swap cancels through the lease).
+    pub fn set_export_hook(&self, f: Option<BuildHook>) {
+        *self
+            .export_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = f;
+    }
+
+    /// How long a finished on-demand copy nobody holds is kept for a later
+    /// caller (default [`EXPORT_KEEP`]; tests shorten it).
+    pub fn set_export_keep(&self, keep: std::time::Duration) {
+        lock_unpoisoned(&self.shared).keep = keep;
+    }
+
+    /// The single-flight on-demand copy (ADR 0014; `cluster snapshot --out`
+    /// and `--upload` on a reference node). Blocking.
+    ///
+    /// * While an export runs, a second caller waits for it and shares its
+    ///   copy (or its error): two callers never write two copies.
+    /// * A finished copy is kept for [`EXPORT_KEEP`] after it was made, and
+    ///   handed to a later caller as long as the store has applied nothing
+    ///   since (its marker is the copy's): a caller that gave up (a
+    ///   cancelled `--out`) and asks again gets the copy its first request
+    ///   paid for instead of a new hour-long export.
+    /// * The copy's file is removed once the last holder drops it and the
+    ///   keep has run out (or a newer export replaced it).
+    pub fn export_copy_shared(&self, slot: &StoreSlot) -> Result<SharedCopy, StoreError> {
+        // The store's marker now, read before the single-flight's lock: the
+        // slot's lock is never taken while that lock is held (an exporter
+        // holding a lease must never wait on a caller blocked on the slot).
+        let marker = slot
+            .with_store(super::state_machine::StoreStateMachine::read_applied)?
+            .0;
+        let mut st = lock_unpoisoned(&self.shared);
+        loop {
+            if st.running {
+                let gen = st.gen;
+                st = self
+                    .shared_cv
+                    .wait_while(st, |s| s.running && s.gen == gen)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(e) = st.last_error.clone().filter(|_| st.gen == gen + 1) {
+                    return Err(e.to_error());
+                }
+                if let Some(c) = st.cached.clone().filter(|_| st.gen == gen + 1) {
+                    return Ok(c);
+                }
+                continue;
+            }
+            if let Some(c) = st.cached.clone().filter(|_| !st.shut_down) {
+                if marker == c.side.last_log_id {
+                    tracing::info!(
+                        index = c.side.index,
+                        "reusing the on-demand snapshot copy made for an earlier request"
+                    );
+                    return Ok(c);
+                }
+                st.cached = None;
+            }
+            st.running = true;
+            break;
+        }
+        drop(st);
+        // Ends the export on every path, a panic included (in the export
+        // or a test hook): otherwise `running` would stay set and every
+        // later caller would wait forever.
+        let mut finish = ExportFinish {
+            shared: &self.shared,
+            cv: &self.shared_cv,
+            result: None,
+        };
+        let r = self.export_copy(slot).map(|(side, tmp)| SharedCopy {
+            side,
+            file: Arc::new(tmp),
+        });
+        finish.result = Some(match &r {
+            Ok(c) => Ok(c.clone()),
+            Err(e) => Err(SharedError::of(e)),
+        });
+        drop(finish);
+        r
     }
 
     /// A thread logging build `id`'s progress (as its export last reported
@@ -1137,6 +1737,155 @@ impl SnapshotDir {
             meta: side.meta(),
             snapshot: Box::new(SnapshotFile { path }),
         })
+    }
+
+    /// A full copy of the store made now, outside the snapshot pairs (ADR
+    /// 0014): what `cluster snapshot --out` streams and `--upload` uploads
+    /// on a reference node, which has no copy on disk. Blocking.
+    ///
+    /// The disk guard is checked first (a refusal is a `disk full` error,
+    /// `RESOURCE_EXHAUSTED`), then the store is exported to its own
+    /// `snap-export-<nanos>-<n>.redb.tmp` (never pruned while it is being
+    /// used, swept by [`open`](Self::open) after a crash), and its sidecar
+    /// describes that file: the copy's own marker, sha256 and size. The
+    /// returned [`TempFile`] removes the copy when dropped.
+    ///
+    /// Not a build: it is not counted in [`build_state`](Self::build_state)
+    /// (a failed export must not make the snapshot policy back off or
+    /// `cluster status` report snapshots blocked), nor in `built`, and
+    /// `on_built` is not told.
+    ///
+    /// Cancellable like a build (issue #337): it registers its own
+    /// [`CancelToken`], so the node's shutdown ([`shut_down`](Self::shut_down))
+    /// stops it within a few rows and its temp file is removed (a
+    /// `StoreError::Cancelled` saying so); one asked for after shutdown
+    /// never starts. A snapshot install ([`begin_install`](Self::begin_install))
+    /// cancels it too, like a build, though no install reaches a reference
+    /// node (a single-node `--db` server) in production. Its progress is
+    /// logged like a build's, and shown by [`build_progress`](Self::build_progress)
+    /// (`cluster status`) while it runs.
+    pub fn export_copy(&self, slot: &StoreSlot) -> Result<(SnapshotSidecar, TempFile), StoreError> {
+        let (id, token) = self.register_build();
+        // Unregistered on every path, a panic included.
+        let _registered = Registered(self, id);
+        let started = std::time::Instant::now();
+        let store_bytes = std::fs::metadata(slot.path()).map_or(0, |m| m.len());
+        // Shown (nothing copied yet) until the export reports, as a build.
+        self.progress_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                id,
+                BuildProgress {
+                    export: ExportProgress::default(),
+                    store_bytes,
+                    started,
+                    last_change: started,
+                },
+            );
+        if token.is_cancelled() {
+            return Err(StoreError::Cancelled(
+                "on-demand snapshot copy not started: the server is shutting down (or installing \
+                 a snapshot)"
+                    .into(),
+            ));
+        }
+        self.check_disk()?;
+        let tmp = TempFile(self.temp_path("snap-export"));
+        // Counted in every disk check while it is written (a copy build or
+        // a write meanwhile must not count the same room).
+        let _reserved = self.guard().map(|g| g.reserve(&tmp.0, store_bytes));
+        tracing::info!(
+            store_bytes,
+            temp = %tmp.0.display(),
+            "on-demand snapshot copy started (a full copy of the store)"
+        );
+        {
+            let _progress = self.progress(id);
+            let hook = self
+                .export_hook
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let now = &self.progress_now;
+            let mut report = |p: &ExportProgress| {
+                let mut map = now
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let last_change =
+                    BuildProgress::next_last_change(map.get(&id), p, std::time::Instant::now());
+                map.insert(
+                    id,
+                    BuildProgress {
+                        export: p.clone(),
+                        store_bytes,
+                        started,
+                        last_change,
+                    },
+                );
+            };
+            // Like a build (issue #336): the slot's lock is held only to
+            // take the view; the copy reads through the lease, so reads,
+            // writes and a compact never queue behind an operator's
+            // `--out`. A store swap or close cancels it through the lease
+            // table (and `token`). No slot lock is taken while the lease
+            // is held.
+            let exported = (|| {
+                let lease = slot.begin_export(&token)?;
+                lease.source().export(
+                    &tmp.0,
+                    &token,
+                    graph_store::EXPORT_REPORT_BYTES,
+                    &mut report,
+                )?;
+                if let Some(h) = &hook {
+                    h(&tmp.0)?;
+                }
+                drop(lease);
+                Ok::<(), StoreError>(())
+            })();
+            match exported {
+                Err(StoreError::Cancelled(_)) => return Err(export_cancelled()),
+                r => r?,
+            }
+        }
+        if token.is_cancelled() {
+            return Err(export_cancelled());
+        }
+        let (last, membership) = {
+            let copy = V2Store::open(&tmp.0)?;
+            super::state_machine::StoreStateMachine::read_applied(&copy)?
+        };
+        // After the open above, which may write (an upgrade): the digest is
+        // of the bytes that will be read.
+        let (sha256, size) = sha256_file(&tmp.0)?;
+        let store_format_version =
+            graph_store::detect_format(&tmp.0)?.unwrap_or(graph_store::SCHEMA_VERSION);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let side = SnapshotSidecar {
+            term: last.map_or(0, |l| l.leader_id.term),
+            index: last.map_or(0, |l| l.index),
+            last_log_id: last,
+            membership,
+            snapshot_id: format!("{}-export-{nanos}", stem(last.as_ref())),
+            sha256,
+            size,
+            extractors_hash: self.extractors_hash.clone(),
+            store_format_version,
+            kind: SnapshotMode::Copy,
+            format: SIDECAR_FORMAT_COPY,
+        };
+        self.exports.fetch_add(1, Ordering::SeqCst);
+        tracing::info!(
+            index = side.index,
+            size,
+            took_ms = started.elapsed().as_millis() as u64,
+            "on-demand snapshot copy exported"
+        );
+        Ok((side, tmp))
     }
 
     /// A snapshot file's own `RAFT_SM` marker must be the snapshot's last

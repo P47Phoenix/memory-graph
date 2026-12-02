@@ -9,7 +9,7 @@
 //! depend on graph-cli's module layout or add a crate for twenty lines.
 use graph_store::StoreError;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Free bytes for this user on the volume holding a directory, if the
 /// platform says; tests inject a fake one.
@@ -62,6 +62,30 @@ pub struct DiskGuard {
     dir: PathBuf,
     store: PathBuf,
     log: PathBuf,
+    /// Copies of the store being written now (an on-demand export, ADR
+    /// 0014): each file and the size it is expected to reach. What they
+    /// have still to write is counted against the free space in every
+    /// check, so a check made while one runs does not count that room
+    /// twice.
+    in_flight: Arc<Mutex<Vec<(PathBuf, u64)>>>,
+}
+
+/// A copy in flight ([`DiskGuard::reserve`]); released when dropped.
+pub struct Reservation {
+    in_flight: Arc<Mutex<Vec<(PathBuf, u64)>>>,
+    path: PathBuf,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut v = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = v.iter().position(|(p, _)| *p == self.path) {
+            v.remove(i);
+        }
+    }
 }
 
 impl DiskGuard {
@@ -72,7 +96,39 @@ impl DiskGuard {
             dir: dir.to_path_buf(),
             store: store.to_path_buf(),
             log: log.to_path_buf(),
+            in_flight: Arc::default(),
         }
+    }
+
+    /// Count a copy being written to `path`, expected to reach `estimate`
+    /// bytes, in every check until the returned reservation is dropped.
+    pub fn reserve(&self, path: &Path, estimate: u64) -> Reservation {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((path.to_path_buf(), estimate));
+        Reservation {
+            in_flight: Arc::clone(&self.in_flight),
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// How many copies are in flight.
+    pub fn reservations(&self) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// What the copies in flight have still to write.
+    pub fn reserved(&self) -> u64 {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(p, est)| est.saturating_sub(Self::size(p)))
+            .sum()
     }
 
     fn size(p: &Path) -> u64 {
@@ -149,11 +205,17 @@ impl DiskGuard {
         let Some(free) = (self.probe)(&self.dir) else {
             return Ok(());
         };
-        let need = self.min_free.saturating_add(extra);
+        let reserved = self.reserved();
+        let need = self.min_free.saturating_add(extra).saturating_add(reserved);
         if free < need {
+            let in_flight = if reserved > 0 {
+                format!(" + {reserved} bytes a copy of the store being written now still needs")
+            } else {
+                String::new()
+            };
             return Err(StoreError::Storage(format!(
                 "disk full: {what} refused: {free} bytes free on the volume of `{}`, \
-                 need {need} (--min-free-disk {} + {why}; the Raft log is {} bytes)",
+                 need {need} (--min-free-disk {} + {why}{in_flight}; the Raft log is {} bytes)",
                 self.dir.display(),
                 self.min_free,
                 Self::size(&self.log),
@@ -182,6 +244,34 @@ mod tests {
         assert!(g.check("write").is_ok(), "off at 0");
         let g = DiskGuard::new(1000, Arc::new(|_| None), d.path(), &store, &log);
         assert!(g.check("write").is_ok(), "unknown passes");
+    }
+
+    /// ADR 0014: a copy in flight counts what it has still to write in
+    /// every check until its reservation is dropped.
+    #[test]
+    fn a_copy_in_flight_counts_what_it_still_has_to_write() {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("g.redb");
+        std::fs::write(&store, vec![0u8; 100]).unwrap();
+        let log = d.path().join("raft.redb");
+        let tmp = d.path().join("export.tmp");
+        std::fs::write(&tmp, vec![0u8; 30]).unwrap();
+        let g = DiskGuard::new(0, Arc::new(|_| Some(150)), d.path(), &store, &log);
+        assert!(g.check_snapshot().is_ok(), "150 free, 100 needed");
+        let r = g.clone().reserve(&tmp, 100);
+        assert_eq!(
+            (g.reserved(), g.reservations()),
+            (70, 1),
+            "shared by clones"
+        );
+        let e = g.check_snapshot().unwrap_err().to_string();
+        assert!(
+            e.contains("need 170") && e.contains("being written now"),
+            "{e}"
+        );
+        drop(r);
+        assert_eq!(g.reserved(), 0);
+        assert!(g.check_snapshot().is_ok());
     }
 
     /// Issue #330: with the guard off (the `--db` default) a snapshot

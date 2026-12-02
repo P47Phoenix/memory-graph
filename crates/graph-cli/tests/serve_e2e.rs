@@ -606,16 +606,18 @@ fn snapshot_log_percent_reaches_the_server() {
 
 /// Issue #338: `--snapshot-log-percent` alone, or the config key
 /// `snapshot-log-percent` alone (no other Raft option), reaches the
-/// server: its policy logs the percentage in effect at start (the default,
-/// 10, when neither is given).
+/// server: its policy logs the percentage in effect at start (the default
+/// when neither is given: 0 for a `--db` server making reference
+/// snapshots, ADR 0014; 10 with `--snapshot-mode copy`).
 #[test]
 fn snapshot_log_percent_alone_reaches_the_server() {
     let d = tempfile::tempdir().unwrap();
     let toml = d.path().join("serve.toml");
     std::fs::write(&toml, "snapshot-log-percent = 37\n").unwrap();
     let toml = toml.to_str().unwrap().to_string();
-    let cases: [(&[&str], u64); 3] = [
-        (&[], 10),
+    let cases: [(&[&str], u64); 4] = [
+        (&[], 0),
+        (&["--snapshot-mode", "copy"], 10),
         (&["--snapshot-log-percent", "0"], 0),
         (&["--config", &toml], 37),
     ];
@@ -1612,4 +1614,121 @@ fn a_small_read_deadline_stops_an_infix_query_with_no_rows() {
         lower.contains("deadline") || lower.contains("timeout expired"),
         "{err}"
     );
+}
+
+/// Issue #338 with ADR 0014: a `--db` server making reference snapshots
+/// defaults `--snapshot-log-percent` to 0 (builds are free there, so
+/// scaling the byte trigger with the store would only grow the log); an
+/// explicit flag wins; copy mode keeps the default of 10. Read from the
+/// `snapshot policy` start-up line.
+#[test]
+fn reference_mode_defaults_snapshot_log_percent_to_0() {
+    for (extra, mode, percent) in [
+        (&[][..], "reference", 0u64),
+        (&["--snapshot-log-percent", "5"][..], "reference", 5),
+        (&["--snapshot-mode", "copy"][..], "copy", 10),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cmd();
+        c.arg("serve")
+            .arg("--db")
+            .arg(d.path().join("g.redb"))
+            .args(["--log-format", "json", "--listen", "127.0.0.1:0"])
+            .args(extra);
+        let mut s = start_serve(
+            c,
+            StartOptions {
+                echo_stderr: false,
+                ..StartOptions::default()
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let line = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let l = s
+                .stderr
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("{extra:?}: no `snapshot policy` line"));
+            if l.contains("\"snapshot policy\"") {
+                break l;
+            }
+        };
+        assert!(
+            line.contains(&format!("\"snapshot_log_percent\":{percent}"))
+                && line.contains(&format!("\"mode\":\"{mode}\"")),
+            "{extra:?}: {line}"
+        );
+        let _ = s.child.kill();
+        let _ = s.child.wait();
+    }
+}
+
+/// ADR 0014 (the owner's condition for accepting it): a server making
+/// reference snapshots warns once at start-up about the risks; more
+/// strongly when it has no backup location; a copy server does not.
+#[test]
+fn reference_mode_warns_about_its_risks_at_start() {
+    let d = tempfile::tempdir().unwrap();
+    let backups = d.path().join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    let url = format!("file://{}", backups.display()).replace('\\', "/");
+    let with_backup: Vec<&str> = vec!["--backup-url", &url, "--backup-on", "none"];
+    // (extra flags, the warning's marker, whether a warning is expected)
+    let cases: [(&[&str], &str, bool); 3] = [
+        (&[], "reference snapshots WITHOUT ANY BACKUP LOCATION", true),
+        (
+            &with_backup,
+            "reference snapshots: no independent local copy",
+            true,
+        ),
+        (&["--snapshot-mode", "copy"], "reference snapshots", false),
+    ];
+    for (i, (extra, marker, expected)) in cases.into_iter().enumerate() {
+        let mut c = cmd();
+        c.arg("serve")
+            .arg("--db")
+            .arg(d.path().join(format!("w{i}.redb")))
+            .args(["--log-format", "json", "--listen", "127.0.0.1:0"])
+            .args(extra);
+        let mut s = start_serve(
+            c,
+            StartOptions {
+                echo_stderr: false,
+                ..StartOptions::default()
+            },
+        );
+        // Every start-up line (they come before `listening on`), and a
+        // moment for the pipe to deliver them.
+        let mut lines = Vec::new();
+        while let Ok(l) = s.stderr.recv_timeout(Duration::from_millis(1500)) {
+            lines.push(l);
+        }
+        let _ = s.child.kill();
+        let _ = s.child.wait();
+        let warns: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("reference snapshots"))
+            .collect();
+        if expected {
+            assert_eq!(warns.len(), 1, "{extra:?}: once: {lines:#?}");
+            let w = warns[0];
+            assert!(
+                w.contains(marker)
+                    && w.contains("\"level\":\"WARN\"")
+                    && w.contains("\"log_keep_entries\":0")
+                    && w.contains(&format!("\"backup_configured\":{}", !extra.is_empty()))
+                    && w.contains("--snapshot-mode copy")
+                    && !w.contains("--log-keep-entries")
+                    && !w.contains("backup_on")
+                    && !w.contains(&url)
+                    && !w.contains(&backups.display().to_string()),
+                "{extra:?}: {w}"
+            );
+        } else {
+            assert!(
+                warns.is_empty(),
+                "{extra:?}: no warning in copy mode: {warns:#?}"
+            );
+        }
+    }
 }

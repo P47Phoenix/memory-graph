@@ -136,6 +136,19 @@ fn ensure_leader(ctx: &Ctx) -> Result<(), Status> {
     }
 }
 
+/// Refuse a membership change on a `--db` server (ADR 0014): it is a
+/// cluster of one by construction, and its reference snapshots could never
+/// be sent to a second member. `FAILED_PRECONDITION`, in either snapshot
+/// mode (`RaftNode` refuses them too, as a backstop).
+fn ensure_multi_node(ctx: &Ctx) -> Result<(), Status> {
+    if ctx.raft.single_node {
+        return Err(Status::failed_precondition(
+            crate::raft::node::SINGLE_NODE_REFUSAL,
+        ));
+    }
+    Ok(())
+}
+
 /// [`ensure_leader`] for a membership change: also `NoLeader` while a
 /// leadership transfer runs here (the client retries, and reaches the new
 /// leader).
@@ -264,6 +277,7 @@ fn membership_index(m: &openraft::RaftMetrics<NodeId, openraft::BasicNode>) -> u
 
 /// `Promote` on the leader, with its guards.
 async fn promote_guarded(ctx: &Ctx, id: NodeId) -> Result<u64, Status> {
+    ensure_multi_node(ctx)?;
     ensure_leader_idle(ctx)?;
     let m = ctx.raft.metrics();
     let mem = m.membership_config.membership();
@@ -326,6 +340,7 @@ pub const QUORUM_REFUSAL: &str = "would drop below quorum";
 /// `Remove` on the leader, with its guards. Returns the log index and
 /// whether `id` was not a member (nothing changed; see issue #122).
 async fn remove_guarded(ctx: &Ctx, id: NodeId, force: bool) -> Result<(u64, bool), Status> {
+    ensure_multi_node(ctx)?;
     ensure_leader_idle(ctx)?;
     if id == ctx.info.node_id {
         return Err(rejected(format!(
@@ -467,6 +482,7 @@ async fn wait_caught_up(ctx: &Ctx, to: NodeId) -> Result<(), Status> {
 
 /// `TransferLeader` on the leader (see the module doc).
 async fn transfer_guarded(ctx: &Ctx, to: NodeId) -> Result<u64, Status> {
+    ensure_multi_node(ctx)?;
     ensure_leader(ctx)?;
     let me = ctx.info.node_id;
     if to == me {
@@ -606,6 +622,9 @@ async fn transfer_guarded(ctx: &Ctx, to: NodeId) -> Result<u64, Status> {
 /// [`AUTO_PROMOTE_WAIT`]. Ends early when this node stops leading, `id`
 /// leaves the membership or becomes a voter. One task per node id.
 pub fn spawn_auto_promote(ctx: Arc<Ctx>, id: NodeId) {
+    if ctx.raft.single_node {
+        return;
+    }
     {
         let mut set = ctx
             .auto_promoting
@@ -664,6 +683,7 @@ pub fn spawn_auto_promote(ctx: Arc<Ctx>, id: NodeId) {
 
 /// `Join` on the leader.
 async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResponse, Status> {
+    ensure_multi_node(ctx)?;
     ensure_leader_idle(ctx)?;
     let (id, addr) = (r.node_id, r.advertise.clone());
     if id == 0 || addr.is_empty() {
@@ -738,6 +758,7 @@ async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResp
 /// this cluster's extractors (a misdirected update would point the leader's
 /// replication at another process). The address in effect already: a no-op.
 async fn update_advertise_guarded(ctx: &Ctx, id: NodeId, addr: &str) -> Result<u64, Status> {
+    ensure_multi_node(ctx)?;
     if id == 0 || addr.is_empty() {
         return Err(rejected(
             "UpdateAdvertise needs a node id (>= 1) and an address".into(),
@@ -824,6 +845,34 @@ fn backup_of(ctx: &Ctx) -> Result<crate::backup::Backup, Status> {
     })
 }
 
+/// What `TriggerSnapshot` reports of a snapshot (a reference: no size and
+/// no digest, ADR 0014).
+fn snapshot_info(side: &crate::raft::snapshot_dir::SnapshotSidecar) -> pb::SnapshotInfo {
+    pb::SnapshotInfo {
+        last_applied_index: side.index,
+        last_applied_term: side.term,
+        size: side.size,
+        sha256: side.sha256.clone(),
+        extractors_hash: side.extractors_hash.clone(),
+        store_format_version: side.store_format_version,
+        kind: side.kind.to_string(),
+    }
+}
+
+/// A full copy of the store (ADR 0014,
+/// [`crate::raft::snapshot_dir::SnapshotDir::export_copy_shared`]): behind
+/// the disk guard (a `disk full` error without room for it), single-flight
+/// (a caller arriving while one is made shares it), in a temp file removed
+/// once its last holder drops it. The export runs on the blocking pool and
+/// finishes even if the caller goes away, so a retry can reuse it.
+async fn shared_copy(ctx: &Ctx) -> Result<crate::raft::snapshot_dir::SharedCopy, StoreError> {
+    let snaps = Arc::clone(&ctx.raft.snapshots);
+    let slot = Arc::clone(&ctx.slot);
+    tokio::task::spawn_blocking(move || snaps.export_copy_shared(&slot))
+        .await
+        .map_err(|e| StoreError::Storage(format!("snapshot copy task: {e}")))?
+}
+
 type SnapshotStream =
     Pin<Box<dyn tokio_stream::Stream<Item = Result<pb::TriggerSnapshotResponse, Status>> + Send>>;
 
@@ -835,11 +884,20 @@ impl pb::admin_server::Admin for AdminService {
     ) -> Result<Response<pb::StatusResponse>, Status> {
         let m = self.ctx.raft.metrics();
         let leader = self.ctx.raft.leader();
-        let (marker, snapshots) = self
+        let snaps = Arc::clone(&self.ctx.raft.snapshots);
+        let (marker, snapshots, snapshot_kind) = self
             .ctx
-            .blocking(|slot| {
+            .blocking(move |slot| {
+                let kind = snaps
+                    .current()
+                    .map(|(side, _)| side.kind.to_string())
+                    .unwrap_or_default();
                 slot.with_store(|s| {
-                    Ok::<_, StoreError>((s.raft_marker()?, graph_store::Store::snapshot_stats(s)))
+                    Ok::<_, StoreError>((
+                        s.raft_marker()?,
+                        graph_store::Store::snapshot_stats(s),
+                        kind,
+                    ))
                 })
             })
             .await?;
@@ -916,6 +974,7 @@ impl pb::admin_server::Admin for AdminService {
             disk_stalled: self.ctx.raft.disk_stall.sources(),
             disk_stall_message: self.ctx.raft.disk_stall.current().unwrap_or_default(),
             snapshot_blocked: self.ctx.raft.snapshots.blocked().unwrap_or_default(),
+            snapshot_kind,
             snapshot_build: self.ctx.raft.snapshots.build_progress().map(|p| {
                 let stalled_for = p.stalled_for(self.ctx.raft.snapshots.stall_warn());
                 pb::SnapshotBuildProgress {
@@ -1041,6 +1100,7 @@ impl pb::admin_server::Admin for AdminService {
         req: Request<pb::AddLearnerRequest>,
     ) -> Result<Response<pb::AddLearnerResponse>, Status> {
         on_leader!(self, req, add_learner);
+        ensure_multi_node(&self.ctx)?;
         let r = req.into_inner();
         if r.node_id == 0 || r.addr.is_empty() {
             return Err(rejected(
@@ -1196,6 +1256,7 @@ impl pb::admin_server::Admin for AdminService {
         // also replace the pair between listing it and opening it: then the
         // newer pair is current, so look again once.
         let mut opened = None;
+        let mut reference = None;
         for _ in 0..2 {
             let (side, path) = self
                 .ctx
@@ -1203,35 +1264,53 @@ impl pb::admin_server::Admin for AdminService {
                 .snapshots
                 .current()
                 .ok_or_else(|| Status::internal("the snapshot was built but is not on disk"))?;
+            if side.is_reference() {
+                // ADR 0014: no file to stream (the live store is the
+                // snapshot); a download gets a copy made now.
+                reference = Some(side);
+                break;
+            }
             match std::fs::File::open(&path) {
                 Ok(f) => {
-                    opened = Some((side, f));
+                    opened = Some((side, f, None));
                     break;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(Status::internal(format!("opening the snapshot: {e}"))),
             }
         }
-        let (side, file) = opened.ok_or_else(|| {
+        if let Some(side) = reference {
+            if !download {
+                let first = pb::TriggerSnapshotResponse {
+                    msg: Some(pb::trigger_snapshot_response::Msg::Info(snapshot_info(
+                        &side,
+                    ))),
+                };
+                return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(first)]))));
+            }
+            let copy = shared_copy(&self.ctx).await.map_err(status)?;
+            let f = std::fs::File::open(copy.file.path()).map_err(|e| {
+                Status::internal(format!("opening the on-demand snapshot copy: {e}"))
+            })?;
+            opened = Some((copy.side, f, Some(copy.file)));
+        }
+        let (side, file, tmp) = opened.ok_or_else(|| {
             Status::unavailable("the snapshot was replaced twice while opening it; retry")
         })?;
-        let info = pb::SnapshotInfo {
-            last_applied_index: side.index,
-            last_applied_term: side.term,
-            size: side.size,
-            sha256: side.sha256.clone(),
-            extractors_hash: side.extractors_hash.clone(),
-            store_format_version: side.store_format_version,
-        };
+        let info = snapshot_info(&side);
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::task::spawn_blocking(move || {
+            // An on-demand copy is removed once streamed (or given up),
+            // after its handle (dropped first: declared later) is closed,
+            // as Windows refuses to remove an open file.
+            let _tmp = tmp;
+            let mut file = file;
             let first = pb::TriggerSnapshotResponse {
                 msg: Some(pb::trigger_snapshot_response::Msg::Info(info)),
             };
             if tx.blocking_send(Ok(first)).is_err() || !download {
                 return;
             }
-            let mut file = file;
             let mut buf = vec![0u8; crate::raft::network::SNAPSHOT_CHUNK_BYTES];
             loop {
                 match file.read(&mut buf) {
@@ -1290,15 +1369,64 @@ impl pb::admin_server::Admin for AdminService {
                 .current()
                 .ok_or_else(|| Status::internal("the snapshot was built but is not on disk"))?;
             let index = side.index;
-            let rx = backup.upload_now(&side, &path);
+            // ADR 0014: a reference is never handed to the uploader (it
+            // would find no file). A copy is made in a detached task (an
+            // export of a large store takes as long as a copy build) and
+            // queued once made; the upload job holds it until it ends. The
+            // caller is answered within its budget either way: if the
+            // export or the upload runs past it, both go on in the
+            // background.
+            let (what, rx) = if side.is_reference() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let ctx = Arc::clone(&self.ctx);
+                let backup = backup.clone();
+                tokio::spawn(async move {
+                    let r = match shared_copy(&ctx).await {
+                        Ok(copy) => {
+                            tracing::info!(
+                                index = copy.side.index,
+                                "cluster snapshot --upload: on-demand copy made; uploading it"
+                            );
+                            backup
+                                .upload_now_owned(&copy.side, copy.file)
+                                .await
+                                .unwrap_or(Err(crate::backup::UploadError::Stopped))
+                        }
+                        Err(e) => {
+                            // The caller may have been answered already
+                            // (DEADLINE_EXCEEDED): log it and count it in
+                            // the backup status, or nobody would see it.
+                            let msg = format!(
+                                "cluster snapshot --upload: the on-demand copy failed: {e}"
+                            );
+                            tracing::warn!(
+                                error = %e,
+                                "cluster snapshot --upload: the on-demand copy failed; nothing was uploaded"
+                            );
+                            backup.record_failure(msg);
+                            Err(crate::backup::UploadError::Failed(e.to_string()))
+                        }
+                    };
+                    let _ = tx.send(r);
+                });
+                (
+                    format!(
+                        "an on-demand copy of the store (made now; the reference snapshot is at \
+                         index {index})"
+                    ),
+                    rx,
+                )
+            } else {
+                (format!("snapshot {index}"), backup.upload_now(&side, &path))
+            };
             let r = match tokio::time::timeout(left(), rx).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(_)) => Err(crate::backup::UploadError::Stopped),
                 Err(_) => {
                     return Err(Status::deadline_exceeded(format!(
-                        "the upload of snapshot {index} did not finish within the request's \
-                         deadline; it continues in the background (see `cluster status` and \
-                         `cluster backups`)"
+                        "the upload of {what} did not finish within the request's deadline; it \
+                         continues in the background (see `cluster status` and `cluster \
+                         backups`)"
                     )))
                 }
             };

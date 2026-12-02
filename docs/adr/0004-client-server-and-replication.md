@@ -1,6 +1,6 @@
 # ADR 0004: Client/server access over gRPC and Raft replication
 
-**Status:** Accepted (by the user, 2026-09-28; decisions taken with the user the same day). Supersedes the transport and single-process parts of [ADR 0003](0003-data-model.md) decision Q5 (a local Unix socket, no replication) and closes its open Windows question (named pipes). Evidence: [daemon and locking spike](../spikes/daemon-and-locking.md). Epic amendment: stories 20-25 in the [epic](../epic-code-memory-graph.md).
+**Status:** Accepted (by the user, 2026-09-28; decisions taken with the user the same day). Supersedes the transport and single-process parts of [ADR 0003](0003-data-model.md) decision Q5 (a local Unix socket, no replication) and closes its open Windows question (named pipes). Evidence: [daemon and locking spike](../spikes/daemon-and-locking.md). Epic amendment: stories 20-25 in the [epic](../epic-code-memory-graph.md). *Amended 2026-12-02 by [ADR 0014](0014-reference-snapshots.md) (reference snapshots): D7's "a snapshot is a consistent copy of the store file" holds for `--data-dir` nodes and `--snapshot-mode copy`; a single-node `--db` server's default snapshot is a reference to its live store.*
 
 ## In plain words
 
