@@ -576,9 +576,9 @@ impl StoreSlot {
                         live_bytes = est.live_bytes,
                         estimated_reclaim_bytes = est.reclaim_bytes,
                         min_reclaim_percent,
-                        "compact skipped: a snapshot build is running and pins freed pages, so \
-                         the estimate may be low; retry after the build or use --force-compact \
-                         (which cancels the build)"
+                        "compact skipped: a snapshot build or copy is running and pins freed \
+                         pages, so the estimate may be low; retry after it or use \
+                         --force-compact (which cancels it)"
                     );
                 }
                 CompactStats {

@@ -1048,10 +1048,16 @@ fn a_failed_on_demand_copy_shows_in_the_backup_status() {
 }
 
 /// Issue #336 for on-demand copies: a `--out` copy reads the store through
-/// an export lease, not under the store's lock, so reads, writes and a
-/// compact go ahead while it runs. The compact swaps the store file, which
-/// cancels the copy through the lease table; the `--out` caller is told
-/// why, and no temp file is left.
+/// an export lease, not under the store's lock.
+///
+/// * Reads and writes go ahead while the copy runs.
+/// * A forced compact swaps the store file: it takes the write lock,
+///   cancels the copy through the lease table and waits only for the
+///   copy's lease to drop (a few rows), not for the copy to finish. Reads
+///   and writes issued while the compact waits there land promptly.
+/// * Both `--out` callers sharing the copy (the single flight) get the
+///   cancelled error naming the swap, no temp file is left, nothing is
+///   kept, and a later `--out` starts a fresh copy and succeeds.
 #[test]
 fn an_on_demand_copy_blocks_no_reader_writer_or_compact() {
     let _w = watchdog("copy_lease", TEST_LIMIT);
@@ -1062,8 +1068,9 @@ fn an_on_demand_copy_blocks_no_reader_writer_or_compact() {
     index_some(&c, 0, 4);
     let node = s.running().unwrap().raft.clone();
     let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let e = Arc::clone(&entered);
+        let (e, seen) = (Arc::clone(&entered), Arc::clone(&cancel_seen));
         let weak = Arc::downgrade(&node.snapshots);
         node.snapshots
             .set_export_hook(Some(Arc::new(move |_: &Path| {
@@ -1074,42 +1081,108 @@ fn an_on_demand_copy_blocks_no_reader_writer_or_compact() {
                 {
                     std::thread::sleep(Duration::from_millis(10));
                 }
+                // The compact now holds the write lock and waits for this
+                // lease: stay a moment (a copy finishing its last rows), so
+                // the test can read and write meanwhile.
+                seen.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(500));
                 Ok(())
             })));
     }
-    let out = d.path().join("out.redb");
-    let ep = s.endpoint();
-    let o2 = out.clone();
-    let copy = std::thread::spawn(move || {
-        let mut cfg = ClientConfig::new(ep);
-        cfg.write_deadline = Duration::from_secs(15);
-        RemoteStore::connect(cfg)
-            .unwrap()
-            .admin_trigger_snapshot(Some(&o2))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    });
+    let out_call = |name: &str| {
+        let ep = s.endpoint();
+        let out = d.path().join(name);
+        std::thread::spawn(move || {
+            let mut cfg = ClientConfig::new(ep);
+            cfg.write_deadline = Duration::from_secs(15);
+            RemoteStore::connect(cfg)
+                .unwrap()
+                .admin_trigger_snapshot(Some(&out))
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    };
+    let first = out_call("out1.redb");
     wait_until("the copy to be under way", || {
         entered.load(Ordering::SeqCst)
     });
+    let second = out_call("out2.redb");
+    std::thread::sleep(Duration::from_millis(300));
+    // While the copy runs: reads and writes do not wait for it.
     let t = Instant::now();
     assert_eq!(answers(&c, 4).iter().filter(|a| a.is_some()).count(), 4);
-    index_some(&c, 4, 6);
-    assert_eq!(answers(&c, 6).iter().filter(|a| a.is_some()).count(), 6);
+    index_some(&c, 4, 5);
     assert!(
         t.elapsed() < Duration::from_secs(20),
         "reads and writes did not wait"
     );
+    // A forced compact, then a read and a write while it waits on the
+    // copy's lease.
+    let ep = s.endpoint();
     let t = Instant::now();
-    c.admin_compact_with(None, true)
-        .expect("a forced compact runs during the copy");
+    let compact = std::thread::spawn(move || {
+        RemoteStore::connect(ClientConfig::new(ep))
+            .unwrap()
+            .admin_compact_with(None, true)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
+    wait_until("the compact to wait on the copy's lease", || {
+        cancel_seen.load(Ordering::SeqCst)
+    });
+    let t_rw = Instant::now();
+    let rw = {
+        let ep = s.endpoint();
+        std::thread::spawn(move || {
+            let mut cfg = ClientConfig::new(ep);
+            cfg.write_deadline = Duration::from_secs(15);
+            let c = RemoteStore::connect(cfg).unwrap();
+            let read = c
+                .file_tokens("o", "r", &small_file(0).0)
+                .map(|t| t.is_some());
+            let f = small_file(5);
+            let write = c.index_bytes("o", "r", &f.0, &f.1, None).map(|_| ());
+            (
+                read.map_err(|e| e.to_string()),
+                write.map_err(|e| e.to_string()),
+            )
+        })
+    };
+    let (read, write) = rw.join().unwrap();
+    assert_eq!(read, Ok(true));
+    assert_eq!(write, Ok(()));
+    assert!(
+        t_rw.elapsed() < Duration::from_secs(15),
+        "a read and a write behind the waiting compact landed promptly: {:?}",
+        t_rw.elapsed()
+    );
+    compact.join().unwrap().expect("the forced compact ran");
     assert!(
         t.elapsed() < Duration::from_secs(30),
         "the compact did not wait out the copy"
     );
-    let r = copy.join().unwrap();
-    let e = r.expect_err("the compact cancelled the copy");
-    assert!(e.contains("cancelled") && e.contains("swapped"), "{e}");
+    for (name, r) in [
+        ("first", first.join().unwrap()),
+        ("second", second.join().unwrap()),
+    ] {
+        let e = r.expect_err(name);
+        assert!(
+            e.contains("cancelled") && e.contains("swapped"),
+            "{name}: {e}"
+        );
+    }
+    assert_eq!(
+        node.snapshots.exports(),
+        0,
+        "the cancelled copy is not counted"
+    );
     wait_until("no copy left", || export_temps(&db).is_empty());
     assert_eq!(answers(&c, 6).iter().filter(|a| a.is_some()).count(), 6);
+    // Nothing was kept: the next --out starts a fresh copy.
+    node.snapshots.set_export_hook(None);
+    let out = d.path().join("out3.redb");
+    let info = c.admin_trigger_snapshot(Some(&out)).unwrap();
+    assert_eq!(node.snapshots.exports(), 1);
+    let (sha, size) = graph_server::raft::snapshot_dir::sha256_file(&out).unwrap();
+    assert_eq!((sha, size), (info.sha256.clone(), info.size));
 }

@@ -1466,8 +1466,9 @@ impl SnapshotDir {
     }
 
     /// Set (or clear) the test hook run inside every on-demand export,
-    /// after the copy is written and while the store's read lock is held
-    /// (a blocking hook stands for a long export).
+    /// after the copy is written and while its export lease is held (no
+    /// slot lock: a blocking hook stands for a long export, which a store
+    /// swap cancels through the lease).
     pub fn set_export_hook(&self, f: Option<BuildHook>) {
         *self
             .export_hook
