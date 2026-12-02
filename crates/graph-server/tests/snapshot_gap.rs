@@ -229,3 +229,84 @@ fn an_ex_leader_without_a_snapshot_restarts_as_a_follower() {
     assert!(running_ok(&tb, 1));
     assert_eq!(tb.client(1).admin_status().unwrap().snapshot_gap, None);
 }
+
+/// QA's probe: like the test above, but node 2 stays up, so node 2 can
+/// lead and bring node 3 back while node 1 (an ex-leader) has the gap.
+#[test]
+fn an_ex_leader_without_a_snapshot_lets_a_healthy_voter_lead() {
+    let _w = watchdog(
+        "an_ex_leader_without_a_snapshot_lets_a_healthy_voter_lead",
+        TEST_LIMIT,
+    );
+    let (mut tb, free) = testbed(3);
+    tb.form();
+    write(&tb, 0, 3);
+    let behind = tb.node(3).applied_index();
+    tb.node_mut(3).stop();
+    write(&tb, 3, 20);
+    wait_until("node 1 purged past node 3", || purged(&tb, 1) > behind);
+    if tb.leader() != 1 {
+        tb.client(tb.leader()).admin_transfer_leader(1).unwrap();
+        wait_until("node 1 leads", || tb.leader() == 1);
+    }
+    restart_without_snapshot(&mut tb, &free[&1], 1);
+    tb.node_mut(3).restart();
+    let quiet = Instant::now() + Duration::from_secs(4);
+    let mut led = false;
+    while Instant::now() < quiet {
+        assert!(running_ok(&tb, 1), "node 1 went fatal");
+        let m = tb.node(1).raft().unwrap().metrics();
+        led |= m.state == openraft::ServerState::Leader && gap(&m);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!led, "node 1 led without a snapshot");
+
+    free[&1].store(u64::MAX, Ordering::SeqCst);
+    wait_until("node 1's snapshot", || {
+        !gap(&tb.node(1).raft().unwrap().metrics())
+    });
+    write(&tb, 20, 22);
+    let last = tb.leader_last_log_index();
+    for id in [1, 2, 3] {
+        wait_until("every node caught up", || {
+            tb.node(id).applied_index() >= last
+        });
+        assert!(running_ok(&tb, id));
+    }
+}
+
+/// No snapshot, and fewer entries applied than `snapshot_log_entries`:
+/// only the gap makes the rebuild due once space frees up. (A snapshot
+/// older than the purge point cannot be set up: openraft refuses to start
+/// on one.)
+#[test]
+fn a_gap_below_the_entry_trigger_is_still_rebuilt() {
+    let _w = watchdog("a_gap_below_the_entry_trigger_is_still_rebuilt", TEST_LIMIT);
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let f2 = Arc::clone(&free);
+    let mut tb = ClusterTestbed::with_config(1, exts(), move |_, c| {
+        c.raft = Some(RaftSettings {
+            snapshot_log_entries: 1000,
+            log_keep_entries: 0,
+            purge_batch_size: 1,
+            ..TEST_RAFT
+        });
+        c.min_free_disk = 0;
+        let f = Arc::clone(&f2);
+        c.free_space_probe = Some(Arc::new(move |_| Some(f.load(Ordering::SeqCst))));
+    });
+    write(&tb, 0, 6);
+    let c = tb.client(1);
+    c.admin_trigger_snapshot(None).unwrap();
+    drop(c);
+    wait_until("a purged log", || purged(&tb, 1) > 0);
+    restart_without_snapshot(&mut tb, &free, 1);
+    let applied = tb.node(1).applied_index();
+    assert!(applied < 1000, "below the entry trigger: {applied}");
+
+    free.store(u64::MAX, Ordering::SeqCst);
+    wait_until("the rebuild once space is free", || {
+        !gap(&tb.node(1).raft().unwrap().metrics())
+    });
+    assert!(running_ok(&tb, 1));
+}
