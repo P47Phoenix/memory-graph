@@ -1445,14 +1445,28 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
     }
 }
 
-/// What the policy logs about its byte trigger (one line each; the fields
-/// carry the numbers).
-const TRIGGER_LOG: &str = "snapshot policy: a snapshot is built once the log above the last one \
-     holds trigger_bytes (the larger of --snapshot-log-bytes and --snapshot-log-percent of the \
-     store file, the latter capped at half the free headroom above --min-free-disk plus one \
-     snapshot copy)";
-const TRIGGER_LOG_FIXED: &str = "snapshot policy: a snapshot is built once the log above the \
-     last one holds trigger_bytes (--snapshot-log-bytes; --snapshot-log-percent 0)";
+/// What the policy logs about its byte trigger: constant messages (ADR
+/// 0009 D9; the fields carry the numbers), as macros so that the log
+/// macros take them as literals and a test can check them.
+macro_rules! trigger_log {
+    () => {
+        "snapshot policy: a snapshot is built once the log above the last one holds \
+         trigger_bytes (the larger of --snapshot-log-bytes and --snapshot-log-percent of the \
+         store file, the latter capped at half the free headroom above --min-free-disk plus one \
+         snapshot copy)"
+    };
+}
+macro_rules! trigger_log_fixed {
+    () => {
+        "snapshot policy: a snapshot is built once the log above the last one holds \
+         trigger_bytes (--snapshot-log-bytes; --snapshot-log-percent 0)"
+    };
+}
+macro_rules! trigger_log_capped {
+    () => {
+        concat!(trigger_log!(), ": capped by the disk's free headroom")
+    };
+}
 
 /// The policy's byte trigger with the store size it scales with (issue
 /// #338): the store file's length and the volume's free space are read at
@@ -1497,7 +1511,7 @@ impl BytesTrigger {
                 tracing::info!(
                     trigger_bytes = self.floor,
                     percent = 0u64,
-                    "{TRIGGER_LOG_FIXED}"
+                    trigger_log_fixed!()
                 );
                 self.logged = Some((self.floor, false));
             }
@@ -1525,7 +1539,7 @@ impl BytesTrigger {
                     store_bytes = store,
                     headroom_bytes = headroom.unwrap_or(0),
                     capped = true,
-                    "{TRIGGER_LOG}: capped by the disk's free headroom"
+                    trigger_log_capped!()
                 );
             } else {
                 tracing::info!(
@@ -1535,7 +1549,7 @@ impl BytesTrigger {
                     store_bytes = store,
                     headroom_bytes = headroom,
                     capped = false,
-                    "{TRIGGER_LOG}"
+                    trigger_log!()
                 );
             }
             self.logged = Some((self.trigger, capped));
@@ -2022,7 +2036,7 @@ mod tests {
     /// spaces from a broken string continuation).
     #[test]
     fn the_trigger_log_messages_read_as_one_line() {
-        for m in [TRIGGER_LOG, TRIGGER_LOG_FIXED] {
+        for m in [trigger_log!(), trigger_log_fixed!(), trigger_log_capped!()] {
             assert!(!m.contains("  ") && !m.contains('\n'), "{m:?}");
             assert!(m.starts_with("snapshot policy: "), "{m:?}");
         }
