@@ -606,16 +606,18 @@ fn snapshot_log_percent_reaches_the_server() {
 
 /// Issue #338: `--snapshot-log-percent` alone, or the config key
 /// `snapshot-log-percent` alone (no other Raft option), reaches the
-/// server: its policy logs the percentage in effect at start (the default,
-/// 10, when neither is given).
+/// server: its policy logs the percentage in effect at start (the default
+/// when neither is given: 0 for a `--db` server making reference
+/// snapshots, ADR 0014; 10 with `--snapshot-mode copy`).
 #[test]
 fn snapshot_log_percent_alone_reaches_the_server() {
     let d = tempfile::tempdir().unwrap();
     let toml = d.path().join("serve.toml");
     std::fs::write(&toml, "snapshot-log-percent = 37\n").unwrap();
     let toml = toml.to_str().unwrap().to_string();
-    let cases: [(&[&str], u64); 3] = [
-        (&[], 10),
+    let cases: [(&[&str], u64); 4] = [
+        (&[], 0),
+        (&["--snapshot-mode", "copy"], 10),
         (&["--snapshot-log-percent", "0"], 0),
         (&["--config", &toml], 37),
     ];
