@@ -211,6 +211,30 @@ impl Write for HashingFile {
     }
 }
 
+/// `Ok` when the volume of `store` has room for a `size`-byte restore plus
+/// `--min-free-disk` (0 or not); an unreadable volume, or no probe, passes.
+fn check_room(store: &Path, size: u64, c: &RestoreChecks) -> Result<(), StoreError> {
+    let Some(probe) = &c.probe else {
+        return Ok(());
+    };
+    let dir = store
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if let Some(free) = probe(dir) {
+        let need = c.min_free_disk.saturating_add(size);
+        if free < need {
+            return Err(StoreError::Storage(format!(
+                "disk full: --restore needs {need} bytes free in `{}` (the backup's {size} \
+                 plus --min-free-disk {}), and {free} are",
+                dir.display(),
+                c.min_free_disk
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Download, verify and place the backup `stem` into `store`.
 fn restore_one(
     sink: &dyn BackupSink,
@@ -221,24 +245,7 @@ fn restore_one(
     let side = fetch_meta(sink, stem)?;
     let data_key = format!("{stem}.redb");
     check_versions(&side, c).map_err(stop)?;
-    if let Some(probe) = &c.probe {
-        let dir = store
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        if let Some(free) = probe(dir) {
-            let need = c.min_free_disk.saturating_add(side.size);
-            if free < need {
-                return Err(stop(StoreError::Storage(format!(
-                    "disk full: --restore needs {need} bytes free in `{}` (the backup's {} \
-                     plus --min-free-disk {}), and {free} are",
-                    dir.display(),
-                    side.size,
-                    c.min_free_disk
-                ))));
-            }
-        }
-    }
+    check_room(store, side.size, c).map_err(stop)?;
     let tmp = crate::paths::restore_tmp(store);
     let _ = std::fs::remove_file(&tmp);
     let fail = |e: StoreError| {
@@ -417,6 +424,11 @@ pub fn restore_from_path(
              verified (restoring anyway; a file from `cluster snapshot --out` has none)"
         );
     }
+    // Issue #355: the copy is a full store; refuse before writing any of it.
+    let size = std::fs::metadata(snapshot)
+        .map_err(|e| refuse(format!("reading `{}`: {e}", snapshot.display())))?
+        .len();
+    check_room(store, size, c)?;
     crate::paths::restore_into(snapshot, store)
 }
 

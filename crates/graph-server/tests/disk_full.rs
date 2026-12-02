@@ -725,3 +725,164 @@ fn snapshot_now_answers_a_build_the_guard_refuses_at_once() {
     assert!(index > 0);
     assert!(snapshot_files(&snaps).iter().any(|n| n.ends_with(".meta")));
 }
+
+// Issue #355: a snapshot install and `--restore` each write a full copy
+// of the store; both refuse up front when the volume has no room for it,
+// whatever --min-free-disk is (here 0, the `--db` default).
+
+/// Passes a gRPC peer's headers (protocol version, cluster id, extractors
+/// hash), so the node takes the call as Raft traffic.
+#[derive(Clone)]
+struct PeerHeaders {
+    cluster: String,
+    hash: String,
+}
+
+impl tonic::service::Interceptor for PeerHeaders {
+    fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+        let md = req.metadata_mut();
+        md.insert(
+            graph_proto::PROTOCOL_VERSION_HEADER,
+            graph_proto::PROTOCOL_VERSION.to_string().parse().unwrap(),
+        );
+        md.insert("mg-cluster-id", self.cluster.parse().unwrap());
+        md.insert("mg-extractors-hash", self.hash.parse().unwrap());
+        Ok(req)
+    }
+}
+
+/// A streamed InstallSnapshot with too little free space for the received
+/// file and its staged copy is refused RESOURCE_EXHAUSTED before a byte is
+/// written; with room, the same stream gets past the guard (and fails on
+/// its digest instead). The node keeps leading.
+#[test]
+fn a_snapshot_install_without_room_is_refused_and_writes_nothing() {
+    use graph_proto::pb;
+    let _w = watchdog("snapshot install without room", Duration::from_secs(120));
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let p = probe_of(&free);
+    let tb = ClusterTestbed::with_config(1, exts(), move |_, c| {
+        c.raft = Some(RaftSettings {
+            snapshot_log_entries: u64::MAX,
+            ..TEST_RAFT
+        });
+        c.min_free_disk = 0;
+        c.free_space_probe = Some(p.clone());
+    });
+    let c = tb.client(1);
+    let me = c.admin_status().unwrap();
+    let snaps = tb.node(1).raft().unwrap().snapshots.dir().to_path_buf();
+    let size: u64 = 3;
+    let msgs = || {
+        vec![
+            pb::InstallSnapshotRequest {
+                msg: Some(pb::install_snapshot_request::Msg::Header(
+                    pb::InstallSnapshotHeader {
+                        vote: Some(pb::RaftVote {
+                            term: 99,
+                            node_id: 7,
+                            committed: true,
+                        }),
+                        last_log_id: None,
+                        membership_json: serde_json::to_vec(
+                            &graph_server::raft::types::StoredMembership::default(),
+                        )
+                        .unwrap(),
+                        snapshot_id: "x".into(),
+                        store_format_version: graph_store::SCHEMA_VERSION,
+                        extractors_hash: me.extractors_hash.clone(),
+                        size,
+                        sha256: "0".repeat(64),
+                    },
+                )),
+            },
+            pb::InstallSnapshotRequest {
+                msg: Some(pb::install_snapshot_request::Msg::Chunk(vec![1, 2, 3])),
+            },
+        ]
+    };
+    let peer = PeerHeaders {
+        cluster: me.cluster_id.clone(),
+        hash: me.extractors_hash.clone(),
+    };
+    let endpoint = format!("http://{}", tb.node(1).endpoint());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let send = || {
+        rt.block_on(async {
+            let ch = tonic::transport::Endpoint::from_shared(endpoint.clone())
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let mut r = pb::raft_client::RaftClient::with_interceptor(ch, peer.clone());
+            r.install_snapshot(tokio_stream::iter(msgs())).await
+        })
+        .unwrap_err()
+    };
+    // One byte short of the received file plus its staged copy.
+    free.store(2 * size - 1, Ordering::SeqCst);
+    let st = send();
+    assert_eq!(st.code(), tonic::Code::ResourceExhausted, "{st:?}");
+    assert!(graph_proto::error::is_disk_full(st.message()), "{st:?}");
+    assert!(st.message().contains("snapshot install"), "{st:?}");
+    let left: Vec<_> = std::fs::read_dir(&snaps)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "no partial file: {left:?}");
+    assert_eq!(tb.node(1).raft().unwrap().disk.reservations(), 0);
+    // Exactly enough: past the guard, refused on the digest.
+    free.store(2 * size, Ordering::SeqCst);
+    let st = send();
+    assert_eq!(st.code(), tonic::Code::DataLoss, "{st:?}");
+    free.store(u64::MAX, Ordering::SeqCst);
+    c.index_bytes("o", "r", "a.rs", b"fn a() {}", None).unwrap();
+    assert_eq!(c.admin_status().unwrap().role, "leader");
+}
+
+/// `--restore <file>` at bootstrap with less free space than the file
+/// fails the start at once with a `disk full` error and writes neither the
+/// store nor its staging copy.
+#[test]
+fn a_restore_without_room_fails_the_start_fast() {
+    let d = tempfile::tempdir().unwrap();
+    let backup = d.path().join("backup.redb");
+    {
+        let s = graph_store::open_store(&backup, exts()).unwrap();
+        s.index_bytes("o", "r", "a.rs", b"fn a() {}", None).unwrap();
+    }
+    let size = std::fs::metadata(&backup).unwrap().len();
+    let dir = d.path().join("n");
+    let start = |free: u64| {
+        let mut cfg = graph_server::ServeConfig::for_data_dir(
+            dir.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+            graph_server::InitMode::Bootstrap {
+                restore: Some(backup.clone()),
+            },
+            Some(1),
+        );
+        cfg.raft = Some(TEST_RAFT);
+        cfg.min_free_disk = 0;
+        cfg.free_space_probe = Some(Arc::new(move |_| Some(free)));
+        graph_server::testing::TestServer::try_start_config(cfg, exts())
+    };
+    let t = Instant::now();
+    let e = start(size - 1).err().expect("no room for the restore");
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    let msg = e.to_string();
+    assert!(graph_proto::error::is_disk_full(&msg), "{msg}");
+    assert!(msg.contains("--restore"), "{msg}");
+    assert!(!dir.join("graph.redb").exists(), "no store written");
+    assert!(
+        !dir.join("graph.redb.restore.tmp").exists(),
+        "no staging copy written"
+    );
+    // With room, the same restore starts and serves the backup.
+    let s = start(u64::MAX).unwrap();
+    let c = RemoteStore::connect(graph_client::ClientConfig::new(s.endpoint())).unwrap();
+    assert_eq!(files(&c), 1);
+}
