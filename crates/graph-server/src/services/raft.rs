@@ -223,7 +223,10 @@ impl RaftService {
         };
         let path = self.snapshots.incoming_path();
         // Counted in every other check (a write, a build, a second install)
-        // until this install is done.
+        // until this install is done. It counts 2 * size minus what the
+        // received file holds so far, so it shrinks as the file grows; during
+        // the swap (the staged copy is another file) it counts the received
+        // file's half again, an over-count: the safe direction.
         let _reserved = self.disk.reserve(&path, header.size.saturating_mul(2));
         let io = |e: std::io::Error| Status::internal(format!("writing the snapshot: {e}"));
         let received = async {

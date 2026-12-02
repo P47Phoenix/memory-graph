@@ -843,6 +843,96 @@ fn a_snapshot_install_without_room_is_refused_and_writes_nothing() {
     assert_eq!(c.admin_status().unwrap().role, "leader");
 }
 
+/// While an install's stream is open, its two copies are reserved: a
+/// snapshot build check that would pass without them is refused because
+/// of the reserved bytes. Once the stream closes the reservation is gone.
+#[test]
+fn an_open_install_reserves_its_copies_until_the_stream_ends() {
+    use graph_proto::pb;
+    let _w = watchdog("open install reservation", Duration::from_secs(120));
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let p = probe_of(&free);
+    let tb = ClusterTestbed::with_config(1, exts(), move |_, c| {
+        c.raft = Some(RaftSettings {
+            snapshot_log_entries: u64::MAX,
+            ..TEST_RAFT
+        });
+        c.min_free_disk = 0;
+        c.free_space_probe = Some(p.clone());
+    });
+    let c = tb.client(1);
+    c.index_bytes("o", "r", "a.rs", b"fn a() {}", None).unwrap();
+    let me = c.admin_status().unwrap();
+    let node = tb.node(1).raft().unwrap().clone();
+    let store = node.disk.store_bytes();
+    assert!(store > 1);
+    let size: u64 = 1 << 20;
+    // Room for the install's two copies plus half the store: a build check
+    // passes on its own, but not with the reservation counted.
+    free.store(2 * size + store / 2, Ordering::SeqCst);
+    assert!(node.disk.check_snapshot().is_ok(), "no reservation yet");
+    let header = pb::InstallSnapshotRequest {
+        msg: Some(pb::install_snapshot_request::Msg::Header(
+            pb::InstallSnapshotHeader {
+                vote: Some(pb::RaftVote {
+                    term: 99,
+                    node_id: 7,
+                    committed: true,
+                }),
+                last_log_id: None,
+                membership_json: serde_json::to_vec(
+                    &graph_server::raft::types::StoredMembership::default(),
+                )
+                .unwrap(),
+                snapshot_id: "x".into(),
+                store_format_version: graph_store::SCHEMA_VERSION,
+                extractors_hash: me.extractors_hash.clone(),
+                size,
+                sha256: "0".repeat(64),
+            },
+        )),
+    };
+    let peer = PeerHeaders {
+        cluster: me.cluster_id.clone(),
+        hash: me.extractors_hash.clone(),
+    };
+    let endpoint = format!("http://{}", tb.node(1).endpoint());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    // The header, then a stream that never ends until the task is aborted.
+    let call = rt.spawn(async move {
+        use tokio_stream::StreamExt;
+        let ch = tonic::transport::Endpoint::from_shared(endpoint)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut r = pb::raft_client::RaftClient::with_interceptor(ch, peer);
+        let msgs = tokio_stream::iter(vec![header]).chain(tokio_stream::pending());
+        r.install_snapshot(msgs).await
+    });
+    wait_until("the install's reservation", || {
+        node.disk.reservations() == 1
+    });
+    assert!(node.disk.reserved() > 0);
+    let e = node.disk.check_snapshot().unwrap_err().to_string();
+    assert!(
+        graph_proto::error::is_disk_full(&e) && e.contains("being written now"),
+        "{e}"
+    );
+    call.abort();
+    wait_until("the reservation to be released", || {
+        node.disk.reservations() == 0
+    });
+    assert_eq!(node.disk.reserved(), 0);
+    assert!(node.disk.check_snapshot().is_ok());
+    free.store(u64::MAX, Ordering::SeqCst);
+    c.index_bytes("o", "r", "b.rs", b"fn b() {}", None).unwrap();
+}
+
 /// `--restore <file>` at bootstrap with less free space than the file
 /// fails the start at once with a `disk full` error and writes neither the
 /// store nor its staging copy.
