@@ -97,6 +97,13 @@ pub struct ServeConfig {
     pub cache_bytes: Option<usize>,
     /// Snapshot handle (and store snapshot) max age; default 15 minutes.
     pub snapshot_max_age: Duration,
+    /// `--snapshot-stall-warn` (issue #339): a running snapshot build whose
+    /// bytes and rows copied have not changed for this long is logged at
+    /// warn (once per stall) and shown stalled by `cluster status`; zero
+    /// turns the check off. Default
+    /// [`DEFAULT_SNAPSHOT_STALL_WARN`](crate::raft::build_stall::DEFAULT_SNAPSHOT_STALL_WARN)
+    /// (10 minutes).
+    pub snapshot_stall_warn: Duration,
     /// How long in-flight requests get to finish on shutdown; default 30 s.
     pub shutdown_grace: Duration,
     /// The `Admin.SysInfo` provider.
@@ -258,6 +265,7 @@ impl ServeConfig {
             append_observer: None,
             cache_bytes: None,
             snapshot_max_age: Duration::from_secs(15 * 60),
+            snapshot_stall_warn: crate::raft::build_stall::DEFAULT_SNAPSHOT_STALL_WARN,
             shutdown_grace: Duration::from_secs(30),
             sysinfo: None,
             testing: TestingHooks::default(),
@@ -308,6 +316,7 @@ impl std::fmt::Debug for ServeConfig {
             .field("min_free_disk", &self.min_free_disk)
             .field("cache_bytes", &self.cache_bytes)
             .field("snapshot_max_age", &self.snapshot_max_age)
+            .field("snapshot_stall_warn", &self.snapshot_stall_warn)
             .field("shutdown_grace", &self.shutdown_grace)
             .field("sysinfo", &self.sysinfo.is_some())
             .field("testing", &self.testing)
@@ -757,6 +766,12 @@ pub async fn start(
         .map_err(|e| io_err("LOCK sidecar", e))?;
     let snapshots = Arc::new(SnapshotDir::open(&paths.snapshots_dir, &hash)?);
     snapshots.set_build_hook(cfg.testing_snapshot_build_hook.clone());
+    snapshots.set_stall_warn(cfg.snapshot_stall_warn);
+    tracing::info!(
+        snapshot_stall_warn_s = cfg.snapshot_stall_warn.as_secs(),
+        "snapshot builds without progress for snapshot_stall_warn_s are warned about \
+         (0: the check is off)"
+    );
     let guard_dir = match &paths.data_dir {
         Some(d) => d.clone(),
         None => paths

@@ -726,6 +726,16 @@ enum Cmd {
         /// an s/m/h suffix (default 15m)
         #[arg(long, value_parser = parse_duration, default_value = "15m")]
         snapshot_max_age: std::time::Duration,
+        /// Log a warning (once per stall, and a line when it moves again) and show the build as
+        /// stalled in `cluster status` when a running snapshot build has copied no bytes or rows
+        /// for this long: seconds, or with an s/m/h suffix; 0 turns the check off (default 10m)
+        #[arg(
+            long,
+            value_name = "DURATION",
+            value_parser = parse_duration_or_zero,
+            default_value = "10m"
+        )]
+        snapshot_stall_warn: std::time::Duration,
         /// The server's async worker threads, 1 to 1024 (default: TOKIO_WORKER_THREADS if set,
         /// else one per CPU). A small number (2-4) means fewer threads and less memory on a
         /// many-core host or a Docker Desktop VM. Env: MEMORY_GRAPH_WORKER_THREADS
@@ -1230,6 +1240,16 @@ fn telemetry_identity(
 
 /// `--snapshot-max-age`: whole seconds, or a number with an s/m/h suffix.
 fn parse_duration(s: &str) -> std::result::Result<std::time::Duration, String> {
+    let d = parse_duration_or_zero(s)?;
+    if d.is_zero() {
+        return Err("the duration must be positive".into());
+    }
+    Ok(d)
+}
+
+/// `--snapshot-stall-warn`: like [`parse_duration`], and 0 (with or without
+/// a suffix) turns the setting off.
+fn parse_duration_or_zero(s: &str) -> std::result::Result<std::time::Duration, String> {
     let s = s.trim();
     let (num, mult) = match s.char_indices().last() {
         Some((i, 's')) => (&s[..i], 1),
@@ -1241,10 +1261,38 @@ fn parse_duration(s: &str) -> std::result::Result<std::time::Duration, String> {
         .trim()
         .parse()
         .map_err(|_| format!("`{s}` is not a duration (e.g. 900, 900s, 15m, 1h)"))?;
-    if n == 0 {
-        return Err("the duration must be positive".into());
-    }
     Ok(std::time::Duration::from_secs(n.saturating_mul(mult)))
+}
+
+/// `cluster status`'s `building` line (issue #337), with `(stalled for
+/// ...)` once the build has made no progress for the server's
+/// `--snapshot-stall-warn` (issue #339).
+fn building_line(b: &graph_proto::pb::SnapshotBuildProgress) -> String {
+    let stalled = if b.stalled {
+        format!(" (stalled for {})", short_duration(b.stalled_for_secs))
+    } else {
+        String::new()
+    };
+    format!(
+        "a snapshot: {} bytes copied, {}% of the rows ({}/{}), tables {}/{}, in {}, {}s{stalled}",
+        b.written_bytes,
+        b.approx_percent,
+        b.rows_written,
+        b.rows_total,
+        b.tables_done,
+        b.tables_total,
+        if b.table.is_empty() { "-" } else { &b.table },
+        b.elapsed_secs
+    )
+}
+
+/// `45s`, `12m`, `3h 5m`.
+fn short_duration(secs: u64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
 }
 
 /// The most `serve --worker-threads` takes: more is a typo, not a tuning.
@@ -1485,6 +1533,7 @@ fn run() -> Result<i32> {
         quorum_loss_timeout,
         min_free_disk,
         snapshot_max_age,
+        snapshot_stall_warn,
         worker_threads,
     } = &cli.cmd
     {
@@ -1779,6 +1828,7 @@ fn run() -> Result<i32> {
         };
         cfg.insecure_transport = *insecure_transport;
         cfg.snapshot_max_age = *snapshot_max_age;
+        cfg.snapshot_stall_warn = *snapshot_stall_warn;
         cfg.worker_threads = worker_threads;
         cfg.restore_allow_extractor_mismatch = *restore_allow_extractor_mismatch;
         let s3 = graph_server::backup::S3Options {
@@ -2071,6 +2121,8 @@ fn run() -> Result<i32> {
                                         "rows_written": b.rows_written,
                                         "rows_total": b.rows_total,
                                         "table": b.table,
+                                        "stalled": b.stalled,
+                                        "stalled_for_secs": b.stalled_for_secs,
                                     })),
                                     "members": st.members.iter().map(|m| serde_json::json!({
                                         "node_id": m.node_id,
@@ -2166,18 +2218,7 @@ fn run() -> Result<i32> {
                             st.store_bytes
                         );
                         if let Some(b) = &st.snapshot_build {
-                            out!(
-                                "  building  a snapshot: {} bytes copied (~{}% of the store \
-                                 file), tables {}/{}, rows {}/{}, in {}, {}s",
-                                b.written_bytes,
-                                b.approx_percent,
-                                b.tables_done,
-                                b.tables_total,
-                                b.rows_written,
-                                b.rows_total,
-                                if b.table.is_empty() { "-" } else { &b.table },
-                                b.elapsed_secs
-                            );
+                            out!("  building  {}", building_line(b));
                         }
                         out!(
                             "  server    {} (protocol {}, store format {}, extractors {})",
@@ -3398,6 +3439,8 @@ mod serve_config_tests {
                 "5%",
                 "--snapshot-max-age",
                 "10m",
+                "--snapshot-stall-warn",
+                "0",
                 "--worker-threads",
                 "3",
                 "--cache-bytes",
@@ -3464,6 +3507,7 @@ heartbeat-interval = 100
 quorum-loss-timeout = 1500
 min-free-disk = "5%"
 snapshot-max-age = "10m"
+snapshot-stall-warn = "0"
 worker-threads = 3
 cache-bytes = 1000000
 "#,
@@ -3788,5 +3832,90 @@ mod help_text_tests {
         let mut missing = vec![];
         walk(&cmd, "memory-graph", &mut missing);
         assert!(missing.is_empty(), "arguments without help: {missing:#?}");
+    }
+}
+
+#[cfg(test)]
+mod snapshot_stall_warn_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn stall_warn(args: &[&str]) -> Duration {
+        let mut a = vec!["memory-graph", "serve", "--db", "g.redb"];
+        a.extend_from_slice(args);
+        match Cli::try_parse_from(a).unwrap_or_else(|e| panic!("{e}")).cmd {
+            Cmd::Serve {
+                snapshot_stall_warn,
+                ..
+            } => snapshot_stall_warn,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Issue #339: `--snapshot-stall-warn` defaults to the server's own
+    /// default (10m), takes s/m/h, and 0 turns the check off.
+    #[test]
+    fn the_flag_parses_with_its_default_and_zero() {
+        assert_eq!(
+            stall_warn(&[]),
+            graph_server::raft::build_stall::DEFAULT_SNAPSHOT_STALL_WARN
+        );
+        assert_eq!(
+            graph_server::ServeConfig::new("g.redb", "127.0.0.1:0".parse().unwrap())
+                .snapshot_stall_warn,
+            stall_warn(&[]),
+            "the CLI default is the library default"
+        );
+        assert_eq!(
+            stall_warn(&["--snapshot-stall-warn", "90s"]),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            stall_warn(&["--snapshot-stall-warn", "2m"]),
+            Duration::from_secs(120)
+        );
+        assert_eq!(stall_warn(&["--snapshot-stall-warn", "0"]), Duration::ZERO);
+        assert_eq!(stall_warn(&["--snapshot-stall-warn", "0m"]), Duration::ZERO);
+        assert!(Cli::try_parse_from([
+            "memory-graph",
+            "serve",
+            "--db",
+            "g.redb",
+            "--snapshot-stall-warn",
+            "soon"
+        ])
+        .is_err());
+        // The other durations still refuse 0.
+        assert!(parse_duration("0").is_err());
+        assert_eq!(parse_duration("15m"), Ok(Duration::from_secs(900)));
+    }
+
+    fn progress(stalled: bool, secs: u64) -> graph_proto::pb::SnapshotBuildProgress {
+        graph_proto::pb::SnapshotBuildProgress {
+            written_bytes: 1000,
+            store_bytes: 4000,
+            approx_percent: 100,
+            elapsed_secs: 700,
+            tables_done: 15,
+            tables_total: 15,
+            rows_written: 42,
+            rows_total: 42,
+            table: "raft_sm".into(),
+            stalled,
+            stalled_for_secs: secs,
+        }
+    }
+
+    /// The `building` line says how long a stalled build has been flat.
+    #[test]
+    fn the_building_line_shows_a_stall() {
+        let l = building_line(&progress(false, 0));
+        assert_eq!(
+            l,
+            "a snapshot: 1000 bytes copied, 100% of the rows (42/42), tables 15/15, in raft_sm, 700s"
+        );
+        assert!(building_line(&progress(true, 0)).ends_with("700s (stalled for 0s)"));
+        assert!(building_line(&progress(true, 754)).ends_with(" (stalled for 12m)"));
+        assert!(building_line(&progress(true, 3 * 3600 + 300)).ends_with(" (stalled for 3h 5m)"));
     }
 }

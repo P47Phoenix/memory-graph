@@ -442,6 +442,25 @@ fn a_failing_sink_never_blocks_purge() {
             std::thread::sleep(Duration::from_millis(20));
         }
         if sink == "broken" {
+            // Wait for the failure itself, not for an idle queue (#363). An
+            // idle queue is no barrier: a build prunes the previous file
+            // before its hook queues the new job, so the job in flight can
+            // end `Replaced` (not a failure) and leave the queue empty until
+            // that hook runs; and a job superseded mid-retry is not counted
+            // either. Once the writes stop, the newest snapshot has nothing
+            // to replace or supersede it, so its job runs every retry and
+            // is counted.
+            let backup = tb.node(1).backup().unwrap();
+            let deadline = std::time::Instant::now() + CLUSTER_WAIT;
+            while backup.stats().failures_total == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no failure counted after {CLUSTER_WAIT:?}: {:?} (snapshots built {})",
+                    backup.stats(),
+                    raft.snapshots.built()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
             tb.wait_backups_idle(CLUSTER_WAIT);
             let st = c.admin_status().unwrap().backup.unwrap();
             assert!(st.failures_total >= 1, "{st:?}");

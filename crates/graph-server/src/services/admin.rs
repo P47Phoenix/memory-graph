@@ -917,7 +917,10 @@ impl pb::admin_server::Admin for AdminService {
             disk_stall_message: self.ctx.raft.disk_stall.current().unwrap_or_default(),
             snapshot_blocked: self.ctx.raft.snapshots.blocked().unwrap_or_default(),
             snapshot_build: self.ctx.raft.snapshots.build_progress().map(|p| {
+                let stalled_for = p.stalled_for(self.ctx.raft.snapshots.stall_warn());
                 pb::SnapshotBuildProgress {
+                    stalled: stalled_for.is_some(),
+                    stalled_for_secs: stalled_for.map_or(0, |d| d.as_secs()),
                     written_bytes: p.export.bytes_written,
                     store_bytes: p.store_bytes,
                     approx_percent: p.approx_percent() as u32,
