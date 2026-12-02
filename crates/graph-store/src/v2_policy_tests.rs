@@ -729,7 +729,7 @@ fn chunked_ingest_with_the_open_batch_marker_completes_promptly_on_this_repos_ow
     // that hits one run of a round moves that round only, which the median
     // ignores. A real regression is in every "with" run, so it moves every
     // round's ratio.
-    const ROUNDS: usize = 7;
+    const ROUNDS: usize = 9;
     let mut measure = || -> (f64, Vec<f64>, f64, f64) {
         let mut ratios = Vec::with_capacity(ROUNDS);
         let (mut with_total, mut without_total) = (0.0, 0.0);
@@ -762,12 +762,17 @@ fn chunked_ingest_with_the_open_batch_marker_completes_promptly_on_this_repos_ow
     // attempt (per-round ratios there ranged 0.67 to 1.65, which the old
     // best-of ratio could not absorb). A 30 ms sleep per marker write: +1.03x
     // and +1.05x, failing both attempts; 15 ms: +0.52x and +0.50x, just
-    // failing. So the floor this check detects is a fixed cost of about half
-    // a chunk's ingest time (~30 ms per chunk here, ~47 ms on the
-    // windows-latest runner); bookkeeping that grows with the chunk count is
-    // the growth check's job above, and an extra chunk commit counted by the
-    // batch loop fails the count check.
+    // failing (all with 7 rounds; 9 since review, as one bursty run reached
+    // +0.475 on its single attempt). So the floor this check detects is a
+    // fixed cost of about half a chunk's ingest time, and the ~15 ms above is
+    // an idle-machine figure (~30 ms per chunk here). The gate is relative,
+    // so the floor rises with the chunk time: under load, or on the
+    // windows-latest runner (~47 ms per chunk, a floor near 24 ms), a fixed
+    // cost of 15-24 ms per marker write can pass. Bookkeeping that grows with
+    // the chunk count is the growth check's job above, and an extra chunk
+    // commit counted by the batch loop fails the count check.
     const EXCESS_GATE: f64 = 0.5;
+    let mut passed = false;
     for attempt in 1..=ATTEMPTS {
         let (excess, ratios, with_mean, without_mean) = measure();
         let per_chunk_ms = (with_mean - without_mean) * 1000.0 / chunks as f64;
@@ -783,10 +788,12 @@ fn chunked_ingest_with_the_open_batch_marker_completes_promptly_on_this_repos_ow
         );
         eprintln!("{last}");
         if excess < EXCESS_GATE {
-            return;
+            passed = true;
+            break;
         }
     }
-    panic!(
+    assert!(
+        passed,
         "one-chunk-per-file ingest with the open-batch marker was over {EXCESS_GATE}x slower \
          than without it on all {ATTEMPTS} attempts (median of {ROUNDS} paired rounds); last: \
          {last}"
