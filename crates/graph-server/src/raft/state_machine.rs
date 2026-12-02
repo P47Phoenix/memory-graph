@@ -28,8 +28,12 @@
 //! reopen under the slot's write lock) and, only once that succeeded, the
 //! received file becomes the current snapshot. A build runs
 //! `export_snapshot` under the slot's **read** lock for the length of the
-//! copy, so it blocks `compact` and a snapshot install (which take the
-//! write lock) until it finishes; reads and writes proceed.
+//! copy, so it blocks `compact` (which takes the write lock) until it
+//! finishes; reads and writes proceed. A snapshot install, which needs the
+//! write lock too, cancels the running build first (issue #337): the build
+//! stops within a few rows of its copy, removes its temp file and releases
+//! the lock, and no build starts until the install ends. The node's
+//! shutdown cancels a running build the same way.
 //!
 //! A mid-batch I/O error: `apply` gets entries in batches, and an I/O-class
 //! error on one entry fails the whole call, so the responses already
@@ -460,6 +464,9 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         let snaps = Arc::clone(&self.snapshots);
         let meta = meta.clone();
         tokio::task::spawn_blocking(move || {
+            // A running build holds the store's read lock until its copy
+            // ends, which the swap below waits for: cancel it (issue #337).
+            let _installing = snaps.begin_install();
             snaps
                 .install_with(slot.path(), &meta, &snapshot, |staged| {
                     slot.install_snapshot(staged)
@@ -1960,5 +1967,199 @@ mod tests {
             .collect();
         assert_eq!(left.len(), 1, "only the new copy: {left:?}");
         drop(copy);
+    }
+
+    /// A build hook standing for a long, cooperative export (issue #337):
+    /// it signals once it is running, then waits (at most a minute) until
+    /// the build is asked to stop.
+    fn parked_until_cancelled(snaps: &Arc<SnapshotDir>) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let tx = std::sync::Mutex::new(Some(tx));
+        let weak = Arc::downgrade(snaps);
+        snaps.set_build_hook(Some(Arc::new(move |_: &Path| {
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while std::time::Instant::now() < until
+                && !weak.upgrade().is_some_and(|s| s.cancel_requested())
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })));
+        rx
+    }
+
+    /// Issue #337: a snapshot install arriving while a build copies the
+    /// store cancels the build instead of waiting behind its read lock for
+    /// the rest of the copy. The build ends `Cancelled` (counted apart, not
+    /// as a failure), its temp file is gone, the install lands, and builds
+    /// work again afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_install_cancels_a_running_build() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, mut sm) = sm_at(d.path());
+        sm.apply(vec![blank(1)]).await.unwrap();
+        let snaps = Arc::clone(&sm.snapshots);
+        let entered = parked_until_cancelled(&snaps);
+        let build = {
+            let (snaps, slot) = (Arc::clone(&snaps), Arc::clone(&slot));
+            std::thread::spawn(move || snaps.build(&slot).map(|s| s.meta.last_log_id))
+        };
+        entered
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the build is copying");
+        assert!(snaps.build_progress().is_some(), "progress is exposed");
+        let incoming = snaps.incoming_path();
+        marked_file(&incoming, 5);
+        let t = std::time::Instant::now();
+        sm.install_snapshot(&meta_at(5), Box::new(SnapshotFile { path: incoming }))
+            .await
+            .unwrap();
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the install waited {:?}",
+            t.elapsed()
+        );
+        let r = build.join().unwrap();
+        assert!(matches!(r, Err(StoreError::Cancelled(_))), "{r:?}");
+        let st = snaps.build_state();
+        assert_eq!(
+            (
+                st.started,
+                st.finished,
+                st.cancelled,
+                st.failed,
+                st.consecutive_failures
+            ),
+            (1, 1, 1, 0, 0),
+            "{st:?}"
+        );
+        assert!(snaps.build_progress().is_none(), "no build is copying");
+        assert!(
+            files_in(snaps.dir()).iter().all(|f| !f.ends_with(".tmp")),
+            "{:?}",
+            files_in(snaps.dir())
+        );
+        assert_eq!(snaps.current().unwrap().0.index, 5);
+        assert_eq!(
+            slot.with_store(|s| s.raft_marker()).unwrap().unwrap().index,
+            5
+        );
+        // Builds work again.
+        snaps.set_build_hook(None);
+        sm.apply(vec![blank(6)]).await.unwrap();
+        let snap = snaps.build(&slot).unwrap();
+        assert_eq!(snap.meta.last_log_id, Some(log_id(6)));
+    }
+
+    /// Issue #337: while an install runs a build starts cancelled (it would
+    /// only hold the install back), and once the node shuts down every
+    /// build does; neither writes a file or counts as a failure.
+    #[test]
+    fn builds_during_an_install_or_after_shutdown_start_cancelled() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, snaps) = with_snapshot_at_1(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(2)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let before = files_in(snaps.dir());
+        {
+            let _installing = snaps.begin_install();
+            let e = snaps.build(&slot).unwrap_err();
+            assert!(matches!(e, StoreError::Cancelled(_)), "{e:?}");
+            assert_eq!(files_in(snaps.dir()), before);
+        }
+        // The install is over: a build goes ahead.
+        assert_eq!(
+            snaps.build(&slot).unwrap().meta.last_log_id,
+            Some(log_id(2))
+        );
+        StoreStateMachine::apply_all(&slot, vec![blank(3)], NO_FP, &Default::default(), None)
+            .unwrap();
+        snaps.shut_down();
+        let before = files_in(snaps.dir());
+        for _ in 0..2 {
+            let e = snaps.build(&slot).unwrap_err();
+            assert!(matches!(e, StoreError::Cancelled(_)), "{e:?}");
+        }
+        assert_eq!(files_in(snaps.dir()), before);
+        let st = snaps.build_state();
+        assert_eq!(
+            (st.cancelled, st.failed, st.consecutive_failures),
+            (3, 0, 0)
+        );
+        assert_eq!(st.started, st.finished);
+    }
+
+    /// Issue #337 with ADR 0014: the node's shutdown cancels an on-demand
+    /// copy in flight. The exporter and every waiter get the cancelled
+    /// error, the copy's temp file is removed, and the single-flight is not
+    /// wedged (a later call answers at once). Reference builds are not
+    /// cancellable work: one still succeeds during an install and after
+    /// shutdown.
+    #[test]
+    fn shutdown_cancels_an_on_demand_copy_and_spares_reference_builds() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = tempfile::tempdir().unwrap();
+        let (slot, _) = sm_at(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(3)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let snaps = Arc::new(
+            SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
+                .unwrap(),
+        );
+        {
+            let _installing = snaps.begin_install();
+            snaps
+                .build(&slot)
+                .expect("a reference build during an install");
+        }
+        let entered = Arc::new(AtomicBool::new(false));
+        {
+            let (e, weak) = (Arc::clone(&entered), Arc::downgrade(&snaps));
+            snaps.set_export_hook(Some(Arc::new(move |_: &Path| {
+                e.store(true, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                while weak.upgrade().is_some_and(|s| !s.cancel_requested())
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            })));
+        }
+        let spawn = || {
+            let (snaps, slot) = (Arc::clone(&snaps), Arc::clone(&slot));
+            std::thread::spawn(move || snaps.export_copy_shared(&slot).map(|_| ()))
+        };
+        let exporter = spawn();
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let waiter = spawn();
+        std::thread::sleep(Duration::from_millis(100));
+        snaps.shut_down();
+        for t in [exporter, waiter] {
+            let r = t.join().unwrap();
+            assert!(matches!(r, Err(StoreError::Cancelled(_))), "{r:?}");
+        }
+        let left: Vec<String> = files_in(snaps.dir())
+            .into_iter()
+            .filter(|f| f.starts_with("snap-export-"))
+            .collect();
+        assert!(left.is_empty(), "the copy was removed: {left:?}");
+        assert_eq!(snaps.exports(), 0);
+        let started = std::time::Instant::now();
+        let r = snaps.export_copy_shared(&slot);
+        assert!(matches!(r, Err(StoreError::Cancelled(_))), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(5), "not wedged");
+        assert_eq!(snaps.build_state().cancelled, 0, "an export is not a build");
+        StoreStateMachine::apply_all(&slot, vec![blank(4)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let snap = snaps
+            .build(&slot)
+            .expect("a reference build after shutdown");
+        assert_eq!(snap.meta.last_log_id, Some(log_id(4)));
     }
 }

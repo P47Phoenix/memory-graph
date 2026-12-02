@@ -2257,6 +2257,18 @@ fn a_long_snapshot_build_is_waited_for_and_the_node_keeps_answering() {
     let st = node.snapshots.build_state();
     assert!(st.running(), "{st:?}");
     assert_eq!((st.started, st.failed), (1, 0), "{st:?}");
+    // Issue #337: `cluster status` reports the build's progress from the
+    // export's counts (the export is done; the hook stands after it).
+    let b = c
+        .admin_status()
+        .unwrap()
+        .snapshot_build
+        .expect("a running build's progress");
+    assert_eq!(b.tables_done, b.tables_total, "{b:?}");
+    assert!(b.tables_total >= 15, "{b:?}");
+    assert_eq!(b.rows_written, b.rows_total, "{b:?}");
+    assert!(b.written_bytes > 0 && b.store_bytes > 0, "{b:?}");
+    assert!(b.approx_percent <= 100, "{b:?}");
     for _ in 0..3 {
         let t = Instant::now();
         assert!(
@@ -2285,7 +2297,145 @@ fn a_long_snapshot_build_is_waited_for_and_the_node_keeps_answering() {
         node.snapshots.progress_reports()
     );
     assert_eq!(node.snapshots.build_state().failed, 0);
+    poll_until("no build progress once it ended", || {
+        c.admin_status().unwrap().snapshot_build.is_none()
+    });
+    assert!(!node.snapshots.build_state().running());
     node.snapshots.set_build_hook(None);
+}
+
+/// Issue #337 (QA review): a graceful stop while a `cluster snapshot` RPC
+/// waits on a build cancels the build when the stop begins, not after the
+/// request drain (which that waiting RPC would hold open for the whole
+/// grace period, 30 s here): the RPC answers at once, the drain ends, and
+/// the node stops within a few seconds with the build counted cancelled.
+#[test]
+fn a_graceful_stop_cancels_a_build_a_cluster_snapshot_waits_on() {
+    let _w = watchdog(
+        "a_graceful_stop_cancels_a_build_a_cluster_snapshot_waits_on",
+        TEST_LIMIT,
+    );
+    let mut tb = ClusterTestbed::with_config(1, exts(), |_, c| {
+        c.raft = Some(recovery_raft());
+        c.shutdown_grace = Duration::from_secs(30);
+    });
+    let node = tb.node(1).raft().unwrap().clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let weak = Arc::downgrade(&node.snapshots);
+    node.snapshots
+        .set_build_hook(Some(Arc::new(move |_: &Path| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let until = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < until && !weak.upgrade().is_some_and(|s| s.cancel_requested()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })));
+    let c = tb.client(1);
+    // Below the policy's threshold: only `cluster snapshot` builds.
+    for i in 0..2 {
+        let f = small_file(i);
+        c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+    }
+    let waiter = std::thread::spawn(move || {
+        let r = c.admin_trigger_snapshot(None);
+        (r, Instant::now())
+    });
+    entered_rx
+        .recv_timeout(CLUSTER_WAIT)
+        .expect("the build reached the export");
+    let t = Instant::now();
+    tb.node_mut(1).stop();
+    let took = t.elapsed();
+    let (r, answered) = waiter.join().unwrap();
+    assert!(
+        took < Duration::from_secs(10),
+        "the stop waited {took:?} (the drain held open by the waiting RPC)"
+    );
+    let e = r.expect_err("the build was cancelled");
+    assert!(
+        answered.duration_since(t) < Duration::from_secs(10),
+        "the RPC answered after {:?}: {e}",
+        answered.duration_since(t)
+    );
+    let st = node.snapshots.build_state();
+    assert_eq!(
+        (st.started, st.finished, st.cancelled, st.failed),
+        (1, 1, 1, 0),
+        "{st:?}"
+    );
+    assert_eq!(snapshot_temps(&node), Vec::<String>::new(), "temp removed");
+}
+
+/// Issue #337: a graceful stop while a snapshot build is copying the store
+/// cancels the build (here one parked in the export for up to a minute,
+/// polling for the cancel like the export polls its token) instead of
+/// waiting for it: the node stops within seconds, the build counts as
+/// cancelled, not failed, and no temp file is left. The node restarts on
+/// the same directory and builds again.
+#[test]
+fn a_graceful_stop_cancels_a_running_snapshot_build() {
+    let _w = watchdog(
+        "a_graceful_stop_cancels_a_running_snapshot_build",
+        TEST_LIMIT,
+    );
+    let mut tb = ClusterTestbed::with_config(1, exts(), |_, c| {
+        c.raft = Some(recovery_raft());
+    });
+    let node = tb.node(1).raft().unwrap().clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let weak = Arc::downgrade(&node.snapshots);
+    node.snapshots
+        .set_build_hook(Some(Arc::new(move |_: &Path| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let until = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < until && !weak.upgrade().is_some_and(|s| s.cancel_requested()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })));
+    let c = tb.client(1);
+    for i in 0..6 {
+        let f = small_file(i);
+        c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+    }
+    entered_rx
+        .recv_timeout(CLUSTER_WAIT)
+        .expect("a build reached the export");
+    assert!(node.snapshots.build_state().running());
+    drop(c);
+    let t = Instant::now();
+    tb.node_mut(1).stop();
+    assert!(
+        t.elapsed() < Duration::from_secs(15),
+        "the stop waited {:?} for the build",
+        t.elapsed()
+    );
+    let st = node.snapshots.build_state();
+    assert_eq!(
+        (st.started, st.finished, st.cancelled, st.failed),
+        (1, 1, 1, 0),
+        "{st:?}"
+    );
+    assert_eq!(snapshot_temps(&node), Vec::<String>::new(), "temp removed");
+    drop(node);
+    tb.node_mut(1).restart();
+    let node = tb.node(1).raft().unwrap().clone();
+    let c = tb.client(1);
+    for i in 10..16 {
+        let f = small_file(i);
+        c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+    }
+    poll_until("a snapshot after the restart", || {
+        node.metrics().snapshot.is_some()
+    });
+    assert_eq!(node.snapshots.build_state().cancelled, 0);
 }
 
 /// Issue #330: with the disk guard off (the `--db` default) a build still

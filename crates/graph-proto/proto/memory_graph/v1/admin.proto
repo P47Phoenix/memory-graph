@@ -141,6 +141,31 @@ message StatusResponse {
   // `reference` (a single-node `--db` server's metadata-only snapshot);
   // empty: no snapshot yet (or the server predates the field).
   string snapshot_kind = 38;
+  // Issue #337: the progress of the snapshot build running on this node,
+  // from the export's own counts; absent when no build is copying (or the
+  // server predates the field).
+  optional SnapshotBuildProgress snapshot_build = 39;
+}
+
+// A running snapshot build's progress (issue #337).
+message SnapshotBuildProgress {
+  // Key and value bytes copied so far (not the copy's file size).
+  uint64 written_bytes = 1;
+  // The store file's size when the build started.
+  uint64 store_bytes = 2;
+  // written_bytes against store_bytes, clamped to 100: approximate (the
+  // copy leaves out free pages and page overhead, so it ends below 100).
+  uint32 approx_percent = 3;
+  // Seconds since the build started.
+  uint64 elapsed_secs = 4;
+  // Tables copied completely, and the tables the build copies.
+  uint32 tables_done = 5;
+  uint32 tables_total = 6;
+  // Rows copied so far, and the rows the build copies (exact).
+  uint64 rows_written = 7;
+  uint64 rows_total = 8;
+  // The table being copied (the last one once all are done).
+  string table = 9;
 }
 
 // This node's snapshot backups since it started.

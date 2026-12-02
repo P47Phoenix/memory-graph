@@ -2085,6 +2085,216 @@ pub fn assert_old_writer_phases(s: &dyn Store) {
     assert_fold_agrees(s, "old writer");
 }
 
+/// A snapshot export of the store under test (issue #337): copy it to
+/// `dest` with `cancel` checked and `progress` called at most once per the
+/// given number of copied bytes (and at every table's end).
+pub type ExportFn<'a> = dyn Fn(
+        &std::path::Path,
+        &crate::CancelToken,
+        u64,
+        &mut dyn FnMut(&crate::ExportProgress),
+    ) -> Result<(), StoreError>
+    + 'a;
+
+/// Open a finished export as a store.
+pub type OpenCopyFn<'a> = dyn Fn(&std::path::Path) -> Box<dyn Store> + 'a;
+
+/// Snapshot export progress and cancellation (issue #337), for a store
+/// that can export itself (`export`; not part of the [`Store`] trait, so
+/// not in [`CASES`]): `s` must be empty on entry, `dir` an empty directory.
+///
+/// * A full export reports progress whose bytes, rows and tables only grow,
+///   ends with every table done and every row copied, and names every
+///   table at its end.
+/// * An export cancelled before it starts, in the middle of the largest
+///   table, or on the report of its last table's end (everything copied,
+///   nothing committed yet) fails with [`StoreError::Cancelled`] and leaves no file at its destination; the
+///   store keeps answering as before, a later export to the same path
+///   succeeds and answers like the uncancelled one, and the store still
+///   takes writes.
+pub fn run_export_progress_and_cancel(
+    s: &dyn Store,
+    export: &ExportFn<'_>,
+    open_copy: &OpenCopyFn<'_>,
+    dir: &std::path::Path,
+) {
+    use crate::{CancelToken, ExportProgress};
+    let bodies: Vec<(String, String)> = (0..6)
+        .map(|i| {
+            (
+                format!("f{i}.txt"),
+                format!("foo bar{i} baz {}\n", "qux ".repeat(i + 1)),
+            )
+        })
+        .collect();
+    let files: Vec<BatchFile<'_>> = bodies
+        .iter()
+        .map(|(p, b)| BatchFile {
+            path: p,
+            bytes: b.as_bytes(),
+            language: Some("text"),
+            origin: Some(ORIGIN_DIRECTORY),
+            ..Default::default()
+        })
+        .collect();
+    let r = s
+        .index_batch("o", "r", &files, IndexOptions::default())
+        .unwrap();
+    assert!(r.iter().all(|r| r.is_ok()), "{r:?}");
+    let reads = |st: &dyn Store| {
+        (
+            st.search(&Query::new("foo")).unwrap(),
+            st.search(&Query::new("qux")).unwrap().len(),
+            st.count_nodes(NodeKind::File).unwrap(),
+            st.describe(None, None).unwrap(),
+        )
+    };
+    let before = reads(s);
+
+    // A full export, reporting after every row.
+    let full = dir.join("full.redb");
+    let mut seen: Vec<ExportProgress> = Vec::new();
+    export(&full, &CancelToken::new(), 1, &mut |p| seen.push(p.clone())).unwrap();
+    assert!(!seen.is_empty(), "progress was reported");
+    for w in seen.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        assert!(
+            b.bytes_written >= a.bytes_written,
+            "bytes grow: {a:?} -> {b:?}"
+        );
+        assert!(
+            b.rows_written >= a.rows_written,
+            "rows grow: {a:?} -> {b:?}"
+        );
+        assert!(
+            b.tables_done >= a.tables_done,
+            "tables grow: {a:?} -> {b:?}"
+        );
+        assert_eq!(
+            (a.rows_total, a.tables_total),
+            (b.rows_total, b.tables_total),
+            "totals are fixed"
+        );
+    }
+    let last = seen.last().unwrap();
+    assert_eq!(last.tables_done, last.tables_total, "{last:?}");
+    assert_eq!(last.rows_written, last.rows_total, "{last:?}");
+    assert!(last.bytes_written > 0 && last.rows_total > 0, "{last:?}");
+    // Each table's end is one report (tables_done moved), naming it.
+    let mut ended: Vec<String> = Vec::new();
+    let mut done = 0;
+    for p in &seen {
+        if p.tables_done > done {
+            assert_eq!(p.tables_done, done + 1, "one table at a time: {p:?}");
+            done = p.tables_done;
+            ended.push(p.table.clone());
+        }
+    }
+    let distinct: HashSet<&String> = ended.iter().collect();
+    assert_eq!(ended.len() as u32, last.tables_total, "{ended:?}");
+    assert_eq!(distinct.len(), ended.len(), "every table once: {ended:?}");
+    // The largest table by rows is copied in more than one report, so a
+    // cancel can land inside it.
+    let mid_table = {
+        let mut rows: BTreeMap<String, u64> = BTreeMap::new();
+        let mut prev = 0;
+        for p in &seen {
+            *rows.entry(p.table.clone()).or_default() += p.rows_written - prev;
+            prev = p.rows_written;
+        }
+        rows.into_iter().max_by_key(|(_, n)| *n).unwrap()
+    };
+    assert!(mid_table.1 >= 3, "a table with several rows: {mid_table:?}");
+
+    let cancelled_at =
+        |name: &str, dest: &std::path::Path, when: &dyn Fn(&ExportProgress) -> bool| {
+            let token = CancelToken::new();
+            let mut last: Option<ExportProgress> = None;
+            let r = export(dest, &token, 1, &mut |p| {
+                last = Some(p.clone());
+                if when(p) {
+                    token.cancel();
+                }
+            });
+            assert!(
+                matches!(r, Err(StoreError::Cancelled(_))),
+                "{name}: a cancelled export fails as cancelled: {r:?}"
+            );
+            assert!(!dest.exists(), "{name}: no partial snapshot is left behind");
+            assert_eq!(reads(s), before, "{name}: the store still answers");
+            last
+        };
+    let dest = dir.join("cancelled.redb");
+
+    // Before it starts: nothing is copied, nothing reported.
+    let token = CancelToken::new();
+    token.cancel();
+    let mut calls = 0;
+    let r = export(&dest, &token, 1, &mut |_| calls += 1);
+    assert!(matches!(r, Err(StoreError::Cancelled(_))), "{r:?}");
+    assert!(!dest.exists(), "pre-cancelled: no file");
+    assert_eq!(calls, 0, "pre-cancelled: nothing copied");
+    assert_eq!(reads(s), before);
+
+    // In the middle of the largest table.
+    let table = mid_table.0.clone();
+    let start = std::cell::Cell::new(None::<u64>);
+    let last = cancelled_at("mid-table", &dest, &|p| {
+        if p.table != table {
+            return false;
+        }
+        if start.get().is_none() {
+            start.set(Some(p.rows_written));
+        }
+        // Its second row: at least one more row of it is never copied.
+        start.get().is_some_and(|first| p.rows_written > first)
+    })
+    .expect("reported before the cancel");
+    assert_eq!(last.table, table, "stopped in {table}: {last:?}");
+    assert!(last.tables_done < last.tables_total, "{last:?}");
+    assert!(last.rows_written < last.rows_total, "{last:?}");
+
+    // On the last table's end report: everything is copied, nothing committed.
+    let last = cancelled_at("last table end", &dest, &|p| {
+        p.tables_done == p.tables_total
+    })
+    .expect("reported");
+    assert_eq!(last.tables_done, last.tables_total);
+
+    // A later export to the same path succeeds and equals the full one.
+    export(
+        &dest,
+        &CancelToken::new(),
+        crate::EXPORT_REPORT_BYTES,
+        &mut |_| {},
+    )
+    .unwrap();
+    {
+        let a = open_copy(&full);
+        let b = open_copy(&dest);
+        assert_eq!(reads(&*a), before, "the full copy answers like the store");
+        assert_eq!(reads(&*b), before, "the re-export answers like the store");
+    }
+
+    // The store still takes writes.
+    let r = s
+        .index_batch(
+            "o",
+            "r",
+            &[BatchFile {
+                path: "late.txt",
+                bytes: b"lateword",
+                language: Some("text"),
+                origin: Some(ORIGIN_DIRECTORY),
+                ..Default::default()
+            }],
+            IndexOptions::default(),
+        )
+        .unwrap();
+    assert!(r.iter().all(|r| r.is_ok()), "{r:?}");
+    assert_eq!(s.search(&Query::new("lateword")).unwrap().len(), 1);
+}
+
 /// Crash-then-rerun equivalence: `crashed` indexes a batch that fails with a
 /// storage error part-way (a file whose language holds a NUL poisons its
 /// chunk: earlier chunks may stay committed, later files are never reached),
