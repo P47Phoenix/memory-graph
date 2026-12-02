@@ -204,6 +204,29 @@ mod tests {
         }
     }
 
+    /// The export callback's rule: a report with unchanged counts keeps the
+    /// previous `last_change` (so the stall clock keeps running); changed
+    /// counts, or the first report, take the report's instant.
+    #[test]
+    fn a_report_with_unchanged_counts_keeps_last_change() {
+        let prev = progress((10, 100), (1, 15), 500);
+        let t0 = prev.last_change;
+        let later = t0 + 30 * S;
+        let mut same = prev.export.clone();
+        same.table = "other".into();
+        assert_eq!(
+            BuildProgress::next_last_change(Some(&prev), &same, later),
+            t0
+        );
+        let mut moved = prev.export.clone();
+        moved.rows_written += 1;
+        assert_eq!(
+            BuildProgress::next_last_change(Some(&prev), &moved, later),
+            later
+        );
+        assert_eq!(BuildProgress::next_last_change(None, &same, later), later);
+    }
+
     #[test]
     fn stalled_for_counts_from_the_last_change() {
         let t0 = Instant::now();

@@ -3507,7 +3507,7 @@ heartbeat-interval = 100
 quorum-loss-timeout = 1500
 min-free-disk = "5%"
 snapshot-max-age = "10m"
-snapshot_stall_warn = "0"
+snapshot-stall-warn = "0"
 worker-threads = 3
 cache-bytes = 1000000
 "#,

@@ -767,6 +767,11 @@ pub async fn start(
     let snapshots = Arc::new(SnapshotDir::open(&paths.snapshots_dir, &hash)?);
     snapshots.set_build_hook(cfg.testing_snapshot_build_hook.clone());
     snapshots.set_stall_warn(cfg.snapshot_stall_warn);
+    tracing::info!(
+        snapshot_stall_warn_s = cfg.snapshot_stall_warn.as_secs(),
+        "snapshot builds without progress for snapshot_stall_warn_s are warned about \
+         (0: the check is off)"
+    );
     let guard_dir = match &paths.data_dir {
         Some(d) => d.clone(),
         None => paths

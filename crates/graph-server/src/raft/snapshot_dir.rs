@@ -236,6 +236,20 @@ impl BuildProgress {
         super::build_stall::stalled_for(self.last_change, std::time::Instant::now(), threshold)
     }
 
+    /// The `last_change` of a build whose export now reports `p` at `now`,
+    /// after `prev`: progress is a change of the counts, not a report, so
+    /// unchanged counts keep the previous instant (issue #339).
+    pub(super) fn next_last_change(
+        prev: Option<&BuildProgress>,
+        p: &ExportProgress,
+        now: std::time::Instant,
+    ) -> std::time::Instant {
+        match prev {
+            Some(prev) if !prev.moved_from(p) => prev.last_change,
+            _ => now,
+        }
+    }
+
     /// The counts whose change is progress.
     pub(super) fn moved_from(&self, p: &ExportProgress) -> bool {
         (
@@ -569,12 +583,14 @@ impl SnapshotDir {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Stall warnings logged by builds since start (one per stall).
+    /// Stall warnings logged by builds since start (one per stall; tests).
+    #[doc(hidden)]
     pub fn stall_warnings(&self) -> u64 {
         self.stall_warnings.load(Ordering::SeqCst)
     }
 
-    /// Builds that moved again after a stall warning, since start.
+    /// Builds that moved again after a stall warning, since start (tests).
+    #[doc(hidden)]
     pub fn stall_resumes(&self) -> u64 {
         self.stall_resumes.load(Ordering::SeqCst)
     }
@@ -930,7 +946,7 @@ impl SnapshotDir {
     /// A thread logging build `id`'s progress (as its export last reported
     /// it, issue #337) every `progress_every` until the returned guard is
     /// dropped. It keeps logging the last counts while the build is past
-    /// its export (a parked test hook, the promote).
+    /// its export inside the guard (a parked test hook).
     ///
     /// It also watches for a stall (issue #339): once the counts have not
     /// moved for the stall threshold it logs one warning, and one line when
@@ -991,6 +1007,8 @@ impl SnapshotDir {
                                 stalled_for_s = stalled_for.as_secs(),
                                 table = %p.export.table,
                                 written = p.export.bytes_written,
+                                rows_written = p.export.rows_written,
+                                rows_total = p.export.rows_total,
                                 "snapshot build resumed after a stall"
                             );
                         }
@@ -1052,11 +1070,8 @@ impl SnapshotDir {
                 let mut map = now
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Progress is a change of the counts, not a report.
-                let last_change = match map.get(&id) {
-                    Some(prev) if !prev.moved_from(p) => prev.last_change,
-                    _ => std::time::Instant::now(),
-                };
+                let last_change =
+                    BuildProgress::next_last_change(map.get(&id), p, std::time::Instant::now());
                 map.insert(
                     id,
                     BuildProgress {
