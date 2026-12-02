@@ -3671,6 +3671,41 @@ pub struct StatusResponse {
     /// predates the field). The Raft log is not purged meanwhile.
     #[prost(string, tag = "37")]
     pub snapshot_blocked: ::prost::alloc::string::String,
+    /// Issue #337: the progress of the snapshot build running on this node,
+    /// from the export's own counts; absent when no build is copying (or the
+    /// server predates the field). Field 38 is left for #347.
+    #[prost(message, optional, tag = "39")]
+    pub snapshot_build: ::core::option::Option<SnapshotBuildProgress>,
+}
+/// A running snapshot build's progress (issue #337).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SnapshotBuildProgress {
+    /// Key and value bytes copied so far (not the copy's file size).
+    #[prost(uint64, tag = "1")]
+    pub written_bytes: u64,
+    /// The store file's size when the build started.
+    #[prost(uint64, tag = "2")]
+    pub store_bytes: u64,
+    /// written_bytes against store_bytes, clamped to 100: approximate (the
+    /// copy leaves out free pages and page overhead, so it ends below 100).
+    #[prost(uint32, tag = "3")]
+    pub approx_percent: u32,
+    /// Seconds since the build started.
+    #[prost(uint64, tag = "4")]
+    pub elapsed_secs: u64,
+    /// Tables copied completely, and the tables the build copies.
+    #[prost(uint32, tag = "5")]
+    pub tables_done: u32,
+    #[prost(uint32, tag = "6")]
+    pub tables_total: u32,
+    /// Rows copied so far, and the rows the build copies (exact).
+    #[prost(uint64, tag = "7")]
+    pub rows_written: u64,
+    #[prost(uint64, tag = "8")]
+    pub rows_total: u64,
+    /// The table being copied (the last one once all are done).
+    #[prost(string, tag = "9")]
+    pub table: ::prost::alloc::string::String,
 }
 /// This node's snapshot backups since it started.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

@@ -1133,6 +1133,12 @@ impl RaftNode {
             if now.failed > before.failed {
                 return Err(build_failed_error(&self.disk, &now));
             }
+            if now.cancelled > before.cancelled {
+                return Err(fatal(
+                    "the snapshot build was cancelled (a snapshot install or the node's \
+                     shutdown); try again",
+                ));
+            }
             if tokio::time::Instant::now() >= deadline {
                 return Err(fatal(format!(
                     "waiting for the snapshot: no snapshot at or above {applied} after {timeout:?}"
@@ -1209,6 +1215,10 @@ impl RaftNode {
     }
 
     pub async fn shutdown(&self) {
+        // A running snapshot build stops within a few rows (and no new one
+        // starts), so the store's read lock it holds does not keep the
+        // store from closing (issue #337).
+        self.snapshots.shut_down();
         // A disk-full retry gives up, so the Raft core it may hold can stop.
         self.disk_stall.stop();
         if let Err(e) = self.raft.shutdown().await {
@@ -1316,7 +1326,9 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
             // The duty floor, from the build's own end (not from openraft
             // publishing the snapshot, which comes a moment later: a tick
             // in between must not start the next build at once).
-            if builds.failed == seen.failed {
+            // Not after a failed or cancelled one (issue #337): its
+            // `last_duration` is still the previous success's.
+            if builds.failed == seen.failed && builds.cancelled == seen.cancelled {
                 if let Some(d) = builds.last_duration.filter(|d| *d >= DUTY_FLOOR_MIN) {
                     tracing::info!(
                         took_s = d.as_secs(),
@@ -1366,6 +1378,13 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
                 );
                 node.snapshots.set_blocked(Some(why));
                 not_before = Some(std::time::Instant::now() + wait);
+            } else if builds.cancelled > p.builds.cancelled && !builds.running() {
+                // Cancelled by an install or the shutdown (issue #337): not a
+                // failure; build again when one is still due.
+                tracing::info!(
+                    "the snapshot build was cancelled (a snapshot install or the shutdown); \
+                     building again when one is due"
+                );
             } else if builds.running() {
                 // Still building, however long it takes.
                 pending = Some(p);
