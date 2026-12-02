@@ -3686,8 +3686,10 @@ pub struct SnapshotBuildProgress {
     /// The store file's size when the build started.
     #[prost(uint64, tag = "2")]
     pub store_bytes: u64,
-    /// written_bytes against store_bytes, clamped to 100: approximate (the
-    /// copy leaves out free pages and page overhead, so it ends below 100).
+    /// rows_written against rows_total, clamped to 100 (issue #339; both are
+    /// exact, so it reaches 100 when the copy ends). Approximate as a share of
+    /// the work: every row weighs the same. Servers before #339 sent
+    /// written_bytes against store_bytes, which ended well below 100.
     #[prost(uint32, tag = "3")]
     pub approx_percent: u32,
     /// Seconds since the build started.
@@ -3706,6 +3708,15 @@ pub struct SnapshotBuildProgress {
     /// The table being copied (the last one once all are done).
     #[prost(string, tag = "9")]
     pub table: ::prost::alloc::string::String,
+    /// Issue #339: the build has made no progress (its bytes, rows and tables
+    /// copied have not changed) for at least the server's
+    /// --snapshot-stall-warn; false while it moves, with the check off, or
+    /// from a server that predates the field.
+    #[prost(bool, tag = "10")]
+    pub stalled: bool,
+    /// With stalled: how long the counts have not changed, in seconds.
+    #[prost(uint64, tag = "11")]
+    pub stalled_for_secs: u64,
 }
 /// This node's snapshot backups since it started.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

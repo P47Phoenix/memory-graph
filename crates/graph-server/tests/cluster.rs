@@ -2436,7 +2436,9 @@ fn a_long_snapshot_build_is_waited_for_and_the_node_keeps_answering() {
     assert!(b.tables_total >= 15, "{b:?}");
     assert_eq!(b.rows_written, b.rows_total, "{b:?}");
     assert!(b.written_bytes > 0 && b.store_bytes > 0, "{b:?}");
-    assert!(b.approx_percent <= 100, "{b:?}");
+    // Issue #339: rows copied of the rows to copy, so a finished copy is at
+    // 100 (it was bytes against the store file's size, ending near 32%).
+    assert_eq!(b.approx_percent, 100, "{b:?}");
     for _ in 0..3 {
         let t = Instant::now();
         assert!(
@@ -2465,10 +2467,107 @@ fn a_long_snapshot_build_is_waited_for_and_the_node_keeps_answering() {
         node.snapshots.progress_reports()
     );
     assert_eq!(node.snapshots.build_state().failed, 0);
+    // Well under the default --snapshot-stall-warn (10m): no stall.
+    assert_eq!(node.snapshots.stall_warnings(), 0);
     poll_until("no build progress once it ended", || {
         c.admin_status().unwrap().snapshot_build.is_none()
     });
     assert!(!node.snapshots.build_state().running());
+    node.snapshots.set_build_hook(None);
+}
+
+/// Issue #339: a build whose counts stop moving (here one parked after its
+/// export by the build hook) is shown stalled by `cluster status` once
+/// `--snapshot-stall-warn` has passed, and the warning is logged once per
+/// stall, however long it lasts. With the check off (0) nothing is stalled.
+#[test]
+fn a_stalled_snapshot_build_is_warned_once_and_shown_in_status() {
+    let _w = watchdog(
+        "a_stalled_snapshot_build_is_warned_once_and_shown_in_status",
+        TEST_LIMIT,
+    );
+    let threshold = Duration::from_millis(400);
+    let tb = ClusterTestbed::with_config(1, exts(), |_, c| {
+        c.raft = Some(recovery_raft());
+        c.snapshot_stall_warn = threshold;
+    });
+    let node = tb.node(1).raft().unwrap().clone();
+    assert_eq!(
+        node.snapshots.stall_warn(),
+        threshold,
+        "the config reached it"
+    );
+    node.snapshots.set_progress_every(Duration::from_millis(50));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(Some(release_rx));
+    node.snapshots
+        .set_build_hook(Some(Arc::new(move |_: &Path| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(CLUSTER_WAIT * 3);
+                }
+            }
+            Ok(())
+        })));
+    let c = tb.client(1);
+    for i in 0..6 {
+        let f = small_file(i);
+        c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+    }
+    entered_rx
+        .recv_timeout(CLUSTER_WAIT)
+        .expect("a build reached the export");
+    poll_until("the parked build is shown stalled", || {
+        c.admin_status()
+            .unwrap()
+            .snapshot_build
+            .is_some_and(|b| b.stalled)
+    });
+    // The warning lands within a progress tick of the status. (On a loaded
+    // machine the build may also have stalled, and resumed, before its
+    // export reported anything: count relative to that.)
+    poll_until("the stall's warning", || {
+        node.snapshots.stall_warnings() == node.snapshots.stall_resumes() + 1
+    });
+    let counts = || {
+        (
+            node.snapshots.stall_warnings(),
+            node.snapshots.stall_resumes(),
+        )
+    };
+    let at_stall = counts();
+    // Several thresholds more: still one warning for this one stall.
+    std::thread::sleep(threshold * 3);
+    assert_eq!(counts(), at_stall);
+    let b = c
+        .admin_status()
+        .unwrap()
+        .snapshot_build
+        .expect("still building");
+    assert!(b.stalled, "{b:?}");
+    assert!(b.stalled_for_secs >= 1, "{b:?}");
+    assert_eq!(b.approx_percent, 100, "the copy itself is done: {b:?}");
+    // The check off: the same build is not reported stalled.
+    node.snapshots.set_stall_warn(Duration::ZERO);
+    let b = c
+        .admin_status()
+        .unwrap()
+        .snapshot_build
+        .expect("still building");
+    assert!(!b.stalled && b.stalled_for_secs == 0, "{b:?}");
+    node.snapshots.set_stall_warn(threshold);
+    release_tx.send(()).unwrap();
+    poll_until("the build's snapshot", || node.metrics().snapshot.is_some());
+    poll_until("no build progress once it ended", || {
+        c.admin_status().unwrap().snapshot_build.is_none()
+    });
+    // Its counts never moved after the export, so no resume line, and no
+    // second warning.
+    assert_eq!(counts(), at_stall);
+    assert_eq!(node.snapshots.build_state().failed, 0);
     node.snapshots.set_build_hook(None);
 }
 
