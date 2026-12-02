@@ -56,6 +56,53 @@ the cgroup v2/v1 memory limit when one is below physical RAM,
    every platform over a fake cgroup tree, including the v1 spellings that
    no CI runner has any more.
 
+## Listening addresses (no Windows firewall prompts)
+
+On Windows, a process that *listens* on anything but loopback (`0.0.0.0`,
+`[::]`, a LAN address) makes Defender Firewall ask "Do you want to allow
+public and private networks to access this app?". Cargo names each test
+binary with a hash (`mcp_http-<hash>.exe`), so every rebuild asks again.
+Listening on `127.0.0.1` or `[::1]` never asks, and neither does dialling out.
+So a plain local `cargo test --workspace` on Windows never listens on a
+non-loopback address:
+
+- **Refusals open no port.** The guards that refuse a non-loopback address
+  (`check_transport` for `--listen`, `--advertise`, `--mcp-listen` and
+  `--metrics-listen` with auth on, ADR 0012; `mcp::check_bind` for
+  `--mcp-listen` without `--mcp-allow-remote`, ADR 0005 D4) run at the top
+  of `server::start`, before the first bind. `the_transport_guard_refuses_before_any_port_is_opened`
+  (`graph-server/tests/auth.rs`) and `a_non_loopback_bind_is_refused_without_allow_remote`
+  (`tests/mcp_http.rs`) pin that order: they occupy the gRPC port first, so a
+  server that bound before checking would report that port instead.
+- **Starts that need a real wildcard listener** get their address from
+  `graph_server::testing::wildcard_listen(name)`. It returns `0.0.0.0:0`
+  everywhere but Windows. On Windows it returns `None` and prints a
+  one-line `note: ... skipping the wildcard (0.0.0.0) bind` unless
+  `MEMORY_GRAPH_TEST_WILDCARD_BIND=1` is set. Where the behaviour keys on a
+  flag rather than the address, the test checks it on loopback instead of
+  skipping: the `--mcp-allow-remote` start warning (`mcp_http_e2e.rs`),
+  and `--insecure-transport` accepting a non-loopback `--advertise`
+  (TEST-NET `192.0.2.1`, never dialled) while listening on `127.0.0.1`
+  (`auth_e2e.rs`). Only the MCP Host check being off on a wildcard bind
+  (`mcp_http.rs`) and a real `0.0.0.0` `--insecure-transport` start
+  (`auth_e2e.rs`) are skipped.
+- **The Linux `build` job runs them all**, since `wildcard_listen` is always
+  `Some` there. The `windows` CI job does not set the variable: it does not
+  run these suites at all (`mcp_http`, `auth`, `mcp_http_e2e`, `auth_e2e`),
+  hosted runners have no one to prompt anyway, and the code paths behind
+  them do not depend on the OS.
+- **The gate**: `scripts/check-test-binds.py` (run by `test_gate.py`) scans
+  every Rust source under `crates/` and `examples/` for wildcard and
+  private-network literals (`0.0.0.0`, `[::]`, `Ipv4Addr::UNSPECIFIED`,
+  `[0, 0, 0, 0]`, `10.x`, `172.16-31.x`, `192.168.x`). Each must carry a
+  `wildcard-ok: <why>` comment on its line, or be in a file its `ALLOWED`
+  table pins to an exact count with a reason (config parsing, doc comments,
+  addresses only compared). A new one anywhere else fails CI.
+
+To run the skipped starts on a Windows machine anyway (and answer the
+prompt once per binary): `$env:MEMORY_GRAPH_TEST_WILDCARD_BIND='1'` before
+`cargo test`.
+
 ## Container image
 
 `.github/workflows/docker.yml` builds the `Dockerfile` (a static musl

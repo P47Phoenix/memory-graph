@@ -22,6 +22,39 @@ pub use fake_collector::{
 pub use fake_s3::{FakeS3, Faults};
 pub use stub_proxy::StubProxy;
 
+/// Set to `1` to let a local Windows test run listen on a wildcard address
+/// (see [`wildcard_listen`]).
+pub const WILDCARD_BIND_ENV: &str = "MEMORY_GRAPH_TEST_WILDCARD_BIND";
+
+/// The wildcard listen address (`0.0.0.0:0`) for a test that needs a server
+/// to really listen on all interfaces, or `None` when this run must not.
+///
+/// On Windows, a process that listens on anything but loopback makes
+/// Defender Firewall ask "allow public and private networks to access this
+/// app?", and every rebuilt test binary (a new hash) asks again. So there a
+/// wildcard bind needs `MEMORY_GRAPH_TEST_WILDCARD_BIND=1`; without it this
+/// prints a one-line note naming `test` and returns `None`, and the test
+/// skips (or checks the same behaviour on loopback). Elsewhere it is always
+/// `Some`, so Linux CI keeps running the wildcard binds. Every test that
+/// listens on a non-loopback address goes through here
+/// (`scripts/check-test-binds.py` enforces it; docs/testing.md).
+pub fn wildcard_listen(test: &str) -> Option<SocketAddr> {
+    let env = std::env::var(WILDCARD_BIND_ENV).ok();
+    if wildcard_bind_allowed(cfg!(windows), env.as_deref()) {
+        return Some(SocketAddr::from(([0, 0, 0, 0], 0))); // wildcard-ok: the gated helper
+    }
+    eprintln!(
+        "note: {test}: skipping the wildcard (0.0.0.0) bind on Windows, which would raise a \
+         firewall prompt; set {WILDCARD_BIND_ENV}=1 to run it"
+    );
+    None
+}
+
+/// [`wildcard_listen`]'s rule: anywhere but Windows, or with the env var `1`.
+pub fn wildcard_bind_allowed(windows: bool, env: Option<&str>) -> bool {
+    !windows || env.map(str::trim) == Some("1")
+}
+
 /// Make the snapshot pair at `data` (a `snap-*.redb` with its `.meta`)
 /// look like one an older build made (#151): stamp the store file's schema
 /// version `format` (when given, an upgradable older one) and record it,
@@ -229,5 +262,21 @@ impl TestServer {
 impl Drop for TestServer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod wildcard_tests {
+    use super::wildcard_bind_allowed;
+
+    #[test]
+    fn wildcard_binds_need_the_env_var_on_windows_only() {
+        assert!(wildcard_bind_allowed(false, None));
+        assert!(wildcard_bind_allowed(false, Some("0")));
+        assert!(!wildcard_bind_allowed(true, None));
+        assert!(!wildcard_bind_allowed(true, Some("")));
+        assert!(!wildcard_bind_allowed(true, Some("0")));
+        assert!(!wildcard_bind_allowed(true, Some("yes")));
+        assert!(wildcard_bind_allowed(true, Some("1")));
     }
 }
