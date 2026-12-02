@@ -26,14 +26,18 @@
 //! is consistent and carries its own marker, from which the metadata is
 //! read); `install_snapshot` = `StoreSlot::install_snapshot` (close, rename,
 //! reopen under the slot's write lock) and, only once that succeeded, the
-//! received file becomes the current snapshot. A build runs
-//! `export_snapshot` under the slot's **read** lock for the length of the
-//! copy, so it blocks `compact` (which takes the write lock) until it
-//! finishes; reads and writes proceed. A snapshot install, which needs the
-//! write lock too, cancels the running build first (issue #337): the build
-//! stops within a few rows of its copy, removes its temp file and releases
-//! the lock, and no build starts until the install ends. The node's
-//! shutdown cancels a running build the same way.
+//! received file becomes the current snapshot. A build holds the slot's
+//! read lock only while it takes its export's read transaction
+//! (`StoreSlot::begin_export`, issue #336); the copy itself, up to an hour
+//! on a large store, runs with no slot lock held, so reads, writes, a
+//! compact and an install all proceed. The copy is still one point in time
+//! (that read transaction) and carries its own marker. Because the export
+//! keeps the store's file open, every swap or close of the store (an
+//! install, a compact, a reopen after an I/O error, the shutdown's close)
+//! cancels the running build first and waits for it to let go: the build
+//! stops within a few rows of its copy, removes its temp file and counts as
+//! cancelled. An install also cancels it up front (issue #337), and no build
+//! starts until the install ends; the node's shutdown does the same.
 //!
 //! A mid-batch I/O error: `apply` gets entries in batches, and an I/O-class
 //! error on one entry fails the whole call, so the responses already
@@ -464,8 +468,9 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         let snaps = Arc::clone(&self.snapshots);
         let meta = meta.clone();
         tokio::task::spawn_blocking(move || {
-            // A running build holds the store's read lock until its copy
-            // ends, which the swap below waits for: cancel it (issue #337).
+            // A running build's export keeps the store's file open; the
+            // swap below would cancel it and wait (issue #336). Cancel it
+            // now, and hold off new builds until the install ends (#337).
             let _installing = snaps.begin_install();
             snaps
                 .install_with(slot.path(), &meta, &snapshot, |staged| {
@@ -1992,10 +1997,10 @@ mod tests {
     }
 
     /// Issue #337: a snapshot install arriving while a build copies the
-    /// store cancels the build instead of waiting behind its read lock for
-    /// the rest of the copy. The build ends `Cancelled` (counted apart, not
-    /// as a failure), its temp file is gone, the install lands, and builds
-    /// work again afterwards.
+    /// store cancels the build instead of waiting for the rest of the copy
+    /// (#342: the counters stay consistent and nothing deadlocks). The
+    /// build ends `Cancelled` (counted apart, not as a failure), its temp
+    /// file is gone, the install lands, and builds work again afterwards.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_install_cancels_a_running_build() {
         let d = tempfile::tempdir().unwrap();
@@ -2052,6 +2057,100 @@ mod tests {
         sm.apply(vec![blank(6)]).await.unwrap();
         let snap = snaps.build(&slot).unwrap();
         assert_eq!(snap.meta.last_log_id, Some(log_id(6)));
+    }
+
+    /// Issue #336: a build parked mid-export holds no slot lock. While it
+    /// runs, client reads and Raft apply go ahead at once; a compact (here
+    /// forced, as `vacuum --compact --force-compact` is) does not wait for
+    /// the copy but cancels the build and goes ahead within seconds, and
+    /// reads issued once it has cancelled the build (it then holds the
+    /// write lock until the build lets go) answer promptly. The build ends
+    /// cancelled (not failed), leaves no temp file, and builds work again.
+    /// (Before #336 the compact waited for the whole build, a minute here,
+    /// and every read queued behind the waiting compact.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parked_build_blocks_neither_reads_nor_a_compact() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, mut sm) = sm_at(d.path());
+        sm.apply(vec![blank(1)]).await.unwrap();
+        let snaps = Arc::clone(&sm.snapshots);
+        let entered = parked_until_cancelled(&snaps);
+        let build = {
+            let (snaps, slot) = (Arc::clone(&snaps), Arc::clone(&slot));
+            std::thread::spawn(move || snaps.build(&slot).map(|s| s.meta.last_log_id))
+        };
+        entered
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the build is copying");
+        assert_eq!(slot.exports_running(), 1, "the build holds an export lease");
+        let read = |slot: &StoreSlot| {
+            let t = std::time::Instant::now();
+            slot.with_store_read(|s| {
+                graph_store::StoreRead::count_nodes(s, graph_core::NodeKind::File)
+            })
+            .unwrap();
+            t.elapsed()
+        };
+        assert!(read(&slot) < Duration::from_secs(2));
+        let t = std::time::Instant::now();
+        sm.apply(vec![blank(2)]).await.unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+
+        let t = std::time::Instant::now();
+        let compact = {
+            let slot = Arc::clone(&slot);
+            std::thread::spawn(move || slot.compact())
+        };
+        // Once the compact holds the write lock and has cancelled the build
+        // (before #336 it waited for the lock instead and never got here),
+        // reads queue behind it only until the build lets go.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !snaps.cancel_requested() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the compact never cancelled the build"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..5 {
+            let took = read(&slot);
+            assert!(took < Duration::from_secs(5), "a read took {took:?}");
+        }
+        let st = compact.join().unwrap().unwrap();
+        assert!(st.forced && !st.skipped, "{st:?}");
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the compact waited {:?}",
+            t.elapsed()
+        );
+        let r = build.join().unwrap();
+        assert!(matches!(r, Err(StoreError::Cancelled(_))), "{r:?}");
+        let st = snaps.build_state();
+        assert_eq!(
+            (
+                st.started,
+                st.finished,
+                st.cancelled,
+                st.failed,
+                st.consecutive_failures
+            ),
+            (1, 1, 1, 0, 0),
+            "{st:?}"
+        );
+        assert_eq!(slot.exports_running(), 0);
+        assert!(
+            files_in(snaps.dir()).iter().all(|f| !f.ends_with(".tmp")),
+            "{:?}",
+            files_in(snaps.dir())
+        );
+        assert_eq!(
+            slot.with_store(|s| s.raft_marker()).unwrap().unwrap().index,
+            2
+        );
+        // Builds work again, at the compacted store's marker.
+        snaps.set_build_hook(None);
+        let snap = snaps.build(&slot).unwrap();
+        assert_eq!(snap.meta.last_log_id, Some(log_id(2)));
     }
 
     /// Issue #337: while an install runs a build starts cancelled (it would

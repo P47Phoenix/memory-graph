@@ -51,10 +51,13 @@
 //! Cancellation (issue #337): every build exports with its own
 //! [`CancelToken`]. A snapshot install ([`begin_install`](SnapshotDir::begin_install))
 //! and the node's shutdown ([`shut_down`](SnapshotDir::shut_down)) cancel
-//! the running builds, which stop within a few rows, release the store's
-//! read lock and remove their temp file; a build started meanwhile starts
-//! cancelled. A cancelled build is counted apart (`BuildState::cancelled`),
-//! not as a failure.
+//! the running builds, which stop within a few rows, let go of the store
+//! and remove their temp file; a build started meanwhile starts cancelled.
+//! A build exports from a [`StoreSlot::begin_export`] lease, holding the
+//! slot's lock only to take its view (issue #336), so any other swap or
+//! close of the store (a compact, a reopen after an I/O error) cancels it
+//! the same way through the same token. A cancelled build is counted apart
+//! (`BuildState::cancelled`), not as a failure.
 use super::types::{LogId, SnapshotFile, SnapshotMeta, StoredMembership, TypeConfig};
 use crate::disk::DiskGuard;
 use crate::slot::StoreSlot;
@@ -288,6 +291,13 @@ pub struct SnapshotDir {
     /// the export's callback, read by the progress log and
     /// [`build_progress`](Self::build_progress).
     progress_now: ProgressMap,
+    /// A build whose counts have not moved for this long is stalled
+    /// (issue #339); zero: never.
+    stall_warn: std::sync::Mutex<std::time::Duration>,
+    /// Stall warnings and resumes logged since start (tests); live, not
+    /// summed when a build ends.
+    stall_warnings: std::sync::Arc<AtomicU64>,
+    stall_resumes: std::sync::Arc<AtomicU64>,
 }
 
 /// The running builds' latest progress, by build id.
@@ -310,19 +320,63 @@ pub struct BuildProgress {
     /// The store file's size when the build started.
     pub store_bytes: u64,
     pub started: std::time::Instant,
+    /// When the export's counts (bytes, rows, tables) last changed; the
+    /// build's start until it reports any (issue #339: the stall check).
+    pub last_change: std::time::Instant,
 }
 
 impl BuildProgress {
-    /// Copied bytes against the store file's size, clamped to 100. An
-    /// approximation: the copy leaves out free pages and page overhead
-    /// (issue #339 owns a better denominator).
+    /// Rows copied against the rows the export copies, clamped to 100
+    /// (issue #339). Both counts are exact, from the export's own read
+    /// transaction, so it reaches 100 when the copy ends. It weighs every
+    /// row alike, so a table of large rows moves it less than its share of
+    /// the bytes. (It used to be bytes copied against the store file's
+    /// size, which counts free pages and page overhead the copy leaves
+    /// out: a full build ended near 32%.) No rows to copy: 100 once every
+    /// table is done, else 0.
     pub fn approx_percent(&self) -> u64 {
-        self.export
-            .bytes_written
+        let e = &self.export;
+        if e.rows_total == 0 {
+            return if e.tables_total > 0 && e.tables_done >= e.tables_total {
+                100
+            } else {
+                0
+            };
+        }
+        e.rows_written
             .saturating_mul(100)
-            .checked_div(self.store_bytes)
+            .checked_div(e.rows_total)
             .unwrap_or(0)
             .min(100)
+    }
+
+    /// How long the build has made no progress, once that is at least
+    /// `threshold` (zero: never); see [`super::build_stall::stalled_for`].
+    pub fn stalled_for(&self, threshold: std::time::Duration) -> Option<std::time::Duration> {
+        super::build_stall::stalled_for(self.last_change, std::time::Instant::now(), threshold)
+    }
+
+    /// The `last_change` of a build whose export now reports `p` at `now`,
+    /// after `prev`: progress is a change of the counts, not a report, so
+    /// unchanged counts keep the previous instant (issue #339).
+    pub(super) fn next_last_change(
+        prev: Option<&BuildProgress>,
+        p: &ExportProgress,
+        now: std::time::Instant,
+    ) -> std::time::Instant {
+        match prev {
+            Some(prev) if !prev.moved_from(p) => prev.last_change,
+            _ => now,
+        }
+    }
+
+    /// The counts whose change is progress.
+    pub(super) fn moved_from(&self, p: &ExportProgress) -> bool {
+        (
+            self.export.bytes_written,
+            self.export.rows_written,
+            self.export.tables_done,
+        ) != (p.bytes_written, p.rows_written, p.tables_done)
     }
 }
 
@@ -363,9 +417,12 @@ impl Drop for TempFile {
 }
 
 /// Test hook run by a build with its temp file, after the export and while
-/// the store's read lock is still held: an `Err` fails the build there (a
-/// failed or disk-full export, issues #330/#331), and a hook that blocks
-/// stands for a long export.
+/// its export lease still holds the store's file open (no slot lock is
+/// held, issue #336): an `Err` fails the build there (a failed or disk-full
+/// export, issues #330/#331), and a hook that blocks stands for a long
+/// export (one that polls [`SnapshotDir::cancel_requested`] stands for a
+/// cooperative one, which a swap or close of the store cancels and waits
+/// for).
 pub type BuildHook = std::sync::Arc<dyn Fn(&Path) -> Result<(), StoreError> + Send + Sync>;
 
 /// A running build logs its progress this often by default.
@@ -385,8 +442,9 @@ pub struct BuildState {
     pub consecutive_failures: u32,
     /// The last failure's error.
     pub last_error: Option<String>,
-    /// Builds cancelled (by a snapshot install or the node's shutdown,
-    /// issue #337): ended, but neither failed nor successful.
+    /// Builds cancelled (by a snapshot install, a compact or other swap of
+    /// the store, or the node's shutdown, issues #337/#336): ended, but
+    /// neither failed nor successful.
     pub cancelled: u64,
     /// How long the last successful build took.
     pub last_duration: Option<std::time::Duration>,
@@ -505,8 +563,9 @@ impl Drop for ExportFinish<'_> {
 /// `--out` / `--upload` caller.
 fn export_cancelled() -> StoreError {
     StoreError::Cancelled(
-        "on-demand snapshot copy cancelled: the server is shutting down (or installing a \
-         snapshot); the copy was removed"
+        "on-demand snapshot copy cancelled: the server is shutting down, or the store file is \
+         being swapped (a `vacuum --compact`, a reopen after an I/O error, or a snapshot \
+         install); the copy was removed"
             .into(),
     )
 }
@@ -646,6 +705,9 @@ impl SnapshotDir {
             shared_cv: std::sync::Condvar::new(),
             cancels: Default::default(),
             progress_now: Default::default(),
+            stall_warn: std::sync::Mutex::new(super::build_stall::DEFAULT_SNAPSHOT_STALL_WARN),
+            stall_warnings: Default::default(),
+            stall_resumes: Default::default(),
         })
     }
 
@@ -656,10 +718,10 @@ impl SnapshotDir {
     }
 
     /// A snapshot install is starting (issue #337): cancel the running
-    /// builds, whose read lock on the store would hold the install's swap
-    /// back for the rest of their copy, and start any build cancelled until
-    /// the returned guard is dropped. The installed snapshot supersedes
-    /// what they would have built.
+    /// builds, which the install's swap would otherwise cancel and wait for
+    /// anyway (issue #336), and start any build cancelled until the returned
+    /// guard is dropped. The installed snapshot supersedes what they would
+    /// have built.
     pub fn begin_install(&self) -> Installing<'_> {
         let mut c = self.lock_cancels();
         c.installs += 1;
@@ -848,6 +910,37 @@ impl SnapshotDir {
     /// Progress lines logged by builds since start.
     pub fn progress_reports(&self) -> u64 {
         self.progress_reports.load(Ordering::SeqCst)
+    }
+
+    /// Set how long a running build may make no progress before it is
+    /// reported stalled (`serve --snapshot-stall-warn`, issue #339); zero
+    /// turns the check off. A build's stall warning reads it when the build
+    /// starts; `cluster status` reads it on every call.
+    pub fn set_stall_warn(&self, after: std::time::Duration) {
+        *self
+            .stall_warn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = after;
+    }
+
+    /// The stall threshold ([`set_stall_warn`](Self::set_stall_warn)).
+    pub fn stall_warn(&self) -> std::time::Duration {
+        *self
+            .stall_warn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Stall warnings logged by builds since start (one per stall; tests).
+    #[doc(hidden)]
+    pub fn stall_warnings(&self) -> u64 {
+        self.stall_warnings.load(Ordering::SeqCst)
+    }
+
+    /// Builds that moved again after a stall warning, since start (tests).
+    #[doc(hidden)]
+    pub fn stall_resumes(&self) -> u64 {
+        self.stall_resumes.load(Ordering::SeqCst)
     }
 
     /// A fresh temp path for a snapshot being received.
@@ -1181,10 +1274,12 @@ impl SnapshotDir {
     /// Every build is counted in [`build_state`](Self::build_state) (started,
     /// then finished, or failed with its error, or cancelled), logs its
     /// progress every [`BUILD_PROGRESS_EVERY`] while it runs (from the
-    /// export's progress callback: bytes copied against the store's size,
-    /// tables and rows done), and removes its temp file on every error path.
+    /// export's progress callback: bytes copied, tables and rows done, and a
+    /// percentage of the rows), warns once if it stalls (issue #339), and
+    /// removes its temp file on every error path.
     ///
-    /// A build cancelled by an install or the shutdown (issue #337) stops
+    /// A build cancelled by an install, a swap of the store (a compact) or
+    /// the shutdown (issues #337, #336) stops
     /// within a few rows of its copy and answers [`StoreError::Cancelled`];
     /// it counts in `cancelled`, not `failed`, and does not touch
     /// `consecutive_failures`.
@@ -1268,8 +1363,8 @@ impl SnapshotDir {
         let started = std::time::Instant::now();
         self.with_state(|st| st.started += 1);
         let (id, token) = self.register_build();
-        // Shown (nothing copied yet) while the build waits for the store's
-        // read lock, before its export reports anything.
+        // Shown (nothing copied yet) while the build takes its view of the
+        // store, before its export reports anything.
         self.progress_now
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1279,6 +1374,7 @@ impl SnapshotDir {
                     export: ExportProgress::default(),
                     store_bytes: std::fs::metadata(slot.path()).map_or(0, |m| m.len()),
                     started,
+                    last_change: started,
                 },
             );
         let r = self.build_registered(slot, started, id, &token);
@@ -1398,6 +1494,12 @@ impl SnapshotDir {
     /// * The copy's file is removed once the last holder drops it and the
     ///   keep has run out (or a newer export replaced it).
     pub fn export_copy_shared(&self, slot: &StoreSlot) -> Result<SharedCopy, StoreError> {
+        // The store's marker now, read before the single-flight's lock: the
+        // slot's lock is never taken while that lock is held (an exporter
+        // holding a lease must never wait on a caller blocked on the slot).
+        let marker = slot
+            .with_store(super::state_machine::StoreStateMachine::read_applied)?
+            .0;
         let mut st = lock_unpoisoned(&self.shared);
         loop {
             if st.running {
@@ -1415,9 +1517,7 @@ impl SnapshotDir {
                 continue;
             }
             if let Some(c) = st.cached.clone().filter(|_| !st.shut_down) {
-                let marker =
-                    slot.with_store(super::state_machine::StoreStateMachine::read_applied)?;
-                if marker.0 == c.side.last_log_id {
+                if marker == c.side.last_log_id {
                     tracing::info!(
                         index = c.side.index,
                         "reusing the on-demand snapshot copy made for an earlier request"
@@ -1453,19 +1553,35 @@ impl SnapshotDir {
     /// A thread logging build `id`'s progress (as its export last reported
     /// it, issue #337) every `progress_every` until the returned guard is
     /// dropped. It keeps logging the last counts while the build is past
-    /// its export (a parked test hook, the promote).
+    /// its export inside the guard (a parked test hook).
+    ///
+    /// It also watches for a stall (issue #339): once the counts have not
+    /// moved for the stall threshold it logs one warning, and one line when
+    /// they move again. It checks at least as often as the threshold, so a
+    /// warning is late by at most `min(progress_every, threshold)`.
     fn progress(&self, id: u64) -> Progress<'_> {
         let every = *self
             .progress_every
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stall = self.stall_warn();
+        let tick = if stall.is_zero() {
+            every
+        } else {
+            every.min(stall)
+        }
+        .max(std::time::Duration::from_millis(1));
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let now = std::sync::Arc::clone(&self.progress_now);
+        let warnings = std::sync::Arc::clone(&self.stall_warnings);
+        let resumes = std::sync::Arc::clone(&self.stall_resumes);
         let thread = std::thread::Builder::new()
             .name("snapshot-progress".into())
             .spawn(move || {
                 let mut n = 0u64;
-                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(every) {
+                let mut detector = super::build_stall::StallDetector::new(stall);
+                let mut last_log = std::time::Instant::now();
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(tick) {
                     let Some(p) = now
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1474,7 +1590,43 @@ impl SnapshotDir {
                     else {
                         continue;
                     };
+                    let at = std::time::Instant::now();
+                    match detector.observe(p.last_change, at) {
+                        Some(super::build_stall::StallEvent::Stalled { stalled_for }) => {
+                            warnings.fetch_add(1, Ordering::SeqCst);
+                            tracing::warn!(
+                                build = id,
+                                elapsed_s = p.started.elapsed().as_secs(),
+                                stalled_for_s = stalled_for.as_secs(),
+                                table = %p.export.table,
+                                written = p.export.bytes_written,
+                                rows_written = p.export.rows_written,
+                                rows_total = p.export.rows_total,
+                                "snapshot build stalled: no progress (bytes, rows) for \
+                                 --snapshot-stall-warn"
+                            );
+                        }
+                        Some(super::build_stall::StallEvent::Resumed { stalled_for }) => {
+                            resumes.fetch_add(1, Ordering::SeqCst);
+                            tracing::info!(
+                                build = id,
+                                elapsed_s = p.started.elapsed().as_secs(),
+                                stalled_for_s = stalled_for.as_secs(),
+                                table = %p.export.table,
+                                written = p.export.bytes_written,
+                                rows_written = p.export.rows_written,
+                                rows_total = p.export.rows_total,
+                                "snapshot build resumed after a stall"
+                            );
+                        }
+                        None => {}
+                    }
+                    if at.duration_since(last_log) + tick / 2 < every {
+                        continue;
+                    }
+                    last_log = at;
                     tracing::info!(
+                        build = id,
                         written = p.export.bytes_written,
                         store_bytes = p.store_bytes,
                         approx_percent = p.approx_percent(),
@@ -1484,8 +1636,8 @@ impl SnapshotDir {
                         rows_total = p.export.rows_total,
                         table = %p.export.table,
                         elapsed_s = p.started.elapsed().as_secs(),
-                        "snapshot build in progress (written: key and value bytes copied, \
-                         against the store file's size)"
+                        "snapshot build in progress (written: key and value bytes copied; \
+                         approx_percent: rows copied of the rows to copy)"
                     );
                     n += 1;
                 }
@@ -1522,27 +1674,35 @@ impl SnapshotDir {
                 .clone();
             let now = &self.progress_now;
             let mut report = |p: &ExportProgress| {
-                now.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(
-                        id,
-                        BuildProgress {
-                            export: p.clone(),
-                            store_bytes,
-                            started,
-                        },
-                    );
+                let mut map = now
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let last_change =
+                    BuildProgress::next_last_change(map.get(&id), p, std::time::Instant::now());
+                map.insert(
+                    id,
+                    BuildProgress {
+                        export: p.clone(),
+                        store_bytes,
+                        started,
+                        last_change,
+                    },
+                );
             };
-            slot.with_store(|s| {
-                s.export_snapshot_with(&tmp.0, token, &mut report)?;
-                match &hook {
-                    Some(h) => h(&tmp.0),
-                    None => Ok(()),
-                }
-            })?;
+            // The slot's lock is held only to take the view (issue #336);
+            // a swap or close cancels this export through `token`.
+            let lease = slot.begin_export(token)?;
+            lease
+                .source()
+                .export(&tmp.0, token, graph_store::EXPORT_REPORT_BYTES, &mut report)?;
+            if let Some(h) = &hook {
+                h(&tmp.0)?;
+            }
+            drop(lease);
         }
         // Cancelled after the copy committed (or while a test hook stood
-        // for a long export): the install or the shutdown supersedes it.
+        // for a long export): the install, the store swap or the shutdown
+        // supersedes it.
         if token.is_cancelled() {
             return Err(StoreError::Cancelled(
                 "snapshot build cancelled after its copy; the copy was removed".into(),
@@ -1619,6 +1779,7 @@ impl SnapshotDir {
                     export: ExportProgress::default(),
                     store_bytes,
                     started,
+                    last_change: started,
                 },
             );
         if token.is_cancelled() {
@@ -1647,24 +1808,41 @@ impl SnapshotDir {
                 .clone();
             let now = &self.progress_now;
             let mut report = |p: &ExportProgress| {
-                now.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(
-                        id,
-                        BuildProgress {
-                            export: p.clone(),
-                            store_bytes,
-                            started,
-                        },
-                    );
+                let mut map = now
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let last_change =
+                    BuildProgress::next_last_change(map.get(&id), p, std::time::Instant::now());
+                map.insert(
+                    id,
+                    BuildProgress {
+                        export: p.clone(),
+                        store_bytes,
+                        started,
+                        last_change,
+                    },
+                );
             };
-            let exported = slot.with_store(|s| {
-                s.export_snapshot_with(&tmp.0, &token, &mut report)?;
-                match &hook {
-                    Some(h) => h(&tmp.0),
-                    None => Ok(()),
+            // Like a build (issue #336): the slot's lock is held only to
+            // take the view; the copy reads through the lease, so reads,
+            // writes and a compact never queue behind an operator's
+            // `--out`. A store swap or close cancels it through the lease
+            // table (and `token`). No slot lock is taken while the lease
+            // is held.
+            let exported = (|| {
+                let lease = slot.begin_export(&token)?;
+                lease.source().export(
+                    &tmp.0,
+                    &token,
+                    graph_store::EXPORT_REPORT_BYTES,
+                    &mut report,
+                )?;
+                if let Some(h) = &hook {
+                    h(&tmp.0)?;
                 }
-            });
+                drop(lease);
+                Ok::<(), StoreError>(())
+            })();
             match exported {
                 Err(StoreError::Cancelled(_)) => return Err(export_cancelled()),
                 r => r?,

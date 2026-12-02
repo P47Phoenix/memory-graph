@@ -778,6 +778,51 @@ fn worker_threads_caps_the_pool_and_refuses_zero() {
     }
 }
 
+/// Issue #339: `serve --snapshot-stall-warn` reaches the server, which logs
+/// the threshold it uses at start (the default 10m, a given value, 0: off).
+#[test]
+fn snapshot_stall_warn_reaches_the_server() {
+    let d = tempfile::tempdir().unwrap();
+    for (i, (args, want)) in [
+        (&[][..], "snapshot_stall_warn_s=600"),
+        (
+            &["--snapshot-stall-warn", "7m"][..],
+            "snapshot_stall_warn_s=420",
+        ),
+        (
+            &["--snapshot-stall-warn", "0"][..],
+            "snapshot_stall_warn_s=0",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut c = cmd();
+        c.args(["serve", "--db"])
+            .arg(d.path().join(format!("g{i}.redb")))
+            .args(args)
+            .args(["--listen", "127.0.0.1:0"]);
+        let mut s = start_serve(c, StartOptions::default());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut seen = Vec::new();
+        let found = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match s.stderr.recv_timeout(left) {
+                Ok(l) if l.contains("snapshot_stall_warn_s=") => break Some(l),
+                Ok(l) => seen.push(l),
+                Err(_) => break None,
+            }
+        };
+        let _ = s.child.kill();
+        let _ = s.child.wait();
+        let line = found.unwrap_or_else(|| panic!("{args:?}: no threshold line in {seen:#?}"));
+        assert!(
+            line.split_whitespace().any(|w| w == want),
+            "{args:?}: {line}"
+        );
+    }
+}
+
 /// Run `c` to completion, but kill it and fail if it is still running
 /// after `limit` (a server that should have refused to start).
 fn output_within(mut c: Command, limit: Duration) -> Output {

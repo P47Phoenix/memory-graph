@@ -1046,3 +1046,70 @@ fn a_failed_on_demand_copy_shows_in_the_backup_status() {
         "{backup:?}"
     );
 }
+
+/// Issue #336 for on-demand copies: a `--out` copy reads the store through
+/// an export lease, not under the store's lock, so reads, writes and a
+/// compact go ahead while it runs. The compact swaps the store file, which
+/// cancels the copy through the lease table; the `--out` caller is told
+/// why, and no temp file is left.
+#[test]
+fn an_on_demand_copy_blocks_no_reader_writer_or_compact() {
+    let _w = watchdog("copy_lease", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let s = TestServer::start_with(&db, exts(), |c| c.raft = Some(settings()));
+    let c = client(&s);
+    index_some(&c, 0, 4);
+    let node = s.running().unwrap().raft.clone();
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let e = Arc::clone(&entered);
+        let weak = Arc::downgrade(&node.snapshots);
+        node.snapshots
+            .set_export_hook(Some(Arc::new(move |_: &Path| {
+                e.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while weak.upgrade().is_some_and(|s| !s.cancel_requested())
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(())
+            })));
+    }
+    let out = d.path().join("out.redb");
+    let ep = s.endpoint();
+    let o2 = out.clone();
+    let copy = std::thread::spawn(move || {
+        let mut cfg = ClientConfig::new(ep);
+        cfg.write_deadline = Duration::from_secs(15);
+        RemoteStore::connect(cfg)
+            .unwrap()
+            .admin_trigger_snapshot(Some(&o2))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
+    wait_until("the copy to be under way", || {
+        entered.load(Ordering::SeqCst)
+    });
+    let t = Instant::now();
+    assert_eq!(answers(&c, 4).iter().filter(|a| a.is_some()).count(), 4);
+    index_some(&c, 4, 6);
+    assert_eq!(answers(&c, 6).iter().filter(|a| a.is_some()).count(), 6);
+    assert!(
+        t.elapsed() < Duration::from_secs(20),
+        "reads and writes did not wait"
+    );
+    let t = Instant::now();
+    c.admin_compact_with(None, true)
+        .expect("a forced compact runs during the copy");
+    assert!(
+        t.elapsed() < Duration::from_secs(30),
+        "the compact did not wait out the copy"
+    );
+    let r = copy.join().unwrap();
+    let e = r.expect_err("the compact cancelled the copy");
+    assert!(e.contains("cancelled") && e.contains("swapped"), "{e}");
+    wait_until("no copy left", || export_temps(&db).is_empty());
+    assert_eq!(answers(&c, 6).iter().filter(|a| a.is_some()).count(), 6);
+}

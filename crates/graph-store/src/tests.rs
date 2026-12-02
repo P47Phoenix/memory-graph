@@ -572,3 +572,28 @@ fn snapshot_export_progress_and_cancel() {
         .unwrap();
     run(&replicated, &d.path().join("raft"));
 }
+
+/// Issue #336: a write committed while an export runs is not in its copy,
+/// on a plain store and on one with tiny chunks and cache.
+#[test]
+fn snapshot_export_is_one_point_in_time() {
+    let run = |s: &V2Store, dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        conformance::run_export_is_point_in_time(
+            s,
+            &|dest, cancel, every, progress| {
+                s.export_snapshot_reporting(dest, cancel, every, progress)
+                    .map(|_| ())
+            },
+            &|p| Box::new(V2Store::open(p).unwrap()),
+            dir,
+        );
+    };
+    let d = tempfile::tempdir().unwrap();
+    let plain = V2Store::open(d.path().join("plain.redb")).unwrap();
+    run(&plain, &d.path().join("plain"));
+    let mut tiny =
+        V2Store::open_with_cache_bytes(d.path().join("tiny.redb"), Some(1 << 20)).unwrap();
+    tiny.set_chunk_bytes(1);
+    run(&tiny, &d.path().join("tiny"));
+}

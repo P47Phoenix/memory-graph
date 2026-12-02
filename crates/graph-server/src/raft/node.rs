@@ -1282,8 +1282,8 @@ impl RaftNode {
 
     pub async fn shutdown(&self) {
         // A running snapshot build stops within a few rows (and no new one
-        // starts), so the store's read lock it holds does not keep the
-        // store from closing (issue #337).
+        // starts), so the store's close need not wait for its copy (issues
+        // #337, #336).
         self.snapshots.shut_down();
         // A disk-full retry gives up, so the Raft core it may hold can stop.
         self.disk_stall.stop();

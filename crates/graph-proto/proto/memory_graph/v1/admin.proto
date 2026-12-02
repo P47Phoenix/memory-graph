@@ -153,8 +153,10 @@ message SnapshotBuildProgress {
   uint64 written_bytes = 1;
   // The store file's size when the build started.
   uint64 store_bytes = 2;
-  // written_bytes against store_bytes, clamped to 100: approximate (the
-  // copy leaves out free pages and page overhead, so it ends below 100).
+  // rows_written against rows_total, clamped to 100 (issue #339; both are
+  // exact, so it reaches 100 when the copy ends). Approximate as a share of
+  // the work: every row weighs the same. Servers before #339 sent
+  // written_bytes against store_bytes, which ended well below 100.
   uint32 approx_percent = 3;
   // Seconds since the build started.
   uint64 elapsed_secs = 4;
@@ -166,6 +168,13 @@ message SnapshotBuildProgress {
   uint64 rows_total = 8;
   // The table being copied (the last one once all are done).
   string table = 9;
+  // Issue #339: the build has made no progress (its bytes, rows and tables
+  // copied have not changed) for at least the server's
+  // --snapshot-stall-warn; false while it moves, with the check off, or
+  // from a server that predates the field.
+  bool stalled = 10;
+  // With stalled: how long the counts have not changed, in seconds.
+  uint64 stalled_for_secs = 11;
 }
 
 // This node's snapshot backups since it started.
