@@ -107,6 +107,11 @@ impl Drop for ExportLease<'_> {
 /// A swap or close waiting for cancelled exports logs this often.
 const EXPORT_DRAIN_WARN_EVERY: Duration = Duration::from_secs(10);
 
+/// [`StoreSlot::close`] (shutdown) waits at most this long for cancelled
+/// exports to let go; unlike a swap it then closes anyway, since the
+/// process exit releases the file.
+const CLOSE_EXPORT_WAIT: Duration = Duration::from_secs(30);
+
 /// Clears the installing flag however the install ends.
 struct Installing<'a>(&'a AtomicBool);
 
@@ -200,11 +205,20 @@ impl StoreSlot {
     /// [`reopen_after_io_error`](Self::reopen_after_io_error),
     /// [`close`](Self::close)) cancels it and waits for the lease to be
     /// dropped before it closes or renames the file, so an export never
-    /// keeps the old file open across a swap (Windows refuses to rename an
-    /// open file, and redb's lock would refuse the reopen) and never reads a
-    /// file that changed under it. Taking the lease under the read lock and
-    /// draining under the write lock means none can be taken in between.
+    /// keeps the old file open across a swap and never reads a file that
+    /// changed under it. The wait is required where the same file is closed
+    /// and opened again (a reopen, a close then restart: redb's file lock
+    /// would refuse the open while the export holds it); for a rename-based
+    /// swap (install, compact) it is a safety measure, since the rename
+    /// itself would work with the export still open. Taking the lease under
+    /// the read lock and draining under the write lock means none can be
+    /// taken in between.
     pub fn begin_export(&self, cancel: &CancelToken) -> Result<ExportLease<'_>, StoreError> {
+        // Both the read transaction and the registration happen under the
+        // read lock: a swap (write lock) sees either no lease and a store
+        // the export has not read yet, or the registered lease to cancel.
+        // Only the lease's drop (unregistering) runs outside the lock, after
+        // its read transaction is gone, which is what the swap waits for.
         self.with_store(|s| {
             let source = s.export_source()?;
             let mut leases = self.lock_exports();
@@ -232,6 +246,12 @@ impl StoreSlot {
     /// #336): failing an install here would stop the node. It logs every
     /// [`EXPORT_DRAIN_WARN_EVERY`] while it waits.
     fn cancel_exports(&self, why: &str) {
+        self.cancel_exports_within(why, None);
+    }
+
+    /// [`cancel_exports`](Self::cancel_exports), giving up after `limit`
+    /// when one is given: `false` if exports were still running then.
+    fn cancel_exports_within(&self, why: &str, limit: Option<Duration>) -> bool {
         let n = {
             let leases = self.lock_exports();
             for (_, t) in &leases.live {
@@ -240,7 +260,7 @@ impl StoreSlot {
             leases.live.len()
         };
         if n == 0 {
-            return;
+            return true;
         }
         tracing::info!(
             exports = n,
@@ -250,6 +270,9 @@ impl StoreSlot {
         let started = Instant::now();
         let mut warned = started;
         while self.exports_running() > 0 {
+            if limit.is_some_and(|l| started.elapsed() >= l) {
+                return false;
+            }
             if warned.elapsed() >= EXPORT_DRAIN_WARN_EVERY {
                 warned = Instant::now();
                 tracing::warn!(
@@ -261,6 +284,7 @@ impl StoreSlot {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+        true
     }
 
     fn open_store(
@@ -493,25 +517,30 @@ impl StoreSlot {
     /// write lock, which stops new reads and new exports:
     /// - worth it: compact (the usual swap: running exports cancelled and
     ///   waited for, handles dropped and drained);
-    /// - not worth it, no snapshot handle open and no export running:
-    ///   nothing pins pages, so skip, without dropping anything or
-    ///   swapping. Close to exact, not guaranteed: a request still reading a
-    ///   just-closed or expired handle (holding its `Arc` until it
-    ///   finishes) can still pin pages, so a rare, transient skip is
-    ///   possible; `--force-compact` gets past it;
-    /// - not worth it but handles open or an export running: they may pin
-    ///   pages, so the exports are cancelled and the handles dropped and
-    ///   drained (as for a compact) and the decision is made again. That
-    ///   skip, if it still skips, has cancelled the export and dropped the
-    ///   handles (logged).
+    /// - not worth it and no snapshot handle open: skip, without dropping
+    ///   or cancelling anything or swapping. With no export running either,
+    ///   nothing pins pages and the skip is close to exact (not guaranteed:
+    ///   a request still reading a just-closed or expired handle, holding
+    ///   its `Arc` until it finishes, can still pin pages, so a rare,
+    ///   transient skip is possible; `--force-compact` gets past it). With a
+    ///   snapshot build's export running, the estimate may be low; the
+    ///   build is not cancelled for a compact that may not be worth it (a
+    ///   frequent non-forced compact would cancel every build and the log
+    ///   would never be purged), so it skips with a warning saying so;
+    /// - not worth it but handles open: they may pin pages, so the handles
+    ///   are dropped and drained and any running export cancelled (as for a
+    ///   compact) and the decision is made again. That skip, if it still
+    ///   skips, has dropped the handles and cancelled the export (logged).
     ///
-    /// **A compact cancels a running Raft snapshot build** (issue #336):
-    /// the build's export reads the store with no slot lock held, so the
-    /// compact does not wait for it; it cancels it (counted as a cancelled
-    /// build, retried later by the snapshot policy) and waits only the few
-    /// rows the export takes to notice. Run `vacuum --compact` outside
-    /// snapshot builds if the build matters more (the server logs a running
-    /// build's progress; `cluster status` shows it and the open handles).
+    /// **A compact that runs cancels a running Raft snapshot build** (issue
+    /// #336): the build's export reads the store with no slot lock held, so
+    /// the compact does not wait for it; it cancels it (counted as a
+    /// cancelled build, retried later by the snapshot policy) and waits
+    /// only the few rows the export takes to notice (or, if the copy is
+    /// already committing, for that commit). A forced compact always does.
+    /// Run `vacuum --compact` outside snapshot builds if the build matters
+    /// more (the server logs a running build's progress; `cluster status`
+    /// shows it and the open handles).
     ///
     /// Forced: compacts straight away, no separate estimate first.
     pub fn compact_with(
@@ -536,7 +565,22 @@ impl StoreSlot {
             let exports = self.exports_running();
             let worth_it = est.should_compact(min_reclaim_percent, false);
             drop(g);
-            if !worth_it && handles == 0 && exports == 0 {
+            if !worth_it && handles == 0 {
+                if exports > 0 {
+                    // Not cancelled for a compact that may not be worth it:
+                    // a frequent non-forced compact would otherwise cancel
+                    // every build, and the log would never be purged.
+                    tracing::warn!(
+                        snapshot_exports = exports,
+                        file_bytes = est.file_bytes,
+                        live_bytes = est.live_bytes,
+                        estimated_reclaim_bytes = est.reclaim_bytes,
+                        min_reclaim_percent,
+                        "compact skipped: a snapshot build is running and pins freed pages, so \
+                         the estimate may be low; retry after the build or use --force-compact \
+                         (which cancels the build)"
+                    );
+                }
                 CompactStats {
                     before_bytes: est.file_bytes,
                     after_bytes: est.file_bytes,
@@ -639,14 +683,27 @@ impl StoreSlot {
     }
 
     /// Close the store for good (shutdown): later calls answer `Locked`.
-    /// A running export is cancelled and waited for first, so the file is
-    /// really closed (and its lock released) when this returns.
+    /// A running export is cancelled and waited for first (at most
+    /// [`CLOSE_EXPORT_WAIT`], then logged at error and closed anyway), so
+    /// the file is normally really closed (and its lock released) when this
+    /// returns.
     pub fn close(&self) {
         let mut g = self
             .store
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.cancel_exports("store close");
+        if !self.cancel_exports_within("store close", Some(CLOSE_EXPORT_WAIT)) {
+            // A copy stuck in its commit (a dead disk): do not hang the
+            // shutdown on it. The store closes now; the export's read
+            // transaction keeps the file (and redb's lock) until it ends or
+            // the process exits.
+            tracing::error!(
+                exports = self.exports_running(),
+                waited = ?CLOSE_EXPORT_WAIT,
+                "closing the store while a cancelled snapshot export still reads it; the file \
+                 stays open until that export ends or the process exits"
+            );
+        }
         self.snapshots.clear();
         *g = None;
     }
@@ -891,16 +948,24 @@ mod tests {
         assert!(!token.is_cancelled(), "nothing cancelled it");
     }
 
-    /// Issue #336: a compact (forced, or not and deciding on exact numbers)
-    /// while an export is parked mid-copy does not wait for the copy: it
-    /// cancels the export, which stops and removes its file, and goes
-    /// ahead within seconds; client reads issued while the compact runs
-    /// answer promptly; the store serves afterwards.
+    /// Issue #336: a compact that runs (forced, or not forced on a store
+    /// worth compacting) while an export is parked mid-copy does not wait
+    /// for the copy: it cancels the export, which stops and removes its
+    /// file, and goes ahead within seconds; the store serves afterwards.
     #[test]
     fn a_compact_cancels_a_parked_export_and_goes_ahead() {
         for force in [true, false] {
             let d = tempfile::tempdir().unwrap();
-            let slot = small_slot(d.path());
+            let (slot, want) = if force {
+                (small_slot(d.path()), 1)
+            } else {
+                // Worth compacting, with no handle open.
+                let slot = big_slot(d.path());
+                slot.with_store(|s| graph_store::Store::delete_scope(s, "o", Some("gone"), false))
+                    .unwrap();
+                slot.with_store(graph_store::Store::vacuum).unwrap();
+                (slot, 60)
+            };
             let dest = d.path().join("copy.redb");
             let (token, entered, export) = parked_export(&slot, dest.clone());
             entered
@@ -916,25 +981,49 @@ mod tests {
                 t.elapsed()
             );
             assert_eq!(st.forced, force, "{st:?}");
+            assert!(!st.skipped, "{st:?}");
             assert!(token.is_cancelled());
             let r = export.join().unwrap();
             assert!(matches!(r, Err(StoreError::Cancelled(_))), "{r:?}");
             assert!(!dest.exists(), "the cancelled copy was removed");
             assert_eq!(slot.exports_running(), 0);
             let t = Instant::now();
-            assert_eq!(files(&slot), 1);
+            assert_eq!(files(&slot), want);
             assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
-            assert_eq!(
-                slot.with_store(|s| s.raft_marker()).unwrap(),
-                Some(marker(1))
-            );
         }
     }
 
-    /// Issue #336 (Windows file semantics): a snapshot install while an
-    /// export holds a view of the old file (parked mid-copy) cancels the
-    /// export and waits for it to let go before renaming the file, so the
-    /// rename and the removal of the old file never meet an open handle.
+    /// Issue #336 (dev review): a non-forced compact that is not worth it
+    /// skips while a snapshot export runs, without cancelling it (a
+    /// frequent `vacuum --compact` would otherwise cancel every build and
+    /// the log would never be purged). A forced one then cancels it.
+    #[test]
+    fn a_compact_not_worth_it_skips_without_cancelling_a_running_export() {
+        let d = tempfile::tempdir().unwrap();
+        let slot = small_slot(d.path());
+        let dest = d.path().join("copy.redb");
+        let (token, entered, export) = parked_export(&slot, dest.clone());
+        entered
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the export is copying");
+        let st = slot.compact_with(15, false).unwrap();
+        assert!(st.skipped && !st.forced, "{st:?}");
+        assert!(!token.is_cancelled(), "the export was left alone");
+        assert_eq!(slot.exports_running(), 1);
+        let st = slot.compact().unwrap();
+        assert!(st.forced && !st.skipped, "{st:?}");
+        assert!(token.is_cancelled());
+        let r = export.join().unwrap();
+        assert!(matches!(r, Err(StoreError::Cancelled(_))), "{r:?}");
+        assert!(!dest.exists());
+        assert_eq!(files(&slot), 1);
+    }
+
+    /// Issue #336 (file semantics, run on Windows too): a snapshot install
+    /// while an export holds a view of the old file (parked mid-copy)
+    /// cancels the export and waits for it to let go before renaming the
+    /// file, so the rename and the removal of the old file never meet an
+    /// open handle.
     /// The install lands within seconds, the export ends cancelled with no
     /// file left, and the slot serves the installed store.
     #[test]
@@ -989,6 +1078,35 @@ mod tests {
                 &mut |_| {},
             )
             .unwrap();
+    }
+
+    /// Issue #336 (QA review): a reopen after an I/O error (say a full disk
+    /// during a build) cancels a parked export and waits for it before it
+    /// closes and reopens the same file. Without that, the export's read
+    /// transaction keeps redb's file lock, the reopen fails `Locked` and the
+    /// store stays closed.
+    #[test]
+    fn a_reopen_after_an_io_error_cancels_a_parked_export() {
+        let d = tempfile::tempdir().unwrap();
+        let slot = small_slot(d.path());
+        let dest = d.path().join("copy.redb");
+        let (token, entered, export) = parked_export(&slot, dest.clone());
+        entered
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the export is copying");
+        let t = Instant::now();
+        slot.reopen_after_io_error().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+        assert!(token.is_cancelled());
+        assert_eq!(slot.exports_running(), 0);
+        let r = export.join().unwrap();
+        assert!(matches!(r, Err(StoreError::Cancelled(_))), "{r:?}");
+        assert!(!dest.exists());
+        assert_eq!(files(&slot), 1);
+        assert_eq!(
+            slot.with_store(|s| s.raft_marker()).unwrap(),
+            Some(marker(1))
+        );
     }
 
     /// Issue #336: closing the store (shutdown) cancels a parked export and

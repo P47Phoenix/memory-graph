@@ -1466,9 +1466,9 @@ mod tests {
 
     /// Issue #337: a snapshot install arriving while a build copies the
     /// store cancels the build instead of waiting for the rest of the copy
-    /// (#342: the counters stay consistent and nothing deadlocks). The build ends `Cancelled` (counted apart, not
-    /// as a failure), its temp file is gone, the install lands, and builds
-    /// work again afterwards.
+    /// (#342: the counters stay consistent and nothing deadlocks). The
+    /// build ends `Cancelled` (counted apart, not as a failure), its temp
+    /// file is gone, the install lands, and builds work again afterwards.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_install_cancels_a_running_build() {
         let d = tempfile::tempdir().unwrap();
@@ -1531,7 +1531,8 @@ mod tests {
     /// runs, client reads and Raft apply go ahead at once; a compact (here
     /// forced, as `vacuum --compact --force-compact` is) does not wait for
     /// the copy but cancels the build and goes ahead within seconds, and
-    /// reads issued while the compact runs answer promptly. The build ends
+    /// reads issued once it has cancelled the build (it then holds the
+    /// write lock until the build lets go) answer promptly. The build ends
     /// cancelled (not failed), leaves no temp file, and builds work again.
     /// (Before #336 the compact waited for the whole build, a minute here,
     /// and every read queued behind the waiting compact.)
@@ -1568,8 +1569,17 @@ mod tests {
             let slot = Arc::clone(&slot);
             std::thread::spawn(move || slot.compact())
         };
-        // Reads while the compact runs (it may still be cancelling the
-        // build): each answers promptly.
+        // Once the compact holds the write lock and has cancelled the build
+        // (before #336 it waited for the lock instead and never got here),
+        // reads queue behind it only until the build lets go.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !snaps.cancel_requested() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the compact never cancelled the build"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         for _ in 0..5 {
             let took = read(&slot);
             assert!(took < Duration::from_secs(5), "a read took {took:?}");
