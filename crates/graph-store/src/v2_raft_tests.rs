@@ -861,3 +861,74 @@ fn a_cancel_from_another_thread_lands_inside_a_large_table() {
     // The store is untouched and exports fine.
     s.export_snapshot(&snap).unwrap();
 }
+
+/// Issue #336: an export copies the store as of the moment its source was
+/// taken, marker included. A marked write (a new file, the next marker) and
+/// an unmarked one that commit after that moment but before the copy runs
+/// are in the store and not in the copy; a second copy from the same source
+/// is the same point in time; and the source outlives the store it came
+/// from (its read transaction keeps the file open).
+#[test]
+fn an_export_is_the_point_in_time_its_source_was_taken() {
+    let d = tempfile::tempdir().unwrap();
+    let s = V2Store::open(d.path().join("g.redb")).unwrap();
+    let files = prepared(&s, &[bf("a.txt", b"alpha beta", "text")]);
+    s.index_prepared_marked(
+        "o",
+        "r",
+        files,
+        IndexOptions::default(),
+        marker(2),
+        Some(b"m"),
+    )
+    .unwrap();
+    let src = s.export_source().unwrap();
+    assert_eq!(
+        src.store_bytes(),
+        std::fs::metadata(d.path().join("g.redb")).unwrap().len()
+    );
+    // Committed after the source was taken.
+    let files = prepared(&s, &[bf("late.txt", b"lateword gamma", "text")]);
+    s.index_prepared_marked("o", "r", files, IndexOptions::default(), marker(3), None)
+        .unwrap();
+    s.index_bytes("o", "r", "unmarked.txt", b"unmarkedword", None)
+        .unwrap();
+    assert_eq!(s.raft_marker().unwrap(), Some(marker(3)));
+    assert_eq!(s.count_nodes(NodeKind::File).unwrap(), 3);
+
+    let first = d.path().join("first.redb");
+    let stats = src
+        .export(
+            &first,
+            &CancelToken::new(),
+            EXPORT_REPORT_BYTES,
+            &mut |_| {},
+        )
+        .unwrap();
+    assert_eq!(stats.before_bytes, src.store_bytes());
+    assert_eq!(stats.after_bytes, std::fs::metadata(&first).unwrap().len());
+    // The same point in time again, after the store itself is gone.
+    drop(s);
+    let second = d.path().join("second.redb");
+    src.export(
+        &second,
+        &CancelToken::new(),
+        EXPORT_REPORT_BYTES,
+        &mut |_| {},
+    )
+    .unwrap();
+    drop(src);
+    for p in [&first, &second] {
+        let copy = V2Store::open(p).unwrap();
+        assert_eq!(copy.raft_marker().unwrap(), Some(marker(2)), "{p:?}");
+        assert_eq!(copy.raft_membership().unwrap(), Some(b"m".to_vec()));
+        assert_eq!(copy.count_nodes(NodeKind::File).unwrap(), 1, "{p:?}");
+        assert!(copy.search(&Query::new("lateword")).unwrap().is_empty());
+        assert!(copy.search(&Query::new("unmarkedword")).unwrap().is_empty());
+        assert_eq!(copy.search(&Query::new("alpha")).unwrap().len(), 1);
+        copy.check_consistency(false);
+    }
+    let s = V2Store::open(d.path().join("g.redb")).unwrap();
+    assert_eq!(s.raft_marker().unwrap(), Some(marker(3)));
+    assert_eq!(s.count_nodes(NodeKind::File).unwrap(), 3);
+}
