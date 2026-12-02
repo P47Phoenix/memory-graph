@@ -2358,10 +2358,22 @@ fn a_stalled_snapshot_build_is_warned_once_and_shown_in_status() {
             .snapshot_build
             .is_some_and(|b| b.stalled)
     });
+    // The warning lands within a progress tick of the status. (On a loaded
+    // machine the build may also have stalled, and resumed, before its
+    // export reported anything: count relative to that.)
+    poll_until("the stall's warning", || {
+        node.snapshots.stall_warnings() == node.snapshots.stall_resumes() + 1
+    });
+    let counts = || {
+        (
+            node.snapshots.stall_warnings(),
+            node.snapshots.stall_resumes(),
+        )
+    };
+    let at_stall = counts();
     // Several thresholds more: still one warning for this one stall.
     std::thread::sleep(threshold * 3);
-    assert_eq!(node.snapshots.stall_warnings(), 1);
-    assert_eq!(node.snapshots.stall_resumes(), 0);
+    assert_eq!(counts(), at_stall);
     let b = c
         .admin_status()
         .unwrap()
@@ -2386,8 +2398,7 @@ fn a_stalled_snapshot_build_is_warned_once_and_shown_in_status() {
     });
     // Its counts never moved after the export, so no resume line, and no
     // second warning.
-    assert_eq!(node.snapshots.stall_warnings(), 1);
-    assert_eq!(node.snapshots.stall_resumes(), 0);
+    assert_eq!(counts(), at_stall);
     assert_eq!(node.snapshots.build_state().failed, 0);
     node.snapshots.set_build_hook(None);
 }
