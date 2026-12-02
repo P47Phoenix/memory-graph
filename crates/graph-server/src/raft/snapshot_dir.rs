@@ -314,13 +314,22 @@ type ProgressMap = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u6
 /// stands for a compact that takes hours.
 pub type CompactHook = Arc<dyn Fn(&CancelToken) + Send + Sync>;
 
+/// What cancelled a compact (issue #366), set once by the first cause.
+type CompactCause = Arc<std::sync::OnceLock<&'static str>>;
+
+/// [`CompactCause`]s.
+const CAUSE_SHUTDOWN: &str = "shutdown";
+const CAUSE_INSTALL: &str = "install";
+
 /// What cancels builds (issue #337) and compacts (issue #366).
 #[derive(Default)]
 struct Cancels {
     next_id: u64,
     running: Vec<(u64, CancelToken)>,
-    /// Running `vacuum --compact`s ([`SnapshotDir::run_compact`]).
-    compacts: Vec<(u64, CancelToken)>,
+    /// Running `vacuum --compact`s ([`SnapshotDir::run_compact`]), with
+    /// what cancelled each (recorded when it is cancelled: an install's
+    /// count is back to zero by the time the compact reports).
+    compacts: Vec<(u64, CancelToken, CompactCause)>,
     installs: u32,
     shut_down: bool,
 }
@@ -593,6 +602,26 @@ impl Drop for Registered<'_> {
     }
 }
 
+/// The error of a compact cancelled by a shutdown or an install (issue
+/// #366; `what`: "cancelled" or "not started"), with what to do next.
+fn compact_cancelled(what: &str, cause: Option<&'static str>) -> StoreError {
+    let msg = match cause {
+        Some(CAUSE_INSTALL) => format!(
+            "compact {what}: a snapshot install from the leader is replacing the store; no temp \
+             copy is left. The installed snapshot is itself a compact copy, so there is no need to \
+             run `vacuum --compact` again"
+        ),
+        Some(_) => format!(
+            "compact {what}: the server is shutting down; the store file is unchanged (no temp \
+             copy left). Run `vacuum --compact` again once the server is back"
+        ),
+        None => format!(
+            "compact {what}: it was cancelled; the store file is unchanged (no temp copy left)"
+        ),
+    };
+    StoreError::Cancelled(msg)
+}
+
 /// A compact's registration in the cancel bookkeeping
 /// ([`SnapshotDir::run_compact`]); removed when dropped.
 struct CompactRegistered<'a>(&'a SnapshotDir, u64);
@@ -751,7 +780,11 @@ impl SnapshotDir {
         let mut c = self.lock_cancels();
         c.installs += 1;
         let n = c.running.len();
-        for (_, t) in c.running.iter().chain(&c.compacts) {
+        for (_, t) in &c.running {
+            t.cancel();
+        }
+        for (_, t, why) in &c.compacts {
+            let _ = why.set(CAUSE_INSTALL);
             t.cancel();
         }
         let compacts = c.compacts.len();
@@ -780,7 +813,11 @@ impl SnapshotDir {
         let mut c = self.lock_cancels();
         c.shut_down = true;
         let n = c.running.len();
-        for (_, t) in c.running.iter().chain(&c.compacts) {
+        for (_, t) in &c.running {
+            t.cancel();
+        }
+        for (_, t, why) in &c.compacts {
+            let _ = why.set(CAUSE_SHUTDOWN);
             t.cancel();
         }
         let compacts = c.compacts.len();
@@ -861,21 +898,26 @@ impl SnapshotDir {
         store_path: &Path,
         f: impl FnOnce(&CancelToken, &mut dyn FnMut(&ExportProgress)) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let (id, token) = {
+        let (id, token, why) = {
             let mut c = self.lock_cancels();
             c.next_id += 1;
             let id = c.next_id;
             let token = CancelToken::new();
-            if c.shut_down || c.installs > 0 {
+            let why = CompactCause::default();
+            if c.shut_down {
+                let _ = why.set(CAUSE_SHUTDOWN);
+                token.cancel();
+            } else if c.installs > 0 {
+                let _ = why.set(CAUSE_INSTALL);
                 token.cancel();
             }
-            c.compacts.push((id, token.clone()));
-            (id, token)
+            c.compacts.push((id, token.clone(), Arc::clone(&why)));
+            (id, token, why)
         };
         // Unregistered on every path, a panic included.
         let _registered = CompactRegistered(self, id);
         if token.is_cancelled() {
-            return Err(self.compact_cancelled("not started"));
+            return Err(compact_cancelled("not started", why.get().copied()));
         }
         let started = std::time::Instant::now();
         let store_bytes = std::fs::metadata(store_path).map_or(0, |m| m.len());
@@ -916,31 +958,14 @@ impl SnapshotDir {
         };
         match f(&token, &mut report) {
             Err(StoreError::Cancelled(_)) if token.is_cancelled() => {
-                Err(self.compact_cancelled("cancelled"))
+                Err(compact_cancelled("cancelled", why.get().copied()))
             }
             r => r,
         }
     }
 
-    /// The error of a compact cancelled by a shutdown or an install
-    /// (`what`: "cancelled" or "not started").
-    fn compact_cancelled(&self, what: &str) -> StoreError {
-        let c = self.lock_cancels();
-        let why = if c.shut_down {
-            "the server is shutting down"
-        } else if c.installs > 0 {
-            "a snapshot install from the leader is replacing the store"
-        } else {
-            "it was cancelled"
-        };
-        StoreError::Cancelled(format!(
-            "compact {what}: {why}; the store file is unchanged (no temp copy left). Run \
-             `vacuum --compact` again once the server is back"
-        ))
-    }
-
     fn unregister_compact(&self, id: u64) {
-        self.lock_cancels().compacts.retain(|(i, _)| *i != id);
+        self.lock_cancels().compacts.retain(|(i, _, _)| *i != id);
         lock_unpoisoned(&self.compact_now).remove(&id);
     }
 
