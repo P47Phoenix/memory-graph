@@ -438,6 +438,9 @@ struct SharedExport {
     /// The last export's error, for its waiters.
     last_error: Option<SharedError>,
     keep: std::time::Duration,
+    /// Set by [`SnapshotDir::shut_down`]: nothing is kept or reused from
+    /// then on.
+    shut_down: bool,
 }
 
 /// Ends a single-flight export when dropped
@@ -457,6 +460,13 @@ impl Drop for ExportFinish<'_> {
         st.gen += 1;
         let gen = st.gen;
         match self.result.take() {
+            // After shutdown the copy goes to its holders only, never into
+            // the keep (an export that passed its cancel check just before
+            // the shutdown would otherwise outlive it).
+            Some(Ok(_)) if st.shut_down => {
+                st.cached = None;
+                st.last_error = None;
+            }
             Some(Ok(c)) => {
                 st.cached = Some(c);
                 st.last_error = None;
@@ -489,6 +499,16 @@ impl Drop for ExportFinish<'_> {
         drop(st);
         self.cv.notify_all();
     }
+}
+
+/// The error of a cancelled on-demand copy, with its cause, for the
+/// `--out` / `--upload` caller.
+fn export_cancelled() -> StoreError {
+    StoreError::Cancelled(
+        "on-demand snapshot copy cancelled: the server is shutting down (or installing a \
+         snapshot); the copy was removed"
+            .into(),
+    )
 }
 
 /// An on-demand export's registration in the cancel bookkeeping
@@ -621,6 +641,7 @@ impl SnapshotDir {
                 cached: None,
                 last_error: None,
                 keep: EXPORT_KEEP,
+                shut_down: false,
             })),
             shared_cv: std::sync::Condvar::new(),
             cancels: Default::default(),
@@ -672,9 +693,12 @@ impl SnapshotDir {
             tracing::info!(builds = n, "shutdown cancels the running snapshot build");
         }
         // A kept on-demand copy (ADR 0014) is not kept past shutdown: its
-        // file goes once its last holder lets go. (Reference builds are
-        // never registered here: they copy nothing and stay instant.)
-        lock_unpoisoned(&self.shared).cached = None;
+        // file goes once its last holder lets go, and nothing is kept or
+        // reused from now on. (Reference builds are never registered here:
+        // they copy nothing and stay instant.)
+        let mut sh = lock_unpoisoned(&self.shared);
+        sh.shut_down = true;
+        sh.cached = None;
     }
 
     /// Whether a running build was asked to stop (tests: a [`BuildHook`]
@@ -1390,7 +1414,7 @@ impl SnapshotDir {
                 }
                 continue;
             }
-            if let Some(c) = st.cached.clone() {
+            if let Some(c) = st.cached.clone().filter(|_| !st.shut_down) {
                 let marker =
                     slot.with_store(super::state_machine::StoreStateMachine::read_applied)?;
                 if marker.0 == c.side.last_log_id {
@@ -1573,21 +1597,39 @@ impl SnapshotDir {
     /// Cancellable like a build (issue #337): it registers its own
     /// [`CancelToken`], so the node's shutdown ([`shut_down`](Self::shut_down))
     /// stops it within a few rows and its temp file is removed (a
-    /// `StoreError::Cancelled`); one asked for after shutdown never starts.
-    /// Its progress is logged like a build's.
+    /// `StoreError::Cancelled` saying so); one asked for after shutdown
+    /// never starts. A snapshot install ([`begin_install`](Self::begin_install))
+    /// cancels it too, like a build, though no install reaches a reference
+    /// node (a single-node `--db` server) in production. Its progress is
+    /// logged like a build's, and shown by [`build_progress`](Self::build_progress)
+    /// (`cluster status`) while it runs.
     pub fn export_copy(&self, slot: &StoreSlot) -> Result<(SnapshotSidecar, TempFile), StoreError> {
         let (id, token) = self.register_build();
         // Unregistered on every path, a panic included.
         let _registered = Registered(self, id);
+        let started = std::time::Instant::now();
+        let store_bytes = std::fs::metadata(slot.path()).map_or(0, |m| m.len());
+        // Shown (nothing copied yet) until the export reports, as a build.
+        self.progress_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                id,
+                BuildProgress {
+                    export: ExportProgress::default(),
+                    store_bytes,
+                    started,
+                },
+            );
         if token.is_cancelled() {
             return Err(StoreError::Cancelled(
-                "on-demand snapshot copy not started: the node is shutting down".into(),
+                "on-demand snapshot copy not started: the server is shutting down (or installing \
+                 a snapshot)"
+                    .into(),
             ));
         }
         self.check_disk()?;
-        let started = std::time::Instant::now();
         let tmp = TempFile(self.temp_path("snap-export"));
-        let store_bytes = std::fs::metadata(slot.path()).map_or(0, |m| m.len());
         // Counted in every disk check while it is written (a copy build or
         // a write meanwhile must not count the same room).
         let _reserved = self.guard().map(|g| g.reserve(&tmp.0, store_bytes));
@@ -1616,18 +1658,20 @@ impl SnapshotDir {
                         },
                     );
             };
-            slot.with_store(|s| {
+            let exported = slot.with_store(|s| {
                 s.export_snapshot_with(&tmp.0, &token, &mut report)?;
                 match &hook {
                     Some(h) => h(&tmp.0),
                     None => Ok(()),
                 }
-            })?;
+            });
+            match exported {
+                Err(StoreError::Cancelled(_)) => return Err(export_cancelled()),
+                r => r?,
+            }
         }
         if token.is_cancelled() {
-            return Err(StoreError::Cancelled(
-                "on-demand snapshot copy cancelled after its export; the copy was removed".into(),
-            ));
+            return Err(export_cancelled());
         }
         let (last, membership) = {
             let copy = V2Store::open(&tmp.0)?;

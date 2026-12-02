@@ -2142,7 +2142,10 @@ mod tests {
         snaps.shut_down();
         for t in [exporter, waiter] {
             let r = t.join().unwrap();
-            assert!(matches!(r, Err(StoreError::Cancelled(_))), "{r:?}");
+            assert!(
+                matches!(&r, Err(StoreError::Cancelled(m)) if m.contains("shutting down")),
+                "{r:?}"
+            );
         }
         let left: Vec<String> = files_in(snaps.dir())
             .into_iter()
@@ -2161,5 +2164,42 @@ mod tests {
             .build(&slot)
             .expect("a reference build after shutdown");
         assert_eq!(snap.meta.last_log_id, Some(log_id(4)));
+    }
+
+    /// Shutdown drops a kept on-demand copy: once its holder lets go the
+    /// file is gone (not left for the keep's ten minutes), and a later call
+    /// is answered cancelled rather than handed the kept copy.
+    #[test]
+    fn shutdown_drops_a_kept_on_demand_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, _) = sm_at(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(3)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let snaps = Arc::new(
+            SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
+                .unwrap(),
+        );
+        snaps.set_export_keep(Duration::from_secs(600));
+        let copy = snaps.export_copy_shared(&slot).unwrap();
+        let path = copy.file.path().to_path_buf();
+        snaps.shut_down();
+        assert!(path.exists(), "its holder still has it");
+        drop(copy);
+        assert!(!path.exists(), "not kept past shutdown");
+        let exports = |snaps: &SnapshotDir| -> Vec<String> {
+            files_in(snaps.dir())
+                .into_iter()
+                .filter(|f| f.starts_with("snap-export-"))
+                .collect()
+        };
+        assert!(exports(&snaps).is_empty());
+        let r = snaps.export_copy_shared(&slot);
+        assert!(
+            matches!(&r, Err(StoreError::Cancelled(m)) if m.contains("shutting down")),
+            "{:?}",
+            r.map(|_| ())
+        );
+        assert!(exports(&snaps).is_empty());
+        assert_eq!(snaps.exports(), 1);
     }
 }
