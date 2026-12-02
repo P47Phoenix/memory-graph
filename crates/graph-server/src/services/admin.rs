@@ -426,8 +426,9 @@ impl Drop for TransferGuard<'_> {
     fn drop(&mut self) {
         let rc = self.ctx.raft.raft.runtime_config();
         rc.heartbeat(true);
-        rc.elect(true);
         self.ctx.raft.transferring.store(false, Ordering::SeqCst);
+        // Back on, unless no snapshot covers the purged log (issue #354).
+        self.ctx.raft.sync_elect();
     }
 }
 
@@ -1207,6 +1208,15 @@ impl pb::admin_server::Admin for AdminService {
         // (each persisted with an fsync on the voter) came back, so while
         // an election it started is younger than `ELECT_SETTLE` the request
         // is a no-op.
+        if let Some(p) = self.ctx.raft.snapshot_gap() {
+            // Issue #354: as leader it could not send a lagging member a
+            // snapshot; the transfer is refused and leadership stays put.
+            return Err(Status::failed_precondition(format!(
+                "{} (purged up to index {p}); it does not take leadership \
+                 until the snapshot policy has built one",
+                crate::raft::node::SNAPSHOT_GAP_REFUSAL
+            )));
+        }
         {
             let mut last = self
                 .ctx
