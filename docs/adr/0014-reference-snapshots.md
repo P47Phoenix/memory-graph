@@ -73,6 +73,7 @@ What openraft needs from a snapshot (the pinned fork, openraft 0.9.25):
 2. **`--backup-url` with `--backup-on leader|all` under `--db`.** The default mode becomes copy, and `--snapshot-mode reference` is refused with that combination, because a backup per build needs real copies. `--backup-on` itself defaults to `leader`, so `serve --db --backup-url ...` with no other flag stays in copy mode; reference snapshots with backups need `--backup-on none` (backups then come from `cluster snapshot --upload`). `--upload` and `--out` always build a copy on demand.
 3. **`--log-keep-entries`** defaults to 0 in reference mode (there are no followers), so the ~54 GB target holds. An explicit flag still wins.
 4. **The single-node guard applies to every `--db` server**, copy mode included.
+5. **`--snapshot-log-percent`** (issue #338, which scales the byte trigger with the store, default 10) defaults to 0 in reference mode: a reference build is free, so scaling would only let `<db>.raft.redb` grow to a tenth of the store. An explicit flag or config key still wins.
 
 ## Alternatives considered
 

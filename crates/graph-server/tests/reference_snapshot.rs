@@ -1186,3 +1186,31 @@ fn an_on_demand_copy_blocks_no_reader_writer_or_compact() {
     let (sha, size) = graph_server::raft::snapshot_dir::sha256_file(&out).unwrap();
     assert_eq!((sha, size), (info.sha256.clone(), info.size));
 }
+
+/// Issue #338 with ADR 0014: the settings a `--db` server runs with. In
+/// reference mode `snapshot_log_percent` and `log_keep_entries` default to
+/// 0; explicit settings win; copy mode keeps the `--db` defaults (10 and
+/// 1000).
+#[test]
+fn reference_mode_defaults_the_log_percent_and_keep_to_0() {
+    let d = tempfile::tempdir().unwrap();
+    let settings_of = |name: &str, tweak: &dyn Fn(&mut ServeConfig)| {
+        let s = TestServer::start_with(&d.path().join(name), exts(), |c| tweak(c));
+        let r = s.running().unwrap().raft.settings;
+        (r.snapshot_log_percent, r.log_keep_entries)
+    };
+    assert_eq!(settings_of("a.redb", &|_| {}), (0, 0));
+    assert_eq!(
+        settings_of("b.redb", &|c| {
+            c.raft = Some(RaftSettings {
+                snapshot_log_percent: 5,
+                ..RaftSettings::standalone_reference()
+            })
+        }),
+        (5, 0)
+    );
+    assert_eq!(
+        settings_of("c.redb", &|c| c.snapshot_mode = Some(SnapshotMode::Copy)),
+        (10, 1000)
+    );
+}

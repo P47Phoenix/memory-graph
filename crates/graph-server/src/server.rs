@@ -873,6 +873,14 @@ pub async fn start(
     } else {
         RaftSettings::standalone()
     });
+    tracing::info!(
+        mode = %snapshot_mode,
+        snapshot_log_entries = settings.snapshot_log_entries,
+        snapshot_log_bytes = settings.snapshot_log_bytes,
+        snapshot_log_percent = settings.snapshot_log_percent,
+        log_keep_entries = settings.log_keep_entries,
+        "snapshot policy"
+    );
     let obs = crate::observe::Observability::new();
     // Before the Raft core runs (nothing appends, so nothing stalls): shrink
     // a log file a past purge left mostly empty, however large its live

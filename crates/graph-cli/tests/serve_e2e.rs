@@ -543,6 +543,122 @@ fn health_cluster_and_sysinfo() {
     assert_eq!(o.status.code(), Some(1), "after shutdown: {}", stdout(&o));
 }
 
+/// Issue #338: `serve --snapshot-log-percent` reaches the server. With a
+/// 16K `--snapshot-log-bytes` floor, a ~64 KB index is past the floor:
+/// `--snapshot-log-percent 0` (the fixed trigger) builds a snapshot, and
+/// 100 (the whole store file, which holds more than its log) does not.
+#[test]
+fn snapshot_log_percent_reaches_the_server() {
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let mut text = String::new();
+    let mut n = 0;
+    while text.len() < 64 << 10 {
+        text.push_str(&format!("fn f{n}() -> u32 {{ {n} }}\n"));
+        n += 1;
+    }
+    std::fs::write(src.join("big.rs"), text).unwrap();
+    let status = |addr: &str| -> serde_json::Value {
+        serde_json::from_str(&ok(&["--server", addr, "cluster", "status", "--json"])).unwrap()
+    };
+    for (percent, builds) in [("0", true), ("100", false)] {
+        let db = d.path().join(format!("g{percent}.redb"));
+        let server = Server::start_with(
+            &db,
+            &[],
+            &[
+                "--snapshot-log-entries",
+                "1000000",
+                "--snapshot-log-bytes",
+                "16K",
+                "--snapshot-log-percent",
+                percent,
+            ],
+        );
+        let addr = server.addr.clone();
+        ok(&[
+            "--server",
+            &addr,
+            "index",
+            "--org",
+            "o",
+            "--repo",
+            "r",
+            src.to_str().unwrap(),
+        ]);
+        // Long enough for the policy to see the write and read the store
+        // size (it reads it at most once a second).
+        let deadline = Instant::now() + Duration::from_secs(if builds { 30 } else { 3 });
+        let mut st = status(&addr);
+        while st["snapshot_index"] == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            st = status(&addr);
+        }
+        if builds {
+            assert_ne!(st["snapshot_index"], 0, "percent {percent}: {st}");
+        } else {
+            assert_eq!(st["snapshot_index"], 0, "percent {percent}: {st}");
+        }
+        server.shutdown();
+    }
+}
+
+/// Issue #338: `--snapshot-log-percent` alone, or the config key
+/// `snapshot-log-percent` alone (no other Raft option), reaches the
+/// server: its policy logs the percentage in effect at start (the default,
+/// 10, when neither is given).
+#[test]
+fn snapshot_log_percent_alone_reaches_the_server() {
+    let d = tempfile::tempdir().unwrap();
+    let toml = d.path().join("serve.toml");
+    std::fs::write(&toml, "snapshot-log-percent = 37\n").unwrap();
+    let toml = toml.to_str().unwrap().to_string();
+    let cases: [(&[&str], u64); 3] = [
+        (&[], 10),
+        (&["--snapshot-log-percent", "0"], 0),
+        (&["--config", &toml], 37),
+    ];
+    for (i, (extra, want)) in cases.into_iter().enumerate() {
+        let db = d.path().join(format!("p{i}.redb"));
+        let mut c = cmd();
+        c.args(["serve", "--db"]).arg(&db).args(extra).args([
+            "--log-format",
+            "json",
+            "--listen",
+            "127.0.0.1:0",
+        ]);
+        let s = start_serve(
+            c,
+            StartOptions {
+                echo_stderr: false,
+                ..StartOptions::default()
+            },
+        );
+        let log = s.stderr;
+        let server = Server {
+            child: s.child,
+            addr: s.addr,
+            db: db.clone(),
+            start_line: s.start_lines.last().cloned().unwrap_or_default(),
+            lines: s.stdout,
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let line = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let l = log
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("{extra:?}: no snapshot policy line"));
+            if l.contains("snapshot policy: a snapshot is built") {
+                break l;
+            }
+        };
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["percent"], want, "{extra:?}: {line}");
+        server.shutdown();
+    }
+}
+
 /// `delete` (issue #323) through `--server`: dry run, refusal without
 /// --yes, a repo, then the org with the server's own compact; the other
 /// org stays.
@@ -1496,4 +1612,51 @@ fn a_small_read_deadline_stops_an_infix_query_with_no_rows() {
         lower.contains("deadline") || lower.contains("timeout expired"),
         "{err}"
     );
+}
+
+/// Issue #338 with ADR 0014: a `--db` server making reference snapshots
+/// defaults `--snapshot-log-percent` to 0 (builds are free there, so
+/// scaling the byte trigger with the store would only grow the log); an
+/// explicit flag wins; copy mode keeps the default of 10. Read from the
+/// `snapshot policy` start-up line.
+#[test]
+fn reference_mode_defaults_snapshot_log_percent_to_0() {
+    for (extra, mode, percent) in [
+        (&[][..], "reference", 0u64),
+        (&["--snapshot-log-percent", "5"][..], "reference", 5),
+        (&["--snapshot-mode", "copy"][..], "copy", 10),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cmd();
+        c.arg("serve")
+            .arg("--db")
+            .arg(d.path().join("g.redb"))
+            .args(["--log-format", "json", "--listen", "127.0.0.1:0"])
+            .args(extra);
+        let mut s = start_serve(
+            c,
+            StartOptions {
+                echo_stderr: false,
+                ..StartOptions::default()
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let line = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let l = s
+                .stderr
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("{extra:?}: no `snapshot policy` line"));
+            if l.contains("\"snapshot policy\"") {
+                break l;
+            }
+        };
+        assert!(
+            line.contains(&format!("\"snapshot_log_percent\":{percent}"))
+                && line.contains(&format!("\"mode\":\"{mode}\"")),
+            "{extra:?}: {line}"
+        );
+        let _ = s.child.kill();
+        let _ = s.child.wait();
+    }
 }

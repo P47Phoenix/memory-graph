@@ -26,8 +26,10 @@ Kubernetes), owned by the image's user 65532.
 
 ## Disk
 
-Plan for the store, plus one snapshot copy (the same size), plus the log (roughly
-`--snapshot-log-bytes`, default 1G, of applied entries before a snapshot purges it, plus the kept
+Plan for the store, plus one snapshot copy (the same size), plus the log (roughly the larger of
+`--snapshot-log-bytes`, default 1G, and `--snapshot-log-percent`, default 10% of the store file
+but at most half the free space left above `--min-free-disk` plus one snapshot copy,
+of applied entries before a snapshot purges it, plus the kept
 entries and any backlog a lagging node has not applied yet), plus a transient second copy while
 a snapshot is received. The disk guard (`--min-free-disk`, default 5% of the volume between 2G and
 32G) refuses writes with `RESOURCE_EXHAUSTED` before the volume fills; `mg_store_bytes` and
