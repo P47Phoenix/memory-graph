@@ -4072,6 +4072,7 @@ fn a_cancelled_compact_leaves_the_store_untouched() {
         StoreError::Cancelled(m) => {
             assert!(m.starts_with("compact cancelled"), "{m}");
             assert!(m.contains("unchanged"), "{m}");
+            assert!(!m.contains("  "), "a run of spaces in the message: {m:?}");
         }
         e => panic!("expected Cancelled, got {e:?}"),
     }

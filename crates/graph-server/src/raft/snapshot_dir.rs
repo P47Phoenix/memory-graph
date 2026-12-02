@@ -2116,6 +2116,27 @@ impl SnapshotDir {
         Ok(())
     }
 
+    /// The node's install path: [`install_with`](Self::install_with), with
+    /// running builds and compacts cancelled and new ones held off
+    /// ([`begin_install`](Self::begin_install)) only once the file passes
+    /// validation (format and marker), so a snapshot that is refused never
+    /// cancels a user's compact (issue #366). A running build's export
+    /// keeps the store's file open and the swap would cancel it and wait
+    /// (#336); a compact holds the write lock the swap needs.
+    pub fn install_cancelling(
+        &self,
+        store_path: &Path,
+        meta: &SnapshotMeta,
+        data: &SnapshotFile,
+        swap: impl FnOnce(&Path) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let valid = matches!(graph_store::detect_format(&data.path), Ok(Some(_)))
+            && Self::check_marker(&data.path, meta).is_ok();
+        // Refused: `install_with` validates again, fails and cleans up.
+        let _installing = valid.then(|| self.begin_install());
+        self.install_with(store_path, meta, data, swap)
+    }
+
     /// Install a received snapshot file (blocking): validate it, swap the
     /// store to a copy of it (`swap`, the slot's install under its write
     /// lock), and only then make it the current snapshot. A failed install

@@ -468,12 +468,10 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         let snaps = Arc::clone(&self.snapshots);
         let meta = meta.clone();
         tokio::task::spawn_blocking(move || {
-            // A running build's export keeps the store's file open; the
-            // swap below would cancel it and wait (issue #336). Cancel it
-            // now, and hold off new builds until the install ends (#337).
-            let _installing = snaps.begin_install();
+            // Cancels running builds and compacts once the snapshot passed
+            // validation (issues #336, #337, #366).
             snaps
-                .install_with(slot.path(), &meta, &snapshot, |staged| {
+                .install_cancelling(slot.path(), &meta, &snapshot, |staged| {
                     slot.install_snapshot(staged)
                 })
                 .map_err(sm_err)
@@ -2293,11 +2291,30 @@ mod tests {
         StoreStateMachine::apply_all(&slot, vec![blank(3)], NO_FP, &Default::default(), None)
             .unwrap();
         let compact = parked_compact(&slot, &snaps);
+        // A snapshot that fails validation (its marker is not the meta's)
+        // is refused without touching the compact.
+        let r = snaps.install_cancelling(
+            slot.path(),
+            &meta_at(5),
+            &SnapshotFile { path: src.clone() },
+            |staged| slot.install_snapshot(staged),
+        );
+        assert!(r.is_err(), "{r:?}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !compact.is_finished(),
+            "a refused install cancelled the compact"
+        );
+        assert!(snaps.compact_progress().is_some());
         let t = std::time::Instant::now();
-        {
-            let _installing = snaps.begin_install();
-            slot.install_snapshot(&src).unwrap();
-        }
+        snaps
+            .install_cancelling(
+                slot.path(),
+                &meta_at(2),
+                &SnapshotFile { path: src.clone() },
+                |staged| slot.install_snapshot(staged),
+            )
+            .unwrap();
         assert!(
             t.elapsed() < Duration::from_secs(20),
             "the install waited {:?} for the compact",

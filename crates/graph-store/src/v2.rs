@@ -4468,7 +4468,8 @@ impl V2Store {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(match e {
                     StoreError::Cancelled(m) => StoreError::Cancelled(format!(
-                        "compact cancelled before its copy committed ({m}); the store file is                          unchanged and the temp copy was removed"
+                        "compact cancelled before its copy committed ({m}); the store file is \
+                         unchanged and the temp copy was removed"
                     )),
                     e => e,
                 });
