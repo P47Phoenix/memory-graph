@@ -64,7 +64,7 @@ pub use v2::UPGRADABLE_SCHEMA_VERSIONS;
 pub use v2::V2_SCHEMA_VERSION as SCHEMA_VERSION;
 pub use v2::{
     estimate_compacted_bytes, CancelToken, CompactEstimate, CompactStats, ExportProgress,
-    MarkedCommitHook, RaftMarker, V2Snapshot, V2Store, VacuumStats,
+    ExportSource, MarkedCommitHook, RaftMarker, V2Snapshot, V2Store, VacuumStats,
     DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, EXPORT_REPORT_BYTES,
 };
 

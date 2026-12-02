@@ -110,6 +110,11 @@ impl TestNode {
         self.running.as_ref().map(|r| &r.raft)
     }
 
+    /// The node's store slot (`None` while stopped).
+    pub fn slot(&self) -> Option<&std::sync::Arc<crate::slot::StoreSlot>> {
+        self.running.as_ref().map(|r| &r.slot)
+    }
+
     /// The configuration the next [`restart`](Self::restart) uses (set a
     /// failpoint, clear it).
     pub fn config_mut(&mut self) -> &mut ServeConfig {
