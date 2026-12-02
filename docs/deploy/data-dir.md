@@ -311,7 +311,8 @@ memory-graph serve --data-dir ./n1 --bootstrap --node-id 1 \
 The `.meta` is read first: the store format must match this binary, and so must the extractors
 hash (`--restore-allow-extractor-mismatch` accepts other extractors: the store stays valid and
 affected files re-extract on their next index; the format check has no override). The free disk
-must cover `--min-free-disk` plus the backup. The data is downloaded to `graph.redb.restore.tmp`
+must cover `--min-free-disk` plus the backup (checked even when `--min-free-disk` is 0, and
+for a plain `--restore <file>` too). The data is downloaded to `graph.redb.restore.tmp`
 and its size and SHA-256 are checked against the `.meta` before it becomes the store; any
 mismatch is refused and the temporary file removed. A refused restore leaves the data directory without a store (the directory itself may remain), and the same command can be retried. With `latest`, a pair that fails verification is skipped for the next-highest committed one. A missing `--backup-url` directory is created on the first upload. A plain `--restore <file>` with a `.meta` next
 to it (a copy of a backup pair) is verified the same way; without one it restores with a warning.

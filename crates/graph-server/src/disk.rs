@@ -168,6 +168,20 @@ impl DiskGuard {
         self.check_need(what, extra, &format!("{extra} bytes for the {what}"))
     }
 
+    /// The check before a streamed snapshot install of a `size`-byte
+    /// snapshot: the received file plus the staged copy the swap renames
+    /// into place, `2 * size`, plus `min_free`. Like
+    /// [`check_snapshot`](Self::check_snapshot) it applies with the guard
+    /// off too (issue #355): an install is a full copy of the store.
+    pub fn check_install(&self, size: u64) -> Result<(), StoreError> {
+        let extra = size.saturating_mul(2);
+        self.check_need_always(
+            "snapshot install",
+            extra,
+            &format!("{extra} bytes for the received {size}-byte snapshot and its staged copy"),
+        )
+    }
+
     /// The check before a snapshot build: like [`check`](Self::check), but
     /// with the guard off (`min_free` 0, the `--db` default) it still
     /// requires room for the copy itself. A build is a full copy of the

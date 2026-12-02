@@ -211,10 +211,9 @@ impl RaftService {
             self.snapshots.extractors_hash(),
         )?;
         // The received file plus the staged copy the swap renames into
-        // place (the old store goes after the swap).
-        self.disk
-            .check_extra("snapshot install", header.size.saturating_mul(2))
-            .map_err(disk_full)?;
+        // place (the old store goes after the swap), whatever
+        // --min-free-disk is (issue #355). Refused here, nothing is written.
+        self.disk.check_install(header.size).map_err(disk_full)?;
         span.record("memory_graph.snapshot_bytes", header.size);
         let vote = wire::vote_from_pb(header.vote).map_err(bad)?;
         let meta = SnapshotMeta {
@@ -223,6 +222,12 @@ impl RaftService {
             snapshot_id: header.snapshot_id,
         };
         let path = self.snapshots.incoming_path();
+        // Counted in every other check (a write, a build, a second install)
+        // until this install is done. It counts 2 * size minus what the
+        // received file holds so far, so it shrinks as the file grows; during
+        // the swap (the staged copy is another file) it counts the received
+        // file's half again, an over-count: the safe direction.
+        let _reserved = self.disk.reserve(&path, header.size.saturating_mul(2));
         let io = |e: std::io::Error| Status::internal(format!("writing the snapshot: {e}"));
         let received = async {
             let mut file = std::fs::File::create(&path).map_err(io)?;
