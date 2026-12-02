@@ -73,6 +73,10 @@ struct ExportLeases {
 /// open, so every swap or close of the store cancels it (through the
 /// export's own [`CancelToken`]) and waits until it is dropped before it
 /// touches the file.
+///
+/// Never take the slot's lock (`with_store`, `with_store_read`, ...) while
+/// holding a lease: a swap waiting for the lease holds the write lock, and
+/// that wait is not bounded, so the two would wait for each other forever.
 pub struct ExportLease<'a> {
     slot: &'a StoreSlot,
     id: u64,
