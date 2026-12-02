@@ -26,7 +26,9 @@ use crate::extractors::register_all;
 use crate::powercut::{BackendFactory, DynBackend};
 use crate::snapshots::SnapshotTable;
 use graph_core::Extractor;
-use graph_store::{CancelToken, CompactStats, ExportSource, MarkedCommitHook, StoreError, V2Store};
+use graph_store::{
+    CancelToken, CompactStats, ExportProgress, ExportSource, MarkedCommitHook, StoreError, V2Store,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -398,6 +400,21 @@ impl StoreSlot {
         }
     }
 
+    /// [`with_store`](Self::with_store) without waiting: `None` while the
+    /// write lock is held (a compact or install under way, issue #366) or
+    /// the store is closed, so `cluster status` answers during a compact.
+    pub fn try_with_store<T>(
+        &self,
+        f: impl FnOnce(&V2Store) -> Result<T, StoreError>,
+    ) -> Option<Result<T, StoreError>> {
+        let g = match self.store.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        g.as_ref().map(f)
+    }
+
     /// [`with_store`](Self::with_store) for a client read: `Locked` at
     /// once while a snapshot install is under way (ADR 0004 D8).
     pub fn with_store_read<T>(
@@ -543,14 +560,37 @@ impl StoreSlot {
     /// shows it and the open handles).
     ///
     /// Forced: compacts straight away, no separate estimate first.
+    ///
+    /// Never cancelled; a server runs
+    /// [`compact_with_cancellable`](Self::compact_with_cancellable) through
+    /// `SnapshotDir::run_compact` (issue #366).
     pub fn compact_with(
         &self,
         min_reclaim_percent: u32,
         force: bool,
     ) -> Result<CompactStats, StoreError> {
+        self.compact_with_cancellable(min_reclaim_percent, force, &CancelToken::new(), &mut |_| {})
+    }
+
+    /// [`compact_with`](Self::compact_with) with cooperative cancellation
+    /// and a progress callback for its copy (issue #366,
+    /// `V2Store::compact_with_cancellable`). A cancelled compact fails with
+    /// `StoreError::Cancelled`, its temp copy removed and the store file
+    /// untouched; the slot reopens the file (as after any failed compact),
+    /// so the server keeps serving until whatever cancelled it (a shutdown,
+    /// a snapshot install) takes the write lock.
+    pub fn compact_with_cancellable(
+        &self,
+        min_reclaim_percent: u32,
+        force: bool,
+        cancel: &CancelToken,
+        progress: &mut dyn FnMut(&ExportProgress),
+    ) -> Result<CompactStats, StoreError> {
         self.file_based("compact")?;
         let stats = if force {
-            self.replace(|store| store.compact_with(min_reclaim_percent, true))?
+            self.replace(|store| {
+                store.compact_with_cancellable(min_reclaim_percent, true, cancel, progress)
+            })?
         } else {
             let g = self
                 .store
@@ -605,7 +645,9 @@ impl StoreSlot {
                 }
                 // Decided again under the write lock, after the handles
                 // are drained.
-                self.replace(|store| store.compact_with(min_reclaim_percent, false))?
+                self.replace(|store| {
+                    store.compact_with_cancellable(min_reclaim_percent, false, cancel, progress)
+                })?
             }
         };
         let pct = graph_store::CompactEstimate {

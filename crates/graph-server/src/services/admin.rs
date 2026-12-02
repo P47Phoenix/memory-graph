@@ -68,6 +68,31 @@ pub struct AdminService {
     pub ctx: Arc<Ctx>,
 }
 
+impl AdminService {
+    /// A running copy's progress (a snapshot build, issue #337, or a
+    /// compact, issue #366) as `cluster status` shows it, with the stall
+    /// check of issue #339.
+    fn progress_message(
+        &self,
+        p: crate::raft::snapshot_dir::BuildProgress,
+    ) -> pb::SnapshotBuildProgress {
+        let stalled_for = p.stalled_for(self.ctx.raft.snapshots.stall_warn());
+        pb::SnapshotBuildProgress {
+            stalled: stalled_for.is_some(),
+            stalled_for_secs: stalled_for.map_or(0, |d| d.as_secs()),
+            written_bytes: p.export.bytes_written,
+            store_bytes: p.store_bytes,
+            approx_percent: p.approx_percent() as u32,
+            elapsed_secs: p.started.elapsed().as_secs(),
+            tables_done: p.export.tables_done,
+            tables_total: p.export.tables_total,
+            rows_written: p.export.rows_written,
+            rows_total: p.export.rows_total,
+            table: p.export.table,
+        }
+    }
+}
+
 /// How long `TriggerSnapshot` waits for the build.
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(600);
 
@@ -888,6 +913,11 @@ impl pb::admin_server::Admin for AdminService {
         let m = self.ctx.raft.metrics();
         let leader = self.ctx.raft.leader();
         let snaps = Arc::clone(&self.ctx.raft.snapshots);
+        let applied_marker = m.last_applied.as_ref().map(|l| graph_store::RaftMarker {
+            term: l.leader_id.term,
+            index: l.index,
+            node_id: l.leader_id.node_id,
+        });
         let (marker, snapshots, snapshot_kind) = self
             .ctx
             .blocking(move |slot| {
@@ -895,13 +925,21 @@ impl pb::admin_server::Admin for AdminService {
                     .current()
                     .map(|(side, _)| side.kind.to_string())
                     .unwrap_or_default();
-                slot.with_store(|s| {
-                    Ok::<_, StoreError>((
-                        s.raft_marker()?,
-                        graph_store::Store::snapshot_stats(s),
-                        kind,
-                    ))
-                })
+                let read = |s: &graph_store::V2Store| {
+                    Ok::<_, StoreError>((s.raft_marker()?, graph_store::Store::snapshot_stats(s)))
+                };
+                // Issue #366: a compact holds the write lock for its whole
+                // copy; status must answer meanwhile (it shows the compact's
+                // progress). Nothing is applied during a compact, so the
+                // applied index is Raft's own, and no handle is open (the
+                // compact dropped them).
+                let compacting = snaps.compact_progress().is_some();
+                let (marker, stats) = match compacting.then(|| slot.try_with_store(read)) {
+                    Some(None) => (applied_marker, Default::default()),
+                    Some(Some(r)) => r?,
+                    None => slot.with_store(read)?,
+                };
+                Ok((marker, stats, kind))
             })
             .await?;
         let applied = m.last_applied.as_ref().map_or(0, |l| l.index);
@@ -982,22 +1020,18 @@ impl pb::admin_server::Admin for AdminService {
             disk_stall_message: self.ctx.raft.disk_stall.current().unwrap_or_default(),
             snapshot_blocked: self.ctx.raft.snapshots.blocked().unwrap_or_default(),
             snapshot_kind,
-            snapshot_build: self.ctx.raft.snapshots.build_progress().map(|p| {
-                let stalled_for = p.stalled_for(self.ctx.raft.snapshots.stall_warn());
-                pb::SnapshotBuildProgress {
-                    stalled: stalled_for.is_some(),
-                    stalled_for_secs: stalled_for.map_or(0, |d| d.as_secs()),
-                    written_bytes: p.export.bytes_written,
-                    store_bytes: p.store_bytes,
-                    approx_percent: p.approx_percent() as u32,
-                    elapsed_secs: p.started.elapsed().as_secs(),
-                    tables_done: p.export.tables_done,
-                    tables_total: p.export.tables_total,
-                    rows_written: p.export.rows_written,
-                    rows_total: p.export.rows_total,
-                    table: p.export.table,
-                }
-            }),
+            snapshot_build: self
+                .ctx
+                .raft
+                .snapshots
+                .build_progress()
+                .map(|p| self.progress_message(p)),
+            compact: self
+                .ctx
+                .raft
+                .snapshots
+                .compact_progress()
+                .map(|p| self.progress_message(p)),
             policy_hash: self.ctx.auth.policy_hash(),
             mcp_addr: self
                 .ctx
@@ -1062,9 +1096,16 @@ impl pb::admin_server::Admin for AdminService {
             Some(min) => (min, req.force),
             None => (0, true),
         };
+        // Issue #366: cancellable (shutdown, a snapshot install) and shown
+        // in `cluster status` while it copies.
+        let snaps = Arc::clone(&self.ctx.raft.snapshots);
         let stats = self
             .ctx
-            .blocking(move |slot| slot.compact_with(min, force))
+            .blocking(move |slot| {
+                snaps.run_compact(slot.path(), |cancel, progress| {
+                    slot.compact_with_cancellable(min, force, cancel, progress)
+                })
+            })
             .await?;
         Ok(Response::new(pb::CompactResponse {
             stats: Some(stats.into()),
