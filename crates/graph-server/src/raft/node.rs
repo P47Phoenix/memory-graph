@@ -1423,8 +1423,9 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
 /// The policy's byte trigger with the store size it scales with (issue
 /// #338): the store file's length is read at most once per [`POLICY_TICK`]
 /// (the policy wakes on every append and apply), and not at all with
-/// scaling off. The effective trigger is logged at the first reading and
-/// again whenever it moves by an eighth or more since it was last logged.
+/// scaling off. The effective trigger is logged at the first reading (with
+/// scaling off, the floor once) and again whenever it moves by an eighth or
+/// more since it was last logged.
 #[derive(Debug, Clone)]
 struct BytesTrigger {
     floor: u64,
@@ -1451,6 +1452,14 @@ impl BytesTrigger {
     /// when the last reading is [`POLICY_TICK`] old (or there is none).
     fn current(&mut self, now: std::time::Instant, store_bytes: impl FnOnce() -> u64) -> u64 {
         if self.percent == 0 {
+            if self.logged.is_none() {
+                tracing::info!(
+                    trigger_bytes = self.floor,
+                    "snapshot policy: a snapshot is built once the log above the last one holds \
+                     trigger_bytes (--snapshot-log-bytes; --snapshot-log-fraction 0)"
+                );
+                self.logged = Some(self.floor);
+            }
             return self.floor;
         }
         if self
