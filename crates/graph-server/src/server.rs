@@ -407,20 +407,21 @@ pub fn warn_reference_mode(
     if mode != SnapshotMode::Reference {
         return;
     }
+    // A reference server with a backup location backs up with
+    // `--backup-on none` (`resolve_snapshot_mode` refuses references with a
+    // backup per build), so `--backup-on` is not worth a field.
     let backup_configured = backup.is_some();
-    let backup_on = backup.map(|b| b.on.to_string()).unwrap_or_default();
     if backup_configured {
         tracing::warn!(
             mode = %mode,
             log_keep_entries = settings.log_keep_entries,
             backup_configured,
-            backup_on = %backup_on,
             "reference snapshots: no independent local copy of the store is kept (the \
              snapshot is metadata pointing at the live store) and the Raft log is purged up to \
              it, so recent writes cannot be checked or replayed from the log before a backup, \
              and a damaged store file has no local copy or log to recover from; take backups \
-             regularly (cluster snapshot --upload or --out), or use --snapshot-mode copy or a \
-             larger --log-keep-entries"
+             regularly (cluster snapshot --upload or --out), or use --snapshot-mode copy (or \
+             serve --data-dir for a real server)"
         );
     } else {
         tracing::warn!(
@@ -431,10 +432,9 @@ pub fn warn_reference_mode(
              store is kept (the snapshot is metadata pointing at the live store) and the Raft \
              log is purged up to it, so recent writes cannot be checked or replayed from the \
              log before a backup, and if the store file is damaged there is nothing local to \
-             recover from and no backup either; take backups (cluster snapshot --out, \
-             --backup-url with --snapshot-mode copy, or --backup-url --backup-on none with \
-             cluster snapshot --upload), or use --snapshot-mode copy or a larger \
-             --log-keep-entries"
+             recover from and no backup either; take backups (cluster snapshot --out, or \
+             --backup-url, which switches a --db server to copy snapshots and backs up every \
+             build), or use --snapshot-mode copy (or serve --data-dir for a real server)"
         );
     }
 }

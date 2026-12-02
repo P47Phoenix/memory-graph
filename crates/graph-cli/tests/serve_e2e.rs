@@ -1717,7 +1717,11 @@ fn reference_mode_warns_about_its_risks_at_start() {
                     && w.contains("\"level\":\"WARN\"")
                     && w.contains("\"log_keep_entries\":0")
                     && w.contains(&format!("\"backup_configured\":{}", !extra.is_empty()))
-                    && w.contains("--snapshot-mode copy"),
+                    && w.contains("--snapshot-mode copy")
+                    && !w.contains("--log-keep-entries")
+                    && !w.contains("backup_on")
+                    && !w.contains(&url)
+                    && !w.contains(&backups.display().to_string()),
                 "{extra:?}: {w}"
             );
         } else {
