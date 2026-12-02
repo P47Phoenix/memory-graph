@@ -91,4 +91,10 @@ DOC_LINKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check-doc-
 for args in (["--self-test"], []):
     r = subprocess.run([sys.executable, DOC_LINKS, *args], cwd=ROOT, capture_output=True, text=True)
     assert r.returncode == 0, f"check-doc-links.py {' '.join(args)} failed:\n{r.stdout}{r.stderr}"
+# Test binds: no test listens on a non-loopback address outside
+# graph_server::testing::wildcard_listen (Windows firewall prompts; docs/testing.md).
+TEST_BINDS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check-test-binds.py")
+for args in (["--self-test"], []):
+    r = subprocess.run([sys.executable, TEST_BINDS, *args], cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 0, f"check-test-binds.py {' '.join(args)} failed:\n{r.stdout}{r.stderr}"
 print("gate tests passed")

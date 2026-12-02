@@ -75,16 +75,28 @@ fn status_reports_the_bound_address() {
 fn a_non_loopback_bind_is_refused_without_allow_remote() {
     let d = tempfile::tempdir().unwrap();
     let db = d.path().join("g.redb");
+    // Refused before any port is opened (no socket, so no firewall prompt
+    // either): the gRPC address is taken, so had the server tried to listen
+    // first, the error would be about that port instead.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = taken.local_addr().unwrap();
     let e = TestServer::try_start_with(&db, rust(), |c| {
-        c.mcp = Some(McpConfig::new("0.0.0.0:0".parse().unwrap()))
+        c.listen = busy;
+        c.mcp = Some(McpConfig::new("0.0.0.0:0".parse().unwrap())) // wildcard-ok: refused before bind
     })
     .err()
     .expect("refused");
     assert!(e.to_string().contains("--mcp-allow-remote"), "{e}");
     assert!(!db.exists(), "refused before anything is written");
+    drop(taken);
     // With the flag it starts; the Host check is left to the operator's
-    // proxy on a non-loopback bind.
-    let mut m = McpConfig::new("0.0.0.0:0".parse().unwrap());
+    // proxy on a non-loopback bind. That needs a real wildcard listener.
+    let Some(wildcard) = graph_server::testing::wildcard_listen(
+        "a_non_loopback_bind_is_refused_without_allow_remote (the allowed start)",
+    ) else {
+        return;
+    };
+    let mut m = McpConfig::new(wildcard);
     m.allow_remote = true;
     let srv = TestServer::try_start_with(&db, rust(), |c| c.mcp = Some(m)).unwrap();
     let port = srv.running().unwrap().mcp_addr.unwrap().port();

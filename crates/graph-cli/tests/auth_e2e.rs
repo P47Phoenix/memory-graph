@@ -301,36 +301,69 @@ fn auth_needs_loopback_unless_insecure_transport() {
             .args(extra);
         c
     };
-    let o = serve("0.0.0.0:0", &[]).output().unwrap();
+    // Both refused before any port is opened, so no firewall prompt.
+    let o = serve("0.0.0.0:0", &[]).output().unwrap(); // wildcard-ok: refused before bind
     assert!(!o.status.success());
     assert!(text(&o).contains("--insecure-transport"), "{}", text(&o));
-    let o = serve("127.0.0.1:0", &["--metrics-listen", "0.0.0.0:0"])
+    let o = serve("127.0.0.1:0", &["--metrics-listen", "0.0.0.0:0"]) // wildcard-ok: refused before bind
         .output()
         .unwrap();
     assert!(!o.status.success());
     assert!(text(&o).contains("--metrics-listen"), "{}", text(&o));
-    // A wildcard bind starts with the flag (the listening line is enough:
-    // the readiness probe would dial the wildcard address).
-    let mut child = serve("0.0.0.0:0", &["--insecure-transport"])
+    // A non-loopback --advertise starts with the flag, and is warned about,
+    // while listening on loopback only: the same guard, with no wildcard
+    // listener, so it runs everywhere. 192.0.2.1 is TEST-NET-1 (RFC 5737);
+    // nothing dials it in a cluster of one.
+    let (line, warned) = started(serve(
+        "127.0.0.1:0",
+        &["--advertise", "192.0.2.1:7000", "--insecure-transport"],
+    ));
+    assert!(line, "--insecure-transport did not start");
+    assert!(warned, "no --insecure-transport warning on stderr");
+    // A wildcard bind starts with the flag too (the listening line is
+    // enough: the readiness probe would dial the wildcard address).
+    if let Some(wildcard) = graph_server::testing::wildcard_listen(
+        "auth_needs_loopback_unless_insecure_transport (the wildcard start)",
+    ) {
+        let (line, warned) = started(serve(&wildcard.to_string(), &["--insecure-transport"]));
+        assert!(line, "--insecure-transport did not start on {wildcard}");
+        assert!(warned, "no --insecure-transport warning on stderr");
+    }
+}
+
+/// Spawn `c`, wait for its listening line (and the `--insecure-transport`
+/// warning before it, on stderr), then kill it: whether each was seen.
+fn started(mut c: Command) -> (bool, bool) {
+    let mut child = c
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let out = child.stdout.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-            if line.contains("listening on") {
-                let _ = tx.send(line);
-                return;
+    let watch = |r: Box<dyn std::io::Read + Send>, needle: &'static str| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(r).lines().map_while(Result::ok) {
+                if line.contains(needle) {
+                    let _ = tx.send(());
+                }
             }
-        }
-    });
-    let line = rx.recv_timeout(std::time::Duration::from_secs(120));
+        });
+        rx
+    };
+    let out = watch(Box::new(child.stdout.take().unwrap()), "listening on");
+    let err = watch(
+        Box::new(child.stderr.take().unwrap()),
+        "WARNING: --insecure-transport",
+    );
+    let wait = std::time::Duration::from_secs(120);
+    let line = out.recv_timeout(wait).is_ok();
+    // The warning is printed before anything is bound, so by now it is in
+    // the pipe; a short wait is plenty.
+    let warned = line && err.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
     let _ = child.kill();
     let _ = child.wait();
-    assert!(line.is_ok(), "--insecure-transport did not start");
+    (line, warned)
 }
 
 /// ADR 0012 D8 (issue #300): a proxy in front of the server that refuses

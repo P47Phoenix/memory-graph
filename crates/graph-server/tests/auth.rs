@@ -690,7 +690,8 @@ fn insecure_transport_matrix() {
     for ok in ["127.0.0.1:7000", "[::1]:7000", "127.5.6.7:1"] {
         assert!(check_transport(&base(ok), true).is_ok(), "{ok}");
     }
-    for bad in ["0.0.0.0:7000", "[::]:7000", "192.168.1.10:7000"] {
+    let exposed = ["0.0.0.0:7000", "[::]:7000", "192.168.1.10:7000"]; // wildcard-ok: pure check_transport, no socket
+    for bad in exposed {
         let e = check_transport(&base(bad), true).unwrap_err().to_string();
         assert!(e.contains("--insecure-transport"), "{e}");
         assert!(
@@ -705,23 +706,23 @@ fn insecure_transport_matrix() {
     let cases: Vec<(&str, Tweak)> = vec![
         (
             "--advertise",
-            Box::new(|c| c.advertise = Some("10.0.0.1:7000".into())),
+            Box::new(|c| c.advertise = Some("10.0.0.1:7000".into())), // wildcard-ok: pure check_transport, no socket
         ),
         (
             "--advertise",
-            Box::new(|c| c.advertise = Some("[::]:7000".into())),
+            Box::new(|c| c.advertise = Some("[::]:7000".into())), // wildcard-ok: pure check_transport, no socket
         ),
         (
             "--mcp-listen",
             Box::new(|c| {
                 c.mcp = Some(graph_server::mcp::McpConfig::new(
-                    "0.0.0.0:7001".parse().unwrap(),
+                    "0.0.0.0:7001".parse().unwrap(), // wildcard-ok: pure check_transport, no socket
                 ))
             }),
         ),
         (
             "--metrics-listen",
-            Box::new(|c| c.metrics_listen = Some("192.168.1.10:9000".parse().unwrap())),
+            Box::new(|c| c.metrics_listen = Some("192.168.1.10:9000".parse().unwrap())), // wildcard-ok: pure check_transport, no socket
         ),
     ];
     for (flag, set) in &cases {
@@ -741,6 +742,49 @@ fn insecure_transport_matrix() {
         let mut c = base("127.0.0.1:7000");
         c.advertise = Some(ok.into());
         assert!(check_transport(&c, true).is_ok(), "{ok}");
+    }
+}
+
+/// The transport guard refuses a non-loopback listener before any port is
+/// opened (so a refused start never raises a Windows firewall prompt): the
+/// gRPC address is taken, so had the server tried to listen first, the
+/// error would be about that port instead.
+#[test]
+fn the_transport_guard_refuses_before_any_port_is_opened() {
+    let f = AuthFixture::new();
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = taken.local_addr().unwrap();
+    type Tweak = Box<dyn Fn(&mut ServeConfig)>;
+    let cases: Vec<(&str, Tweak)> = vec![
+        (
+            "--metrics-listen",
+            Box::new(|c| c.metrics_listen = Some("0.0.0.0:0".parse().unwrap())), // wildcard-ok: refused before bind
+        ),
+        (
+            "--mcp-listen",
+            Box::new(|c| {
+                c.mcp = Some(graph_server::mcp::McpConfig::new(
+                    "0.0.0.0:0".parse().unwrap(), // wildcard-ok: refused before bind
+                ))
+            }),
+        ),
+    ];
+    for (flag, set) in &cases {
+        let e = TestServer::try_start_with(&db, rust(), |c| {
+            c.auth = f.config();
+            c.listen = busy;
+            set(c);
+        })
+        .err()
+        .expect("refused");
+        let e = e.to_string();
+        assert!(
+            e.contains(flag) && e.contains("--insecure-transport"),
+            "{flag}: {e}"
+        );
+        assert!(!db.exists(), "{flag}: refused before anything is written");
     }
 }
 

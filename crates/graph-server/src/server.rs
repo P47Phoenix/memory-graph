@@ -578,6 +578,11 @@ pub async fn start(
     // misconfigured node never talks to its peers.
     let auth = crate::auth::Auth::load(&cfg.auth, cfg.data_dir.is_some())?;
     check_transport(&cfg, auth.enabled())?;
+    // `--mcp-listen` (ADR 0005 D4): loopback unless allowed, refused before
+    // any port is opened.
+    if let Some(m) = &cfg.mcp {
+        crate::mcp::check_bind(m)?;
+    }
     // `--bootstrap-or-join` becomes a bootstrap or a join first (ordinal
     // 0 on an empty directory asks its siblings; a lost volume must not
     // create a second cluster).
@@ -670,11 +675,10 @@ pub async fn start(
         ),
         None => None,
     };
-    // `--mcp-listen` (ADR 0005 D4): loopback unless allowed, bound before
-    // anything is written like the other listeners.
+    // `--mcp-listen`: checked above, bound before anything is written like
+    // the other listeners.
     let mcp_listener = match &cfg.mcp {
         Some(m) => {
-            crate::mcp::check_bind(m)?;
             let l = TcpListener::bind(m.listen)
                 .await
                 .map_err(|e| io_err(&format!("cannot listen on {} (--mcp-listen)", m.listen), e))?;

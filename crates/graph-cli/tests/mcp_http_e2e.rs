@@ -160,15 +160,22 @@ fn a_non_loopback_mcp_listen_needs_allow_remote_and_warns() {
     let o = cmd()
         .args(["serve", "--db"])
         .arg(&db)
-        .args(["--listen", "127.0.0.1:0", "--mcp-listen", "0.0.0.0:0"])
+        // Refused before any port is opened, so no firewall prompt.
+        .args(["--listen", "127.0.0.1:0", "--mcp-listen", "0.0.0.0:0"]) // wildcard-ok: refused before bind
         .output()
         .unwrap();
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("--mcp-allow-remote"), "{err}");
-    // With the flag: it starts, and says so on stderr at every start.
+    // With the flag: it starts, and says so on stderr at every start. The
+    // warning keys on the flag, not on the address, so where a wildcard bind
+    // is not allowed (a local Windows run) it is checked on loopback.
+    let listen = graph_server::testing::wildcard_listen(
+        "a_non_loopback_mcp_listen_needs_allow_remote_and_warns (checked on 127.0.0.1)",
+    )
+    .map_or_else(|| "127.0.0.1:0".to_string(), |a| a.to_string());
     for _ in 0..2 {
-        let s = serve(&db, &["--mcp-listen", "0.0.0.0:0", "--mcp-allow-remote"]);
+        let s = serve(&db, &["--mcp-listen", &listen, "--mcp-allow-remote"]);
         assert!(s.mcp.is_some());
         let warned = (0..200).any(|_| {
             s.stderr
