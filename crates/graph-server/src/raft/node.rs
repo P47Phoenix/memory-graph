@@ -14,7 +14,8 @@ use crate::slot::StoreSlot;
 use graph_store::StoreError;
 use openraft::error::{CheckIsLeaderError, ClientWriteError, RaftError};
 use openraft::impls::BasicNode;
-use openraft::{Config, Raft, RaftMetrics, ServerState, SnapshotPolicy};
+use openraft::storage::RaftLogStorage;
+use openraft::{Config, Raft, RaftMetrics, ServerState, SnapshotPolicy, Vote};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -26,6 +27,18 @@ pub const NO_LEADER_RETRY_MS: u64 = 200;
 /// The refusal of a membership change on a `--db` server (ADR 0014).
 pub const SINGLE_NODE_REFUSAL: &str =
     "a --db server is a cluster of one; use --data-dir to add nodes";
+
+/// The start of the refusal of a member added (or promoted) by a leader
+/// whose purged Raft log no snapshot covers (issue #354).
+pub const SNAPSHOT_GAP_REFUSAL: &str = "this node's Raft log is purged and no snapshot covers \
+     it (the disk guard refused the build), so it cannot send a new member a snapshot";
+
+/// The purge point when no snapshot reaches it (issue #354): `purged` and
+/// `snapshot` are log indices, as openraft's metrics hold them.
+pub fn uncovered_purge(purged: Option<u64>, snapshot: Option<u64>) -> Option<u64> {
+    let p = purged?;
+    snapshot.is_none_or(|s| s < p).then_some(p)
+}
 
 /// How long a blocking `AddLearner` waits for the learner to catch up.
 pub const ADD_LEARNER_CATCH_UP: Duration = Duration::from_secs(60);
@@ -323,6 +336,13 @@ pub struct RaftNode {
     /// up, gets the old leader's vote. Taken with a compare-exchange: one
     /// transfer at a time.
     pub transferring: Arc<AtomicBool>,
+    /// Whether openraft's elections are on, as [`sync_elect`](Self::sync_elect)
+    /// last set them (issue #354).
+    elect_on: Arc<AtomicBool>,
+    /// Serializes [`sync_elect`](Self::sync_elect).
+    elect_lock: Arc<std::sync::Mutex<()>>,
+    /// Elections are off because of the gap (for the "back on" log line).
+    gap_off: Arc<AtomicBool>,
     /// Proposals (writes and membership changes) between their check of
     /// `transferring` and their end: a transfer waits for zero after it
     /// set the flag, so no entry can be appended behind its back.
@@ -662,6 +682,43 @@ impl RaftNode {
             .await
             .map_err(fatal)??;
         }
+        // Issue #354: no campaign from the first tick when the log is
+        // purged and no snapshot on disk covers it (openraft's own rebuild
+        // inside `Raft::new` may still fix that; `sync_elect`, from the
+        // snapshot policy, turns elections back on once a snapshot covers
+        // the purge point, or at once for a sole voter).
+        let elect_at_start = {
+            let purged = log_store.last_purged_index()?;
+            let snap = p
+                .snapshots
+                .current_snapshot()
+                .and_then(|s| s.meta.last_log_id.map(|l| l.index));
+            uncovered_purge(purged, snap).is_none()
+        };
+        // openraft restores a committed self-vote as leadership inside
+        // `Raft::new` and starts replicating at once, before anything above
+        // could stop it: an ex-leader in that state would send a lagging
+        // peer the snapshot it does not have. Save the same vote back
+        // uncommitted (same term, same candidate: no new promise to anyone),
+        // so it starts as a follower with elections off. A sole voter
+        // campaigns again just below and wins alone.
+        if !elect_at_start {
+            let mut ls = log_store.clone();
+            if let Some(v) = ls.read_vote().await.map_err(fatal)? {
+                if v.is_committed() && v.leader_id().voted_for() == Some(p.node_id) {
+                    let down = Vote::new(v.leader_id().get_term(), p.node_id);
+                    ls.save_vote(&down).await.map_err(fatal)?;
+                    tracing::warn!(
+                        term = down.leader_id().get_term(),
+                        "not resuming as leader: the Raft log is purged and no snapshot                          covers it; starting as a follower"
+                    );
+                }
+            }
+        }
+        let config = Config {
+            enable_elect: elect_at_start,
+            ..config
+        };
         let sm = StoreStateMachine::new(Arc::clone(&p.slot), Arc::clone(&p.snapshots))
             .with_failpoints(p.failpoints)
             .with_disk_stall(disk_stall.clone())
@@ -707,6 +764,9 @@ impl RaftNode {
             withhold_leader: false,
             settings: s,
             transferring: Arc::new(AtomicBool::new(false)),
+            elect_on: Arc::new(AtomicBool::new(elect_at_start)),
+            elect_lock: Arc::default(),
+            gap_off: Arc::new(AtomicBool::new(!elect_at_start)),
             in_flight: Arc::new(AtomicUsize::new(0)),
             hold_proposal: None,
             read_index_waits: Arc::default(),
@@ -858,6 +918,74 @@ impl RaftNode {
             return Err(StoreError::Rejected(SINGLE_NODE_REFUSAL.into()));
         }
         Ok(())
+    }
+
+    /// The index this node's Raft log is purged up to, when no snapshot
+    /// covers it (issue #354): the snapshots folder was missing or stale at
+    /// start-up and the disk guard refused the rebuild. openraft chooses a
+    /// snapshot for any peer behind the purge point and stops its Raft core
+    /// ("snapshot not found") when there is none, so such a node must not
+    /// lead a cluster with other members, nor add one, until the snapshot
+    /// policy has built the snapshot.
+    pub fn snapshot_gap(&self) -> Option<u64> {
+        let m = self.metrics();
+        uncovered_purge(m.purged.map(|l| l.index), m.snapshot.map(|l| l.index))
+    }
+
+    /// Whether this node may campaign: not while [`snapshot_gap`](Self::snapshot_gap)
+    /// holds and other voters exist (a sole voter has nobody to send a
+    /// snapshot to, and nobody else to lead), nor during a leadership
+    /// transfer away from it.
+    pub(crate) fn may_campaign(&self) -> bool {
+        !self.transferring.load(Ordering::SeqCst)
+            && (self.snapshot_gap().is_none() || self.sole_voter())
+    }
+
+    /// Switch openraft's elections to [`may_campaign`](Self::may_campaign)
+    /// when that changes, logging a change the gap caused. Only a change is
+    /// written: the snapshot policy calls this on every metrics change, and
+    /// must not undo an `elect(false)` someone else set on a healthy node.
+    pub(crate) fn sync_elect(&self) {
+        // One at a time: a transfer starting between the read and the
+        // switch must not have its "off" overwritten.
+        let _g = self
+            .elect_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let on = self.may_campaign();
+        if self.elect_on.swap(on, Ordering::SeqCst) == on {
+            return;
+        }
+        self.raft.runtime_config().elect(on);
+        if self.transferring.load(Ordering::SeqCst) {
+            return;
+        }
+        if on {
+            if self.gap_off.swap(false, Ordering::SeqCst) {
+                tracing::info!("elections back on: a snapshot covers the purged Raft log");
+            }
+        } else {
+            self.gap_off.store(true, Ordering::SeqCst);
+            tracing::warn!(
+                purged = self.snapshot_gap().unwrap_or(0),
+                "not campaigning: the Raft log is purged and no snapshot covers it \
+                 (the disk guard refused the build); this node could not send a lagging \
+                 member a snapshot. Free disk space so the snapshot policy can build one"
+            );
+        }
+    }
+
+    /// The refusal of a change that adds a member (or a voter) while
+    /// [`snapshot_gap`](Self::snapshot_gap) holds: the new member needs a
+    /// snapshot this node does not have (issue #354).
+    fn adding_allowed(&self) -> Result<(), StoreError> {
+        match self.snapshot_gap() {
+            Some(p) => Err(StoreError::Rejected(format!(
+                "{SNAPSHOT_GAP_REFUSAL} (purged up to index {p}); free disk space so the \
+                 snapshot policy can build one (see `cluster status`), then retry"
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn proposal(&self) -> Result<InFlight, StoreError> {
@@ -1080,6 +1208,7 @@ impl RaftNode {
         blocking: bool,
     ) -> Result<u64, StoreError> {
         self.membership_change_allowed()?;
+        self.adding_allowed()?;
         let hold = (self.proposal()?, self.tick_hold());
         // openraft's own `blocking` waits only its default half second and
         // then answers success whatever the learner's state, so the wait
@@ -1121,6 +1250,7 @@ impl RaftNode {
     /// Returns the final membership entry's index.
     pub async fn change_membership(&self, voters: BTreeSet<NodeId>) -> Result<u64, StoreError> {
         self.membership_change_allowed()?;
+        self.adding_allowed()?;
         let hold = (self.proposal()?, self.tick_hold());
         let r = committed(self.spawn_holding(hold, |raft| async move {
             raft.change_membership(voters, true).await
@@ -1135,6 +1265,7 @@ impl RaftNode {
     /// both take effect. Returns the final membership entry's index.
     pub async fn promote(&self, id: NodeId) -> Result<u64, StoreError> {
         self.membership_change_allowed()?;
+        self.adding_allowed()?;
         let hold = (self.proposal()?, self.tick_hold());
         let change = openraft::ChangeMembers::AddVoterIds(BTreeSet::from([id]));
         let r = committed(self.spawn_holding(hold, |raft| async move {
@@ -1427,6 +1558,9 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
         if !running {
             return;
         }
+        // Issue #354: no campaign while no snapshot covers the purged log.
+        node.sync_elect();
+        let gap = node.snapshot_gap().is_some();
         if counted.stale(snap.unwrap_or(0), applied) {
             // Not a reset to "now" on a new snapshot: the entries applied
             // above it (appended while it was built) still count
@@ -1543,7 +1677,10 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
         // it: a lagging apply (or a byte limit of 0 from a library caller)
         // never makes the same snapshot due again, which would rebuild it
         // after every SNAPSHOT_RETRY.
-        let due = applied > snap.unwrap_or(0) && (since >= entries || bytes >= trigger_bytes);
+        // A purged log no snapshot covers (issue #354) needs one now,
+        // whatever the triggers say: the node does not campaign until then.
+        let due =
+            applied > snap.unwrap_or(0) && (gap || since >= entries || bytes >= trigger_bytes);
         if !due {
             // Nothing to retry (a snapshot arrived some other way).
             if disk_refused {
@@ -1581,6 +1718,12 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
                 Err(e) => {
                     if !disk_refused {
                         tracing::warn!(error = %e, "snapshot postponed");
+                        if let Some(p) = node.snapshot_gap() {
+                            tracing::warn!(
+                                purged = p,
+                                "not campaigning: the Raft log is purged and no snapshot                                  covers it (the disk guard refused the build); this node could                                  not send a lagging member a snapshot. Free disk space so the                                  snapshot policy can build one"
+                            );
+                        }
                         disk_refused = true;
                         node.snapshots
                             .set_blocked(Some(format!("snapshot postponed: {e}")));

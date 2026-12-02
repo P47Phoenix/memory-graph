@@ -417,7 +417,9 @@ impl<'a> TransferGuard<'a> {
                 "a leadership transfer is already in progress; wait for it to end".into(),
             ));
         }
-        ctx.raft.raft.runtime_config().elect(false);
+        // Off for the transfer (`sync_elect` reads the flag under its lock,
+        // so a concurrent call cannot turn them back on).
+        ctx.raft.sync_elect();
         Ok(Self { ctx })
     }
 }
@@ -426,8 +428,9 @@ impl Drop for TransferGuard<'_> {
     fn drop(&mut self) {
         let rc = self.ctx.raft.raft.runtime_config();
         rc.heartbeat(true);
-        rc.elect(true);
         self.ctx.raft.transferring.store(false, Ordering::SeqCst);
+        // Back on, unless no snapshot covers the purged log (issue #354).
+        self.ctx.raft.sync_elect();
     }
 }
 
@@ -962,6 +965,10 @@ impl pb::admin_server::Admin for AdminService {
             role: role(m.state).into(),
             snapshot_index: m.snapshot.map_or(0, |s| s.index),
             purged_index: m.purged.map_or(0, |p| p.index),
+            snapshot_gap: crate::raft::node::uncovered_purge(
+                m.purged.map(|l| l.index),
+                m.snapshot.map(|l| l.index),
+            ),
             members: members_of(&self.ctx),
             replication,
             log_bytes: self.ctx.raft.log_bytes(),
@@ -1207,6 +1214,15 @@ impl pb::admin_server::Admin for AdminService {
         // (each persisted with an fsync on the voter) came back, so while
         // an election it started is younger than `ELECT_SETTLE` the request
         // is a no-op.
+        if let Some(p) = self.ctx.raft.snapshot_gap() {
+            // Issue #354: as leader it could not send a lagging member a
+            // snapshot; the transfer is refused and leadership stays put.
+            return Err(Status::failed_precondition(format!(
+                "{} (purged up to index {p}); it does not take leadership \
+                 until the snapshot policy has built one",
+                crate::raft::node::SNAPSHOT_GAP_REFUSAL
+            )));
+        }
         {
             let mut last = self
                 .ctx

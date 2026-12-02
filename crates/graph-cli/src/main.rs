@@ -2137,6 +2137,7 @@ fn run() -> Result<i32> {
                                     "data_dir": st.data_dir,
                                     "snapshot_index": st.snapshot_index,
                                     "purged_index": st.purged_index,
+                                    "snapshot_gap": st.snapshot_gap,
                                     "log_bytes": st.log_bytes,
                                     "store_bytes": st.store_bytes,
                                     "writes_forwarded_total": st.writes_forwarded_total,
@@ -2255,6 +2256,11 @@ fn run() -> Result<i32> {
                             st.log_bytes,
                             st.store_bytes
                         );
+                        if let Some(p) = st.snapshot_gap {
+                            out!(
+                                "  gap       the log is purged up to {p} and no snapshot covers                                  it: this node does not campaign or add members until one is                                  built (free disk space)"
+                            );
+                        }
                         if let Some(b) = &st.snapshot_build {
                             out!("  building  {}", building_line(b));
                         }

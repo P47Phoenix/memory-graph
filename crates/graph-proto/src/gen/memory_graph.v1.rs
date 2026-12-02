@@ -3681,6 +3681,12 @@ pub struct StatusResponse {
     /// server predates the field).
     #[prost(message, optional, tag = "39")]
     pub snapshot_build: ::core::option::Option<SnapshotBuildProgress>,
+    /// Issue #354: the index the Raft log is purged up to when no snapshot
+    /// covers it (the disk guard refused the build). Such a node does not
+    /// campaign while other voters exist, and refuses new members, until the
+    /// snapshot is built; absent: no gap (or the server predates the field).
+    #[prost(uint64, optional, tag = "40")]
+    pub snapshot_gap: ::core::option::Option<u64>,
 }
 /// A running snapshot build's progress (issue #337).
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
