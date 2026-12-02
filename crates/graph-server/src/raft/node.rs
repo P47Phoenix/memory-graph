@@ -14,7 +14,8 @@ use crate::slot::StoreSlot;
 use graph_store::StoreError;
 use openraft::error::{CheckIsLeaderError, ClientWriteError, RaftError};
 use openraft::impls::BasicNode;
-use openraft::{Config, Raft, RaftMetrics, ServerState, SnapshotPolicy};
+use openraft::storage::RaftLogStorage;
+use openraft::{Config, Raft, RaftMetrics, ServerState, SnapshotPolicy, Vote};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -338,6 +339,8 @@ pub struct RaftNode {
     /// Whether openraft's elections are on, as [`sync_elect`](Self::sync_elect)
     /// last set them (issue #354).
     elect_on: Arc<AtomicBool>,
+    /// Serializes [`sync_elect`](Self::sync_elect).
+    elect_lock: Arc<std::sync::Mutex<()>>,
     /// Proposals (writes and membership changes) between their check of
     /// `transferring` and their end: a transfer waits for zero after it
     /// set the flag, so no entry can be appended behind its back.
@@ -690,6 +693,26 @@ impl RaftNode {
                 .and_then(|s| s.meta.last_log_id.map(|l| l.index));
             uncovered_purge(purged, snap).is_none()
         };
+        // openraft restores a committed self-vote as leadership inside
+        // `Raft::new` and starts replicating at once, before anything above
+        // could stop it: an ex-leader in that state would send a lagging
+        // peer the snapshot it does not have. Save the same vote back
+        // uncommitted (same term, same candidate: no new promise to anyone),
+        // so it starts as a follower with elections off. A sole voter
+        // campaigns again just below and wins alone.
+        if !elect_at_start {
+            let mut ls = log_store.clone();
+            if let Some(v) = ls.read_vote().await.map_err(fatal)? {
+                if v.is_committed() && v.leader_id().voted_for() == Some(p.node_id) {
+                    let down = Vote::new(v.leader_id().get_term(), p.node_id);
+                    ls.save_vote(&down).await.map_err(fatal)?;
+                    tracing::warn!(
+                        term = down.leader_id().get_term(),
+                        "not resuming as leader: the Raft log is purged and no snapshot                          covers it; starting as a follower"
+                    );
+                }
+            }
+        }
         let config = Config {
             enable_elect: elect_at_start,
             ..config
@@ -740,6 +763,7 @@ impl RaftNode {
             settings: s,
             transferring: Arc::new(AtomicBool::new(false)),
             elect_on: Arc::new(AtomicBool::new(elect_at_start)),
+            elect_lock: Arc::default(),
             in_flight: Arc::new(AtomicUsize::new(0)),
             hold_proposal: None,
             read_index_waits: Arc::default(),
@@ -917,6 +941,12 @@ impl RaftNode {
     /// Switch openraft's elections to [`may_campaign`](Self::may_campaign),
     /// logging a change.
     pub(crate) fn sync_elect(&self) {
+        // One at a time: a transfer starting between the read and the
+        // switch must not have its "off" overwritten.
+        let _g = self
+            .elect_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let on = self.may_campaign();
         if self.elect_on.swap(on, Ordering::SeqCst) != on {
             if on {
@@ -1676,6 +1706,12 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
                 Err(e) => {
                     if !disk_refused {
                         tracing::warn!(error = %e, "snapshot postponed");
+                        if let Some(p) = node.snapshot_gap() {
+                            tracing::warn!(
+                                purged = p,
+                                "not campaigning: the Raft log is purged and no snapshot                                  covers it (the disk guard refused the build); this node could                                  not send a lagging member a snapshot. Free disk space so the                                  snapshot policy can build one"
+                            );
+                        }
                         disk_refused = true;
                         node.snapshots
                             .set_blocked(Some(format!("snapshot postponed: {e}")));

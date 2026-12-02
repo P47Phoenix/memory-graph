@@ -180,3 +180,52 @@ fn a_node_without_a_snapshot_does_not_lead_a_lagging_follower() {
     assert!(running_ok(&tb, 1));
     assert!(running_ok(&tb, 3));
 }
+
+#[test]
+fn an_ex_leader_without_a_snapshot_restarts_as_a_follower() {
+    let _w = watchdog(
+        "an_ex_leader_without_a_snapshot_restarts_as_a_follower",
+        TEST_LIMIT,
+    );
+    let (mut tb, free) = testbed(3);
+    tb.form();
+    write(&tb, 0, 3);
+    let behind = tb.node(3).applied_index();
+    tb.node_mut(3).stop();
+    write(&tb, 3, 20);
+    wait_until("nodes 1 and 2 purged past node 3", || {
+        purged(&tb, 1) > behind && purged(&tb, 2) > behind
+    });
+    if tb.leader() != 1 {
+        tb.client(tb.leader()).admin_transfer_leader(1).unwrap();
+        wait_until("node 1 leads", || tb.leader() == 1);
+    }
+    // Node 2 goes down, then node 1, still leader with its committed vote:
+    // openraft would restore that leadership at its restart and replicate
+    // at once, before any campaign.
+    tb.node_mut(2).stop();
+    let m = tb.node(1).raft().unwrap().metrics();
+    assert_eq!(m.state, openraft::ServerState::Leader);
+    restart_without_snapshot(&mut tb, &free[&1], 1);
+    tb.node_mut(3).restart();
+    let quiet = Instant::now() + Duration::from_secs(4);
+    let mut led = false;
+    while Instant::now() < quiet {
+        assert!(running_ok(&tb, 1), "node 1 went fatal");
+        let m = tb.node(1).raft().unwrap().metrics();
+        led |= m.state == openraft::ServerState::Leader;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!led, "node 1 resumed as leader without a snapshot");
+    let st = tb.client(1).admin_status().unwrap();
+    assert!(st.snapshot_gap.is_some(), "the gap shows in the status");
+
+    free[&1].store(u64::MAX, Ordering::SeqCst);
+    wait_until("node 1 leads", || {
+        tb.node(1).raft().unwrap().metrics().state == openraft::ServerState::Leader
+    });
+    let last = tb.leader_last_log_index();
+    wait_until("node 3 caught up", || tb.node(3).applied_index() >= last);
+    assert!(running_ok(&tb, 1));
+    assert_eq!(tb.client(1).admin_status().unwrap().snapshot_gap, None);
+}

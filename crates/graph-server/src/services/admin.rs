@@ -417,7 +417,9 @@ impl<'a> TransferGuard<'a> {
                 "a leadership transfer is already in progress; wait for it to end".into(),
             ));
         }
-        ctx.raft.raft.runtime_config().elect(false);
+        // Off for the transfer (`sync_elect` reads the flag under its lock,
+        // so a concurrent call cannot turn them back on).
+        ctx.raft.sync_elect();
         Ok(Self { ctx })
     }
 }
@@ -963,6 +965,10 @@ impl pb::admin_server::Admin for AdminService {
             role: role(m.state).into(),
             snapshot_index: m.snapshot.map_or(0, |s| s.index),
             purged_index: m.purged.map_or(0, |p| p.index),
+            snapshot_gap: crate::raft::node::uncovered_purge(
+                m.purged.map(|l| l.index),
+                m.snapshot.map(|l| l.index),
+            ),
             members: members_of(&self.ctx),
             replication,
             log_bytes: self.ctx.raft.log_bytes(),
