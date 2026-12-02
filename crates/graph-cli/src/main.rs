@@ -2061,6 +2061,17 @@ fn run() -> Result<i32> {
                                     "disk_stalled": st.disk_stalled,
                                     "disk_stall_message": st.disk_stall_message,
                                     "snapshot_blocked": st.snapshot_blocked,
+                                    "snapshot_build": st.snapshot_build.as_ref().map(|b| serde_json::json!({
+                                        "written_bytes": b.written_bytes,
+                                        "store_bytes": b.store_bytes,
+                                        "approx_percent": b.approx_percent,
+                                        "elapsed_secs": b.elapsed_secs,
+                                        "tables_done": b.tables_done,
+                                        "tables_total": b.tables_total,
+                                        "rows_written": b.rows_written,
+                                        "rows_total": b.rows_total,
+                                        "table": b.table,
+                                    })),
                                     "members": st.members.iter().map(|m| serde_json::json!({
                                         "node_id": m.node_id,
                                         "addr": m.addr,
@@ -2154,6 +2165,20 @@ fn run() -> Result<i32> {
                             st.log_bytes,
                             st.store_bytes
                         );
+                        if let Some(b) = &st.snapshot_build {
+                            out!(
+                                "  building  a snapshot: {} bytes copied (~{}% of the store \
+                                 file), tables {}/{}, rows {}/{}, in {}, {}s",
+                                b.written_bytes,
+                                b.approx_percent,
+                                b.tables_done,
+                                b.tables_total,
+                                b.rows_written,
+                                b.rows_total,
+                                if b.table.is_empty() { "-" } else { &b.table },
+                                b.elapsed_secs
+                            );
+                        }
                         out!(
                             "  server    {} (protocol {}, store format {}, extractors {})",
                             st.server_version,

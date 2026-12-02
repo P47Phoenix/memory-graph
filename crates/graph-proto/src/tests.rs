@@ -900,6 +900,7 @@ fn code_table_matches_adr_0004() {
             E::DeadlineExceeded("x".into()).into(),
             Code::DeadlineExceeded,
         ),
+        (E::Cancelled("x".into()).into(), Code::Internal),
         (E::Unauthenticated("x".into()).into(), Code::Unauthenticated),
         (
             E::PermissionDenied {
@@ -1434,4 +1435,20 @@ fn unset_name_pos_falls_back_to_span_start() {
             col: 1
         })
     );
+}
+
+/// Issue #337: `Cancelled` is server-internal; should one cross the wire it
+/// travels as a `Storage` error (`INTERNAL`) that keeps its text.
+#[test]
+fn cancelled_travels_as_a_storage_error_with_its_text() {
+    let e = StoreError::Cancelled("snapshot export cancelled".into());
+    let st = store_error_to_status(&e);
+    assert_eq!(st.code(), Code::Internal);
+    match status_to_store_error(&st) {
+        StoreError::Storage(m) => {
+            assert!(m.starts_with("cancelled: "), "{m}");
+            assert!(m.contains("snapshot export cancelled"), "{m}");
+        }
+        other => panic!("{other:?}"),
+    }
 }

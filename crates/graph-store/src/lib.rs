@@ -63,8 +63,9 @@ pub use v2::precheck_reads;
 pub use v2::UPGRADABLE_SCHEMA_VERSIONS;
 pub use v2::V2_SCHEMA_VERSION as SCHEMA_VERSION;
 pub use v2::{
-    estimate_compacted_bytes, CompactEstimate, CompactStats, MarkedCommitHook, RaftMarker,
-    V2Snapshot, V2Store, VacuumStats, DEFAULT_COMPACT_MIN_RECLAIM_PERCENT,
+    estimate_compacted_bytes, CancelToken, CompactEstimate, CompactStats, ExportProgress,
+    MarkedCommitHook, RaftMarker, V2Snapshot, V2Store, VacuumStats,
+    DEFAULT_COMPACT_MIN_RECLAIM_PERCENT, EXPORT_REPORT_BYTES,
 };
 
 /// Schema versions stamped by the retired per-node format. A file carrying
@@ -188,6 +189,14 @@ pub enum StoreError {
     /// result is returned.
     #[error("deadline exceeded: {0}")]
     DeadlineExceeded(String),
+    /// A long operation stopped because its [`CancelToken`] was cancelled
+    /// (issue #337: a snapshot export stopped by a shutdown or a snapshot
+    /// install). Nothing it would have written was kept. Server-internal:
+    /// on the wire it travels as a `Storage` error (`INTERNAL`) with this
+    /// text, like [`AlreadyApplied`](Self::AlreadyApplied) travels as a
+    /// refusal.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
     /// The server requires a credential and this call had none that it
     /// accepts (ADR 0012 D1/D8: missing, malformed, unknown or expired; the
     /// server never says which). Never produced by the embedded store. The
