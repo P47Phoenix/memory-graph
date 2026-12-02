@@ -49,6 +49,10 @@ pub const COMPACT_MAX_LIVE: u64 = 64 << 20;
 /// stays open until it ends).
 pub const COMPACT_DRAIN: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// How often a running compaction logs its progress (a large log's
+/// start-up compaction can take minutes; issue #340).
+pub const COMPACT_PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
 const KIND_BLANK: u8 = 0;
 const KIND_NORMAL: u8 = 1;
 const KIND_MEMBERSHIP: u8 = 2;
@@ -156,6 +160,22 @@ impl Drop for BusyGuard {
     }
 }
 
+/// Stops the progress thread of a compaction when dropped, and waits for
+/// it (so no progress line follows the compaction's end).
+struct ProgressTicker {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ProgressTicker {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Shared by the handles callers hold (not by the background
 /// compaction's clone): when the last one goes, the store is closing, and
 /// that drop waits for a running compaction, whose clone keeps the file
@@ -194,6 +214,8 @@ pub struct RedbLogStore {
     owner: Option<Arc<Owner>>,
     /// See [`COMPACT_MAX_LIVE`] (tests lower it).
     max_live: Arc<AtomicU64>,
+    /// See [`COMPACT_PROGRESS_EVERY`], in milliseconds (tests lower it).
+    progress_every: Arc<AtomicU64>,
     observer: Option<AppendObserver>,
     /// Disk-full retries of the log's writes (story 67).
     stall: super::disk_stall::DiskStall,
@@ -332,6 +354,7 @@ impl RedbLogStore {
             compacting,
             closing,
             max_live: Arc::new(AtomicU64::new(COMPACT_MAX_LIVE)),
+            progress_every: Arc::new(AtomicU64::new(COMPACT_PROGRESS_EVERY.as_millis() as u64)),
             observer: None,
             stall: super::disk_stall::DiskStall::new(),
             closed: Arc::new(AtomicBool::new(false)),
@@ -552,12 +575,31 @@ impl RedbLogStore {
                 "raft log: compacting a mostly empty log file at start-up"
             );
         }
-        // `compact` itself loops until a pass makes no progress.
+        // `compact` itself loops until a pass makes no progress. It is one
+        // opaque call (redb does not expose its passes), so a ticker beside
+        // it logs that it is still running, with the file's size so far,
+        // for a large log (issue #340).
         let started = std::time::Instant::now();
-        if let Err(e) = db.compact() {
-            tracing::warn!(error = %e, "raft log: compaction skipped");
-        }
+        let ticker = self.progress_ticker(file, live, when, started);
+        let res = db.compact();
+        drop(ticker);
         drop(db);
+        if let Err(e) = res {
+            // redb's compaction commits with two-phase commits: the file is
+            // valid as of its last completed commit (the log intact). As
+            // before, the next purge retries only once the file has grown
+            // by `COMPACT_SLACK` (a failing disk is not retried on every
+            // purge); a start retries regardless.
+            self.compacted_bytes
+                .store(self.file_bytes(), Ordering::Relaxed);
+            tracing::warn!(
+                error = %e,
+                took_ms = started.elapsed().as_millis() as u64,
+                when,
+                "raft log: compaction failed"
+            );
+            return self.skip("compaction failed");
+        }
         let after = self.file_bytes();
         self.compacted_bytes.store(after, Ordering::Relaxed);
         tracing::info!(
@@ -569,6 +611,69 @@ impl RedbLogStore {
             "raft log compacted"
         );
         true
+    }
+
+    /// Logs "raft log: compaction in progress" every
+    /// [`COMPACT_PROGRESS_EVERY`] (tests lower it) until dropped, on its own
+    /// thread under the caller's subscriber. A compaction that ends sooner
+    /// logs nothing more than its end (and, at start-up, its start: a
+    /// compaction after a purge logs no start line).
+    fn progress_ticker(
+        &self,
+        before: u64,
+        live: u64,
+        when: &'static str,
+        started: std::time::Instant,
+    ) -> ProgressTicker {
+        let every = std::time::Duration::from_millis(self.progress_every.load(Ordering::Relaxed));
+        let path = self.path.clone();
+        let (stop, rx) = std::sync::mpsc::channel::<()>();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let thread = std::thread::Builder::new()
+            .name("raft-log-compact-progress".into())
+            .spawn(move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    let mut ticks = 0u64;
+                    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                        rx.recv_timeout(every)
+                    {
+                        ticks += 1;
+                        // The file shrinks as redb moves pages down and
+                        // truncates the free tail.
+                        let file = std::fs::metadata(&path).map_or(0, |m| m.len());
+                        tracing::info!(
+                            before,
+                            file,
+                            live,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            ticks,
+                            when,
+                            "raft log: compaction in progress"
+                        );
+                    }
+                })
+            });
+        match thread {
+            Ok(t) => ProgressTicker {
+                stop: Some(stop),
+                thread: Some(t),
+            },
+            Err(e) => {
+                // Only the progress lines are lost.
+                tracing::warn!(error = %e, "raft log: no compaction progress ticker");
+                ProgressTicker {
+                    stop: None,
+                    thread: None,
+                }
+            }
+        }
+    }
+
+    /// Test-only: lower [`COMPACT_PROGRESS_EVERY`].
+    #[doc(hidden)]
+    pub fn set_compact_progress_every(&self, every: std::time::Duration) {
+        self.progress_every
+            .store(every.as_millis().max(1) as u64, Ordering::Relaxed);
     }
 
     // Skip bookkeeping for `compact_if_sparse` (the reasons are test-only).
@@ -814,6 +919,60 @@ impl RedbLogStore {
     pub fn is_empty(&self) -> Result<bool, StoreError> {
         Ok(self.len()? == 0)
     }
+
+    /// Test-only: every stored byte of the log, raw (each entry by index,
+    /// and the vote, committed and purge point by key), to check that a
+    /// crash and a repair left the log exactly as it was.
+    #[doc(hidden)]
+    pub fn contents(&self) -> Result<LogContents, StoreError> {
+        let rt = self.read_txn()?;
+        let mut out = LogContents::default();
+        for row in rt.open_table(LOG)?.iter()? {
+            let (k, v) = row?;
+            out.entries.insert(k.value(), v.value().to_vec());
+        }
+        for row in rt.open_table(META)?.iter()? {
+            let (k, v) = row?;
+            out.meta.insert(k.value().to_string(), v.value().to_vec());
+        }
+        Ok(out)
+    }
+}
+
+/// [`RedbLogStore::contents`]: the log's stored bytes.
+#[doc(hidden)]
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct LogContents {
+    /// Encoded entries by index.
+    pub entries: std::collections::BTreeMap<u64, Vec<u8>>,
+    /// `vote`, `committed`, `last_purged` (serde_json), as saved.
+    pub meta: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+/// Short enough for a failed `assert_eq!`: each entry as its length and a
+/// hash of its bytes (entries run to megabytes), the metadata in full.
+impl Debug for LogContents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::hash::{Hash, Hasher};
+        let entries: std::collections::BTreeMap<u64, (usize, u64)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                v.hash(&mut h);
+                (*k, (v.len(), h.finish()))
+            })
+            .collect();
+        let meta: std::collections::BTreeMap<&str, String> = self
+            .meta
+            .iter()
+            .map(|(k, v)| (k.as_str(), String::from_utf8_lossy(v).into_owned()))
+            .collect();
+        f.debug_struct("LogContents")
+            .field("entries (len, hash)", &entries)
+            .field("meta", &meta)
+            .finish()
+    }
 }
 
 impl RaftLogReader<TypeConfig> for RedbLogStore {
@@ -1025,6 +1184,10 @@ impl RedbLogStore {
 }
 
 #[cfg(test)]
+#[path = "log_store_crash_tests.rs"]
+mod crash_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1076,7 +1239,7 @@ mod tests {
     /// `graph-cli/tests/size_gate.rs` checks the same end to end).
     /// 24 entries of 1 MiB each, written the way `append` writes them (one
     /// fsynced transaction per batch of 4).
-    fn fill_24_mib(log: &RedbLogStore) {
+    pub(super) fn fill_24_mib(log: &RedbLogStore) {
         for batch in 0..6u64 {
             let wt = log.write_txn().unwrap();
             {
@@ -1096,7 +1259,7 @@ mod tests {
         }
     }
 
-    fn wait_compacted(log: &RedbLogStore) {
+    pub(super) fn wait_compacted(log: &RedbLogStore) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while log.is_compacting() {
             assert!(

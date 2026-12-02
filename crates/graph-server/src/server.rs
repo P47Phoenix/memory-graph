@@ -134,6 +134,13 @@ pub struct ServeConfig {
     /// log's size.
     #[doc(hidden)]
     pub testing_start_compaction_gate: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Testing only, not a supported API: the snapshot build hook
+    /// ([`crate::raft::snapshot_dir::BuildHook`]) installed on this node's
+    /// snapshot directory when it is opened, before Raft starts, so it
+    /// covers start-up builds and survives a testbed restart (a hook set on
+    /// a running node's directory dies with it).
+    #[doc(hidden)]
+    pub testing_snapshot_build_hook: Option<crate::raft::snapshot_dir::BuildHook>,
     /// `--backup-url` and friends (ADR 0006): upload snapshots; `None`: off.
     pub backup: Option<crate::backup::BackupConfig>,
     /// `--snapshot-mode` (ADR 0014): what snapshot builds make. `None`: the
@@ -267,6 +274,7 @@ impl ServeConfig {
             ready_max_lag: crate::DEFAULT_READY_MAX_LAG,
             testing_apply_gate: None,
             testing_start_compaction_gate: None,
+            testing_snapshot_build_hook: None,
             backup: None,
             snapshot_mode: None,
             restore_allow_extractor_mismatch: false,
@@ -810,6 +818,7 @@ pub async fn start(
         &hash,
         snapshot_mode,
     )?);
+    snapshots.set_build_hook(cfg.testing_snapshot_build_hook.clone());
     let mode_reason = if cfg.snapshot_mode.is_some() {
         "--snapshot-mode"
     } else if paths.data_dir.is_some() {

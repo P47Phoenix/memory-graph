@@ -888,6 +888,19 @@ struct Faults {
     groups: Vec<BTreeSet<NodeId>>,
     drop_append_to: BTreeSet<NodeId>,
     hold: Option<AppendHold>,
+    /// Every snapshot a node tried to send, in order (never cleared by
+    /// [`FaultPlan::heal`]).
+    sent: Vec<SentSnapshot>,
+}
+
+/// A snapshot a node tried to send ([`FaultPlan::snapshots_sent`]),
+/// recorded before the plan decides whether it gets through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentSnapshot {
+    pub from: NodeId,
+    pub to: NodeId,
+    pub last_log_id: Option<LogId>,
+    pub snapshot_id: String,
 }
 
 /// [`FaultPlan::hold_new_term_appends_to`].
@@ -927,9 +940,20 @@ impl FaultPlan {
         });
     }
 
-    /// Remove every fault.
+    /// Remove every fault (the record of sent snapshots is kept).
     pub fn heal(&self) {
-        self.with(|f| *f = Faults::default());
+        self.with(|f| {
+            let sent = std::mem::take(&mut f.sent);
+            *f = Faults {
+                sent,
+                ..Faults::default()
+            };
+        });
+    }
+
+    /// Every snapshot any node of the testbed tried to send so far.
+    pub fn snapshots_sent(&self) -> Vec<SentSnapshot> {
+        self.with(|f| f.sent.clone())
     }
 
     /// Fail every `AppendEntries` (replication and heartbeats) to `id`.
@@ -1075,6 +1099,13 @@ impl<C: RaftNetwork<TypeConfig>> RaftNetwork<TypeConfig> for FaultyConnection<C>
         cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<NodeId>, StreamingError<TypeConfig, Fatal<NodeId>>> {
+        let sent = SentSnapshot {
+            from: self.me,
+            to: self.target,
+            last_log_id: snapshot.meta.last_log_id,
+            snapshot_id: snapshot.meta.snapshot_id.clone(),
+        };
+        self.plan.with(|f| f.sent.push(sent));
         self.check(RpcKind::Snapshot)?;
         self.inner
             .full_snapshot(vote, snapshot, cancel, option)
