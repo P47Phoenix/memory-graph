@@ -691,10 +691,16 @@ enum Cmd {
         /// (default 10000)
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
         snapshot_log_entries: Option<u64>,
-        /// ... or once the applied log entries above the last snapshot hold this many bytes: a
-        /// size with a K/M/G suffix (default 1G)
+        /// ... or once the applied log entries above the last snapshot hold this many bytes, or
+        /// --snapshot-log-fraction of the store file if that is larger: a size with a K/M/G
+        /// suffix (default 1G)
         #[arg(long, value_name = "SIZE", value_parser = graph_cli::sysinfo::parse_size)]
         snapshot_log_bytes: Option<u64>,
+        /// Scale the --snapshot-log-bytes trigger with the store: a snapshot (a full copy of the
+        /// store) waits until the log above the last one holds at least this percentage of the
+        /// store file's size, 0-100 (default 10; 0: --snapshot-log-bytes alone)
+        #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u64).range(0..=100))]
+        snapshot_log_fraction: Option<u64>,
         /// Log entries kept below a snapshot, so a briefly lagging follower catches up from the
         /// log rather than by a snapshot (default 1000)
         #[arg(long, value_name = "N")]
@@ -1478,6 +1484,7 @@ fn run() -> Result<i32> {
         ready_max_lag,
         snapshot_log_entries,
         snapshot_log_bytes,
+        snapshot_log_fraction,
         log_keep_entries,
         election_timeout_min,
         election_timeout_max,
@@ -1656,6 +1663,7 @@ fn run() -> Result<i32> {
         let cluster_mode = data_dir.is_some();
         let tuned = snapshot_log_entries.is_some()
             || snapshot_log_bytes.is_some()
+            || snapshot_log_fraction.is_some()
             || log_keep_entries.is_some()
             || election_timeout_min.is_some()
             || election_timeout_max.is_some()
@@ -1672,6 +1680,9 @@ fn run() -> Result<i32> {
             }
             if let Some(v) = snapshot_log_bytes {
                 r.snapshot_log_bytes = *v;
+            }
+            if let Some(v) = snapshot_log_fraction {
+                r.snapshot_log_percent = *v;
             }
             if let Some(v) = log_keep_entries {
                 r.log_keep_entries = *v;
@@ -3359,6 +3370,8 @@ mod serve_config_tests {
                 "500",
                 "--snapshot-log-bytes",
                 "64M",
+                "--snapshot-log-fraction",
+                "5",
                 "--log-keep-entries",
                 "10",
                 "--election-timeout-min",
@@ -3432,6 +3445,7 @@ mcp-idle-timeout = "10s"
 ready-max-lag = 50
 snapshot-log-entries = 500
 snapshot-log-bytes = "64M"
+snapshot-log-fraction = 5
 log-keep-entries = 10
 election-timeout-min = 600
 election-timeout-max = 1200
@@ -3592,6 +3606,54 @@ listen = "0.0.0.0:7000"
             typed.extend(os(extra));
             assert_eq!(parsed(a), parsed(typed), "{extra:?}");
         }
+    }
+}
+
+/// `serve --snapshot-log-fraction` (issue #338): a percentage 0-100, unset
+/// by default (the server's default, 10, applies).
+#[cfg(test)]
+mod snapshot_log_fraction_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn fraction(extra: &[&str]) -> Result<Option<u64>, String> {
+        let mut args = vec!["memory-graph", "serve"];
+        args.extend_from_slice(extra);
+        match Cli::try_parse_from(args).map(|c| c.cmd) {
+            Ok(Cmd::Serve {
+                snapshot_log_fraction,
+                ..
+            }) => Ok(snapshot_log_fraction),
+            Ok(_) => unreachable!(),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    #[test]
+    fn the_fraction_is_a_percentage_from_0_to_100() {
+        assert_eq!(fraction(&[]), Ok(None));
+        for ok in [0u64, 1, 10, 99, 100] {
+            assert_eq!(
+                fraction(&["--snapshot-log-fraction", &ok.to_string()]),
+                Ok(Some(ok))
+            );
+        }
+        for bad in ["101", "1000", "10%", "0.5", "", "ten"] {
+            let e = fraction(&["--snapshot-log-fraction", bad]).unwrap_err();
+            assert!(e.contains("--snapshot-log-fraction"), "{bad:?}: {e}");
+        }
+        // A negative number reads as another flag, refused all the same.
+        assert!(fraction(&["--snapshot-log-fraction", "-1"]).is_err());
+        assert!(fraction(&["--snapshot-log-fraction=-1"]).is_err());
+        // The server's defaults the flag overrides.
+        assert_eq!(
+            graph_server::RaftSettings::cluster().snapshot_log_percent,
+            10
+        );
+        assert_eq!(
+            graph_server::RaftSettings::standalone().snapshot_log_percent,
+            10
+        );
     }
 }
 

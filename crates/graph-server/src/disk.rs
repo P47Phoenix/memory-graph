@@ -79,6 +79,11 @@ impl DiskGuard {
         std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
     }
 
+    /// The store file's length (0 if it cannot be read).
+    pub fn store_bytes(&self) -> u64 {
+        Self::size(&self.store)
+    }
+
     /// `Ok` when the volume has `min_free` plus one snapshot copy (the
     /// store's size) free; an unreadable volume passes (never refuse on a
     /// platform that cannot say).

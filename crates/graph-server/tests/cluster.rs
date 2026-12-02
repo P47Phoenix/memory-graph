@@ -1759,6 +1759,8 @@ fn the_log_bytes_trigger_builds_snapshots_back_to_back() {
         c.raft = Some(RaftSettings {
             snapshot_log_entries: u64::MAX,
             snapshot_log_bytes: LIMIT,
+            // The fixed limit alone (issue #338 scales it with the store).
+            snapshot_log_percent: 0,
             ..TEST_RAFT
         });
     });
@@ -1816,6 +1818,100 @@ fn the_log_bytes_trigger_builds_snapshots_back_to_back() {
     assert_eq!(c.count_nodes(NodeKind::File).unwrap(), 2);
 }
 
+/// Issue #338: the byte trigger scales with the store. The floor is 16 KiB
+/// throughout. At 100% of the store nothing is built, though the log holds
+/// several times the floor (a fixed trigger would have built at once).
+/// Then, with the log's bytes `B` and the store's size `S` measured, a
+/// restart with a percentage whose share of `S` is above `B` (by at least
+/// 1% of `S`) builds nothing either, and one whose share is below `B` (by
+/// as much), and itself well above the floor, builds: the threshold in
+/// play is the scaled one, not the floor.
+#[test]
+fn the_log_bytes_trigger_scales_with_the_store_size() {
+    let _w = watchdog(
+        "the_log_bytes_trigger_scales_with_the_store_size",
+        TEST_LIMIT,
+    );
+    const FLOOR: u64 = 16 << 10;
+    let settings = |percent: u64| RaftSettings {
+        snapshot_log_entries: u64::MAX,
+        snapshot_log_bytes: FLOOR,
+        snapshot_log_percent: percent,
+        ..TEST_RAFT
+    };
+    let mut tb = ClusterTestbed::with_config(1, exts(), |_, c| {
+        c.raft = Some(settings(100));
+    });
+    let measure = |tb: &ClusterTestbed| {
+        let node = tb.node(1).raft().unwrap();
+        let applied = node.metrics().last_applied.map_or(0, |l| l.index);
+        (
+            node.log_store.bytes_between(0, applied).unwrap(),
+            node.disk.store_bytes(),
+        )
+    };
+    // Enough log for a few percent of the store (whose file starts at
+    // several MB on a fresh store, whatever it holds).
+    let c = tb.client(1);
+    for i in 0..64 {
+        let (path, bytes) = rust_file_of(i, 4 * FLOOR as usize);
+        c.index_bytes("o", "r", &path, &bytes, None).unwrap();
+        let (b, s) = measure(&tb);
+        if i >= 7 && b * 100 >= 4 * s {
+            break;
+        }
+    }
+    drop(c);
+    let no_snapshot_for_a_while = |tb: &ClusterTestbed, what: &str| {
+        // Past POLICY_TICK, so the policy has read the store size.
+        let until = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < until {
+            let m = tb.node(1).raft().unwrap().metrics();
+            assert!(m.snapshot.is_none(), "a snapshot {what}: {:?}", m.snapshot);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    no_snapshot_for_a_while(&tb, "at 100% of the store");
+    let (b, s) = measure(&tb);
+    assert!(b >= 8 * FLOOR, "the log holds {b} bytes");
+    // B lies in [q, q + 1) percent of S.
+    let q = b * 100 / s;
+    eprintln!("log {b} bytes, store {s} bytes: {q}% of the store");
+    assert!(
+        q >= 2 && (q - 1) * s / 100 > 2 * FLOOR,
+        "the scaled trigger under the log ({}% of {s}) must be well above the floor",
+        q.saturating_sub(1)
+    );
+    // Above B by at least 1% of S: still nothing.
+    tb.node_mut(1).stop();
+    tb.node_mut(1).config_mut().raft = Some(settings(q + 2));
+    tb.node_mut(1).restart();
+    no_snapshot_for_a_while(&tb, &format!("at {}% of the store", q + 2));
+    let (b2, s2) = measure(&tb);
+    assert!(
+        (q + 2) * s2 / 100 > b2,
+        "the store or log moved on restart: log {b2}, store {s2}"
+    );
+    // Below B by at least 1% of S, and well above the floor: built.
+    tb.node_mut(1).stop();
+    tb.node_mut(1).config_mut().raft = Some(settings(q - 1));
+    tb.node_mut(1).restart();
+    let raft = tb.node(1).raft().unwrap().raft.clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        raft.wait(Some(CLUSTER_WAIT))
+            .metrics(
+                |m| m.snapshot.is_some(),
+                "a snapshot once the log reaches the scaled trigger",
+            )
+            .await
+            .unwrap();
+    });
+}
+
 /// Poll `probe` until it holds; fail with `what` after [`CLUSTER_WAIT`].
 fn poll_until(what: &str, mut probe: impl FnMut() -> bool) {
     let deadline = Instant::now() + CLUSTER_WAIT;
@@ -1850,6 +1946,8 @@ fn a_lagging_apply_counts_its_backlog_toward_the_byte_trigger_once_applied() {
         c.raft = Some(RaftSettings {
             snapshot_log_entries: u64::MAX,
             snapshot_log_bytes: LIMIT,
+            // The fixed limit alone (issue #338 scales it with the store).
+            snapshot_log_percent: 0,
             ..TEST_RAFT
         });
         let gate = Arc::clone(&gate);

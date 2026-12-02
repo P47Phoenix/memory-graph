@@ -546,6 +546,67 @@ fn health_cluster_and_sysinfo() {
 /// `delete` (issue #323) through `--server`: dry run, refusal without
 /// --yes, a repo, then the org with the server's own compact; the other
 /// org stays.
+/// Issue #338: `serve --snapshot-log-fraction` reaches the server. With a
+/// 16K `--snapshot-log-bytes` floor, a ~64 KB index is past the floor:
+/// `--snapshot-log-fraction 0` (the fixed trigger) builds a snapshot, and
+/// 100 (the whole store file, which holds more than its log) does not.
+#[test]
+fn snapshot_log_fraction_reaches_the_server() {
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let mut text = String::new();
+    let mut n = 0;
+    while text.len() < 64 << 10 {
+        text.push_str(&format!("fn f{n}() -> u32 {{ {n} }}\n"));
+        n += 1;
+    }
+    std::fs::write(src.join("big.rs"), text).unwrap();
+    let status = |addr: &str| -> serde_json::Value {
+        serde_json::from_str(&ok(&["--server", addr, "cluster", "status", "--json"])).unwrap()
+    };
+    for (fraction, builds) in [("0", true), ("100", false)] {
+        let db = d.path().join(format!("g{fraction}.redb"));
+        let server = Server::start_with(
+            &db,
+            &[],
+            &[
+                "--snapshot-log-entries",
+                "1000000",
+                "--snapshot-log-bytes",
+                "16K",
+                "--snapshot-log-fraction",
+                fraction,
+            ],
+        );
+        let addr = server.addr.clone();
+        ok(&[
+            "--server",
+            &addr,
+            "index",
+            "--org",
+            "o",
+            "--repo",
+            "r",
+            src.to_str().unwrap(),
+        ]);
+        // Long enough for the policy to see the write and read the store
+        // size (it reads it at most once a second).
+        let deadline = Instant::now() + Duration::from_secs(if builds { 30 } else { 3 });
+        let mut st = status(&addr);
+        while st["snapshot_index"] == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            st = status(&addr);
+        }
+        if builds {
+            assert_ne!(st["snapshot_index"], 0, "fraction {fraction}: {st}");
+        } else {
+            assert_eq!(st["snapshot_index"], 0, "fraction {fraction}: {st}");
+        }
+        server.shutdown();
+    }
+}
+
 #[test]
 fn delete_over_server() {
     let d = tempfile::tempdir().unwrap();
