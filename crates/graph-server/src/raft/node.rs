@@ -40,8 +40,20 @@ pub struct RaftSettings {
     pub snapshot_log_entries: u64,
     /// ... or once the applied log entries above the last one hold this
     /// many encoded bytes (`--snapshot-log-bytes`, default 1 GiB; entries
-    /// appended but not applied yet count once applied).
+    /// appended but not applied yet count once applied). It is the floor
+    /// of the byte trigger: the trigger is the larger of this and
+    /// `snapshot_log_percent` of the store file ([`snapshot_bytes_trigger`]).
     pub snapshot_log_bytes: u64,
+    /// The byte trigger scales with the store (issue #338): it is at least
+    /// this percentage of the store file's length (`--snapshot-log-percent`,
+    /// default 10; 0 turns scaling off, leaving `snapshot_log_bytes` alone;
+    /// above 100 counts as 100). A snapshot is a full copy of the store, so
+    /// on a 100 GB store a fixed 1 GiB trigger would copy it for every GiB of
+    /// log; at 10% it copies it once per 10 GB of log. The scaled share is
+    /// capped at half the volume's free headroom above what the disk guard
+    /// keeps ([`snapshot_bytes_trigger`]), so the log cannot wedge a volume
+    /// sized for the fixed trigger.
+    pub snapshot_log_percent: u64,
     /// Entries kept in the log below the snapshot (`--log-keep-entries`,
     /// default 1000), so a briefly lagging follower catches up from the
     /// log rather than by a snapshot.
@@ -77,6 +89,7 @@ impl RaftSettings {
             election_max_ms: 2000,
             snapshot_log_entries: 10_000,
             snapshot_log_bytes: 1 << 30,
+            snapshot_log_percent: DEFAULT_SNAPSHOT_LOG_PERCENT,
             log_keep_entries: 1000,
             // 1, not a bigger batch: an entry carries up to 8 MiB of
             // source, so waiting for 64 purgeable entries could keep
@@ -104,6 +117,48 @@ impl RaftSettings {
             ..Self::cluster()
         }
     }
+}
+
+/// The default of [`RaftSettings::snapshot_log_percent`]
+/// (`--snapshot-log-percent`).
+pub const DEFAULT_SNAPSHOT_LOG_PERCENT: u64 = 10;
+
+/// The snapshot policy's byte trigger (issue #338): the larger of `floor`
+/// (`--snapshot-log-bytes`) and `percent` of `store_bytes` (the store
+/// file's length), that share capped at half of `headroom` (the free space
+/// above what the disk guard keeps for writes and a snapshot build,
+/// [`DiskGuard::snapshot_headroom`]; `None`: unknown, no cap). The cap
+/// keeps a log that only a snapshot purges from growing into the room a
+/// build needs on a volume sized for the old fixed trigger; it never takes
+/// the trigger below `floor`. `percent` 0 is `floor` alone; above 100 counts
+/// as 100. Never overflows (the product is taken in 128 bits and is at most
+/// `store_bytes`).
+pub fn snapshot_bytes_trigger(
+    floor: u64,
+    percent: u64,
+    store_bytes: u64,
+    headroom: Option<u64>,
+) -> u64 {
+    trigger_and_capped(floor, percent, store_bytes, headroom).0
+}
+
+/// [`snapshot_bytes_trigger`], and whether the headroom cap lowered it:
+/// only when the trigger is below what it would be without the cap (a cap
+/// under the floor that the floor overrides anyway is not one).
+fn trigger_and_capped(
+    floor: u64,
+    percent: u64,
+    store_bytes: u64,
+    headroom: Option<u64>,
+) -> (u64, bool) {
+    // At most `store_bytes`, so it fits.
+    let scaled = (u128::from(store_bytes) * u128::from(percent.min(100)) / 100) as u64;
+    let uncapped = floor.max(scaled);
+    let trigger = match headroom.map(|h| h / 2) {
+        Some(cap) => floor.max(cap.min(scaled)),
+        None => uncapped,
+    };
+    (trigger, trigger < uncapped)
 }
 
 /// A leader transfer's in-flight drain waits at most this many
@@ -1198,8 +1253,11 @@ impl RaftNode {
 
 /// The snapshot policy (ADR 0004 D7): build a snapshot once
 /// `snapshot_log_entries` entries were applied above the last one, or the
-/// applied entries above it hold `snapshot_log_bytes` log bytes
-/// ([`AppliedBytes`]), if the disk guard allows; openraft
+/// applied entries above it hold the byte trigger's log bytes
+/// ([`AppliedBytes`]; the trigger is [`snapshot_bytes_trigger`] of
+/// `snapshot_log_bytes`, `snapshot_log_percent` and the store file's
+/// length, read at most every [`POLICY_TICK`] by [`BytesTrigger`]), if the
+/// disk guard allows; openraft
 /// then purges the log below it, keeping `log_keep_entries`. Ends when the
 /// Raft node shuts down.
 ///
@@ -1239,6 +1297,7 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
     // The build counters as last seen (the duty floor starts at an end).
     let mut seen = node.snapshots.build_state();
     let mut disk_refused = false;
+    let mut trigger = BytesTrigger::new(&s);
     loop {
         let (applied, snap, running) = {
             let m = rx.borrow();
@@ -1359,12 +1418,15 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
         }
         let since = applied.saturating_sub(snap.unwrap_or(0));
         let bytes = counted.bytes;
+        let trigger_bytes = trigger.current(std::time::Instant::now(), || {
+            let store = node.disk.store_bytes();
+            (store, node.disk.snapshot_headroom(store))
+        });
         // Something must be applied above the snapshot for a build to cover
         // it: a lagging apply (or a byte limit of 0 from a library caller)
         // never makes the same snapshot due again, which would rebuild it
         // after every SNAPSHOT_RETRY.
-        let due =
-            applied > snap.unwrap_or(0) && (since >= entries || bytes >= s.snapshot_log_bytes);
+        let due = applied > snap.unwrap_or(0) && (since >= entries || bytes >= trigger_bytes);
         if !due {
             // Nothing to retry (a snapshot arrived some other way).
             if disk_refused {
@@ -1380,7 +1442,7 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
                         node.snapshots.set_blocked(None);
                     }
                     disk_refused = false;
-                    tracing::info!(applied, since, bytes, "building a snapshot");
+                    tracing::info!(applied, since, bytes, trigger_bytes, "building a snapshot");
                     let builds = node.snapshots.build_state();
                     if node.raft.trigger().snapshot().await.is_err() {
                         return;
@@ -1408,6 +1470,128 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
             _ = tokio::time::sleep(POLICY_TICK), if waiting => {}
         }
     }
+}
+
+/// What the policy logs about its byte trigger: constant messages (ADR
+/// 0009 D9; the fields carry the numbers), as macros so that the log
+/// macros take them as literals and a test can check them.
+macro_rules! trigger_log {
+    () => {
+        "snapshot policy: a snapshot is built once the log above the last one holds \
+         trigger_bytes (the larger of --snapshot-log-bytes and --snapshot-log-percent of the \
+         store file, the latter capped at half the free headroom above --min-free-disk plus one \
+         snapshot copy)"
+    };
+}
+macro_rules! trigger_log_fixed {
+    () => {
+        "snapshot policy: a snapshot is built once the log above the last one holds \
+         trigger_bytes (--snapshot-log-bytes; --snapshot-log-percent 0)"
+    };
+}
+macro_rules! trigger_log_capped {
+    () => {
+        concat!(trigger_log!(), ": capped by the disk's free headroom")
+    };
+}
+
+/// The policy's byte trigger with the store size it scales with (issue
+/// #338): the store file's length and the volume's free space are read at
+/// most once per [`POLICY_TICK`] (the policy wakes on every append and
+/// apply), and not at all with scaling off. The effective trigger is
+/// logged at the first reading (with scaling off, the floor once), and
+/// again whenever it moves by an eighth or more since it was last logged
+/// or the headroom cap starts applying (not on every flip at its edge).
+#[derive(Debug, Clone)]
+struct BytesTrigger {
+    floor: u64,
+    percent: u64,
+    /// When the sizes were last read, and the trigger they gave.
+    read_at: Option<std::time::Instant>,
+    trigger: u64,
+    /// The trigger as last logged, and whether the cap applied then.
+    logged: Option<(u64, bool)>,
+}
+
+impl BytesTrigger {
+    fn new(s: &RaftSettings) -> Self {
+        Self {
+            floor: s.snapshot_log_bytes,
+            percent: s.snapshot_log_percent,
+            read_at: None,
+            trigger: s.snapshot_log_bytes,
+            logged: None,
+        }
+    }
+
+    /// The trigger at `now`. `read` answers the store file's length and the
+    /// free headroom ([`DiskGuard::snapshot_headroom`]; `None`: unknown, no
+    /// cap); it is called when the last reading is [`POLICY_TICK`] old (or
+    /// there is none).
+    fn current(
+        &mut self,
+        now: std::time::Instant,
+        read: impl FnOnce() -> (u64, Option<u64>),
+    ) -> u64 {
+        if self.percent == 0 {
+            if self.logged.is_none() {
+                tracing::info!(
+                    trigger_bytes = self.floor,
+                    percent = 0u64,
+                    trigger_log_fixed!()
+                );
+                self.logged = Some((self.floor, false));
+            }
+            return self.floor;
+        }
+        if self
+            .read_at
+            .is_some_and(|t| now.saturating_duration_since(t) < POLICY_TICK)
+        {
+            return self.trigger;
+        }
+        let (store, headroom) = read();
+        self.read_at = Some(now);
+        let (trigger, capped) = trigger_and_capped(self.floor, self.percent, store, headroom);
+        self.trigger = trigger;
+        // A cap that starts applying is always said; one that stops, or
+        // flips back and forth near the boundary, only with a material move
+        // (no warn/info pair every tick).
+        if self
+            .logged
+            .is_none_or(|(l, c)| (capped && !c) || moved_materially(l, trigger))
+        {
+            if capped {
+                tracing::warn!(
+                    trigger_bytes = self.trigger,
+                    floor_bytes = self.floor,
+                    percent = self.percent.min(100),
+                    store_bytes = store,
+                    headroom_bytes = headroom.unwrap_or(0),
+                    capped = true,
+                    trigger_log_capped!()
+                );
+            } else {
+                tracing::info!(
+                    trigger_bytes = self.trigger,
+                    floor_bytes = self.floor,
+                    percent = self.percent.min(100),
+                    store_bytes = store,
+                    headroom_bytes = headroom,
+                    capped = false,
+                    trigger_log!()
+                );
+            }
+            self.logged = Some((self.trigger, capped));
+        }
+        self.trigger
+    }
+}
+
+/// Whether the byte trigger moved by an eighth or more of its last logged
+/// value `was` (either way).
+fn moved_materially(was: u64, now: u64) -> bool {
+    was.abs_diff(now) >= (was / 8).max(1)
 }
 
 /// A build the policy triggered and waits for.
@@ -1684,6 +1868,274 @@ mod tests {
     }
 
     use super::*;
+
+    /// Issue #338: the byte trigger is the larger of the floor and the
+    /// percentage of the store; 0 is the floor alone; over 100 is 100; huge
+    /// sizes neither overflow nor wrap.
+    #[test]
+    fn the_byte_trigger_scales_with_the_store_above_its_floor() {
+        const GIB: u64 = 1 << 30;
+        // Under the floor: the floor.
+        assert_eq!(snapshot_bytes_trigger(GIB, 10, 0, None), GIB);
+        assert_eq!(snapshot_bytes_trigger(GIB, 10, 5 * GIB, None), GIB);
+        assert_eq!(snapshot_bytes_trigger(GIB, 10, 10 * GIB, None), GIB);
+        // Above it: the percentage (rounded down).
+        assert_eq!(snapshot_bytes_trigger(GIB, 10, 90 * GIB, None), 9 * GIB);
+        assert_eq!(
+            snapshot_bytes_trigger(GIB, 10, 10 * GIB + 10, None),
+            GIB + 1
+        );
+        assert_eq!(snapshot_bytes_trigger(0, 10, 999, None), 99);
+        assert_eq!(
+            snapshot_bytes_trigger(16 << 10, 1, 100 << 20, None),
+            1 << 20
+        );
+        // 0 turns scaling off, whatever the store.
+        for store in [0, GIB, 140 * GIB, u64::MAX] {
+            assert_eq!(snapshot_bytes_trigger(GIB, 0, store, None), GIB);
+        }
+        // 100 is the whole store; above 100 counts as 100.
+        assert_eq!(snapshot_bytes_trigger(GIB, 100, 50 * GIB, None), 50 * GIB);
+        assert_eq!(snapshot_bytes_trigger(GIB, 250, 50 * GIB, None), 50 * GIB);
+        assert_eq!(
+            snapshot_bytes_trigger(GIB, u64::MAX, 50 * GIB, None),
+            50 * GIB
+        );
+        // Huge sizes: no overflow, never above the store, the floor kept.
+        assert_eq!(snapshot_bytes_trigger(0, 100, u64::MAX, None), u64::MAX);
+        assert_eq!(snapshot_bytes_trigger(0, 50, u64::MAX, None), u64::MAX / 2);
+        assert_eq!(snapshot_bytes_trigger(0, 10, u64::MAX, None), u64::MAX / 10);
+        assert_eq!(
+            snapshot_bytes_trigger(u64::MAX, 10, u64::MAX, None),
+            u64::MAX
+        );
+        assert_eq!(snapshot_bytes_trigger(u64::MAX, 0, 0, None), u64::MAX);
+        // Monotonic in the store size and the percentage.
+        let mut last = 0;
+        for store in (0..200u64).map(|i| i * GIB) {
+            let t = snapshot_bytes_trigger(GIB, 10, store, None);
+            assert!(t >= last && t >= GIB && t <= store.max(GIB));
+            last = t;
+        }
+        for p in 0..100 {
+            assert!(
+                snapshot_bytes_trigger(GIB, p, 77 * GIB, None)
+                    <= snapshot_bytes_trigger(GIB, p + 1, 77 * GIB, None)
+            );
+        }
+        // The shipped default.
+        let s = RaftSettings::cluster();
+        assert_eq!(s.snapshot_log_percent, 10);
+        assert_eq!(s.snapshot_log_bytes, GIB);
+        assert_eq!(RaftSettings::standalone().snapshot_log_percent, 10);
+    }
+
+    /// Issue #338: the policy reads the store size at most once per
+    /// POLICY_TICK however often it wakes, never with scaling off, and
+    /// follows the store as it grows.
+    #[test]
+    fn the_policy_reads_the_store_size_at_most_once_per_tick() {
+        let s = RaftSettings {
+            snapshot_log_bytes: 1000,
+            snapshot_log_percent: 10,
+            ..RaftSettings::cluster()
+        };
+        let mut t = BytesTrigger::new(&s);
+        let reads = std::cell::Cell::new(0u32);
+        let store = std::cell::Cell::new(50_000u64);
+        let read = || {
+            reads.set(reads.get() + 1);
+            (store.get(), None)
+        };
+        let t0 = std::time::Instant::now();
+        assert_eq!(t.current(t0, read), 5000);
+        assert_eq!(reads.get(), 1);
+        // Many wakes inside one tick: no new reading, the cached trigger.
+        store.set(200_000);
+        for ms in [0, 1, 10, 500, 999] {
+            assert_eq!(t.current(t0 + Duration::from_millis(ms), read), 5000);
+        }
+        assert_eq!(reads.get(), 1);
+        // A tick later: read again, the store grew.
+        assert_eq!(t.current(t0 + POLICY_TICK, read), 20_000);
+        assert_eq!(reads.get(), 2);
+        // The store shrank under the floor: the floor.
+        store.set(10);
+        assert_eq!(t.current(t0 + POLICY_TICK * 2, read), 1000);
+        assert_eq!(reads.get(), 3);
+        // Scaling off: the floor, and the store is never read.
+        let mut off = BytesTrigger::new(&RaftSettings {
+            snapshot_log_percent: 0,
+            ..s
+        });
+        let never = || -> (u64, Option<u64>) { panic!("read the store size with scaling off") };
+        for i in 0..5 {
+            assert_eq!(off.current(t0 + POLICY_TICK * i, never), 1000);
+        }
+    }
+
+    /// Issue #338: the scaled share is capped at half the free headroom, so
+    /// a log only a snapshot purges cannot eat the room a build needs; the
+    /// cap never takes the trigger below the floor; unknown headroom is no
+    /// cap.
+    #[test]
+    fn the_scaled_trigger_is_capped_at_half_the_headroom_never_below_the_floor() {
+        const GIB: u64 = 1 << 30;
+        let store = 140 * GIB;
+        // Plenty of room: the scaled share (14 GiB).
+        assert_eq!(
+            snapshot_bytes_trigger(GIB, 10, store, Some(1000 * GIB)),
+            14 * GIB
+        );
+        assert_eq!(
+            snapshot_bytes_trigger(GIB, 10, store, Some(28 * GIB)),
+            14 * GIB
+        );
+        assert_eq!(
+            trigger_and_capped(GIB, 10, store, Some(28 * GIB)),
+            (14 * GIB, false)
+        );
+        assert_eq!(snapshot_bytes_trigger(GIB, 10, store, None), 14 * GIB);
+        // Tight: half the headroom.
+        assert_eq!(
+            snapshot_bytes_trigger(GIB, 10, store, Some(10 * GIB)),
+            5 * GIB
+        );
+        assert_eq!(
+            trigger_and_capped(GIB, 10, store, Some(10 * GIB)),
+            (5 * GIB, true)
+        );
+        // Capped down to the floor is still capped (the scaled share was
+        // higher); a floor above both is not capped at all.
+        assert_eq!(trigger_and_capped(GIB, 10, store, Some(0)), (GIB, true));
+        assert_eq!(
+            trigger_and_capped(20 * GIB, 10, store, Some(10 * GIB)),
+            (20 * GIB, false)
+        );
+        assert_eq!(
+            trigger_and_capped(20 * GIB, 10, store, Some(0)),
+            (20 * GIB, false)
+        );
+        assert_eq!(trigger_and_capped(GIB, 0, store, Some(0)), (GIB, false));
+        assert_eq!(
+            snapshot_bytes_trigger(GIB, 10, store, Some(28 * GIB - 2)),
+            14 * GIB - 1
+        );
+        // Tighter still, or none at all: the floor, never below it.
+        for h in [GIB, GIB / 2, 1, 0] {
+            assert_eq!(snapshot_bytes_trigger(GIB, 10, store, Some(h)), GIB);
+        }
+        // The cap applies to the scaled share only: off (0) stays the floor.
+        assert_eq!(snapshot_bytes_trigger(GIB, 0, store, Some(0)), GIB);
+        // Monotonic in the headroom.
+        let mut last = 0;
+        for h in (0..64u64).map(|i| i * GIB) {
+            let t = snapshot_bytes_trigger(GIB, 10, store, Some(h));
+            assert!(t >= last && (GIB..=14 * GIB).contains(&t), "{h}: {t}");
+            last = t;
+        }
+        assert_eq!(
+            snapshot_bytes_trigger(0, 100, u64::MAX, Some(u64::MAX)),
+            u64::MAX / 2
+        );
+    }
+
+    /// Issue #338: the headroom is the free space above `min_free` plus one
+    /// copy of the store, saturating; with the guard off the copy alone;
+    /// unknown when the probe cannot say.
+    #[test]
+    fn the_headroom_is_free_space_above_the_guard_and_one_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let (s, l) = (d.path().join("g.redb"), d.path().join("r.redb"));
+        let g = |min_free: u64, free: Option<u64>| {
+            DiskGuard::new(min_free, Arc::new(move |_| free), d.path(), &s, &l)
+        };
+        assert_eq!(g(100, Some(1000)).snapshot_headroom(300), Some(600));
+        assert_eq!(g(100, Some(400)).snapshot_headroom(300), Some(0));
+        assert_eq!(g(100, Some(10)).snapshot_headroom(300), Some(0));
+        assert_eq!(g(0, Some(1000)).snapshot_headroom(300), Some(700));
+        assert_eq!(g(u64::MAX, Some(u64::MAX)).snapshot_headroom(1), Some(0));
+        assert_eq!(g(100, None).snapshot_headroom(300), None);
+    }
+
+    /// Issue #338: the policy caps through the reading, and logs the cap.
+    #[test]
+    fn the_policy_follows_the_headroom_at_its_reading_cadence() {
+        let s = RaftSettings {
+            snapshot_log_bytes: 1000,
+            snapshot_log_percent: 10,
+            ..RaftSettings::cluster()
+        };
+        let mut t = BytesTrigger::new(&s);
+        let t0 = std::time::Instant::now();
+        assert_eq!(t.current(t0, || (100_000, Some(u64::MAX))), 10_000);
+        assert_eq!(t.logged, Some((10_000, false)));
+        assert_eq!(t.current(t0 + POLICY_TICK, || (100_000, Some(8000))), 4000);
+        assert_eq!(t.logged, Some((4000, true)));
+        assert_eq!(
+            t.current(t0 + POLICY_TICK * 2, || (100_000, Some(10))),
+            1000
+        );
+        assert_eq!(t.current(t0 + POLICY_TICK * 3, || (100_000, None)), 10_000);
+        assert_eq!(t.logged, Some((10_000, false)));
+    }
+
+    /// Issue #338: near the cap's boundary the trigger flips between capped
+    /// and not with almost no change; the start of the cap is logged once,
+    /// not a warn/info pair every tick. A material move is still logged.
+    #[test]
+    fn a_cap_flapping_at_its_boundary_logs_once() {
+        let s = RaftSettings {
+            snapshot_log_bytes: 1000,
+            snapshot_log_percent: 10,
+            ..RaftSettings::cluster()
+        };
+        let mut t = BytesTrigger::new(&s);
+        let t0 = std::time::Instant::now();
+        let at = |i: u32| t0 + POLICY_TICK * i;
+        assert_eq!(t.current(at(0), || (100_000, Some(u64::MAX))), 10_000);
+        assert_eq!(t.logged, Some((10_000, false)));
+        // The cap starts (9998): logged.
+        assert_eq!(t.current(at(1), || (100_000, Some(19_996))), 9998);
+        assert_eq!(t.logged, Some((9998, true)));
+        // Flapping: uncapped 10 000, capped 9998, ... nothing more.
+        for i in 2..12 {
+            let headroom = if i % 2 == 0 { 20_000 } else { 19_996 };
+            let want = if i % 2 == 0 { 10_000 } else { 9998 };
+            assert_eq!(t.current(at(i), || (100_000, Some(headroom))), want);
+            assert_eq!(t.logged, Some((9998, true)), "tick {i}");
+        }
+        // A material move (the store grew) is logged, uncapped.
+        assert_eq!(t.current(at(12), || (200_000, None)), 20_000);
+        assert_eq!(t.logged, Some((20_000, false)));
+    }
+
+    /// Issue #338: the policy's log messages read as one line (no runs of
+    /// spaces from a broken string continuation).
+    #[test]
+    fn the_trigger_log_messages_read_as_one_line() {
+        for m in [trigger_log!(), trigger_log_fixed!(), trigger_log_capped!()] {
+            assert!(!m.contains("  ") && !m.contains('\n'), "{m:?}");
+            assert!(m.starts_with("snapshot policy: "), "{m:?}");
+            // Constant: the log_messages gate cannot see macro messages.
+            assert!(!m.contains('{') && !m.contains('}'), "{m:?}");
+        }
+    }
+
+    /// Issue #338: the effective trigger is logged again only when it moved
+    /// by an eighth or more (either way) since it was last logged.
+    #[test]
+    fn a_material_move_of_the_trigger_is_an_eighth() {
+        assert!(!moved_materially(800, 800));
+        assert!(!moved_materially(800, 899));
+        assert!(moved_materially(800, 900));
+        assert!(moved_materially(800, 700));
+        assert!(!moved_materially(800, 701));
+        assert!(moved_materially(0, 1));
+        assert!(!moved_materially(0, 0));
+        assert!(moved_materially(u64::MAX, 0));
+        assert!(moved_materially(0, u64::MAX));
+    }
 
     /// Issues #330/#331: the back-off after failed builds doubles from the
     /// first retry, is capped, and never overflows.
