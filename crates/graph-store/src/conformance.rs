@@ -2107,8 +2107,8 @@ pub type OpenCopyFn<'a> = dyn Fn(&std::path::Path) -> Box<dyn Store> + 'a;
 ///   ends with every table done and every row copied, and names every
 ///   table at its end.
 /// * An export cancelled before it starts, in the middle of the largest
-///   table, or after its last table (before the commit) fails with
-///   [`StoreError::Cancelled`] and leaves no file at its destination; the
+///   table, or on the report of its last table's end (everything copied,
+///   nothing committed yet) fails with [`StoreError::Cancelled`] and leaves no file at its destination; the
 ///   store keeps answering as before, a later export to the same path
 ///   succeeds and answers like the uncancelled one, and the store still
 ///   takes writes.
@@ -2254,9 +2254,11 @@ pub fn run_export_progress_and_cancel(
     assert!(last.tables_done < last.tables_total, "{last:?}");
     assert!(last.rows_written < last.rows_total, "{last:?}");
 
-    // After the last table, before the commit.
-    let last = cancelled_at("before commit", &dest, &|p| p.tables_done == p.tables_total)
-        .expect("reported");
+    // On the last table's end report: everything is copied, nothing committed.
+    let last = cancelled_at("last table end", &dest, &|p| {
+        p.tables_done == p.tables_total
+    })
+    .expect("reported");
     assert_eq!(last.tables_done, last.tables_total);
 
     // A later export to the same path succeeds and equals the full one.

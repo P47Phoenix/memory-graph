@@ -762,3 +762,102 @@ fn an_export_cancelled_from_another_thread_leaves_nothing_behind() {
         41
     );
 }
+
+/// Issue #337 (QA review): between reports the export still checks its
+/// token every `EXPORT_CANCEL_ROWS` rows: with reports turned off, a
+/// cancelled token stops the copy at exactly that row, not at the table's
+/// end.
+#[test]
+fn the_cancel_is_checked_every_few_rows_between_reports() {
+    use crate::v2::{ExportCtl, EXPORT_CANCEL_ROWS};
+    let token = CancelToken::new();
+    let mut calls = 0;
+    let mut progress = |_: &ExportProgress| calls += 1;
+    let mut ctl = ExportCtl {
+        cancel: &token,
+        progress: &mut progress,
+        report_every: u64::MAX,
+        since_report: 0,
+        p: ExportProgress::default(),
+    };
+    for _ in 0..EXPORT_CANCEL_ROWS * 3 {
+        ctl.row(10).unwrap();
+    }
+    token.cancel();
+    let mut stopped_at = None;
+    for i in 1..=EXPORT_CANCEL_ROWS * 2 {
+        if let Err(e) = ctl.row(10) {
+            assert!(matches!(e, StoreError::Cancelled(_)), "{e:?}");
+            stopped_at = Some(i);
+            break;
+        }
+    }
+    assert_eq!(
+        stopped_at,
+        Some(EXPORT_CANCEL_ROWS),
+        "checked every few rows"
+    );
+    drop(ctl);
+    assert_eq!(calls, 0, "no report between the rows");
+}
+
+/// Issue #337 (QA review): with reports only at table ends (an interval of
+/// `u64::MAX`), a cancel from another thread landing while the stream table
+/// is copied stops the export inside that table (the every-few-rows check):
+/// the table's end is never reported, and nothing is left at the
+/// destination.
+#[test]
+fn a_cancel_from_another_thread_lands_inside_a_large_table() {
+    use std::time::Duration;
+    let d = tempfile::tempdir().unwrap();
+    let s = V2Store::open(d.path().join("g.redb")).unwrap();
+    let body: String = (0..300).map(|i| format!("w{i} ")).collect();
+    let files: Vec<(String, String)> = (0..2000)
+        .map(|i| (format!("f{i}.txt"), format!("{body} u{i}")))
+        .collect();
+    let batch: Vec<BatchFile<'_>> = files
+        .iter()
+        .map(|(p, b)| BatchFile {
+            path: p,
+            bytes: b.as_bytes(),
+            language: Some("text"),
+            ..Default::default()
+        })
+        .collect();
+    s.index_batch("o", "r", &batch, IndexOptions::default())
+        .unwrap();
+    let snap = d.path().join("snap.redb");
+    let token = CancelToken::new();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let canceller = {
+        let token = token.clone();
+        std::thread::spawn(move || {
+            if rx.recv_timeout(Duration::from_secs(60)).is_ok() {
+                token.cancel();
+            }
+        })
+    };
+    let mut tx = Some(tx);
+    let mut seen: Vec<ExportProgress> = Vec::new();
+    let r = s.export_snapshot_reporting(&snap, &token, u64::MAX, &mut |p| {
+        seen.push(p.clone());
+        // The table copied just before the stream table has ended.
+        if p.table == "dict_rev_blocks" && p.tables_done > 0 {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    });
+    drop(tx);
+    canceller.join().unwrap();
+    assert!(matches!(r, Err(StoreError::Cancelled(_))), "{r:?}");
+    assert!(!snap.exists(), "no partial copy");
+    let last = seen.last().unwrap();
+    assert_eq!(
+        last.table, "dict_rev_blocks",
+        "stopped inside the stream table, before its end: {seen:?}"
+    );
+    assert!(last.rows_written < last.rows_total, "{last:?}");
+    // The store is untouched and exports fine.
+    s.export_snapshot(&snap).unwrap();
+}

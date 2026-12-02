@@ -940,10 +940,16 @@ pub async fn start(
         // Shutdown step 1: the moment shutdown starts, both health names
         // go NOT_SERVING (load balancers stop routing here during the
         // drain), before anything else is torn down.
+        // A running snapshot build is cancelled at the same moment (issue
+        // #337), not after the drain: a `cluster snapshot` waiting on it
+        // would otherwise hold the drain open until the copy ends. The
+        // waiter then answers "cancelled" at once.
         let reporter = reporter.clone();
         let shutdown = shutdown.clone();
+        let snapshots = Arc::clone(&snapshots);
         tokio::spawn(async move {
             shutdown.wait().await;
+            snapshots.shut_down();
             mark_not_serving(&reporter).await;
         });
     }

@@ -730,16 +730,16 @@ pub struct ExportProgress {
 pub const EXPORT_REPORT_BYTES: u64 = 1 << 20;
 
 /// An export checks its [`CancelToken`] at least once per this many rows.
-const EXPORT_CANCEL_ROWS: u64 = 64;
+pub(crate) const EXPORT_CANCEL_ROWS: u64 = 64;
 
 /// The bookkeeping of one export: counts, the throttled callback and the
 /// cancel checks.
-struct ExportCtl<'a> {
-    cancel: &'a CancelToken,
-    progress: &'a mut dyn FnMut(&ExportProgress),
-    report_every: u64,
-    since_report: u64,
-    p: ExportProgress,
+pub(crate) struct ExportCtl<'a> {
+    pub(crate) cancel: &'a CancelToken,
+    pub(crate) progress: &'a mut dyn FnMut(&ExportProgress),
+    pub(crate) report_every: u64,
+    pub(crate) since_report: u64,
+    pub(crate) p: ExportProgress,
 }
 
 impl ExportCtl<'_> {
@@ -759,7 +759,7 @@ impl ExportCtl<'_> {
         self.check()
     }
 
-    fn row(&mut self, bytes: usize) -> Result<()> {
+    pub(crate) fn row(&mut self, bytes: usize) -> Result<()> {
         let bytes = bytes as u64;
         self.p.rows_written += 1;
         self.p.bytes_written += bytes;
@@ -4556,7 +4556,9 @@ impl V2Store {
                 "the table count is stale"
             );
             debug_assert_eq!(c.p.rows_written, c.p.rows_total, "the row count is stale");
-            // The last chance: past the commit the copy is complete.
+            // The last chance before the commit (past it the copy is complete).
+            // Defensive: the last table's end already checked, so only a cancel
+            // from another thread in between lands here.
             c.check()?;
             wt.commit()?;
             drop(rt);

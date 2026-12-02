@@ -1327,6 +1327,13 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
                 );
                 node.snapshots.set_blocked(Some(why));
                 not_before = Some(std::time::Instant::now() + wait);
+            } else if builds.cancelled > p.builds.cancelled && !builds.running() {
+                // Cancelled by an install or the shutdown (issue #337): not a
+                // failure; build again when one is still due.
+                tracing::info!(
+                    "the snapshot build was cancelled (a snapshot install or the shutdown); \
+                     building again when one is due"
+                );
             } else if builds.running() {
                 // Still building, however long it takes.
                 pending = Some(p);

@@ -381,6 +381,7 @@ impl SnapshotDir {
     /// Whether a running build was asked to stop (tests: a [`BuildHook`]
     /// standing for a long export polls it like the export polls its
     /// token).
+    #[doc(hidden)]
     pub fn cancel_requested(&self) -> bool {
         self.lock_cancels()
             .running
@@ -756,6 +757,19 @@ impl SnapshotDir {
         let started = std::time::Instant::now();
         self.with_state(|st| st.started += 1);
         let (id, token) = self.register_build();
+        // Shown (nothing copied yet) while the build waits for the store's
+        // read lock, before its export reports anything.
+        self.progress_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                id,
+                BuildProgress {
+                    export: ExportProgress::default(),
+                    store_bytes: std::fs::metadata(slot.path()).map_or(0, |m| m.len()),
+                    started,
+                },
+            );
         let r = self.build_registered(slot, started, id, &token);
         self.unregister_build(id);
         r
