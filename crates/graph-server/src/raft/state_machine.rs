@@ -1755,7 +1755,7 @@ mod tests {
             SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
                 .unwrap(),
         );
-        check_reference_behind_store(&slot, &refs, &log).unwrap();
+        check_reference_behind_store(&slot, &refs, &log, true).unwrap();
         // A reference at 6 (written by a store that is now gone).
         let ahead = d.path().join("ahead");
         std::fs::create_dir_all(&ahead).unwrap();
@@ -1763,7 +1763,7 @@ mod tests {
         StoreStateMachine::apply_all(&aslot, vec![blank(6)], NO_FP, &Default::default(), None)
             .unwrap();
         refs.build(&aslot).unwrap();
-        let e = check_reference_behind_store(&slot, &refs, &log).unwrap_err();
+        let e = check_reference_behind_store(&slot, &refs, &log, true).unwrap_err();
         let meta = refs.dir().join("snap-1-6.ref.meta");
         let want = behind_store_message(
             slot.path(),
@@ -1772,6 +1772,7 @@ mod tests {
                 "the reference snapshot `{}` says it holds everything up to 6",
                 meta.display()
             ),
+            true,
         );
         assert!(matches!(&e, StoreError::Rejected(m) if *m == want), "{e:?}");
         assert!(!want.contains("  "), "{want}");
@@ -1781,12 +1782,34 @@ mod tests {
         let mut l = log.clone();
         rt.block_on(openraft::storage::RaftLogStorage::purge(&mut l, log_id(5)))
             .unwrap();
-        let e = check_reference_behind_store(&slot, &refs, &log).unwrap_err();
-        let want = behind_store_message(slot.path(), 2, "the Raft log was purged up to index 5");
+        let e = check_reference_behind_store(&slot, &refs, &log, true).unwrap_err();
+        let want = behind_store_message(
+            slot.path(),
+            2,
+            "the Raft log was purged up to index 5",
+            true,
+        );
         assert!(matches!(&e, StoreError::Rejected(m) if *m == want), "{e:?}");
+        // A --data-dir member is never told to delete its log (its vote and
+        // membership): it is told to restore or re-join.
+        let e = check_reference_behind_store(&slot, &refs, &log, false).unwrap_err();
+        let want = behind_store_message(
+            slot.path(),
+            2,
+            "the Raft log was purged up to index 5",
+            false,
+        );
+        assert!(matches!(&e, StoreError::Rejected(m) if *m == want), "{e:?}");
+        assert!(
+            want.contains("Do not delete raft.redb")
+                && want.contains("cluster remove")
+                && !want.contains("remove the Raft log"),
+            "{want}"
+        );
+        assert!(!want.contains("  "), "{want}");
         StoreStateMachine::apply_all(&slot, vec![blank(5)], NO_FP, &Default::default(), None)
             .unwrap();
-        check_reference_behind_store(&slot, &refs, &log).unwrap();
+        check_reference_behind_store(&slot, &refs, &log, true).unwrap();
     }
 
     /// The on-demand copy is single-flight: callers arriving while it is
@@ -1881,5 +1904,61 @@ mod tests {
         free.store(1, Ordering::SeqCst);
         let e = snaps.export_copy_shared(&slot).unwrap_err();
         assert!(graph_proto::error::is_disk_full(&e.to_string()), "{e}");
+    }
+
+    /// An export that panics (here its hook) still ends: a caller waiting
+    /// for it gets an error instead of waiting forever, the next caller
+    /// exports again, and the panicked export's temp file is removed.
+    #[test]
+    fn a_panicking_export_does_not_wedge_later_copies() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = tempfile::tempdir().unwrap();
+        let (slot, _) = sm_at(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(3)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let snaps = Arc::new(
+            SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
+                .unwrap(),
+        );
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        {
+            let (e, r) = (Arc::clone(&entered), Arc::clone(&release));
+            snaps.set_export_hook(Some(Arc::new(move |_| {
+                e.store(true, Ordering::SeqCst);
+                while !r.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                panic!("injected export panic");
+            })));
+        }
+        let first = {
+            let (snaps, slot) = (Arc::clone(&snaps), Arc::clone(&slot));
+            std::thread::spawn(move || snaps.export_copy_shared(&slot).map(|_| ()))
+        };
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let waiter = {
+            let (snaps, slot) = (Arc::clone(&snaps), Arc::clone(&slot));
+            std::thread::spawn(move || snaps.export_copy_shared(&slot).map(|_| ()))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        release.store(true, Ordering::SeqCst);
+        assert!(first.join().is_err(), "the export panicked");
+        let w = waiter.join().expect("the waiter did not panic");
+        let e = w.expect_err("the waiter gets the failure").to_string();
+        assert!(e.contains("panicked"), "{e}");
+        snaps.set_export_hook(None);
+        let copy = snaps
+            .export_copy_shared(&slot)
+            .expect("the next caller exports");
+        assert_eq!(snaps.exports(), 1);
+        let left: Vec<String> = files_in(snaps.dir())
+            .into_iter()
+            .filter(|f| f.starts_with("snap-export-"))
+            .collect();
+        assert_eq!(left.len(), 1, "only the new copy: {left:?}");
+        drop(copy);
     }
 }

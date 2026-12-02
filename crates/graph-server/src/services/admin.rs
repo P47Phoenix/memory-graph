@@ -1376,7 +1376,20 @@ impl pb::admin_server::Admin for AdminService {
                                 .await
                                 .unwrap_or(Err(crate::backup::UploadError::Stopped))
                         }
-                        Err(e) => Err(crate::backup::UploadError::Failed(e.to_string())),
+                        Err(e) => {
+                            // The caller may have been answered already
+                            // (DEADLINE_EXCEEDED): log it and count it in
+                            // the backup status, or nobody would see it.
+                            let msg = format!(
+                                "cluster snapshot --upload: the on-demand copy failed: {e}"
+                            );
+                            tracing::warn!(
+                                error = %e,
+                                "cluster snapshot --upload: the on-demand copy failed; nothing was uploaded"
+                            );
+                            backup.record_failure(msg);
+                            Err(crate::backup::UploadError::Failed(e.to_string()))
+                        }
                     };
                     let _ = tx.send(r);
                 });

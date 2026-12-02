@@ -571,6 +571,7 @@ impl RaftNode {
         log_store.set_disk_stall(disk_stall.clone());
         log_store.set_reopen_backend(p.storage_backend.clone());
         {
+            let single_node = p.single_node;
             let (slot, snaps, log, disk) = (
                 Arc::clone(&p.slot),
                 Arc::clone(&p.snapshots),
@@ -580,7 +581,7 @@ impl RaftNode {
             tokio::task::spawn_blocking(move || {
                 // ADR 0014: a reference above the store (an older store
                 // file put back) would let openraft skip entries it purged.
-                check_reference_behind_store(&slot, &snaps, &log)?;
+                check_reference_behind_store(&slot, &snaps, &log, single_node)?;
                 repair_stale_snapshot(&slot, &snaps, &log)?;
                 // Best effort: an outdated snapshot only delays a laggard
                 // (the policy's next build replaces it), so a failed or
@@ -1146,6 +1147,8 @@ impl RaftNode {
                 // purges only after a new one: purge here, so `cluster
                 // snapshot` on an idle reference server never leaves an
                 // unpurged log behind (ADR 0014).
+                // This also purges where openraft's own purge waits for
+                // `purge_batch_size` entries: an explicit request purges.
                 if self.snapshots.mode() == SnapshotMode::Reference {
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                     self.purge_to_snapshot(left).await?;
@@ -1189,7 +1192,7 @@ impl RaftNode {
             "purging the log up to the snapshot"
         );
         self.raft.trigger().purge_log(upto).await.map_err(fatal)?;
-        let _ = self
+        let waited = self
             .raft
             .wait(Some(wait))
             .metrics(
@@ -1197,6 +1200,14 @@ impl RaftNode {
                 "the log purged up to the snapshot",
             )
             .await;
+        if let Err(e) = waited {
+            tracing::warn!(
+                upto,
+                wait_ms = wait.as_millis() as u64,
+                error = %e,
+                "the log purge up to the snapshot did not finish in time; it goes on"
+            );
+        }
         Ok(())
     }
 
@@ -1704,10 +1715,17 @@ pub fn repair_stale_snapshot(
 /// `graph.redb` copied back over the live one breaks that; refused before
 /// openraft starts (which would otherwise fail with an opaque re-apply
 /// error, or skip entries), in either mode, with what to do.
+///
+/// The advice depends on the mode: a `--db` server (`single_node`) may drop
+/// its log and snapshots and start a new log from the store; a `--data-dir`
+/// member must not (its log holds its vote and membership), so it is told
+/// to restore the node or remove it and join again. (Under `--data-dir`
+/// the purge-point case can follow a crash inside a snapshot install.)
 pub fn check_reference_behind_store(
     slot: &StoreSlot,
     snaps: &SnapshotDir,
     log: &RedbLogStore,
+    single_node: bool,
 ) -> Result<(), StoreError> {
     let marker = slot.with_store(|s| s.raft_marker())?.map_or(0, |m| m.index);
     let purged = log.last_purged_index()?.unwrap_or(0);
@@ -1735,18 +1753,31 @@ pub fn check_reference_behind_store(
         slot.path(),
         marker,
         &why,
+        single_node,
     )))
 }
 
-/// The refusal of [`check_reference_behind_store`].
-pub fn behind_store_message(store: &std::path::Path, marker: u64, why: &str) -> String {
+/// The refusal of [`check_reference_behind_store`], with the advice for
+/// a `--db` server (`single_node`) or a `--data-dir` member.
+pub fn behind_store_message(
+    store: &std::path::Path,
+    marker: u64,
+    why: &str,
+    single_node: bool,
+) -> String {
+    let advice = if single_node {
+        "Put back the store file that matches, or, to keep this store as it is, stop and \
+         remove the Raft log and the snapshots directory next to it (`<db>.raft.redb` and \
+         `<db>.snapshots`); the server then starts a new log from the store"
+    } else {
+        "Do not delete raft.redb: it holds this member's vote and membership. Restore this \
+         node's data directory from a matching backup, or remove the node from the cluster \
+         (`cluster remove`), clear its data directory and join it again (`serve --join`)"
+    };
     format!(
         "the store `{}` has applied the Raft log up to index {marker}, but {why}, and the log \
          entries below that may be gone: the store file is older than its Raft log (was it \
-         restored or copied back?). Put back the store file that matches, or, to keep this \
-         store as it is, stop and remove the Raft log and the snapshots directory next to it \
-         (for --db: `<db>.raft.redb` and `<db>.snapshots`); the server then starts a new log \
-         from the store",
+         restored or copied back, or did a snapshot install crash?). {advice}",
         store.display()
     )
 }

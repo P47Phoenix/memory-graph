@@ -502,13 +502,14 @@ fn a_data_dir_node_refuses_reference_mode() {
 
 // --- Power cuts (the `powercut` harness, a `--db` server on it) ---
 
-fn powercut_config(db: &Path, disk: &PowerCutDisk, purge_batch: u64) -> ServeConfig {
+/// `entries`: the policy's trigger (`u64::MAX`: only `cluster snapshot`
+/// builds).
+fn powercut_config(db: &Path, disk: &PowerCutDisk, purge_batch: u64, entries: u64) -> ServeConfig {
     let mut c = ServeConfig::new(db, "127.0.0.1:0".parse().unwrap());
     c.shutdown_grace = Duration::from_secs(5);
     c.storage_backend = Some(disk.factory());
     c.raft = Some(RaftSettings {
-        // Only `cluster snapshot` builds.
-        snapshot_log_entries: u64::MAX,
+        snapshot_log_entries: entries,
         snapshot_log_bytes: u64::MAX,
         log_keep_entries: 0,
         purge_batch_size: purge_batch,
@@ -570,12 +571,19 @@ fn a_power_cut_between_a_reference_and_its_purge_loses_nothing() {
         let d = tempfile::tempdir().unwrap();
         let db = d.path().join("g.redb");
         let disk = PowerCutDisk::new();
+        // The policy builds the reference (`cluster snapshot` would purge
+        // whatever the batch size); openraft's own purge waits for a batch
+        // that never comes.
         let mut s =
-            TestServer::try_start_config(powercut_config(&db, &disk, u64::MAX), exts()).unwrap();
+            TestServer::try_start_config(powercut_config(&db, &disk, u64::MAX, 5), exts()).unwrap();
         let c = client(&s);
         index_some(&c, 0, 6);
-        let info = c.admin_trigger_snapshot(None).unwrap();
-        assert_eq!(info.kind, "reference");
+        let raft = s.running().unwrap().raft.raft.clone();
+        wait_until("the policy's reference", || {
+            raft.metrics().borrow().snapshot.is_some()
+        });
+        assert_eq!(raft.metrics().borrow().purged, None, "not purged yet");
+        drop(raft);
         index_some(&c, 6, 8);
         drop(c);
         disk.power_cut_with(d.path(), mode);
@@ -600,7 +608,8 @@ fn a_power_cut_inside_the_purge_loses_nothing() {
             let db = d.path().join("g.redb");
             let disk = PowerCutDisk::new();
             let mut s =
-                TestServer::try_start_config(powercut_config(&db, &disk, 1), exts()).unwrap();
+                TestServer::try_start_config(powercut_config(&db, &disk, 1, u64::MAX), exts())
+                    .unwrap();
             let c = client(&s);
             index_some(&c, 0, 6);
             if at {
@@ -935,5 +944,105 @@ fn raft_node_membership_mutators_refuse_on_a_db_server() {
             .nodes()
             .count(),
         1
+    );
+}
+
+/// The start-up purge keeps `--log-keep-entries`: a copy with an unpurged
+/// log moved to references with an explicit keep of 3 leaves exactly the
+/// snapshot index minus 3 purged.
+#[test]
+fn the_start_up_purge_keeps_log_keep_entries() {
+    let _w = watchdog("start_up_keep", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let snap_index = {
+        let s = TestServer::start_with(&db, exts(), |c| {
+            c.snapshot_mode = Some(SnapshotMode::Copy);
+        });
+        let c = client(&s);
+        index_some(&c, 0, 8);
+        let info = c.admin_trigger_snapshot(None).unwrap();
+        assert_eq!(c.admin_status().unwrap().purged_index, 0);
+        info.last_applied_index
+    };
+    assert!(snap_index > 3);
+    let s = TestServer::start_with(&db, exts(), |c| {
+        c.raft = Some(RaftSettings {
+            log_keep_entries: 3,
+            ..RaftSettings::standalone_reference()
+        });
+    });
+    let st = client(&s).admin_status().unwrap();
+    assert_eq!(st.snapshot_kind, "reference");
+    assert_eq!(
+        st.purged_index,
+        snap_index - 3,
+        "purged up to the snapshot less the 3 kept: {st:?}"
+    );
+}
+
+/// Only `cluster snapshot` purges here: openraft's own purge waits for
+/// `purge_batch_size` entries (never reached), and nothing was there to
+/// purge at start-up; the explicit request purges up to the snapshot.
+#[test]
+fn cluster_snapshot_purges_past_the_purge_batch() {
+    let _w = watchdog("snapshot_purges", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let s = TestServer::start_with(&db, exts(), |c| {
+        c.raft = Some(RaftSettings {
+            snapshot_log_entries: 5,
+            purge_batch_size: u64::MAX,
+            ..settings()
+        });
+    });
+    let c = client(&s);
+    index_some(&c, 0, 8);
+    let raft = s.running().unwrap().raft.raft.clone();
+    wait_until("the policy's snapshot", || {
+        raft.metrics().borrow().snapshot.is_some()
+    });
+    assert_eq!(
+        raft.metrics().borrow().purged,
+        None,
+        "openraft waits for the batch"
+    );
+    let info = c.admin_trigger_snapshot(None).unwrap();
+    let st = c.admin_status().unwrap();
+    assert!(
+        st.purged_index >= info.last_applied_index && st.purged_index > 0,
+        "cluster snapshot purged: {st:?}"
+    );
+}
+
+/// A background `--upload` whose on-demand copy fails is not silent: the
+/// backup status counts it, with its error.
+#[test]
+fn a_failed_on_demand_copy_shows_in_the_backup_status() {
+    let _w = watchdog("upload_copy_fails", TEST_LIMIT);
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let bdir = d.path().join("backups");
+    std::fs::create_dir_all(&bdir).unwrap();
+    let url = format!("file://{}", bdir.display()).replace('\\', "/");
+    let mut b = BackupConfig::new(url);
+    b.on = BackupOn::None;
+    let s = TestServer::start_with(&db, exts(), move |c| {
+        c.raft = Some(settings());
+        c.backup = Some(b);
+        c.min_free_disk = 0;
+        c.free_space_probe = Some(Arc::new(|_| Some(1)));
+    });
+    let c = client(&s);
+    index_some(&c, 0, 4);
+    let e = c.admin_upload_snapshot().unwrap_err();
+    assert!(graph_proto::error::is_disk_full(&e.to_string()), "{e}");
+    let st = c.admin_status().unwrap();
+    let backup = st.backup.unwrap();
+    assert_eq!(backup.failures_total, 1, "{backup:?}");
+    assert!(
+        backup.last_backup_error.contains("on-demand copy failed")
+            && graph_proto::error::is_disk_full(&backup.last_backup_error),
+        "{backup:?}"
     );
 }

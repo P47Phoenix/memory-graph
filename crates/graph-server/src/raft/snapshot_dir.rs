@@ -375,6 +375,54 @@ struct SharedExport {
     keep: std::time::Duration,
 }
 
+/// Ends a single-flight export when dropped
+/// ([`SnapshotDir::export_copy_shared`]): clears `running`, records the
+/// copy (kept for its keep) or the error (a panic when no result was set),
+/// and wakes the waiters.
+struct ExportFinish<'a> {
+    shared: &'a Arc<std::sync::Mutex<SharedExport>>,
+    cv: &'a std::sync::Condvar,
+    result: Option<Result<SharedCopy, String>>,
+}
+
+impl Drop for ExportFinish<'_> {
+    fn drop(&mut self) {
+        let mut st = lock_unpoisoned(self.shared);
+        st.running = false;
+        st.gen += 1;
+        let gen = st.gen;
+        match self.result.take() {
+            Some(Ok(c)) => {
+                st.cached = Some(c);
+                st.last_error = None;
+                // Drop the kept copy once the keep runs out (its holders
+                // keep the file until they are done).
+                let shared = Arc::clone(self.shared);
+                let keep = st.keep;
+                let _ = std::thread::Builder::new()
+                    .name("snapshot-export-keep".into())
+                    .spawn(move || {
+                        std::thread::sleep(keep);
+                        let mut st = lock_unpoisoned(&shared);
+                        if st.gen == gen {
+                            st.cached = None;
+                        }
+                    });
+            }
+            Some(Err(e)) => {
+                st.cached = None;
+                st.last_error = Some(e);
+            }
+            None => {
+                st.cached = None;
+                st.last_error = Some("the on-demand snapshot copy failed (it panicked)".into());
+            }
+        }
+        drop(st);
+        self.cv.notify_all();
+    }
+}
+
 fn lock_unpoisoned<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -1104,39 +1152,23 @@ impl SnapshotDir {
             break;
         }
         drop(st);
+        // Ends the export on every path, a panic included (in the export
+        // or a test hook): otherwise `running` would stay set and every
+        // later caller would wait forever.
+        let mut finish = ExportFinish {
+            shared: &self.shared,
+            cv: &self.shared_cv,
+            result: None,
+        };
         let r = self.export_copy(slot).map(|(side, tmp)| SharedCopy {
             side,
             file: Arc::new(tmp),
         });
-        let mut st = lock_unpoisoned(&self.shared);
-        st.running = false;
-        st.gen += 1;
-        let gen = st.gen;
-        match &r {
-            Ok(c) => {
-                st.cached = Some(c.clone());
-                st.last_error = None;
-                // Drop the kept copy once the keep runs out (its holders
-                // keep the file until they are done).
-                let shared = Arc::clone(&self.shared);
-                let keep = st.keep;
-                let _ = std::thread::Builder::new()
-                    .name("snapshot-export-keep".into())
-                    .spawn(move || {
-                        std::thread::sleep(keep);
-                        let mut st = lock_unpoisoned(&shared);
-                        if st.gen == gen {
-                            st.cached = None;
-                        }
-                    });
-            }
-            Err(e) => {
-                st.cached = None;
-                st.last_error = Some(e.to_string());
-            }
-        }
-        drop(st);
-        self.shared_cv.notify_all();
+        finish.result = Some(match &r {
+            Ok(c) => Ok(c.clone()),
+            Err(e) => Err(e.to_string()),
+        });
+        drop(finish);
         r
     }
 

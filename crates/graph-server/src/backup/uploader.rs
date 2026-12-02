@@ -174,6 +174,15 @@ impl Backup {
         lock(&self.inner.stats).clone()
     }
 
+    /// Count a backup that failed before it reached the uploader (an
+    /// on-demand copy that could not be made, ADR 0014), so `cluster
+    /// status` and `/metrics` show it like a failed upload.
+    pub fn record_failure(&self, msg: String) {
+        let mut s = lock(&self.inner.stats);
+        s.failures_total += 1;
+        s.last_error = msg;
+    }
+
     /// A snapshot build completed (called on the build's thread): queue it
     /// if this node uploads, replacing any queued one. Never blocks.
     pub fn snapshot_built(&self, side: &SnapshotSidecar, path: &Path) {
