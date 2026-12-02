@@ -1,6 +1,6 @@
 # ADR 0006: Snapshots to object storage
 
-**Status:** Accepted (2026-09-29, by the owner). The owner's decisions of 2026-09-29 are recorded below. Builds on [ADR 0004](0004-client-server-and-replication.md) D7 (snapshots). Tracks issue #110. Epic amendment: stories 35-39 in the [epic](../epic-code-memory-graph.md).
+**Status:** Accepted (2026-09-29, by the owner). The owner's decisions of 2026-09-29 are recorded below. Builds on [ADR 0004](0004-client-server-and-replication.md) D7 (snapshots). Tracks issue #110. Epic amendment: stories 35-39 in the [epic](../epic-code-memory-graph.md). *Amended 2026-12-02 by [ADR 0014](0014-reference-snapshots.md): "the leader copies each snapshot it builds" holds in copy mode; a `--db` server that backs up every build (`--backup-on leader` or `all`) runs in copy mode, and a reference server backs up with `cluster snapshot --upload`.*
 
 ## In plain words
 

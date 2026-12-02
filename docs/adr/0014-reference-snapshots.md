@@ -1,6 +1,6 @@
 # ADR 0014: Reference snapshots for a single-node `--db` server
 
-**Status:** Proposed (2026-12-01). Not accepted: the owner decides. Answers issue [#347](https://github.com/P47Phoenix/memory-graph/issues/347). Proposes amendments to [ADR 0004](0004-client-server-and-replication.md) D7 ("a snapshot is a consistent copy of the store file") and [ADR 0006](0006-snapshots-object-storage.md) (a backup per snapshot build); their decision text is unchanged until this ADR is accepted. Builds on the disk guard of issue #348 / PR #353.
+**Status:** Accepted (2026-12-02, by the owner; proposed on 2026-12-01). The owner accepted it with its defaults and asked that reference mode log a start-up warning about its integrity risk (no independent local copy, the Raft log purged), plus docs and examples that show `--db` and `--data-dir` side by side (R9). Answers issue [#347](https://github.com/P47Phoenix/memory-graph/issues/347). Amends [ADR 0004](0004-client-server-and-replication.md) D7 ("a snapshot is a consistent copy of the store file") and [ADR 0006](0006-snapshots-object-storage.md) (a backup per snapshot build); see [Amendments](#amendments). Builds on the disk guard of issue #348 / PR #353.
 
 ## In plain words
 
@@ -57,7 +57,7 @@ What openraft needs from a snapshot (the pinned fork, openraft 0.9.25):
 
 **Power cuts.** The power-cut tests (`tests/reference_snapshot.rs`) cut power after a reference and before its purge, and kill the log's disk inside the purge, for each cut mode. After the restart, the marker is at or above the reference, no acknowledged write is lost, and only entries above the marker are applied.
 
-## Amendments (proposed)
+## Amendments
 
 - **ADR 0004 D7:** "A snapshot is a consistent copy of the store file" becomes true only for `--data-dir` nodes and `--snapshot-mode copy`. A `--db` server's default snapshot is a reference to its live store.
 - **ADR 0006:** "the leader copies each snapshot it builds" holds in copy mode. A `--db` server with a backup per build (`--backup-on leader` or `all`) defaults to copy mode. A reference server backs up with `--backup-on none` and `cluster snapshot --upload`.
