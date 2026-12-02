@@ -2295,6 +2295,83 @@ pub fn run_export_progress_and_cancel(
     assert_eq!(s.search(&Query::new("lateword")).unwrap().len(), 1);
 }
 
+/// A snapshot export is one point in time (issue #336), for a store that
+/// can export itself (as for [`run_export_progress_and_cancel`]; `s` must
+/// be empty on entry, `dir` an empty directory): a write that commits while
+/// an export is running (here from the export's first progress report, on
+/// the exporting thread, after the export has taken its view) is in the
+/// store afterwards and not in the copy, which answers exactly like the
+/// store did when the export began. A second export then has it.
+pub fn run_export_is_point_in_time(
+    s: &dyn Store,
+    export: &ExportFn<'_>,
+    open_copy: &OpenCopyFn<'_>,
+    dir: &std::path::Path,
+) {
+    use crate::CancelToken;
+    let file = |path: &'static str, bytes: &'static [u8]| BatchFile {
+        path,
+        bytes,
+        language: Some("text"),
+        origin: Some(ORIGIN_DIRECTORY),
+        ..Default::default()
+    };
+    let r = s
+        .index_batch(
+            "o",
+            "r",
+            &[file("a.txt", b"alpha beta"), file("b.txt", b"beta gamma")],
+            IndexOptions::default(),
+        )
+        .unwrap();
+    assert!(r.iter().all(|r| r.is_ok()), "{r:?}");
+    let reads = |st: &dyn Store| {
+        (
+            st.search(&Query::new("beta")).unwrap(),
+            st.search(&Query::new("midexport")).unwrap().len(),
+            st.count_nodes(NodeKind::File).unwrap(),
+            st.describe(None, None).unwrap(),
+        )
+    };
+    let before = reads(s);
+    let copy = dir.join("point-in-time.redb");
+    let mut wrote = false;
+    export(&copy, &CancelToken::new(), 1, &mut |_| {
+        if !wrote {
+            wrote = true;
+            let r = s
+                .index_batch(
+                    "o",
+                    "r",
+                    &[file("mid.txt", b"midexport beta")],
+                    IndexOptions::default(),
+                )
+                .unwrap();
+            assert!(r.iter().all(|r| r.is_ok()), "{r:?}");
+        }
+    })
+    .unwrap();
+    assert!(wrote, "the export reported progress");
+    let after = reads(s);
+    assert_eq!(after.1, 1, "the store has the write");
+    assert_eq!(after.2, before.2 + 1);
+    let opened = open_copy(&copy);
+    assert_eq!(
+        reads(&*opened),
+        before,
+        "the copy is the store as of the export's start"
+    );
+    let later = dir.join("later.redb");
+    export(
+        &later,
+        &CancelToken::new(),
+        crate::EXPORT_REPORT_BYTES,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(reads(&*open_copy(&later)), after, "a later export has it");
+}
+
 /// Crash-then-rerun equivalence: `crashed` indexes a batch that fails with a
 /// storage error part-way (a file whose language holds a NUL poisons its
 /// chunk: earlier chunks may stay committed, later files are never reached),

@@ -2214,7 +2214,7 @@ fn a_failed_snapshot_build_keeps_the_node_running_and_backs_off() {
 }
 
 /// Issue #331: a long snapshot build (parked inside the export, holding
-/// the store's read lock) does not stop the node answering: the health
+/// its export lease) does not stop the node answering: the health
 /// service, reads and writes all answer within 2 s while it runs. It logs
 /// its progress, and is neither reported as failed nor triggered again
 /// however long it runs (it used to be, every 30 s); once it ends the log
@@ -2436,6 +2436,142 @@ fn a_graceful_stop_cancels_a_running_snapshot_build() {
         node.metrics().snapshot.is_some()
     });
     assert_eq!(node.snapshots.build_state().cancelled, 0);
+}
+
+/// Issue #342 (with #336/#337): in a three-node cluster a follower's long
+/// snapshot build (parked inside the export for up to two minutes, polling
+/// for the cancel like the export polls its token) meets an incoming
+/// `InstallSnapshot`: the follower is cut off mid-build while the leader
+/// writes on and purges past it, then healed, so the leader sends its
+/// snapshot. Nothing deadlocks: the install cancels the build and lands
+/// promptly; the build counts once as cancelled (started == finished, no
+/// failure); no temp file or export lease is left; `snapshot_blocked` is
+/// clear; and the follower replicates new writes afterwards.
+#[test]
+fn a_follower_install_cancels_its_long_snapshot_build() {
+    let _w = watchdog(
+        "a_follower_install_cancels_its_long_snapshot_build",
+        TEST_LIMIT,
+    );
+    const F: u64 = 3;
+    let tb = {
+        let mut tb = ClusterTestbed::with_config(3, exts(), |_, c| {
+            c.raft = Some(recovery_raft());
+        });
+        tb.form();
+        tb
+    };
+    assert_eq!(tb.leader(), 1, "node 1 bootstrapped and leads");
+    let mut files = 0usize;
+    // `everywhere`: wait until every node applied it (not while one is cut off).
+    let mut write = |tb: &ClusterTestbed, n: usize, everywhere: bool| {
+        let c = tb.client(tb.leader());
+        for _ in 0..n {
+            let f = small_file(files);
+            c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+            files += 1;
+        }
+        if everywhere {
+            tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+        }
+        files
+    };
+    write(&tb, 6, true);
+    let node = tb.node(F).raft().unwrap().clone();
+    let slot = Arc::clone(tb.node(F).slot().unwrap());
+    poll_until("the follower's own first snapshot", || {
+        node.metrics().snapshot.is_some() && !node.snapshots.build_state().running()
+    });
+    let before = node.snapshots.build_state();
+    assert_eq!((before.failed, before.cancelled), (0, 0), "{before:?}");
+
+    // Park the follower's next build inside its export.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let weak = Arc::downgrade(&node.snapshots);
+    node.snapshots
+        .set_build_hook(Some(Arc::new(move |_: &Path| {
+            // Only the first build parks; later ones go straight through.
+            let Some(tx) = entered_tx.lock().unwrap().take() else {
+                return Ok(());
+            };
+            let _ = tx.send(());
+            let until = Instant::now() + Duration::from_secs(120);
+            while Instant::now() < until && !weak.upgrade().is_some_and(|s| s.cancel_requested()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })));
+    write(&tb, 6, true);
+    entered_rx
+        .recv_timeout(CLUSTER_WAIT)
+        .expect("the follower's build reached its export");
+    assert!(node.snapshots.build_state().running());
+    assert_eq!(slot.exports_running(), 1, "the build holds its lease");
+
+    // Cut the follower off mid-build; the leader writes on and purges past it.
+    let behind = node.metrics().last_log_index.unwrap();
+    tb.partition(&[F], &[1, 2]);
+    write(&tb, 30, false);
+    let lead = tb.node(tb.leader()).raft().unwrap().clone();
+    poll_until("the leader purged past the follower", || {
+        lead.metrics().purged.is_some_and(|p| p.index > behind)
+    });
+    assert!(
+        node.snapshots.build_state().running(),
+        "still parked while cut off"
+    );
+    assert_eq!(node.snapshots_installed(), 0);
+
+    // Heal: the leader (perhaps a new one, after the follower's elections)
+    // sends its snapshot, whose install cancels the parked build.
+    let t = Instant::now();
+    tb.heal();
+    poll_until("the follower installed the leader's snapshot", || {
+        node.snapshots_installed() >= 1
+    });
+    let took = t.elapsed();
+    poll_until("the follower's build ended", || {
+        !node.snapshots.build_state().running()
+    });
+    let st = node.snapshots.build_state();
+    assert_eq!(st.started, st.finished, "{st:?}");
+    assert_eq!(st.cancelled, 1, "the parked build was cancelled: {st:?}");
+    assert_eq!((st.failed, st.consecutive_failures), (0, 0), "{st:?}");
+    assert!(
+        took < CLUSTER_WAIT,
+        "the install took {took:?} after the heal"
+    );
+    assert_eq!(slot.exports_running(), 0, "no lease left");
+    assert_eq!(snapshot_temps(&node), Vec::<String>::new(), "temp removed");
+    assert!(
+        node.metrics().running_state.is_ok(),
+        "the Raft core runs on"
+    );
+    poll_until("the follower's snapshots not blocked", || {
+        tb.client(F)
+            .admin_status()
+            .unwrap()
+            .snapshot_blocked
+            .is_empty()
+    });
+    let installed = node.metrics().snapshot.expect("the installed snapshot");
+    assert!(installed.index > behind, "{installed:?}");
+
+    // The follower replicates on (and its later builds go through).
+    let built = node.snapshots.built();
+    let total = write(&tb, 6, true);
+    assert_eq!(tb.client(F).count_nodes(NodeKind::File).unwrap(), total);
+    poll_until("a snapshot of the follower's own after the install", || {
+        node.snapshots.built() > built
+            && node
+                .metrics()
+                .snapshot
+                .is_some_and(|s| s.index > installed.index)
+    });
+    let st = node.snapshots.build_state();
+    assert_eq!((st.failed, st.cancelled), (0, 1), "{st:?}");
+    node.snapshots.set_build_hook(None);
 }
 
 /// Issue #330: with the disk guard off (the `--db` default) a build still

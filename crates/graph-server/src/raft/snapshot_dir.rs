@@ -36,10 +36,13 @@
 //! Cancellation (issue #337): every build exports with its own
 //! [`CancelToken`]. A snapshot install ([`begin_install`](SnapshotDir::begin_install))
 //! and the node's shutdown ([`shut_down`](SnapshotDir::shut_down)) cancel
-//! the running builds, which stop within a few rows, release the store's
-//! read lock and remove their temp file; a build started meanwhile starts
-//! cancelled. A cancelled build is counted apart (`BuildState::cancelled`),
-//! not as a failure.
+//! the running builds, which stop within a few rows, let go of the store
+//! and remove their temp file; a build started meanwhile starts cancelled.
+//! A build exports from a [`StoreSlot::begin_export`] lease, holding the
+//! slot's lock only to take its view (issue #336), so any other swap or
+//! close of the store (a compact, a reopen after an I/O error) cancels it
+//! the same way through the same token. A cancelled build is counted apart
+//! (`BuildState::cancelled`), not as a failure.
 use super::types::{LogId, SnapshotFile, SnapshotMeta, StoredMembership, TypeConfig};
 use crate::disk::DiskGuard;
 use crate::slot::StoreSlot;
@@ -231,9 +234,12 @@ impl Drop for TempFile {
 }
 
 /// Test hook run by a build with its temp file, after the export and while
-/// the store's read lock is still held: an `Err` fails the build there (a
-/// failed or disk-full export, issues #330/#331), and a hook that blocks
-/// stands for a long export.
+/// its export lease still holds the store's file open (no slot lock is
+/// held, issue #336): an `Err` fails the build there (a failed or disk-full
+/// export, issues #330/#331), and a hook that blocks stands for a long
+/// export (one that polls [`SnapshotDir::cancel_requested`] stands for a
+/// cooperative one, which a swap or close of the store cancels and waits
+/// for).
 pub type BuildHook = std::sync::Arc<dyn Fn(&Path) -> Result<(), StoreError> + Send + Sync>;
 
 /// A running build logs its progress this often by default.
@@ -253,8 +259,9 @@ pub struct BuildState {
     pub consecutive_failures: u32,
     /// The last failure's error.
     pub last_error: Option<String>,
-    /// Builds cancelled (by a snapshot install or the node's shutdown,
-    /// issue #337): ended, but neither failed nor successful.
+    /// Builds cancelled (by a snapshot install, a compact or other swap of
+    /// the store, or the node's shutdown, issues #337/#336): ended, but
+    /// neither failed nor successful.
     pub cancelled: u64,
     /// How long the last successful build took.
     pub last_duration: Option<std::time::Duration>,
@@ -340,10 +347,10 @@ impl SnapshotDir {
     }
 
     /// A snapshot install is starting (issue #337): cancel the running
-    /// builds, whose read lock on the store would hold the install's swap
-    /// back for the rest of their copy, and start any build cancelled until
-    /// the returned guard is dropped. The installed snapshot supersedes
-    /// what they would have built.
+    /// builds, which the install's swap would otherwise cancel and wait for
+    /// anyway (issue #336), and start any build cancelled until the returned
+    /// guard is dropped. The installed snapshot supersedes what they would
+    /// have built.
     pub fn begin_install(&self) -> Installing<'_> {
         let mut c = self.lock_cancels();
         c.installs += 1;
@@ -741,7 +748,8 @@ impl SnapshotDir {
     /// export's progress callback: bytes copied against the store's size,
     /// tables and rows done), and removes its temp file on every error path.
     ///
-    /// A build cancelled by an install or the shutdown (issue #337) stops
+    /// A build cancelled by an install, a swap of the store (a compact) or
+    /// the shutdown (issues #337, #336) stops
     /// within a few rows of its copy and answers [`StoreError::Cancelled`];
     /// it counts in `cancelled`, not `failed`, and does not touch
     /// `consecutive_failures`.
@@ -757,8 +765,8 @@ impl SnapshotDir {
         let started = std::time::Instant::now();
         self.with_state(|st| st.started += 1);
         let (id, token) = self.register_build();
-        // Shown (nothing copied yet) while the build waits for the store's
-        // read lock, before its export reports anything.
+        // Shown (nothing copied yet) while the build takes its view of the
+        // store, before its export reports anything.
         self.progress_now
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -939,16 +947,20 @@ impl SnapshotDir {
                         },
                     );
             };
-            slot.with_store(|s| {
-                s.export_snapshot_with(&tmp.0, token, &mut report)?;
-                match &hook {
-                    Some(h) => h(&tmp.0),
-                    None => Ok(()),
-                }
-            })?;
+            // The slot's lock is held only to take the view (issue #336);
+            // a swap or close cancels this export through `token`.
+            let lease = slot.begin_export(token)?;
+            lease
+                .source()
+                .export(&tmp.0, token, graph_store::EXPORT_REPORT_BYTES, &mut report)?;
+            if let Some(h) = &hook {
+                h(&tmp.0)?;
+            }
+            drop(lease);
         }
         // Cancelled after the copy committed (or while a test hook stood
-        // for a long export): the install or the shutdown supersedes it.
+        // for a long export): the install, the store swap or the shutdown
+        // supersedes it.
         if token.is_cancelled() {
             return Err(StoreError::Cancelled(
                 "snapshot build cancelled after its copy; the copy was removed".into(),

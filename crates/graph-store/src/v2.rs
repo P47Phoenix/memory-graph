@@ -847,6 +847,131 @@ pub struct V2Store {
 /// returned to the caller, exactly as an I/O failure at that point would.
 pub type MarkedCommitHook = Arc<dyn Fn(&RaftMarker) -> Result<()> + Send + Sync>;
 
+/// What a snapshot export copies (issue #336), from
+/// [`V2Store::export_source`]: the store as of one read transaction, held
+/// until this is dropped. It is not a [`V2Snapshot`]: it never expires (a
+/// large export runs for longer than a snapshot handle's max age) and is
+/// not counted among the store's snapshot handles.
+pub struct ExportSource {
+    rt: ReadTransaction,
+    /// The store file's size when the source was taken.
+    before_bytes: u64,
+}
+
+impl ExportSource {
+    /// The store file's size when this source was taken.
+    pub fn store_bytes(&self) -> u64 {
+        self.before_bytes
+    }
+
+    /// Write this point-in-time view to a brand-new redb file at `dest`, as
+    /// [`V2Store::export_snapshot_with`] describes: every table copied row
+    /// by row in one write transaction on the new file, with the same
+    /// progress reports, cancel checks and removal of `dest` on any failure
+    /// (`report_every_bytes` as in
+    /// [`V2Store::export_snapshot_reporting`]). Can be called again for
+    /// another copy of the same point in time.
+    pub fn export(
+        &self,
+        dest: &Path,
+        cancel: &CancelToken,
+        report_every_bytes: u64,
+        progress: &mut dyn FnMut(&ExportProgress),
+    ) -> Result<CompactStats> {
+        let io = |e: std::io::Error| StoreError::Storage(e.to_string());
+        if dest.exists() {
+            return Err(StoreError::Rejected(format!(
+                "snapshot destination `{}` already exists",
+                dest.display()
+            )));
+        }
+        let rt = &self.rt;
+        let mut build = || -> Result<()> {
+            let new_db = Database::create(dest)?;
+            // Lazily created by the marked writes (ADR 0004 D7): copied
+            // when present, never created here, so an unreplicated store's
+            // copy has no `raft_sm` either.
+            let raft_rows = match rt.open_table(RAFT_SM) {
+                Ok(t) => Some(t.len()?),
+                Err(redb::TableError::TableDoesNotExist(_)) => None,
+                Err(e) => return Err(e.into()),
+            };
+            let rows_total = table_len(rt, META)?
+                + table_len(rt, CATALOG)?
+                + table_len(rt, NODES)?
+                + table_len(rt, NAMES)?
+                + multimap_len(rt, CHILDREN)?
+                + multimap_len(rt, SYMBOLS)?
+                + multimap_len(rt, SYM_FOLD)?
+                + table_len(rt, FILE_KEYS)?
+                + table_len(rt, DICT)?
+                + table_len(rt, DICT_REV)?
+                + table_len(rt, STREAMS)?
+                + table_len(rt, POST)?
+                + table_len(rt, REFS)?
+                + multimap_len(rt, CONTENT_FILES)?
+                + table_len(rt, OPEN_BATCH)?
+                + raft_rows.unwrap_or(0);
+            let mut ctl = ExportCtl {
+                cancel,
+                progress: &mut *progress,
+                report_every: report_every_bytes.max(1),
+                since_report: 0,
+                p: ExportProgress {
+                    rows_total,
+                    tables_total: 15 + u32::from(raft_rows.is_some()),
+                    ..Default::default()
+                },
+            };
+            ctl.check()?;
+            let wt = new_db.begin_write()?;
+            let c = &mut ctl;
+            copy_table(rt, &wt, META, c)?;
+            copy_table(rt, &wt, CATALOG, c)?;
+            copy_table(rt, &wt, NODES, c)?;
+            copy_table(rt, &wt, NAMES, c)?;
+            copy_multimap(rt, &wt, CHILDREN, c)?;
+            copy_multimap(rt, &wt, SYMBOLS, c)?;
+            copy_multimap(rt, &wt, SYM_FOLD, c)?;
+            // Always present here: `open` creates `file_keys` on a new file
+            // and builds it on an older one before the store exists.
+            copy_table(rt, &wt, FILE_KEYS, c)?;
+            copy_table(rt, &wt, DICT, c)?;
+            copy_table(rt, &wt, DICT_REV, c)?;
+            copy_table(rt, &wt, STREAMS, c)?;
+            copy_table(rt, &wt, POST, c)?;
+            copy_table(rt, &wt, REFS, c)?;
+            copy_multimap(rt, &wt, CONTENT_FILES, c)?;
+            copy_table(rt, &wt, OPEN_BATCH, c)?;
+            if raft_rows.is_some() {
+                copy_table(rt, &wt, RAFT_SM, c)?;
+            }
+            debug_assert_eq!(
+                c.p.tables_done, c.p.tables_total,
+                "the table count is stale"
+            );
+            debug_assert_eq!(c.p.rows_written, c.p.rows_total, "the row count is stale");
+            // The last chance before the commit (past it the copy is complete).
+            // Defensive: the last table's end already checked, so only a cancel
+            // from another thread in between lands here.
+            c.check()?;
+            wt.commit()?;
+            drop(new_db);
+            Ok(())
+        };
+        if let Err(e) = build() {
+            let _ = std::fs::remove_file(dest);
+            return Err(e);
+        }
+        let after_bytes = std::fs::metadata(dest).map_err(io)?.len();
+        Ok(CompactStats {
+            before_bytes: self.before_bytes,
+            after_bytes,
+            ..CompactStats::default()
+        })
+    }
+}
+
 pub struct V2Snapshot {
     rt: ReadTransaction,
     /// The store's name caches and the write generation `rt` sees.
@@ -4482,98 +4607,26 @@ impl V2Store {
         report_every_bytes: u64,
         progress: &mut dyn FnMut(&ExportProgress),
     ) -> Result<CompactStats> {
-        let io = |e: std::io::Error| StoreError::Storage(e.to_string());
-        if dest.exists() {
-            return Err(StoreError::Rejected(format!(
-                "snapshot destination `{}` already exists",
-                dest.display()
-            )));
-        }
-        let before_bytes = std::fs::metadata(&self.path).map_err(io)?.len();
-        let mut build = || -> Result<()> {
-            let new_db = Database::create(dest)?;
-            let rt = self.db.begin_read()?;
-            // Lazily created by the marked writes (ADR 0004 D7): copied
-            // when present, never created here, so an unreplicated store's
-            // copy has no `raft_sm` either.
-            let raft_rows = match rt.open_table(RAFT_SM) {
-                Ok(t) => Some(t.len()?),
-                Err(redb::TableError::TableDoesNotExist(_)) => None,
-                Err(e) => return Err(e.into()),
-            };
-            let rows_total = table_len(&rt, META)?
-                + table_len(&rt, CATALOG)?
-                + table_len(&rt, NODES)?
-                + table_len(&rt, NAMES)?
-                + multimap_len(&rt, CHILDREN)?
-                + multimap_len(&rt, SYMBOLS)?
-                + multimap_len(&rt, SYM_FOLD)?
-                + table_len(&rt, FILE_KEYS)?
-                + table_len(&rt, DICT)?
-                + table_len(&rt, DICT_REV)?
-                + table_len(&rt, STREAMS)?
-                + table_len(&rt, POST)?
-                + table_len(&rt, REFS)?
-                + multimap_len(&rt, CONTENT_FILES)?
-                + table_len(&rt, OPEN_BATCH)?
-                + raft_rows.unwrap_or(0);
-            let mut ctl = ExportCtl {
-                cancel,
-                progress: &mut *progress,
-                report_every: report_every_bytes.max(1),
-                since_report: 0,
-                p: ExportProgress {
-                    rows_total,
-                    tables_total: 15 + u32::from(raft_rows.is_some()),
-                    ..Default::default()
-                },
-            };
-            ctl.check()?;
-            let wt = new_db.begin_write()?;
-            let c = &mut ctl;
-            copy_table(&rt, &wt, META, c)?;
-            copy_table(&rt, &wt, CATALOG, c)?;
-            copy_table(&rt, &wt, NODES, c)?;
-            copy_table(&rt, &wt, NAMES, c)?;
-            copy_multimap(&rt, &wt, CHILDREN, c)?;
-            copy_multimap(&rt, &wt, SYMBOLS, c)?;
-            copy_multimap(&rt, &wt, SYM_FOLD, c)?;
-            // Always present here: `open` creates `file_keys` on a new file
-            // and builds it on an older one before `self` exists.
-            copy_table(&rt, &wt, FILE_KEYS, c)?;
-            copy_table(&rt, &wt, DICT, c)?;
-            copy_table(&rt, &wt, DICT_REV, c)?;
-            copy_table(&rt, &wt, STREAMS, c)?;
-            copy_table(&rt, &wt, POST, c)?;
-            copy_table(&rt, &wt, REFS, c)?;
-            copy_multimap(&rt, &wt, CONTENT_FILES, c)?;
-            copy_table(&rt, &wt, OPEN_BATCH, c)?;
-            if raft_rows.is_some() {
-                copy_table(&rt, &wt, RAFT_SM, c)?;
-            }
-            debug_assert_eq!(
-                c.p.tables_done, c.p.tables_total,
-                "the table count is stale"
-            );
-            debug_assert_eq!(c.p.rows_written, c.p.rows_total, "the row count is stale");
-            // The last chance before the commit (past it the copy is complete).
-            // Defensive: the last table's end already checked, so only a cancel
-            // from another thread in between lands here.
-            c.check()?;
-            wt.commit()?;
-            drop(rt);
-            drop(new_db);
-            Ok(())
-        };
-        if let Err(e) = build() {
-            let _ = std::fs::remove_file(dest);
-            return Err(e);
-        }
-        let after_bytes = std::fs::metadata(dest).map_err(io)?.len();
-        Ok(CompactStats {
+        self.export_source()?
+            .export(dest, cancel, report_every_bytes, progress)
+    }
+
+    /// The point in time a snapshot export copies (issue #336): one read
+    /// transaction begun now, owned by the returned [`ExportSource`], which
+    /// can outlive this borrow of the store (a server takes it under its
+    /// store lock and exports with the lock released). The copy is exactly
+    /// this store as of this call, `raft_sm` marker included, whatever is
+    /// committed afterwards. While the source lives it keeps this store's
+    /// file open and pins the pages it reads (redb frees nothing a live read
+    /// transaction can see), so whoever closes, compacts or replaces the
+    /// file must see it dropped first.
+    pub fn export_source(&self) -> Result<ExportSource> {
+        let before_bytes = std::fs::metadata(&self.path)
+            .map_err(|e| StoreError::Storage(e.to_string()))?
+            .len();
+        Ok(ExportSource {
+            rt: self.db.begin_read()?,
             before_bytes,
-            after_bytes,
-            ..CompactStats::default()
         })
     }
 
