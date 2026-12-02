@@ -105,11 +105,11 @@ Total: 78 stories, 373 pts (average about 4.8); 368 pts excluding the deferred s
 - **W5-W7:** delivered: #303-#307 and #312-#318.
 - **Issue sweep (2026-12-01/02):** a status note only; no stories were added or changed.
   - Wave A (small fixes), merged: #351 (macOS symlinked index root, EILSEQ in tests; closes #350), #353 (disk guard on every snapshot build path; closes #348), #352 (`RemoteStore` re-Hello on failover; closes #343), #357 (`vacuum --compact` skip threshold, `--compact-min-reclaim` / `--force-compact`; closes #349).
-  - Wave B: PR #361, metadata-only "reference" snapshots for `--db` (#347), with ADR 0014 (Proposed). It is reviewed and green, and waits for the owner to accept ADR 0014 before it merges.
+  - Wave B: PR #361, metadata-only "reference" snapshots for `--db` (#347), with ADR 0014 (Proposed). It was reviewed by independent dev and QA reviewers, CI was green at its last check, and it waits for the owner to accept ADR 0014 before it merges.
   - Wave C (snapshot hardening), merged: #360 (export progress and cancel API; closes #337), #371 (stall warning, `--snapshot-stall-warn`, rows-based `approx_percent`; closes #339), #372 (exports through slot leases, so they no longer hold the store read lock; long build vs install; closes #336, #342), #365 (log-bytes trigger scales with store size, `--snapshot-log-percent`, headroom cap; closes #338), #359 (crash during the start-up raft log compaction; closes #340), #362 (follower snapshot build failure; closes #341).
   - Test reliability, merged: #364 (robust open-batch timing test; closes #356), #367 (root cause of the backup failing-sink flake; closes #363).
   - Follow-ups filed: #354, #355, #358, #366, #368, #369, #370, #373.
-  - Parked as planned: #104 (TLS; still blocked, because a pure-Rust provider exists only as the pre-release rustls-rustcrypto or the asm-backed graviola), #108, #319.
+  - Parked as planned: #104 (TLS; as of this sweep: a 2026-12-01 research check found a pure-Rust rustls provider only as the pre-release rustls-rustcrypto, or graviola, which embeds assembly; still blocked), #108, #319.
 
 ### MVP Slice
 Stories 1–8 (33 pts). Any file in any language goes into a persisted graph as File and Token nodes under org/repo, and is searchable by token text with a language filter, through the library and the CLI. The C-dependency gate is active from the start.
