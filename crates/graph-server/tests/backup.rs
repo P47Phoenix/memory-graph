@@ -446,10 +446,10 @@ fn a_failing_sink_never_blocks_purge() {
             // idle queue is no barrier: a build prunes the previous file
             // before its hook queues the new job, so the job in flight can
             // end `Replaced` (not a failure) and leave the queue empty until
-            // that hook runs; and a job superseded mid-retry is not counted
-            // either. Once the writes stop, the newest snapshot has nothing
-            // to replace or supersede it, so its job runs every retry and
-            // is counted.
+            // that hook runs. A job superseded mid-retry is counted (#368),
+            // and once the writes stop the newest snapshot has nothing to
+            // replace or supersede it, so its job runs every retry and is
+            // counted too.
             let backup = tb.node(1).backup().unwrap();
             let deadline = std::time::Instant::now() + CLUSTER_WAIT;
             while backup.stats().failures_total == 0 {

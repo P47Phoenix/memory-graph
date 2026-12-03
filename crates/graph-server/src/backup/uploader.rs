@@ -465,8 +465,22 @@ impl Inner {
                         }
                     };
                     if self.superseded_or_stopped() {
-                        // Not counted: a newer snapshot (or the shutdown)
-                        // replaces this job, so no backup is missing yet.
+                        // Not retried: a newer snapshot (or the shutdown)
+                        // replaces this job. A superseded failure is still
+                        // counted (#368): otherwise a sink that stays broken
+                        // while snapshots arrive faster than the retry
+                        // window would look healthy forever. A stop is not.
+                        if !lock(&self.queue).stop {
+                            let mut s = lock(&self.stats);
+                            s.failures_total += 1;
+                            s.last_error = format!(
+                                "backing up snapshot {} (term {}) to {}: {e} (superseded by a \
+                                 newer snapshot before it was retried)",
+                                job.side.index,
+                                job.side.term,
+                                self.sink.describe()
+                            );
+                        }
                         tracing::warn!(
                             index = job.side.index,
                             error = %e,
@@ -812,6 +826,43 @@ mod tests {
         let s = b.stats();
         assert_eq!((s.failures_total, s.last_index, s.uploads_total), (0, 7, 1));
         assert!(s.last_error.is_empty());
+    }
+
+    /// #368: a sink that always fails while snapshots arrive faster than
+    /// the retry window (every job is superseded mid-retry) still shows up
+    /// in `failures_total` and `last_error`.
+    #[test]
+    fn a_failure_superseded_mid_retry_is_counted() {
+        let d = tempfile::tempdir().unwrap();
+        let sink = Arc::new(Flaky(
+            FileSink::new(d.path().join("b")),
+            AtomicUsize::new(usize::MAX / 2),
+        ));
+        let mut cfg = BackupConfig::new("file:///unused");
+        cfg.on = BackupOn::All;
+        // A retry window far longer than the test: every retry wait is cut
+        // short by the next snapshot, never run out.
+        cfg.retry_backoff = Duration::from_secs(600);
+        cfg.sink = Some(sink.clone());
+        let b = Backup::start(cfg, Arc::new(ClusterIdentity::fixed("c"))).unwrap();
+        let deadline = std::time::Instant::now() + WAIT;
+        let mut index = 1u64;
+        while b.stats().failures_total == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no failure counted: {:?}",
+                b.stats()
+            );
+            let (side, path) = snapshot(d.path(), index, format!("s{index}").as_bytes());
+            b.snapshot_built(&side, &path);
+            index += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let s = b.stats();
+        assert!(s.failures_total >= 1, "{s:?}");
+        assert!(s.last_error.contains("flaky"), "{s:?}");
+        assert_eq!(s.uploads_total, 0, "{s:?}");
+        b.stop();
     }
 
     /// A sink whose data puts wait on a gate the test opens.
