@@ -8,7 +8,8 @@
 //! * [`uploader::Backup`]: the async, best-effort uploader: one upload at a
 //!   time on its own thread, a newer snapshot supersedes a queued one, three
 //!   retries, then a log line, `mg_backup_failures_total` and
-//!   `last_backup_error`. It never blocks or delays a snapshot build or a
+//!   `last_backup_error` (a failed attempt that a newer snapshot supersedes
+//!   before its retries end is counted the same way, #368). It never blocks or delays a snapshot build or a
 //!   log purge (the build only hands it a job).
 //! * [`restore`]: `--restore file://.../snap-T-I.redb`, `s3://.../snap-T-I.redb`
 //!   or `.../latest`, the `.meta` check of a plain-path `--restore`, and the
