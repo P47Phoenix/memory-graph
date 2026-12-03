@@ -1309,9 +1309,17 @@ impl SnapshotDir {
     /// from an older copy). openraft refuses to start on such a snapshot
     /// (it panics in `Raft::new`), and it can never serve a laggard: the
     /// entries between it and the purge point are gone. Each file of the
-    /// pair (the meta first, so a crash in between leaves no half pair) is
-    /// renamed with a `stale-` prefix, which every reader and the pruning
-    /// ignore, so it is kept for the operator. Returns the new paths.
+    /// pair is renamed with a `stale-` prefix, which every reader and the
+    /// pruning ignore, so the `stale-*` files are kept for the operator.
+    ///
+    /// The meta is renamed first. A pair is only seen through its meta
+    /// ([`Self::pairs`] lists `snap-*.meta`), so a crash between the two
+    /// renames leaves no visible pair: just `stale-*.meta` and an orphan
+    /// `snap-*.redb`. That orphan is not kept: the next build's
+    /// `prune_except` removes it like any other `snap-*` leftover. (Data
+    /// first would leave a meta whose data file is missing, also ignored,
+    /// but meta first never lets a reader open a half-moved pair.) Returns
+    /// the new paths.
     pub fn set_aside_below(&self, purged: u64) -> Result<Vec<PathBuf>, StoreError> {
         let _guard = self
             .promote_lock

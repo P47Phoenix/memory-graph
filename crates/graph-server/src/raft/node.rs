@@ -2060,8 +2060,9 @@ pub fn repair_stale_snapshot(
 
 /// Start-up repair of issue #377: a snapshot whose last log id is below the
 /// Raft log's purge point (the snapshots folder restored from an older
-/// copy) makes openraft panic in `Raft::new`. Such pairs are renamed aside
-/// (kept, never deleted) and the node starts as if it had no snapshot: the
+/// copy) makes openraft panic in `Raft::new`. Such pairs are renamed to
+/// `stale-*` files, which are kept for the operator (see
+/// `SnapshotDir::set_aside_below` for a crash between the renames), and the node starts as if it had no snapshot: the
 /// #354 gap handling keeps it out of elections and membership changes, and
 /// the snapshot is rebuilt once the disk guard allows. A stale reference
 /// snapshot (ADR 0014) is handled the same way: the store has already been
