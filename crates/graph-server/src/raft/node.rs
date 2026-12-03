@@ -661,6 +661,7 @@ impl RaftNode {
                 // ADR 0014: a reference above the store (an older store
                 // file put back) would let openraft skip entries it purged.
                 check_reference_behind_store(&slot, &snaps, &log, single_node)?;
+                set_aside_snapshots_below_purge(&snaps, &log)?;
                 repair_stale_snapshot(&slot, &snaps, &log)?;
                 // Best effort: an outdated snapshot only delays a laggard
                 // (the policy's next build replaces it), so a failed or
@@ -2055,6 +2056,35 @@ pub fn repair_stale_snapshot(
         "built a snapshot of the store at start-up"
     );
     Ok(true)
+}
+
+/// Start-up repair of issue #377: a snapshot whose last log id is below the
+/// Raft log's purge point (the snapshots folder restored from an older
+/// copy) makes openraft panic in `Raft::new`. Such pairs are renamed aside
+/// (kept, never deleted) and the node starts as if it had no snapshot: the
+/// #354 gap handling keeps it out of elections and membership changes, and
+/// the snapshot is rebuilt once the disk guard allows. A stale reference
+/// snapshot (ADR 0014) is handled the same way: the store has already been
+/// checked to hold everything up to the purge point, so a new reference is
+/// built at once. Returns the paths the files were moved to.
+pub fn set_aside_snapshots_below_purge(
+    snaps: &SnapshotDir,
+    log: &RedbLogStore,
+) -> Result<Vec<std::path::PathBuf>, StoreError> {
+    let Some(purged) = log.last_purged_index()? else {
+        return Ok(Vec::new());
+    };
+    let moved = snaps.set_aside_below(purged)?;
+    for path in &moved {
+        tracing::warn!(
+            purged,
+            moved_to = %path.display(),
+            "a snapshot older than the Raft log's purge point (a restored or copied-back \
+             snapshots folder) was set aside, not deleted; starting as if there were no \
+             snapshot until a new one is built"
+        );
+    }
+    Ok(moved)
 }
 
 /// Start-up refusal (ADR 0014): the store is older than its Raft log. The

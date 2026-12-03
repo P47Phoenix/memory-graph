@@ -1723,6 +1723,29 @@ mod tests {
         assert_eq!(cur.meta.last_log_id, Some(log_id(2)));
     }
 
+    /// Issue #377: a reference below the purge point is set aside like a
+    /// copy (its meta renamed `stale-*`, kept); one at the purge point stays.
+    #[test]
+    fn a_reference_below_the_purge_point_is_set_aside() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, _) = sm_at(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(1)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let refs =
+            SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
+                .unwrap();
+        refs.build(&slot).unwrap();
+        assert!(refs.set_aside_below(1).unwrap().is_empty());
+        assert!(refs.current().is_some());
+        let moved = refs.set_aside_below(2).unwrap();
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(refs.current().is_none());
+        assert_eq!(
+            files_in(refs.dir()),
+            vec!["stale-snap-1-1.ref.meta".to_string()]
+        );
+    }
+
     /// `--restore` refuses a reference's meta and a newer sidecar format.
     #[test]
     fn restore_refuses_a_reference_and_a_newer_format() {
