@@ -207,25 +207,48 @@ pub fn read_sidecar(data: &Path) -> Result<SnapshotSidecar, StoreError> {
 
 /// SHA-256 (lowercase hex) and length of a file, read in 1 MiB blocks.
 pub fn sha256_file(path: &Path) -> Result<(String, u64), StoreError> {
-    sha256_file_with(path, &mut |_| {})
+    sha256_file_with(path, u64::MAX, &mut || {})
 }
 
-/// [`sha256_file`], calling `block` with the bytes hashed so far after each
-/// block (issue #373: a long hash of a large copy is progress, not a stall).
-fn sha256_file_with(path: &Path, block: &mut dyn FnMut(u64)) -> Result<(String, u64), StoreError> {
+/// How often a hash reports progress (issue #373).
+const HASH_PROGRESS_EVERY: u64 = 64 << 20;
+
+/// [`sha256_file`], calling `tick` each time another `every` bytes have
+/// been hashed (issue #373: a long hash of a large copy is progress, not a
+/// stall).
+fn sha256_file_with(
+    path: &Path,
+    every: u64,
+    tick: &mut dyn FnMut(),
+) -> Result<(String, u64), StoreError> {
     let io = |e: std::io::Error| StoreError::Storage(format!("reading `{}`: {e}", path.display()));
-    let mut f = std::fs::File::open(path).map_err(io)?;
+    let f = std::fs::File::open(path).map_err(io)?;
+    sha256_reader(f, every, tick).map_err(io)
+}
+
+/// The hash of [`sha256_file_with`] over any reader. A threshold, not a
+/// multiple: a short read (NFS) must not skip every later tick.
+fn sha256_reader(
+    mut r: impl Read,
+    every: u64,
+    tick: &mut dyn FnMut(),
+) -> std::io::Result<(String, u64)> {
+    let every = every.max(1);
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut n = 0u64;
+    let mut next = every;
     loop {
-        let k = f.read(&mut buf).map_err(io)?;
+        let k = r.read(&mut buf)?;
         if k == 0 {
             break;
         }
         h.update(&buf[..k]);
         n += k as u64;
-        block(n);
+        while n >= next {
+            next += every;
+            tick();
+        }
     }
     Ok((hex(&h.finalize()), n))
 }
@@ -1420,11 +1443,8 @@ impl SnapshotDir {
         phase(PHASE_HASH);
         // Progress every 64 MiB hashed (not every block: the callback
         // takes the progress map's lock).
-        let (sha256, size) = sha256_file_with(data, &mut |n| {
-            if n % (64 << 20) == 0 {
-                phase(PHASE_HASH);
-            }
-        })?;
+        let (sha256, size) =
+            sha256_file_with(data, HASH_PROGRESS_EVERY, &mut || phase(PHASE_HASH))?;
         let st = stem(last.as_ref());
         let mut final_path = self.data_path(&st);
         if data != final_path && final_path.exists() {
@@ -2345,5 +2365,39 @@ impl SnapshotDir {
         }
         self.installed.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+/// Issue #373 (review): the hash ticks once per `every` bytes even when
+/// the reader returns short reads, and its digest is unchanged.
+#[cfg(test)]
+mod hash_progress_tests {
+    use super::*;
+
+    /// Returns at most `max` bytes per read, an odd size so no running
+    /// total lands on a multiple of `every`.
+    struct Short<'a>(&'a [u8], usize);
+    impl Read for Short<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let k = self.0.len().min(self.1).min(buf.len());
+            buf[..k].copy_from_slice(&self.0[..k]);
+            self.0 = &self.0[k..];
+            Ok(k)
+        }
+    }
+
+    #[test]
+    fn short_reads_still_tick_once_per_interval() {
+        let data: Vec<u8> = (0..1_000_003u32).map(|i| i as u8).collect();
+        let every = 64 * 1024;
+        let mut ticks = 0u64;
+        let (sha, n) = sha256_reader(Short(&data, 4097), every, &mut || ticks += 1).unwrap();
+        assert_eq!(n, data.len() as u64);
+        assert_eq!(ticks, n / every, "one tick per {every} bytes");
+        let (whole, _) = sha256_reader(&data[..], every, &mut || {}).unwrap();
+        assert_eq!(sha, whole);
+        let mut none = 0;
+        sha256_reader(Short(&data[..1000], 7), every, &mut || none += 1).unwrap();
+        assert_eq!(none, 0, "under one interval: no tick");
     }
 }
