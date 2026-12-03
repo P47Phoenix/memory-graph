@@ -298,9 +298,20 @@ fn laggard_catches_up_by_install_snapshot() {
         .unwrap();
     tb.node_mut(laggard).stop();
     // One entry per file: enough to snapshot and purge past the laggard.
+    // Under load the two survivors may hold an election meanwhile; a write
+    // refused with a transient `NoLeader` is retried (#370).
     for i in 1..20 {
-        c.index_bytes("o", "r", &small_file(i).0, &small_file(i).1, None)
-            .unwrap();
+        let deadline = Instant::now() + CLUSTER_WAIT;
+        loop {
+            match c.index_bytes("o", "r", &small_file(i).0, &small_file(i).1, None) {
+                Ok(_) => break,
+                Err(e @ graph_store::StoreError::NoLeader { .. }) => {
+                    assert!(Instant::now() < deadline, "write {i}: {e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("write {i}: {e}"),
+            }
+        }
     }
     let raft = tb.node(leader).raft().unwrap().raft.clone();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -3422,38 +3433,57 @@ fn a_restart_compacts_a_raft_log_left_sparse_above_the_cap() {
     // No compaction after a purge, whatever is left live.
     node.log_store.set_compact_max_live(0);
     let c = tb.client(1);
-    for i in 0..6 {
-        let (path, bytes) = rust_file_of(i, 1 << 20);
-        c.index_bytes("o", "r", &path, &bytes, None).unwrap();
-    }
-    let applied = node.metrics().last_applied.map_or(0, |l| l.index);
+    let log = tb.data_dir(1).join("raft.redb");
+    // Measure and adapt (#370). Runtime compaction is off (above), but the
+    // size left after a purge still varies: the automatic snapshots purge
+    // early and redb reuses freed pages, and redb trims a free tail when it
+    // commits (CI saw 3.6 MB left after the file had grown past 5.2 MB).
+    // So write 1 MiB entries, snapshot and purge in rounds until the purged
+    // file is at least 1 MiB past the empty log's size: free pages that
+    // only a compaction gives back.
+    let floor = std::fs::metadata(&log).unwrap().len();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let (snap, _) = rt
-        .block_on(node.snapshot_now(CLUSTER_WAIT))
-        .expect("a snapshot covering the writes");
-    assert!(snap >= applied);
-    poll_until("the log purged to the snapshot", || {
-        node.metrics().purged.is_some_and(|p| p.index >= applied)
-    });
-    let log = tb.data_dir(1).join("raft.redb");
-    let before = std::fs::metadata(&log).unwrap().len();
-    assert!(
-        before > 6 << 20,
-        "not compacted after the purge: {before} B"
-    );
+    let mut files = 0;
+    let mut before = 0;
+    for round in 0.. {
+        assert!(
+            round < 8,
+            "raft.redb left {before} B after a purge (empty log {floor} B)"
+        );
+        let target = std::fs::metadata(&log).unwrap().len().max(floor) + (4 << 20);
+        while std::fs::metadata(&log).unwrap().len() < target {
+            assert!(files < 128, "raft.redb never grew after {files} writes");
+            let (path, bytes) = rust_file_of(files, 1 << 20);
+            c.index_bytes("o", "r", &path, &bytes, None).unwrap();
+            files += 1;
+        }
+        let applied = node.metrics().last_applied.map_or(0, |l| l.index);
+        let (snap, _) = rt
+            .block_on(node.snapshot_now(CLUSTER_WAIT))
+            .expect("a snapshot covering the writes");
+        assert!(snap >= applied);
+        poll_until("the log purged to the snapshot", || {
+            node.metrics().purged.is_some_and(|p| p.index >= applied)
+        });
+        before = std::fs::metadata(&log).unwrap().len();
+        if before >= floor + (1 << 20) {
+            break;
+        }
+    }
     drop(c);
     drop(node);
     tb.node_mut(1).stop();
     tb.node_mut(1).restart();
     let after = std::fs::metadata(&log).unwrap().len();
+    // Only the start-up compaction can give those free pages back.
     assert!(
-        after < before / 2,
-        "compacted at start-up: {before} B -> {after} B"
+        after + (1 << 20) <= before,
+        "compacted at start-up: {before} B -> {after} B (empty log {floor} B)"
     );
-    assert_eq!(tb.client(1).count_nodes(NodeKind::File).unwrap(), 6);
+    assert_eq!(tb.client(1).count_nodes(NodeKind::File).unwrap(), files);
 }
 
 /// The owner on #333: while the start-up compaction runs, health answers
