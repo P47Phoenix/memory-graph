@@ -150,6 +150,10 @@ message StatusResponse {
   // campaign while other voters exist, and refuses new members, until the
   // snapshot is built; absent: no gap (or the server predates the field).
   optional uint64 snapshot_gap = 40;
+  // Issue #366: the progress of the compact (`vacuum --compact --server`)
+  // running on this node, in the same shape as a snapshot build's; absent
+  // when no compact is copying (or the server predates the field).
+  optional SnapshotBuildProgress compact = 41;
 }
 
 // A running snapshot build's progress (issue #337).

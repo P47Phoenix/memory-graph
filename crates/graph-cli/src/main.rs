@@ -1285,13 +1285,23 @@ fn parse_duration_or_zero(s: &str) -> std::result::Result<std::time::Duration, S
 /// ...)` once the build has made no progress for the server's
 /// `--snapshot-stall-warn` (issue #339).
 fn building_line(b: &graph_proto::pb::SnapshotBuildProgress) -> String {
+    progress_line("a snapshot", b)
+}
+
+/// `cluster status`'s `compacting` line (issue #366): a running
+/// `vacuum --compact --server`, shown like a snapshot build.
+fn compacting_line(b: &graph_proto::pb::SnapshotBuildProgress) -> String {
+    progress_line("the store", b)
+}
+
+fn progress_line(what: &str, b: &graph_proto::pb::SnapshotBuildProgress) -> String {
     let stalled = if b.stalled {
         format!(" (stalled for {})", short_duration(b.stalled_for_secs))
     } else {
         String::new()
     };
     format!(
-        "a snapshot: {} bytes copied, {}% of the rows ({}/{}), tables {}/{}, in {}, {}s{stalled}",
+        "{what}: {} bytes copied, {}% of the rows ({}/{}), tables {}/{}, in {}, {}s{stalled}",
         b.written_bytes,
         b.approx_percent,
         b.rows_written,
@@ -1301,6 +1311,24 @@ fn building_line(b: &graph_proto::pb::SnapshotBuildProgress) -> String {
         if b.table.is_empty() { "-" } else { &b.table },
         b.elapsed_secs
     )
+}
+
+/// A running copy's progress in `cluster status --json` (issue #366: the
+/// `compact` object) and of a snapshot build (`snapshot_build`).
+fn progress_json(b: &graph_proto::pb::SnapshotBuildProgress) -> serde_json::Value {
+    serde_json::json!({
+        "written_bytes": b.written_bytes,
+        "store_bytes": b.store_bytes,
+        "approx_percent": b.approx_percent,
+        "elapsed_secs": b.elapsed_secs,
+        "tables_done": b.tables_done,
+        "tables_total": b.tables_total,
+        "rows_written": b.rows_written,
+        "rows_total": b.rows_total,
+        "table": b.table,
+        "stalled": b.stalled,
+        "stalled_for_secs": b.stalled_for_secs,
+    })
 }
 
 /// `45s`, `12m`, `3h 5m`.
@@ -2148,19 +2176,8 @@ fn run() -> Result<i32> {
                                     "disk_stall_message": st.disk_stall_message,
                                     "snapshot_blocked": st.snapshot_blocked,
                                     "snapshot_kind": st.snapshot_kind,
-                                    "snapshot_build": st.snapshot_build.as_ref().map(|b| serde_json::json!({
-                                        "written_bytes": b.written_bytes,
-                                        "store_bytes": b.store_bytes,
-                                        "approx_percent": b.approx_percent,
-                                        "elapsed_secs": b.elapsed_secs,
-                                        "tables_done": b.tables_done,
-                                        "tables_total": b.tables_total,
-                                        "rows_written": b.rows_written,
-                                        "rows_total": b.rows_total,
-                                        "table": b.table,
-                                        "stalled": b.stalled,
-                                        "stalled_for_secs": b.stalled_for_secs,
-                                    })),
+                                    "compact": st.compact.as_ref().map(progress_json),
+                                    "snapshot_build": st.snapshot_build.as_ref().map(progress_json),
                                     "members": st.members.iter().map(|m| serde_json::json!({
                                         "node_id": m.node_id,
                                         "addr": m.addr,
@@ -2263,6 +2280,9 @@ fn run() -> Result<i32> {
                         }
                         if let Some(b) = &st.snapshot_build {
                             out!("  building  {}", building_line(b));
+                        }
+                        if let Some(b) = &st.compact {
+                            out!("  compacting {}", compacting_line(b));
                         }
                         out!(
                             "  server    {} (protocol {}, store format {}, extractors {})",
@@ -4033,6 +4053,7 @@ mod snapshot_stall_warn_tests {
     /// The `building` line says how long a stalled build has been flat.
     #[test]
     fn the_building_line_shows_a_stall() {
+        assert!(compacting_line(&progress(false, 0)).starts_with("the store: "));
         let l = building_line(&progress(false, 0));
         assert_eq!(
             l,

@@ -2705,6 +2705,73 @@ fn a_graceful_stop_cancels_a_running_snapshot_build() {
     assert_eq!(node.snapshots.build_state().cancelled, 0);
 }
 
+/// Issue #366: a graceful stop while `vacuum --compact --server`
+/// (`Admin.Compact`) is copying the store cancels the compact (here one
+/// parked on its first progress report for up to a minute, polling its
+/// token like the copy does) instead of waiting for it under the slot's
+/// write lock: `cluster status` shows the compact while it runs, the node
+/// stops within seconds, the caller is told the server is shutting down,
+/// no temp copy is left, and the node restarts on the intact store.
+#[test]
+fn a_graceful_stop_cancels_a_running_compact() {
+    let _w = watchdog("a_graceful_stop_cancels_a_running_compact", TEST_LIMIT);
+    let mut tb = ClusterTestbed::with_config(1, exts(), |_, c| {
+        c.raft = Some(recovery_raft());
+    });
+    let node = tb.node(1).raft().unwrap().clone();
+    let store = tb.node(1).slot().unwrap().path().to_path_buf();
+    let c = tb.client(1);
+    for i in 0..6 {
+        let f = small_file(i);
+        c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+    }
+    let files = c.count_nodes(NodeKind::File).unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    node.snapshots
+        .set_compact_hook(Some(Arc::new(move |token: &graph_store::CancelToken| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let until = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < until && !token.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })));
+    let compact = std::thread::spawn(move || c.admin_compact_with(Some(0), true));
+    entered_rx
+        .recv_timeout(CLUSTER_WAIT)
+        .expect("the compact is copying");
+    let st = tb.client(1).admin_status().unwrap();
+    let p = st.compact.expect("cluster status shows the compact");
+    assert!(p.tables_total > 0, "{p:?}");
+    let t = Instant::now();
+    tb.node_mut(1).stop();
+    assert!(
+        t.elapsed() < Duration::from_secs(15),
+        "the stop waited {:?} for the compact",
+        t.elapsed()
+    );
+    let r = compact.join().unwrap();
+    let e = r.expect_err("the compact was cancelled");
+    assert!(e.to_string().contains("shutting down"), "{e}");
+    let temps: Vec<String> = std::fs::read_dir(store.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains("compact-"))
+        .collect();
+    assert!(temps.is_empty(), "temp copy left: {temps:?}");
+    node.snapshots.set_compact_hook(None);
+    drop(node);
+    tb.node_mut(1).restart();
+    assert_eq!(
+        tb.client(1).count_nodes(NodeKind::File).unwrap(),
+        files,
+        "the store is intact"
+    );
+}
+
 /// Issue #342 (with #336/#337): in a three-node cluster a follower's long
 /// snapshot build (parked inside the export for up to two minutes, polling
 /// for the cancel like the export polls its token) meets an incoming
@@ -2967,7 +3034,14 @@ fn assert_builds_failing(node: &graph_server::raft::node::RaftNode) {
     assert!(m.purged.is_none(), "nothing purged: {:?}", m.purged);
     assert!(node.snapshots.current().is_none(), "no snapshot on disk");
     assert_eq!(node.snapshots.built(), 0);
-    assert_eq!(snapshot_temps(node), Vec::<String>::new());
+    // The failing builds retry every few hundred ms, so one may be in
+    // flight (its temp file written, its failure not yet cleaned up) at
+    // any instant; on a loaded host that was seen on main too. What must
+    // hold is that no temp file is left behind: one appears between
+    // builds.
+    poll_until("no snapshot temp file left between failed builds", || {
+        snapshot_temps(node).is_empty()
+    });
     assert!(
         !node.snapshots.dir().join("not-built").exists(),
         "the fallback is never written"

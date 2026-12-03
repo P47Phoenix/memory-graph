@@ -3687,6 +3687,11 @@ pub struct StatusResponse {
     /// snapshot is built; absent: no gap (or the server predates the field).
     #[prost(uint64, optional, tag = "40")]
     pub snapshot_gap: ::core::option::Option<u64>,
+    /// Issue #366: the progress of the compact (`vacuum --compact --server`)
+    /// running on this node, in the same shape as a snapshot build's; absent
+    /// when no compact is copying (or the server predates the field).
+    #[prost(message, optional, tag = "41")]
+    pub compact: ::core::option::Option<SnapshotBuildProgress>,
 }
 /// A running snapshot build's progress (issue #337).
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

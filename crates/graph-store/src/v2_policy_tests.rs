@@ -4043,6 +4043,58 @@ fn compact_with_skips_below_the_threshold_unless_forced() {
     assert!(c.skipped, "above 100 never runs unforced: {c:?}");
 }
 
+/// Issue #366: a compact cancelled mid-copy (from its own progress
+/// callback, as a server's shutdown would) stops with `Cancelled`, leaves
+/// the store file byte-for-byte unchanged, removes its temp copy, and the
+/// file reopens with the same data. A token never cancelled compacts.
+#[test]
+fn a_cancelled_compact_leaves_the_store_untouched() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("v.redb");
+    let s = V2Store::open(&p).unwrap();
+    compact_fixture(&s);
+    drop(s);
+    let before = sha(&p);
+    let s = V2Store::open(&p).unwrap();
+    let token = CancelToken::new();
+    let mut reports = 0u32;
+    // `compact_cancellable`, not `compact_with`: the latter's estimate
+    // commits (two empty commits), which is not the compact's doing.
+    let err = match s.compact_cancellable(&token, &mut |_| {
+        reports += 1;
+        token.cancel();
+    }) {
+        Ok(_) => panic!("a cancelled compact must fail"),
+        Err(e) => e,
+    };
+    assert!(reports >= 1, "the copy reported progress");
+    match &err {
+        StoreError::Cancelled(m) => {
+            assert!(m.starts_with("compact cancelled"), "{m}");
+            assert!(m.contains("unchanged"), "{m}");
+            assert!(!m.contains("  "), "a run of spaces in the message: {m:?}");
+        }
+        e => panic!("expected Cancelled, got {e:?}"),
+    }
+    let left: Vec<_> = std::fs::read_dir(d.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains("compact-"))
+        .collect();
+    assert!(left.is_empty(), "temp copy left behind: {left:?}");
+    assert_eq!(sha(&p), before, "the store file changed");
+    let s = V2Store::open(&p).unwrap();
+    assert_eq!(s.search(&Query::new("alpha")).unwrap().len(), 1);
+
+    let mut reports = 0u32;
+    let (s, c) = s
+        .compact_with_cancellable(0, true, &CancelToken::new(), &mut |_| reports += 1)
+        .unwrap();
+    assert!(!c.skipped && reports >= 1, "{c:?}");
+    assert_eq!(s.search(&Query::new("alpha")).unwrap().len(), 1);
+}
+
 /// The estimate's arithmetic: redb's doubling under one 4 GiB region,
 /// whole regions above it, the header allowance, and the threshold.
 #[test]

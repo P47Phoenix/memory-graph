@@ -4407,6 +4407,22 @@ impl V2Store {
     /// is dropped or the rename is attempted, so nothing is ever renamed
     /// over `path` unless the whole copy already committed.
     pub fn compact(self) -> Result<(Self, CompactStats)> {
+        self.compact_cancellable(&CancelToken::new(), &mut |_| {})
+    }
+
+    /// [`compact`](Self::compact) with cooperative cancellation and a
+    /// progress callback (issue #366), both handed to the copy step
+    /// ([`export_snapshot_with`](Self::export_snapshot_with)). Once `cancel`
+    /// is cancelled before the copy commits, the compact stops with
+    /// [`StoreError::Cancelled`]: the temp copy is removed and the original
+    /// file is untouched (`self` is consumed, as on every error; reopen the
+    /// file). A cancel after the copy committed is too late and the compact
+    /// finishes.
+    pub fn compact_cancellable(
+        self,
+        cancel: &CancelToken,
+        progress: &mut dyn FnMut(&ExportProgress),
+    ) -> Result<(Self, CompactStats)> {
         let io = |e: std::io::Error| StoreError::Storage(e.to_string());
         let path = self.path.clone();
         // PID alone collides if `compact` is ever called more than once
@@ -4446,11 +4462,17 @@ impl V2Store {
         // has the store open (see issue #32).
         let _ = std::fs::remove_file(&tmp);
 
-        let before_bytes = match self.export_snapshot(&tmp) {
+        let before_bytes = match self.export_snapshot_with(&tmp, cancel, progress) {
             Ok(stats) => stats.before_bytes,
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(e);
+                return Err(match e {
+                    StoreError::Cancelled(m) => StoreError::Cancelled(format!(
+                        "compact cancelled before its copy committed ({m}); the store file is \
+                         unchanged and the temp copy was removed"
+                    )),
+                    e => e,
+                });
             }
         };
 
@@ -4538,6 +4560,19 @@ impl V2Store {
         min_reclaim_percent: u32,
         force: bool,
     ) -> Result<(Self, CompactStats)> {
+        self.compact_with_cancellable(min_reclaim_percent, force, &CancelToken::new(), &mut |_| {})
+    }
+
+    /// [`compact_with`](Self::compact_with), cancellable and reporting
+    /// progress like [`compact_cancellable`](Self::compact_cancellable)
+    /// (issue #366). A skip never calls `progress`.
+    pub fn compact_with_cancellable(
+        self,
+        min_reclaim_percent: u32,
+        force: bool,
+        cancel: &CancelToken,
+        progress: &mut dyn FnMut(&ExportProgress),
+    ) -> Result<(Self, CompactStats)> {
         let est = self.compact_estimate()?;
         let decided = CompactStats {
             before_bytes: est.file_bytes,
@@ -4557,7 +4592,7 @@ impl V2Store {
                 },
             ));
         }
-        let (s, ran) = self.compact()?;
+        let (s, ran) = self.compact_cancellable(cancel, progress)?;
         Ok((
             s,
             CompactStats {

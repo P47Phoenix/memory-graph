@@ -468,12 +468,10 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         let snaps = Arc::clone(&self.snapshots);
         let meta = meta.clone();
         tokio::task::spawn_blocking(move || {
-            // A running build's export keeps the store's file open; the
-            // swap below would cancel it and wait (issue #336). Cancel it
-            // now, and hold off new builds until the install ends (#337).
-            let _installing = snaps.begin_install();
+            // Cancels running builds and compacts once the snapshot passed
+            // validation (issues #336, #337, #366).
             snaps
-                .install_with(slot.path(), &meta, &snapshot, |staged| {
+                .install_cancelling(slot.path(), &meta, &snapshot, |staged| {
                     slot.install_snapshot(staged)
                 })
                 .map_err(sm_err)
@@ -2189,6 +2187,158 @@ mod tests {
             (3, 0, 0)
         );
         assert_eq!(st.started, st.finished);
+    }
+
+    /// Issue #366: start a compact through `run_compact` that parks on its
+    /// first progress report until its token is cancelled (at most 60 s,
+    /// standing for a compact that takes hours), and wait until it copies.
+    fn parked_compact(
+        slot: &Arc<StoreSlot>,
+        snaps: &Arc<SnapshotDir>,
+    ) -> std::thread::JoinHandle<Result<graph_store::CompactStats, StoreError>> {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let tx = std::sync::Mutex::new(Some(tx));
+        snaps.set_compact_hook(Some(Arc::new(move |token: &graph_store::CancelToken| {
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !token.is_cancelled() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })));
+        let compact = {
+            let (slot, snaps) = (Arc::clone(slot), Arc::clone(snaps));
+            std::thread::spawn(move || {
+                snaps.run_compact(slot.path(), |cancel, progress| {
+                    slot.compact_with_cancellable(0, true, cancel, progress)
+                })
+            })
+        };
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("the compact is copying");
+        compact
+    }
+
+    /// The compact temp files next to the store (`<db>.compact-*.tmp`).
+    fn compact_temps(slot: &StoreSlot) -> Vec<String> {
+        files_in(slot.path().parent().unwrap())
+            .into_iter()
+            .filter(|f| f.contains("compact-"))
+            .collect()
+    }
+
+    /// Issue #366: the node's shutdown cancels a running compact, which
+    /// held the slot's write lock: closing the store is prompt instead of
+    /// waiting out the compact, the compact's caller is told the server is
+    /// shutting down, its temp copy is removed and the store reopens intact.
+    /// A compact asked for after shutdown never starts.
+    #[test]
+    fn shutdown_cancels_a_running_compact() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, snaps) = with_snapshot_at_1(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(2)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let compact = parked_compact(&slot, &snaps);
+        let p = snaps
+            .compact_progress()
+            .expect("the compact shows progress");
+        assert!(p.export.tables_total > 0, "{p:?}");
+        assert!(snaps.build_progress().is_none(), "a compact is not a build");
+        let t = std::time::Instant::now();
+        snaps.shut_down();
+        slot.close();
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the close waited {:?} for the compact",
+            t.elapsed()
+        );
+        let r = compact.join().unwrap();
+        assert!(
+            matches!(&r, Err(StoreError::Cancelled(m)) if m.contains("shutting down")),
+            "{r:?}"
+        );
+        assert!(snaps.compact_progress().is_none());
+        assert_eq!(compact_temps(&slot), Vec::<String>::new(), "temp removed");
+        let path = slot.path().to_path_buf();
+        drop(slot);
+        let s = V2Store::open(&path).unwrap();
+        assert_eq!(s.raft_marker().unwrap().unwrap().index, 2, "store intact");
+        drop(s);
+        let slot = StoreSlot::open(&path, vec![], None, Duration::from_secs(900)).unwrap();
+        let r = snaps.run_compact(slot.path(), |c, p| {
+            slot.compact_with_cancellable(0, true, c, p)
+        });
+        assert!(
+            matches!(&r, Err(StoreError::Cancelled(m)) if m.contains("not started")),
+            "{r:?}"
+        );
+    }
+
+    /// Issue #366: a snapshot install cancels a running compact instead of
+    /// waiting for it behind the slot's write lock (the installed snapshot
+    /// replaces the store, so the compact's work would be lost anyway). The
+    /// install lands promptly, the compact's caller is told why, and no
+    /// temp copy is left. Once the install is over a compact runs.
+    #[test]
+    fn an_install_cancels_a_running_compact() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, snaps) = with_snapshot_at_1(d.path());
+        let src = d.path().join("incoming.redb");
+        StoreStateMachine::apply_all(&slot, vec![blank(2)], NO_FP, &Default::default(), None)
+            .unwrap();
+        slot.with_store(|s| s.export_snapshot(&src)).unwrap();
+        StoreStateMachine::apply_all(&slot, vec![blank(3)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let compact = parked_compact(&slot, &snaps);
+        // A snapshot that fails validation (its marker is not the meta's)
+        // is refused without touching the compact.
+        let r = snaps.install_cancelling(
+            slot.path(),
+            &meta_at(5),
+            &SnapshotFile { path: src.clone() },
+            |staged| slot.install_snapshot(staged),
+        );
+        assert!(r.is_err(), "{r:?}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !compact.is_finished(),
+            "a refused install cancelled the compact"
+        );
+        assert!(snaps.compact_progress().is_some());
+        let t = std::time::Instant::now();
+        snaps
+            .install_cancelling(
+                slot.path(),
+                &meta_at(2),
+                &SnapshotFile { path: src.clone() },
+                |staged| slot.install_snapshot(staged),
+            )
+            .unwrap();
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the install waited {:?} for the compact",
+            t.elapsed()
+        );
+        let r = compact.join().unwrap();
+        assert!(
+            matches!(&r, Err(StoreError::Cancelled(m)) if m.contains("snapshot install")),
+            "{r:?}"
+        );
+        assert_eq!(compact_temps(&slot), Vec::<String>::new(), "temp removed");
+        assert_eq!(
+            slot.with_store(|s| s.raft_marker()).unwrap().unwrap().index,
+            2,
+            "the installed snapshot"
+        );
+        snaps.set_compact_hook(None);
+        let st = snaps
+            .run_compact(slot.path(), |c, p| {
+                slot.compact_with_cancellable(0, true, c, p)
+            })
+            .unwrap();
+        assert!(!st.skipped, "{st:?}");
+        assert!(snaps.compact_progress().is_none());
     }
 
     /// Issue #337 with ADR 0014: the node's shutdown cancels an on-demand

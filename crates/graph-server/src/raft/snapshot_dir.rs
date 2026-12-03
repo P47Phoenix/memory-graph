@@ -281,6 +281,12 @@ pub struct SnapshotDir {
     blocked: std::sync::Mutex<Option<String>>,
     /// Test hook run inside every on-demand export.
     export_hook: std::sync::RwLock<Option<BuildHook>>,
+    /// Test hook run on every progress report of a running compact
+    /// ([`CompactHook`], issue #366).
+    compact_hook: std::sync::RwLock<Option<CompactHook>>,
+    /// The running compact's latest progress (issue #366), by compact id;
+    /// read by its progress log and [`compact_progress`](Self::compact_progress).
+    compact_now: ProgressMap,
     /// The single-flight on-demand copy.
     shared: Arc<std::sync::Mutex<SharedExport>>,
     shared_cv: std::sync::Condvar,
@@ -303,11 +309,27 @@ pub struct SnapshotDir {
 /// The running builds' latest progress, by build id.
 type ProgressMap = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64, BuildProgress>>>;
 
-/// What cancels builds (issue #337).
+/// Test hook run on a running compact's progress reports (issue #366),
+/// with the compact's token: one that blocks until the token is cancelled
+/// stands for a compact that takes hours.
+pub type CompactHook = Arc<dyn Fn(&CancelToken) + Send + Sync>;
+
+/// What cancelled a compact (issue #366), set once by the first cause.
+type CompactCause = Arc<std::sync::OnceLock<&'static str>>;
+
+/// [`CompactCause`]s.
+const CAUSE_SHUTDOWN: &str = "shutdown";
+const CAUSE_INSTALL: &str = "install";
+
+/// What cancels builds (issue #337) and compacts (issue #366).
 #[derive(Default)]
 struct Cancels {
     next_id: u64,
     running: Vec<(u64, CancelToken)>,
+    /// Running `vacuum --compact`s ([`SnapshotDir::run_compact`]), with
+    /// what cancelled each (recorded when it is cancelled: an install's
+    /// count is back to zero by the time the compact reports).
+    compacts: Vec<(u64, CancelToken, CompactCause)>,
     installs: u32,
     shut_down: bool,
 }
@@ -580,6 +602,36 @@ impl Drop for Registered<'_> {
     }
 }
 
+/// The error of a compact cancelled by a shutdown or an install (issue
+/// #366; `what`: "cancelled" or "not started"), with what to do next.
+fn compact_cancelled(what: &str, cause: Option<&'static str>) -> StoreError {
+    let msg = match cause {
+        Some(CAUSE_INSTALL) => format!(
+            "compact {what}: a snapshot install from the leader is replacing the store; no temp \
+             copy is left. The installed snapshot is itself a compact copy, so there is no need to \
+             run `vacuum --compact` again"
+        ),
+        Some(_) => format!(
+            "compact {what}: the server is shutting down; the store file is unchanged (no temp \
+             copy left). Run `vacuum --compact` again once the server is back"
+        ),
+        None => format!(
+            "compact {what}: it was cancelled; the store file is unchanged (no temp copy left)"
+        ),
+    };
+    StoreError::Cancelled(msg)
+}
+
+/// A compact's registration in the cancel bookkeeping
+/// ([`SnapshotDir::run_compact`]); removed when dropped.
+struct CompactRegistered<'a>(&'a SnapshotDir, u64);
+
+impl Drop for CompactRegistered<'_> {
+    fn drop(&mut self) {
+        self.0.unregister_compact(self.1);
+    }
+}
+
 /// An export's error as its waiters get it (`StoreError` is not `Clone`):
 /// a cancel stays a cancel.
 #[derive(Debug, Clone)]
@@ -694,6 +746,8 @@ impl SnapshotDir {
             progress_reports: AtomicU64::new(0),
             blocked: std::sync::Mutex::new(None),
             export_hook: std::sync::RwLock::new(None),
+            compact_hook: std::sync::RwLock::new(None),
+            compact_now: Default::default(),
             shared: Arc::new(std::sync::Mutex::new(SharedExport {
                 running: false,
                 gen: 0,
@@ -729,11 +783,23 @@ impl SnapshotDir {
         for (_, t) in &c.running {
             t.cancel();
         }
+        for (_, t, why) in &c.compacts {
+            let _ = why.set(CAUSE_INSTALL);
+            t.cancel();
+        }
+        let compacts = c.compacts.len();
         drop(c);
         if n > 0 {
             tracing::info!(
                 builds = n,
                 "a snapshot install cancels the running snapshot build"
+            );
+        }
+        if compacts > 0 {
+            tracing::warn!(
+                compacts,
+                "a snapshot install cancels the running compact (the installed snapshot replaces \
+                 the store, and is itself a compact copy)"
             );
         }
         Installing(self)
@@ -750,9 +816,20 @@ impl SnapshotDir {
         for (_, t) in &c.running {
             t.cancel();
         }
+        for (_, t, why) in &c.compacts {
+            let _ = why.set(CAUSE_SHUTDOWN);
+            t.cancel();
+        }
+        let compacts = c.compacts.len();
         drop(c);
         if n > 0 {
             tracing::info!(builds = n, "shutdown cancels the running snapshot build");
+        }
+        if compacts > 0 {
+            tracing::warn!(
+                compacts,
+                "shutdown cancels the running compact (the store file is left as it was)"
+            );
         }
         // A kept on-demand copy (ADR 0014) is not kept past shutdown: its
         // file goes once its last holder lets go, and nothing is kept or
@@ -783,6 +860,113 @@ impl SnapshotDir {
             .values()
             .next_back()
             .cloned()
+    }
+
+    /// The latest progress of the running compact (issue #366; `None`:
+    /// none is copying).
+    pub fn compact_progress(&self) -> Option<BuildProgress> {
+        lock_unpoisoned(&self.compact_now)
+            .values()
+            .next_back()
+            .cloned()
+    }
+
+    /// Set (or clear) the test hook run on every progress report of a
+    /// running compact ([`CompactHook`]).
+    pub fn set_compact_hook(&self, f: Option<CompactHook>) {
+        *self
+            .compact_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = f;
+    }
+
+    /// Run a compact (`vacuum --compact`, issue #366) as a cancellable,
+    /// visible job: `f` gets a [`CancelToken`] and a progress callback to
+    /// hand to `StoreSlot::compact_with_cancellable`. The node's shutdown
+    /// ([`shut_down`](Self::shut_down)) and a snapshot install
+    /// ([`begin_install`](Self::begin_install)) cancel it, so neither waits
+    /// for a compact that may take hours under the slot's write lock; one
+    /// asked for meanwhile never starts. A cancelled compact leaves the
+    /// store file untouched and its temp copy removed, and fails with a
+    /// `StoreError::Cancelled` naming the cause. While it copies, its
+    /// progress is logged like a build's (with the same stall warning) and
+    /// shown by [`compact_progress`](Self::compact_progress) (`cluster
+    /// status`). `store_path` is the store file (its size is the progress's
+    /// `store_bytes`).
+    pub fn run_compact<T>(
+        &self,
+        store_path: &Path,
+        f: impl FnOnce(&CancelToken, &mut dyn FnMut(&ExportProgress)) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let (id, token, why) = {
+            let mut c = self.lock_cancels();
+            c.next_id += 1;
+            let id = c.next_id;
+            let token = CancelToken::new();
+            let why = CompactCause::default();
+            if c.shut_down {
+                let _ = why.set(CAUSE_SHUTDOWN);
+                token.cancel();
+            } else if c.installs > 0 {
+                let _ = why.set(CAUSE_INSTALL);
+                token.cancel();
+            }
+            c.compacts.push((id, token.clone(), Arc::clone(&why)));
+            (id, token, why)
+        };
+        // Unregistered on every path, a panic included.
+        let _registered = CompactRegistered(self, id);
+        if token.is_cancelled() {
+            return Err(compact_cancelled("not started", why.get().copied()));
+        }
+        let started = std::time::Instant::now();
+        let store_bytes = std::fs::metadata(store_path).map_or(0, |m| m.len());
+        lock_unpoisoned(&self.compact_now).insert(
+            id,
+            BuildProgress {
+                export: ExportProgress::default(),
+                store_bytes,
+                started,
+                last_change: started,
+            },
+        );
+        let _progress = self.progress_in(&self.compact_now, id, "compact");
+        let hook = self
+            .compact_hook
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let map = &self.compact_now;
+        let mut report = |p: &ExportProgress| {
+            {
+                let mut m = lock_unpoisoned(map);
+                let last_change =
+                    BuildProgress::next_last_change(m.get(&id), p, std::time::Instant::now());
+                m.insert(
+                    id,
+                    BuildProgress {
+                        export: p.clone(),
+                        store_bytes,
+                        started,
+                        last_change,
+                    },
+                );
+            }
+            if let Some(h) = &hook {
+                h(&token);
+            }
+        };
+        match f(&token, &mut report) {
+            Err(StoreError::Cancelled(_)) if token.is_cancelled() => {
+                Err(compact_cancelled("cancelled", why.get().copied()))
+            }
+            r => r,
+        }
+    }
+
+    fn unregister_compact(&self, id: u64) {
+        self.lock_cancels().compacts.retain(|(i, _, _)| *i != id);
+        lock_unpoisoned(&self.compact_now).remove(&id);
     }
 
     /// Register a starting build's token (cancelled at once while an
@@ -1561,6 +1745,12 @@ impl SnapshotDir {
     /// they move again. It checks at least as often as the threshold, so a
     /// warning is late by at most `min(progress_every, threshold)`.
     fn progress(&self, id: u64) -> Progress<'_> {
+        self.progress_in(&self.progress_now, id, "snapshot build")
+    }
+
+    /// [`progress`](Self::progress) for the entry `id` of `map`, logged as
+    /// `what` (a snapshot build, or a compact: issue #366).
+    fn progress_in(&self, map: &ProgressMap, id: u64, what: &'static str) -> Progress<'_> {
         let every = *self
             .progress_every
             .lock()
@@ -1573,9 +1763,20 @@ impl SnapshotDir {
         }
         .max(std::time::Duration::from_millis(1));
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let now = std::sync::Arc::clone(&self.progress_now);
+        let now = std::sync::Arc::clone(map);
         let warnings = std::sync::Arc::clone(&self.stall_warnings);
         let resumes = std::sync::Arc::clone(&self.stall_resumes);
+        let compact = what == "compact";
+        // Log messages stay constant (`tests/log_messages.rs`): one per kind.
+        macro_rules! say {
+            ($lvl:ident, $build:literal, $compact:literal, $($f:tt)*) => {
+                if compact {
+                    tracing::$lvl!($($f)* $compact)
+                } else {
+                    tracing::$lvl!($($f)* $build)
+                }
+            };
+        }
         let thread = std::thread::Builder::new()
             .name("snapshot-progress".into())
             .spawn(move || {
@@ -1595,7 +1796,12 @@ impl SnapshotDir {
                     match detector.observe(p.last_change, at) {
                         Some(super::build_stall::StallEvent::Stalled { stalled_for }) => {
                             warnings.fetch_add(1, Ordering::SeqCst);
-                            tracing::warn!(
+                            say!(
+                                warn,
+                                "snapshot build stalled: no progress (bytes, rows) for \
+                                 --snapshot-stall-warn",
+                                "compact stalled: no progress (bytes, rows) for \
+                                 --snapshot-stall-warn",
                                 build = id,
                                 elapsed_s = p.started.elapsed().as_secs(),
                                 stalled_for_s = stalled_for.as_secs(),
@@ -1603,13 +1809,14 @@ impl SnapshotDir {
                                 written = p.export.bytes_written,
                                 rows_written = p.export.rows_written,
                                 rows_total = p.export.rows_total,
-                                "snapshot build stalled: no progress (bytes, rows) for \
-                                 --snapshot-stall-warn"
                             );
                         }
                         Some(super::build_stall::StallEvent::Resumed { stalled_for }) => {
                             resumes.fetch_add(1, Ordering::SeqCst);
-                            tracing::info!(
+                            say!(
+                                info,
+                                "snapshot build resumed after a stall",
+                                "compact resumed after a stall",
                                 build = id,
                                 elapsed_s = p.started.elapsed().as_secs(),
                                 stalled_for_s = stalled_for.as_secs(),
@@ -1617,7 +1824,6 @@ impl SnapshotDir {
                                 written = p.export.bytes_written,
                                 rows_written = p.export.rows_written,
                                 rows_total = p.export.rows_total,
-                                "snapshot build resumed after a stall"
                             );
                         }
                         None => {}
@@ -1626,7 +1832,12 @@ impl SnapshotDir {
                         continue;
                     }
                     last_log = at;
-                    tracing::info!(
+                    say!(
+                        info,
+                        "snapshot build in progress (written: key and value bytes copied; \
+                         approx_percent: rows copied of the rows to copy)",
+                        "compact in progress (written: key and value bytes copied; \
+                         approx_percent: rows copied of the rows to copy)",
                         build = id,
                         written = p.export.bytes_written,
                         store_bytes = p.store_bytes,
@@ -1637,8 +1848,6 @@ impl SnapshotDir {
                         rows_total = p.export.rows_total,
                         table = %p.export.table,
                         elapsed_s = p.started.elapsed().as_secs(),
-                        "snapshot build in progress (written: key and value bytes copied; \
-                         approx_percent: rows copied of the rows to copy)"
                     );
                     n += 1;
                 }
@@ -1905,6 +2114,27 @@ impl SnapshotDir {
             )));
         }
         Ok(())
+    }
+
+    /// The node's install path: [`install_with`](Self::install_with), with
+    /// running builds and compacts cancelled and new ones held off
+    /// ([`begin_install`](Self::begin_install)) only once the file passes
+    /// validation (format and marker), so a snapshot that is refused never
+    /// cancels a user's compact (issue #366). A running build's export
+    /// keeps the store's file open and the swap would cancel it and wait
+    /// (#336); a compact holds the write lock the swap needs.
+    pub fn install_cancelling(
+        &self,
+        store_path: &Path,
+        meta: &SnapshotMeta,
+        data: &SnapshotFile,
+        swap: impl FnOnce(&Path) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let valid = matches!(graph_store::detect_format(&data.path), Ok(Some(_)))
+            && Self::check_marker(&data.path, meta).is_ok();
+        // Refused: `install_with` validates again, fails and cleans up.
+        let _installing = valid.then(|| self.begin_install());
+        self.install_with(store_path, meta, data, swap)
     }
 
     /// Install a received snapshot file (blocking): validate it, swap the
