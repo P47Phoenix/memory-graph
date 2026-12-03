@@ -154,6 +154,7 @@ mod tests {
             store_bytes: 3 * bytes.max(1),
             started: t0,
             last_change: t0,
+            phase: super::super::snapshot_dir::PHASE_COPY,
         }
     }
 

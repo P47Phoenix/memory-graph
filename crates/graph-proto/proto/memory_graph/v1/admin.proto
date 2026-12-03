@@ -184,6 +184,11 @@ message SnapshotBuildProgress {
   bool stalled = 10;
   // With stalled: how long the counts have not changed, in seconds.
   uint64 stalled_for_secs = 11;
+  // Issue #373: the step the build is in: "copy", then (after the copy)
+  // "open", "promote_lock", "hash", "rename", "fsync", "meta". A stall is
+  // measured within the step (each step boundary is progress). Empty from a
+  // server that predates the field, and for a compact.
+  string phase = 12;
 }
 
 // This node's snapshot backups since it started.

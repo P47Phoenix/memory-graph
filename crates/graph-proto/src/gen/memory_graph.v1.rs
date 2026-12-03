@@ -3733,6 +3733,12 @@ pub struct SnapshotBuildProgress {
     /// With stalled: how long the counts have not changed, in seconds.
     #[prost(uint64, tag = "11")]
     pub stalled_for_secs: u64,
+    /// Issue #373: the step the build is in: "copy", then (after the copy)
+    /// "open", "promote_lock", "hash", "rename", "fsync", "meta". A stall is
+    /// measured within the step (each step boundary is progress). Empty from a
+    /// server that predates the field, and for a compact.
+    #[prost(string, tag = "12")]
+    pub phase: ::prost::alloc::string::String,
 }
 /// This node's snapshot backups since it started.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
