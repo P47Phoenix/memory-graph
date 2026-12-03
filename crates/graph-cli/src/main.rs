@@ -914,7 +914,7 @@ enum Cmd {
         /// completes; `describe` shows it as `indexed_revision`, next to the `indexed_extractors_hash` of the
         /// binary that parsed the files. A run without it clears a recorded revision. A loader can skip a repo
         /// whose revision, hash and `open_batch` are unchanged (docs/guide/cli.md)
-        #[arg(long, value_name = "REV", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        #[arg(long, value_name = "REV", value_parser = parse_revision)]
         revision: Option<String>,
         /// The directory to index as one repo; files are stored by their path relative to it
         dir: PathBuf,
@@ -4112,4 +4112,12 @@ mod snapshot_stall_warn_tests {
         assert!(building_line(&progress(true, 754)).ends_with(" (stalled for 12m)"));
         assert!(building_line(&progress(true, 3 * 3600 + 300)).ends_with(" (stalled for 3h 5m)"));
     }
+}
+
+/// `--revision`: a non-blank string (ADR 0015), kept as given.
+fn parse_revision(s: &str) -> Result<String, String> {
+    if s.trim().is_empty() {
+        return Err("must not be empty or whitespace".into());
+    }
+    Ok(s.to_string())
 }

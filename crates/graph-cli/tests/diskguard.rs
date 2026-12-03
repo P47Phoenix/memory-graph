@@ -21,7 +21,7 @@ fn run(
     probe: DiskProbe,
     min_free: MinFree,
 ) -> (anyhow::Result<()>, serde_json::Value) {
-    run_with(db, dir, probe, min_free, true, false)
+    run_with(db, dir, probe, min_free, true, false, None)
 }
 
 fn run_with(
@@ -31,6 +31,7 @@ fn run_with(
     min_free: MinFree,
     disk_check: bool,
     deterministic: bool,
+    revision: Option<&str>,
 ) -> (anyhow::Result<()>, serde_json::Value) {
     let mut out = Vec::new();
     let r = index_dir(
@@ -59,8 +60,8 @@ fn run_with(
             strict_encoding: false,
             compact: false,
             page_cache_bytes: 0,
-            revision: None,
-            extractors_hash: None,
+            revision,
+            extractors_hash: revision.map(|_| "h"),
         },
         open,
         &mut out,
@@ -174,7 +175,7 @@ fn no_disk_check_proceeds_below_the_reserve() {
             available: GIB,
         })
     });
-    let (r, sum) = run_with(&db, &dir, low, MinFree::Default, false, false);
+    let (r, sum) = run_with(&db, &dir, low, MinFree::Default, false, false, None);
     r.unwrap();
     assert_eq!(sum["files"], 1, "{sum}");
     assert_eq!(sum["stats"]["disk"]["check"], false);
@@ -208,7 +209,7 @@ fn deterministic_stop_keeps_the_partial_batch() {
             available: if grown > 64 << 10 { GIB } else { 100 * GIB },
         })
     });
-    let (r, _) = run_with(&db, &dir, probe, MinFree::Bytes(2 * GIB), true, true);
+    let (r, _) = run_with(&db, &dir, probe, MinFree::Bytes(2 * GIB), true, true, None);
     let err = format!("{:#}", r.unwrap_err());
     assert!(err.contains("stopped before the disk filled"), "{err}");
     let stored = describe(&db)["repos"][0]["files"].as_u64().unwrap();
@@ -224,4 +225,71 @@ fn deterministic_stop_keeps_the_partial_batch() {
         !stored.is_multiple_of(256) || stored == 256 || stored == 512,
         "stored {stored}"
     );
+}
+
+/// ADR 0015: a run that stops part way must not leave its `--revision`
+/// behind. Every flush records the hash, only the run's last flush the
+/// revision, so a stopped run clears the revision recorded before it.
+#[test]
+fn a_stopped_run_clears_the_recorded_revision() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("src");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+    let db = d.path().join("g.redb");
+    let plenty: DiskProbe = Arc::new(|_p: &Path| {
+        Some(DiskSample {
+            total: 1000 * GIB,
+            available: 100 * GIB,
+        })
+    });
+    let (r, _) = run_with(
+        &db,
+        &dir,
+        plenty,
+        MinFree::Bytes(2 * GIB),
+        true,
+        true,
+        Some("old"),
+    );
+    r.unwrap();
+    let repo = describe(&db)["repos"][0].clone();
+    assert_eq!(repo["indexed_revision"], "old", "{repo}");
+    for i in 0..600 {
+        let body = format!("fn f{i}() {{ {} }}\n", "let x = 1; ".repeat(300));
+        std::fs::write(dir.join(format!("f{i:03}.rs")), body).unwrap();
+    }
+    // Stop once the first fixed batch has been committed.
+    let db_path = db.clone();
+    let base = Arc::new(AtomicU64::new(0));
+    let base2 = base.clone();
+    let probe: DiskProbe = Arc::new(move |_p: &Path| {
+        let len = std::fs::metadata(&db_path).map_or(0, |m| m.len());
+        if len > 0 && base2.load(Relaxed) == 0 {
+            base2.store(len, Relaxed);
+        }
+        let grown = len.saturating_sub(base2.load(Relaxed));
+        Some(DiskSample {
+            total: 1000 * GIB,
+            available: if grown > 64 << 10 { GIB } else { 100 * GIB },
+        })
+    });
+    let (r, _) = run_with(
+        &db,
+        &dir,
+        probe,
+        MinFree::Bytes(2 * GIB),
+        true,
+        true,
+        Some("new"),
+    );
+    let err = format!("{:#}", r.unwrap_err());
+    assert!(err.contains("stopped before the disk filled"), "{err}");
+    let repo = describe(&db)["repos"][0].clone();
+    let stored = repo["files"].as_u64().unwrap();
+    assert!((2..601).contains(&stored), "partial: {repo}");
+    // Neither `new` (the run did not finish) nor `old` (the data changed).
+    assert!(repo.get("indexed_revision").is_none(), "{repo}");
+    assert_eq!(repo["indexed_extractors_hash"], "h", "{repo}");
+    assert_eq!(repo["open_batch"], false, "{repo}");
 }

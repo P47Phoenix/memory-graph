@@ -23,6 +23,7 @@ Each file's fingerprint is the SHA-256 of its bytes plus the language, the extra
 
 - **When it is written.** Only when the run completes. A run without `--revision` clears the revision and still records the hash, so an old revision never outlives the data it described. A run stopped part way (killed, disk full, lost connection) leaves no revision: one run is several store transactions (and, with `--server`, several requests), and only the last records the revision, while the earlier ones clear it. A run whose files are all unchanged still records.
 - **Lifecycle.** `delete` removes the record; `index --prune` keeps it; `vacuum --compact`, `cluster snapshot --out` and a restore from a snapshot carry it.
+- **Other writers.** A server records every `Index` stream with its own hash, so the MCP `index_path` tool (and a client too old to send a revision) records the hash and clears the revision. Single-file writes (`index-file`, the `IndexFile` RPC, the MCP single-file write tools) change data without touching the record, so a recorded revision can describe data edited since; re-run `index --revision` after such writes.
 - **The revision is not checked.** The store records whatever you pass; it never compares it with the files.
 - **Server version.** `index --revision --server` against a server that predates this feature fails before the run starts (exit 5, "upgrade it"). `describe` from such a server just leaves both fields out.
 

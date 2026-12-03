@@ -3700,18 +3700,26 @@ fn index_revision_is_recorded_and_described_embedded() {
     std::fs::write(src.join(".gitignore"), "*.rs\n").unwrap();
     index(&s, &["--revision", "ignored-all"]);
     assert_eq!(repo()["indexed_revision"], "ignored-all");
-    // An empty revision is refused.
-    let (ok, _, err) = run(&[
-        "--db",
-        &db,
-        "index",
-        "--org",
-        "o",
-        "--repo",
-        "r",
-        "--revision",
-        "",
-        &s,
-    ]);
-    assert!(!ok && err.contains("revision"), "{err}");
+    // An empty or whitespace-only revision is a usage error (exit 2).
+    for rev in ["", "  \t"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_memory-graph"))
+            .args([
+                "--db",
+                &db,
+                "index",
+                "--org",
+                "o",
+                "--repo",
+                "r",
+                "--revision",
+                rev,
+                &s,
+            ])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{rev:?}: {err}");
+        assert!(err.contains("revision"), "{err}");
+    }
+    assert_eq!(repo()["indexed_revision"], "ignored-all", "nothing written");
 }

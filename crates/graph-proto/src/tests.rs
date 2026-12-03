@@ -1467,3 +1467,28 @@ fn cancelled_travels_as_a_storage_error_with_its_text() {
         other => panic!("{other:?}"),
     }
 }
+
+/// ADR 0015: an older server sends `RepoInfo` without fields 9 and 10;
+/// both decode as `None`.
+#[test]
+fn repo_info_from_an_older_server_has_no_indexed_fields() {
+    use prost::Message;
+    let mut new = pb::RepoInfo {
+        org: "o".into(),
+        repo: "r".into(),
+        indexed_revision: Some("abc".into()),
+        indexed_extractors_hash: Some("h".into()),
+        ..Default::default()
+    };
+    let with = RepoInfo::try_from(pb::RepoInfo::decode(&*new.encode_to_vec()).unwrap()).unwrap();
+    assert_eq!(with.indexed_revision.as_deref(), Some("abc"));
+    new.indexed_revision = None;
+    new.indexed_extractors_hash = None;
+    let bytes = new.encode_to_vec();
+    // Byte-for-byte what a server built before the fields existed sends.
+    assert!(!bytes.windows(2).any(|w| w == [0x4a, 3] || w == [0x52, 1]));
+    let old = RepoInfo::try_from(pb::RepoInfo::decode(&*bytes).unwrap()).unwrap();
+    assert_eq!(old.indexed_revision, None);
+    assert_eq!(old.indexed_extractors_hash, None);
+    assert_eq!((old.org.as_str(), old.repo.as_str()), ("o", "r"));
+}

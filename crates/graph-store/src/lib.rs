@@ -249,7 +249,9 @@ pub struct IndexOptions {
     pub strict_encoding: bool,
     /// ADR 0015: record this in the repo's `indexed` row when the batch
     /// completes (in the transaction that clears its open-batch marker).
-    /// `None` leaves the row as it is.
+    /// `None` leaves the row as it is on an embedded store. With a `RemoteStore` the
+    /// server records every `Index` stream with its own hash, whatever this
+    /// holds; only the revision comes from here.
     pub indexed: Option<IndexedRun>,
 }
 

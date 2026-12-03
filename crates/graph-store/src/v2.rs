@@ -5059,8 +5059,10 @@ impl V2Store {
         if !skip_marker {
             Self::clear_open_batch(&wt)?;
         }
-        // ADR 0015 D2: the run's record goes in the same transaction that
-        // completes it, so an interrupted run keeps the previous row.
+        // ADR 0015 D2: the record goes in the transaction that completes this
+        // store batch, so an interrupted batch keeps the previous row. A CLI
+        // run is several batches: each records the hash and only the last the
+        // revision, so a stopped run clears it (docs/guide/indexing.md).
         if let Some(run) = &opts.indexed {
             crate::common::record_indexed(&wt, org, repo, run)?;
         }

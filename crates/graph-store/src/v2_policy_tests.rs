@@ -4505,3 +4505,48 @@ fn an_infix_scan_past_its_deadline_returns_no_rows() {
     let r = crate::with_query_deadline(Some(past), || s.search_symbols(&q));
     assert!(matches!(r, Err(StoreError::DeadlineExceeded(_))), "{r:?}");
 }
+
+/// ADR 0015: the row is per repo and the hash opaque: recording repo2
+/// under another hash leaves repo1's row as it was.
+#[test]
+fn indexed_rows_are_per_repo() {
+    let d = tempfile::tempdir().unwrap();
+    let s = V2Store::open(d.path().join("v.redb")).unwrap();
+    let rec = |rev: &str, hash: &str| IndexOptions {
+        indexed: Some(crate::IndexedRun {
+            revision: Some(rev.into()),
+            extractors_hash: hash.into(),
+        }),
+        ..Default::default()
+    };
+    let f = crate::BatchFile {
+        path: "a.txt",
+        bytes: b"alpha",
+        language: Some("text"),
+        ..Default::default()
+    };
+    V2Store::index_batch(&s, "o", "repo1", std::slice::from_ref(&f), rec("r1", "A")).unwrap();
+    V2Store::index_batch(&s, "o", "repo2", std::slice::from_ref(&f), rec("r2", "B")).unwrap();
+    for rows in [
+        s.describe(None, None).unwrap(),
+        s.describe_by_scan(None, None).unwrap(),
+    ] {
+        let got: Vec<_> = rows
+            .iter()
+            .map(|i| {
+                (
+                    i.repo.as_str(),
+                    i.indexed_revision.as_deref(),
+                    i.indexed_extractors_hash.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("repo1", Some("r1"), Some("A")),
+                ("repo2", Some("r2"), Some("B"))
+            ]
+        );
+    }
+}

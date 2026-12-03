@@ -93,6 +93,8 @@ Rust (`syn`), C#, JavaScript, TypeScript, Python, Java, HTML, ASP.NET markup, SQ
 
 Extensions and what each extractor finds: [docs/guide/languages.md](docs/guide/languages.md). To add one: [docs/adding-a-language.md](docs/adding-a-language.md).
 
+Library users: `graph_store::IndexOptions` is no longer `Copy` (it now holds the ADR 0015 `indexed` run); clone it instead. See [Using it as a library](docs/guide/development.md#using-it-as-a-library).
+
 ## Server mode
 
 One served database for many processes, machines and containers, exit codes, retries: [docs/guide/server.md](docs/guide/server.md).
