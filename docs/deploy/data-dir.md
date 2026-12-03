@@ -77,8 +77,9 @@ cut short (a crash, a full disk) is never restorable. The directory may be local
   is `mg_backup_last_success_timestamp` / `mg_backup_last_index`.
 - An upload that ran out of retries is not tried again: the next snapshot's upload catches up
   (it carries everything). An upload that fails while a newer snapshot is already queued is
-  dropped for the newer one and is not counted as a failure, so `failures_total` counts only
-  backups that are actually missing.
+  dropped for the newer one (not retried), but it is still counted in `failures_total` and sets
+  `last_backup_error` (#368), so a sink that stays broken while snapshots arrive faster than
+  the retry window still shows up. The counter rises at most once per snapshot.
 - The upload reads the snapshot through an open handle, not a copy: on Windows the handle is
   opened with delete sharing, so (on NTFS with POSIX delete semantics, Windows 10 1809 and later) a newer snapshot can still replace the old one while it is read,
   and the bytes read are checked against the snapshot's SHA-256 before the `.meta` is written.

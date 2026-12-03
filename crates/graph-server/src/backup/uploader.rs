@@ -413,11 +413,6 @@ impl Inner {
         }
     }
 
-    fn superseded_or_stopped(&self) -> bool {
-        let q = lock(&self.queue);
-        q.stop || q.pending.is_some()
-    }
-
     fn upload_with_retries(&self, job: &Job) -> JobEnd {
         let mut attempt = 0;
         loop {
@@ -464,13 +459,17 @@ impl Inner {
                             unreachable!("handled above")
                         }
                     };
-                    if self.superseded_or_stopped() {
+                    let (stopped, superseded) = {
+                        let q = lock(&self.queue);
+                        (q.stop, q.pending.is_some())
+                    };
+                    if stopped || superseded {
                         // Not retried: a newer snapshot (or the shutdown)
                         // replaces this job. A superseded failure is still
                         // counted (#368): otherwise a sink that stays broken
                         // while snapshots arrive faster than the retry
                         // window would look healthy forever. A stop is not.
-                        if !lock(&self.queue).stop {
+                        if !stopped {
                             let mut s = lock(&self.stats);
                             s.failures_total += 1;
                             s.last_error = format!(
