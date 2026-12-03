@@ -12,6 +12,7 @@ use graph_store::conformance::run_differential;
 use graph_store::{Store, StoreRead};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -374,17 +375,21 @@ fn extractor_mismatch_is_refused_unless_allowed() {
     assert!(TestServer::try_start_config(c, vec![]).is_ok());
 }
 
-/// A sink whose every call hangs: snapshots and purges go on regardless.
-struct Hangs;
+/// A sink whose uploads hang: snapshots and purges go on regardless.
+/// `get` answers `NotFound` (nothing backed up yet) so the uploader goes
+/// on to `put`, which parks the uploader thread forever (#369). The
+/// counter is the number of `put` calls that parked.
+struct Hangs(Arc<AtomicUsize>);
 
 impl BackupSink for Hangs {
     fn put(&self, _: &str, _: &mut dyn Read) -> std::io::Result<u64> {
+        self.0.fetch_add(1, Ordering::SeqCst);
         loop {
             std::thread::park();
         }
     }
     fn get(&self, _: &str, _: &mut dyn Write) -> std::io::Result<u64> {
-        Err(std::io::Error::other("hangs"))
+        Err(std::io::ErrorKind::NotFound.into())
     }
     fn list(&self, _: &str) -> std::io::Result<Vec<ObjectInfo>> {
         Ok(Vec::new())
@@ -414,8 +419,9 @@ fn a_failing_sink_never_blocks_purge() {
     std::fs::write(&not_a_dir, b"x").unwrap();
     for sink in ["broken", "hung"] {
         let mut b = cfg(file_url(&not_a_dir), 7);
+        let parked = Arc::new(AtomicUsize::new(0));
         if sink == "hung" {
-            b.sink = Some(Arc::new(Hangs));
+            b.sink = Some(Arc::new(Hangs(Arc::clone(&parked))));
         }
         let tb = ClusterTestbed::with_config(1, exts(), |_, c| {
             c.raft = Some(snappy);
@@ -440,6 +446,43 @@ fn a_failing_sink_never_blocks_purge() {
                 m.purged
             );
             std::thread::sleep(Duration::from_millis(20));
+        }
+        if sink == "hung" {
+            // The uploader really is parked in `put` (#369) ...
+            let deadline = std::time::Instant::now() + CLUSTER_WAIT;
+            while parked.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the uploader never reached put: {:?}",
+                    tb.node(1).backup().unwrap().stats()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // ... and, while it stays parked, more writes still snapshot
+            // and purge past where the log was.
+            let (built, purged) = (
+                raft.snapshots.built(),
+                raft.metrics().purged.map_or(0, |p| p.index),
+            );
+            for i in 40..60 {
+                let f = small_file(i);
+                c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+            }
+            let deadline = std::time::Instant::now() + CLUSTER_WAIT;
+            loop {
+                let now = raft.metrics().purged.map_or(0, |p| p.index);
+                if raft.snapshots.built() > built && now > purged {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "purge blocked by the parked upload: snapshots {} -> {}, purged {purged} -> {now}",
+                    built,
+                    raft.snapshots.built()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(parked.load(Ordering::SeqCst), 1, "one upload, still parked");
         }
         if sink == "broken" {
             // Wait for the failure itself, not for an idle queue (#363). An

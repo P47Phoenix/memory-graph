@@ -298,9 +298,20 @@ fn laggard_catches_up_by_install_snapshot() {
         .unwrap();
     tb.node_mut(laggard).stop();
     // One entry per file: enough to snapshot and purge past the laggard.
+    // Under load the two survivors may hold an election meanwhile; a write
+    // refused with a transient `NoLeader` is retried (#370).
     for i in 1..20 {
-        c.index_bytes("o", "r", &small_file(i).0, &small_file(i).1, None)
-            .unwrap();
+        let deadline = Instant::now() + CLUSTER_WAIT;
+        loop {
+            match c.index_bytes("o", "r", &small_file(i).0, &small_file(i).1, None) {
+                Ok(_) => break,
+                Err(e @ graph_store::StoreError::NoLeader { .. }) => {
+                    assert!(Instant::now() < deadline, "write {i}: {e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("write {i}: {e}"),
+            }
+        }
     }
     let raft = tb.node(leader).raft().unwrap().raft.clone();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -3422,9 +3433,24 @@ fn a_restart_compacts_a_raft_log_left_sparse_above_the_cap() {
     // No compaction after a purge, whatever is left live.
     node.log_store.set_compact_max_live(0);
     let c = tb.client(1);
-    for i in 0..6 {
-        let (path, bytes) = rust_file_of(i, 1 << 20);
+    let log = tb.data_dir(1).join("raft.redb");
+    // Measure and adapt (#370): under load the automatic snapshots purge
+    // early and redb reuses the freed pages, so a fixed number of writes
+    // does not give a fixed file size. Write 1 MiB entries until the file
+    // is clearly past what `compact_on_start` needs once the log is purged
+    // (at least twice its live pages plus 1 MiB of slack), with the empty
+    // log's size standing in for the live pages left after a full purge.
+    let floor = std::fs::metadata(&log).unwrap().len();
+    let want = floor * 2 + (2 << 20);
+    let mut files = 0;
+    while std::fs::metadata(&log).unwrap().len() < want {
+        assert!(
+            files < 64,
+            "raft.redb never reached {want} B after {files} writes"
+        );
+        let (path, bytes) = rust_file_of(files, 1 << 20);
         c.index_bytes("o", "r", &path, &bytes, None).unwrap();
+        files += 1;
     }
     let applied = node.metrics().last_applied.map_or(0, |l| l.index);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -3438,11 +3464,10 @@ fn a_restart_compacts_a_raft_log_left_sparse_above_the_cap() {
     poll_until("the log purged to the snapshot", || {
         node.metrics().purged.is_some_and(|p| p.index >= applied)
     });
-    let log = tb.data_dir(1).join("raft.redb");
     let before = std::fs::metadata(&log).unwrap().len();
     assert!(
-        before > 6 << 20,
-        "not compacted after the purge: {before} B"
+        before >= want,
+        "not compacted after the purge: {before} B (empty log {floor} B)"
     );
     drop(c);
     drop(node);
@@ -3453,7 +3478,7 @@ fn a_restart_compacts_a_raft_log_left_sparse_above_the_cap() {
         after < before / 2,
         "compacted at start-up: {before} B -> {after} B"
     );
-    assert_eq!(tb.client(1).count_nodes(NodeKind::File).unwrap(), 6);
+    assert_eq!(tb.client(1).count_nodes(NodeKind::File).unwrap(), files);
 }
 
 /// The owner on #333: while the start-up compaction runs, health answers
