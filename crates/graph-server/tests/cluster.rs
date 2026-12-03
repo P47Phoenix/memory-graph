@@ -3034,7 +3034,14 @@ fn assert_builds_failing(node: &graph_server::raft::node::RaftNode) {
     assert!(m.purged.is_none(), "nothing purged: {:?}", m.purged);
     assert!(node.snapshots.current().is_none(), "no snapshot on disk");
     assert_eq!(node.snapshots.built(), 0);
-    assert_eq!(snapshot_temps(node), Vec::<String>::new());
+    // The failing builds retry every few hundred ms, so one may be in
+    // flight (its temp file written, its failure not yet cleaned up) at
+    // any instant; on a loaded host that was seen on main too. What must
+    // hold is that no temp file is left behind: one appears between
+    // builds.
+    poll_until("no snapshot temp file left between failed builds", || {
+        snapshot_temps(node).is_empty()
+    });
     assert!(
         !node.snapshots.dir().join("not-built").exists(),
         "the fallback is never written"
