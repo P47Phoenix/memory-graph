@@ -3434,49 +3434,54 @@ fn a_restart_compacts_a_raft_log_left_sparse_above_the_cap() {
     node.log_store.set_compact_max_live(0);
     let c = tb.client(1);
     let log = tb.data_dir(1).join("raft.redb");
-    // Measure and adapt (#370): under load the automatic snapshots purge
-    // early and redb reuses the freed pages, so a fixed number of writes
-    // does not give a fixed file size. Write 1 MiB entries until the file
-    // is clearly past what `compact_on_start` needs once the log is purged
-    // (at least twice its live pages plus 1 MiB of slack), with the empty
-    // log's size standing in for the live pages left after a full purge.
+    // Measure and adapt (#370). Runtime compaction is off (above), but the
+    // size left after a purge still varies: the automatic snapshots purge
+    // early and redb reuses freed pages, and redb trims a free tail when it
+    // commits (CI saw 3.6 MB left after the file had grown past 5.2 MB).
+    // So write 1 MiB entries, snapshot and purge in rounds until the purged
+    // file is at least 1 MiB past the empty log's size: free pages that
+    // only a compaction gives back.
     let floor = std::fs::metadata(&log).unwrap().len();
-    let want = floor * 2 + (2 << 20);
-    let mut files = 0;
-    while std::fs::metadata(&log).unwrap().len() < want {
-        assert!(
-            files < 64,
-            "raft.redb never reached {want} B after {files} writes"
-        );
-        let (path, bytes) = rust_file_of(files, 1 << 20);
-        c.index_bytes("o", "r", &path, &bytes, None).unwrap();
-        files += 1;
-    }
-    let applied = node.metrics().last_applied.map_or(0, |l| l.index);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let (snap, _) = rt
-        .block_on(node.snapshot_now(CLUSTER_WAIT))
-        .expect("a snapshot covering the writes");
-    assert!(snap >= applied);
-    poll_until("the log purged to the snapshot", || {
-        node.metrics().purged.is_some_and(|p| p.index >= applied)
-    });
-    let before = std::fs::metadata(&log).unwrap().len();
-    assert!(
-        before >= want,
-        "not compacted after the purge: {before} B (empty log {floor} B)"
-    );
+    let mut files = 0;
+    let mut before = 0;
+    for round in 0.. {
+        assert!(
+            round < 8,
+            "raft.redb left {before} B after a purge (empty log {floor} B)"
+        );
+        let target = std::fs::metadata(&log).unwrap().len().max(floor) + (4 << 20);
+        while std::fs::metadata(&log).unwrap().len() < target {
+            assert!(files < 128, "raft.redb never grew after {files} writes");
+            let (path, bytes) = rust_file_of(files, 1 << 20);
+            c.index_bytes("o", "r", &path, &bytes, None).unwrap();
+            files += 1;
+        }
+        let applied = node.metrics().last_applied.map_or(0, |l| l.index);
+        let (snap, _) = rt
+            .block_on(node.snapshot_now(CLUSTER_WAIT))
+            .expect("a snapshot covering the writes");
+        assert!(snap >= applied);
+        poll_until("the log purged to the snapshot", || {
+            node.metrics().purged.is_some_and(|p| p.index >= applied)
+        });
+        before = std::fs::metadata(&log).unwrap().len();
+        if before >= floor + (1 << 20) {
+            break;
+        }
+    }
     drop(c);
     drop(node);
     tb.node_mut(1).stop();
     tb.node_mut(1).restart();
     let after = std::fs::metadata(&log).unwrap().len();
+    // Only the start-up compaction can give those free pages back.
     assert!(
-        after < before / 2,
-        "compacted at start-up: {before} B -> {after} B"
+        after + (1 << 20) <= before,
+        "compacted at start-up: {before} B -> {after} B (empty log {floor} B)"
     );
     assert_eq!(tb.client(1).count_nodes(NodeKind::File).unwrap(), files);
 }
