@@ -1,6 +1,6 @@
 # ADR 0015: Record each repo's indexed revision and extractor hash
 
-**Status:** Proposed (2026-12-03). Answers issue [#385](https://github.com/P47Phoenix/memory-graph/issues/385). Touches the store (a new table), the wire contract and the Raft log of [ADR 0004](0004-client-server-and-replication.md).
+**Status:** Accepted (2026-12-03, by the owner; proposed the same day). Answers issue [#385](https://github.com/P47Phoenix/memory-graph/issues/385). Touches the store (a new table), the wire contract and the Raft log of [ADR 0004](0004-client-server-and-replication.md).
 
 ## In plain words
 
