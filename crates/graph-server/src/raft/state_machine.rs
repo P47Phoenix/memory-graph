@@ -1723,6 +1723,74 @@ mod tests {
         assert_eq!(cur.meta.last_log_id, Some(log_id(2)));
     }
 
+    /// Issue #377: a reference below the purge point is set aside like a
+    /// copy (its meta renamed `stale-*`, kept); one at the purge point stays.
+    #[test]
+    fn a_reference_below_the_purge_point_is_set_aside() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, _) = sm_at(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(1)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let refs =
+            SnapshotDir::open_with_mode(&d.path().join("snapshots"), "h", SnapshotMode::Reference)
+                .unwrap();
+        refs.build(&slot).unwrap();
+        assert!(refs.set_aside_below(1).unwrap().is_empty());
+        assert!(refs.current().is_some());
+        let moved = refs.set_aside_below(2).unwrap();
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(refs.current().is_none());
+        assert_eq!(
+            files_in(refs.dir()),
+            vec!["stale-snap-1-1.ref.meta".to_string()]
+        );
+    }
+
+    /// Issue #377: a crash between `set_aside_below`'s two renames (the meta
+    /// moved, the data not yet) leaves no visible pair, and the orphan
+    /// `snap-*.redb` is pruned by the next build while `stale-*.meta` stays.
+    /// Meta first is what makes this safe: a pair is only found through its
+    /// meta, so a half-moved pair can never be opened.
+    #[test]
+    fn a_crash_between_the_set_aside_renames_leaves_no_half_pair() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, _) = sm_at(d.path());
+        StoreStateMachine::apply_all(&slot, vec![blank(1)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let snaps = SnapshotDir::open(&d.path().join("snapshots"), "h").unwrap();
+        snaps.build(&slot).unwrap();
+        let (_, data) = snaps.current().unwrap();
+        // The crash: only the first rename (the meta) happened.
+        let meta = crate::raft::snapshot_dir::meta_path_of(&data);
+        let stale_meta = snaps.dir().join(format!(
+            "stale-{}",
+            meta.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::rename(&meta, &stale_meta).unwrap();
+        assert!(snaps.current().is_none());
+        // A restart sets nothing aside: there is no visible pair left.
+        assert!(snaps.set_aside_below(u64::MAX).unwrap().is_empty());
+        assert_eq!(
+            files_in(snaps.dir()),
+            vec![
+                "snap-1-1.redb".to_string(),
+                "stale-snap-1-1.meta".to_string()
+            ]
+        );
+        // The next build prunes the orphan data file and keeps stale-*.
+        StoreStateMachine::apply_all(&slot, vec![blank(2)], NO_FP, &Default::default(), None)
+            .unwrap();
+        snaps.build(&slot).unwrap();
+        assert_eq!(
+            files_in(snaps.dir()),
+            vec![
+                "snap-1-2.meta".to_string(),
+                "snap-1-2.redb".to_string(),
+                "stale-snap-1-1.meta".to_string()
+            ]
+        );
+    }
+
     /// `--restore` refuses a reference's meta and a newer sidecar format.
     #[test]
     fn restore_refuses_a_reference_and_a_newer_format() {

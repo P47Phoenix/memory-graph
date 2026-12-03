@@ -1304,6 +1304,67 @@ impl SnapshotDir {
         self.pairs().into_iter().next()
     }
 
+    /// Issue #377: set aside every complete pair whose index is below
+    /// `purged`, the Raft log's purge point (a snapshots folder restored
+    /// from an older copy). openraft refuses to start on such a snapshot
+    /// (it panics in `Raft::new`), and it can never serve a laggard: the
+    /// entries between it and the purge point are gone. Each file of the
+    /// pair is renamed with a `stale-` prefix, which every reader and the
+    /// pruning ignore, so the `stale-*` files are kept for the operator.
+    ///
+    /// The meta is renamed first. A pair is only seen through its meta
+    /// ([`Self::pairs`] lists `snap-*.meta`), so a crash between the two
+    /// renames leaves no visible pair: just `stale-*.meta` and an orphan
+    /// `snap-*.redb`. That orphan is not kept: the next build's
+    /// `prune_except` removes it like any other `snap-*` leftover. (Data
+    /// first would leave a meta whose data file is missing, also ignored,
+    /// but meta first never lets a reader open a half-moved pair.) Returns
+    /// the new paths.
+    pub fn set_aside_below(&self, purged: u64) -> Result<Vec<PathBuf>, StoreError> {
+        let _guard = self
+            .promote_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut moved = Vec::new();
+        for (side, data) in self.pairs() {
+            if side.index >= purged {
+                continue;
+            }
+            let mut files = vec![meta_path_of(&data)];
+            if !side.is_reference() {
+                files.push(data);
+            }
+            for from in files {
+                let to = self.stale_path(&from);
+                std::fs::rename(&from, &to).map_err(|e| {
+                    StoreError::Storage(format!(
+                        "setting aside the stale snapshot file `{}`: {e}",
+                        from.display()
+                    ))
+                })?;
+                moved.push(to);
+            }
+        }
+        Ok(moved)
+    }
+
+    /// A free `stale-` name for `file` in this directory.
+    fn stale_path(&self, file: &Path) -> PathBuf {
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let first = self.dir.join(format!("stale-{name}"));
+        if !first.exists() {
+            return first;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        self.dir.join(format!("stale-{nanos}-{name}"))
+    }
+
     /// Whether a pair was made by another build: an older store format (a
     /// snapshot from before an upgrade) or another extractor version set.
     /// Such a pair is never reused by a build, and is replaced at start-up

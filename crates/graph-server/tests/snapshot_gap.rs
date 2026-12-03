@@ -276,9 +276,7 @@ fn an_ex_leader_without_a_snapshot_lets_a_healthy_voter_lead() {
 }
 
 /// No snapshot, and fewer entries applied than `snapshot_log_entries`:
-/// only the gap makes the rebuild due once space frees up. (A snapshot
-/// older than the purge point cannot be set up: openraft refuses to start
-/// on one.)
+/// only the gap makes the rebuild due once space frees up.
 #[test]
 fn a_gap_below_the_entry_trigger_is_still_rebuilt() {
     let _w = watchdog("a_gap_below_the_entry_trigger_is_still_rebuilt", TEST_LIMIT);
@@ -309,4 +307,88 @@ fn a_gap_below_the_entry_trigger_is_still_rebuilt() {
         !gap(&tb.node(1).raft().unwrap().metrics())
     });
     assert!(running_ok(&tb, 1));
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        if e.file_type().unwrap().is_file() {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+fn names(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Issue #377: a snapshots folder put back from an older copy holds a
+/// snapshot below the log's purge point. openraft used to panic in
+/// `Raft::new` (`purge_upto <= snapshot_last_log_id`); the node now sets
+/// the old pair aside (kept, renamed `stale-*`), starts with the #354 gap,
+/// and rebuilds the snapshot once the disk guard allows.
+#[test]
+fn a_snapshot_older_than_the_purge_point_is_set_aside_and_rebuilt() {
+    let _w = watchdog(
+        "a_snapshot_older_than_the_purge_point_is_set_aside_and_rebuilt",
+        TEST_LIMIT,
+    );
+    let (mut tb, free) = testbed(1);
+    write(&tb, 0, 8);
+    wait_until("a first snapshot and a purged log", || {
+        let m = tb.node(1).raft().unwrap().metrics();
+        m.snapshot.is_some() && m.purged.is_some()
+    });
+    let snaps = tb.data_dir(1).join("snapshots");
+    let old = tb.data_dir(1).join("snapshots-old");
+    // Copy a consistent folder: stop, copy, restart.
+    tb.node_mut(1).stop();
+    copy_dir(&snaps, &old);
+    tb.node_mut(1).restart();
+    let old_index = tb.node(1).raft().unwrap().metrics().snapshot.unwrap().index;
+
+    write(&tb, 8, 30);
+    wait_until("a purge past the old snapshot", || {
+        purged(&tb, 1) > old_index
+    });
+
+    tb.node_mut(1).stop();
+    std::fs::remove_dir_all(&snaps).unwrap();
+    std::fs::rename(&old, &snaps).unwrap();
+    let before = names(&snaps);
+    free[&1].store(1, Ordering::SeqCst);
+    tb.node_mut(1).restart();
+
+    let m = tb.node(1).raft().unwrap().metrics();
+    assert!(gap(&m), "started as if there were no snapshot: {m:?}");
+    assert!(running_ok(&tb, 1));
+    let after = names(&snaps);
+    for n in before.iter().filter(|n| n.starts_with("snap-")) {
+        assert!(
+            after.contains(&format!("stale-{n}")),
+            "{n} kept as stale-{n}: {after:?}"
+        );
+        assert!(!after.contains(n), "{n} set aside: {after:?}");
+    }
+
+    free[&1].store(u64::MAX, Ordering::SeqCst);
+    wait_until("the rebuild once space is free", || {
+        !gap(&tb.node(1).raft().unwrap().metrics())
+    });
+    assert!(running_ok(&tb, 1));
+    // The stale files are still there after the rebuild's pruning.
+    let last = names(&snaps);
+    assert!(
+        before
+            .iter()
+            .filter(|n| n.starts_with("snap-"))
+            .all(|n| last.contains(&format!("stale-{n}"))),
+        "{last:?}"
+    );
 }
