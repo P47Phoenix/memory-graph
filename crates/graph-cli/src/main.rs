@@ -1295,10 +1295,19 @@ fn compacting_line(b: &graph_proto::pb::SnapshotBuildProgress) -> String {
 }
 
 fn progress_line(what: &str, b: &graph_proto::pb::SnapshotBuildProgress) -> String {
-    let stalled = if b.stalled {
-        format!(" (stalled for {})", short_duration(b.stalled_for_secs))
-    } else {
+    // Issue #373: past the copy, the step it is in (the counts are final).
+    let phase = if b.phase.is_empty() || b.phase == "copy" {
         String::new()
+    } else {
+        format!(", step {}", b.phase)
+    };
+    let stalled = if b.stalled {
+        format!(
+            "{phase} (stalled for {})",
+            short_duration(b.stalled_for_secs)
+        )
+    } else {
+        phase
     };
     format!(
         "{what}: {} bytes copied, {}% of the rows ({}/{}), tables {}/{}, in {}, {}s{stalled}",
@@ -1328,6 +1337,7 @@ fn progress_json(b: &graph_proto::pb::SnapshotBuildProgress) -> serde_json::Valu
         "table": b.table,
         "stalled": b.stalled,
         "stalled_for_secs": b.stalled_for_secs,
+        "phase": b.phase,
     })
 }
 
@@ -4047,6 +4057,7 @@ mod snapshot_stall_warn_tests {
             table: "raft_sm".into(),
             stalled,
             stalled_for_secs: secs,
+            phase: String::new(),
         }
     }
 

@@ -2575,11 +2575,100 @@ fn a_stalled_snapshot_build_is_warned_once_and_shown_in_status() {
     poll_until("no build progress once it ended", || {
         c.admin_status().unwrap().snapshot_build.is_none()
     });
-    // Its counts never moved after the export, so no resume line, and no
-    // second warning.
-    assert_eq!(counts(), at_stall);
+    // No second warning. Entering the post-copy steps is progress (issue
+    // #373), so a progress tick that sees it before the build ends logs one
+    // resume line.
+    let (w, r) = counts();
+    assert_eq!(w, at_stall.0);
+    assert!(
+        r == at_stall.1 || r == at_stall.1 + 1,
+        "{r} vs {at_stall:?}"
+    );
     assert_eq!(node.snapshots.build_state().failed, 0);
     node.snapshots.set_build_hook(None);
+}
+
+/// Issue #373: the stall guard stays alive after the copy. A build parked
+/// in a post-copy step (a hung open, then a hung fsync) is warned once per
+/// step and shows the step in `cluster status`; entering the next step is
+/// progress, so the second step's stall is a new one (one resume between).
+#[test]
+fn a_build_stalled_after_its_copy_is_warned_per_step() {
+    let _w = watchdog(
+        "a_build_stalled_after_its_copy_is_warned_per_step",
+        TEST_LIMIT,
+    );
+    let threshold = Duration::from_millis(400);
+    let tb = ClusterTestbed::with_config(1, exts(), |_, c| {
+        c.raft = Some(recovery_raft());
+        c.snapshot_stall_warn = threshold;
+    });
+    let node = tb.node(1).raft().unwrap().clone();
+    node.snapshots.set_progress_every(Duration::from_millis(50));
+    // Park the first build to reach "open", then the same build at "fsync".
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<&'static str>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(Some((entered_tx, release_rx)));
+    node.snapshots
+        .set_phase_hook(Some(Arc::new(move |phase: &'static str| {
+            if phase != "open" && phase != "fsync" {
+                return;
+            }
+            let g = gate.lock().unwrap();
+            if let Some((tx, rx)) = g.as_ref() {
+                let _ = tx.send(phase);
+                let _ = rx.recv_timeout(CLUSTER_WAIT * 3);
+            }
+            if phase == "fsync" {
+                drop(g);
+                gate.lock().unwrap().take();
+            }
+        })));
+    let counts = || {
+        (
+            node.snapshots.stall_warnings(),
+            node.snapshots.stall_resumes(),
+        )
+    };
+    let c = tb.client(1);
+    for i in 0..6 {
+        let f = small_file(i);
+        c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+    }
+    assert_eq!(entered_rx.recv_timeout(CLUSTER_WAIT), Ok("open"));
+    // (A loaded machine may have stalled and resumed during the copy.)
+    let (w0, r0) = counts();
+    let status = || c.admin_status().unwrap().snapshot_build.expect("building");
+    poll_until("the build parked in open is shown stalled", || {
+        let b = status();
+        b.stalled && b.phase == "open"
+    });
+    poll_until("one warning for the open step", || {
+        counts().0 > w0 && counts().0 == counts().1 + 1
+    });
+    let at_open = counts();
+    std::thread::sleep(threshold * 3);
+    assert_eq!(counts(), at_open, "one warning per stall");
+    release_tx.send(()).unwrap();
+    assert_eq!(entered_rx.recv_timeout(CLUSTER_WAIT), Ok("fsync"));
+    poll_until("the build parked in fsync is shown stalled", || {
+        let b = status();
+        b.stalled && b.phase == "fsync"
+    });
+    // The step boundary reset the stall: resumed once, then warned again.
+    poll_until("a second warning, for the fsync step", || {
+        counts() == (at_open.0 + 1, at_open.1 + 1)
+    });
+    std::thread::sleep(threshold * 3);
+    assert_eq!(counts(), (at_open.0 + 1, at_open.1 + 1));
+    assert!(r0 <= at_open.1);
+    release_tx.send(()).unwrap();
+    poll_until("the build's snapshot", || node.metrics().snapshot.is_some());
+    poll_until("no build progress once it ended", || {
+        c.admin_status().unwrap().snapshot_build.is_none()
+    });
+    assert_eq!(node.snapshots.build_state().failed, 0);
+    node.snapshots.set_phase_hook(None);
 }
 
 /// Issue #337 (QA review): a graceful stop while a `cluster snapshot` RPC

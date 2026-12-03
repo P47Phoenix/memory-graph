@@ -207,18 +207,48 @@ pub fn read_sidecar(data: &Path) -> Result<SnapshotSidecar, StoreError> {
 
 /// SHA-256 (lowercase hex) and length of a file, read in 1 MiB blocks.
 pub fn sha256_file(path: &Path) -> Result<(String, u64), StoreError> {
+    sha256_file_with(path, u64::MAX, &mut || {})
+}
+
+/// How often a hash reports progress (issue #373).
+const HASH_PROGRESS_EVERY: u64 = 64 << 20;
+
+/// [`sha256_file`], calling `tick` each time another `every` bytes have
+/// been hashed (issue #373: a long hash of a large copy is progress, not a
+/// stall).
+fn sha256_file_with(
+    path: &Path,
+    every: u64,
+    tick: &mut dyn FnMut(),
+) -> Result<(String, u64), StoreError> {
     let io = |e: std::io::Error| StoreError::Storage(format!("reading `{}`: {e}", path.display()));
-    let mut f = std::fs::File::open(path).map_err(io)?;
+    let f = std::fs::File::open(path).map_err(io)?;
+    sha256_reader(f, every, tick).map_err(io)
+}
+
+/// The hash of [`sha256_file_with`] over any reader. A threshold, not a
+/// multiple: a short read (NFS) must not skip every later tick.
+fn sha256_reader(
+    mut r: impl Read,
+    every: u64,
+    tick: &mut dyn FnMut(),
+) -> std::io::Result<(String, u64)> {
+    let every = every.max(1);
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut n = 0u64;
+    let mut next = every;
     loop {
-        let k = f.read(&mut buf).map_err(io)?;
+        let k = r.read(&mut buf)?;
         if k == 0 {
             break;
         }
         h.update(&buf[..k]);
         n += k as u64;
+        while n >= next {
+            next += every;
+            tick();
+        }
     }
     Ok((hex(&h.finalize()), n))
 }
@@ -269,6 +299,8 @@ pub struct SnapshotDir {
     state: std::sync::Mutex<BuildState>,
     /// Test hook run inside a build ([`BuildHook`]).
     build_hook: std::sync::RwLock<Option<BuildHook>>,
+    /// Test hook run as a build enters each post-copy step ([`PhaseHook`]).
+    phase_hook: std::sync::RwLock<Option<PhaseHook>>,
     /// The node's disk guard, checked before every build (issue #348):
     /// `None` (unit tests, a bare directory) builds unchecked.
     disk_guard: std::sync::RwLock<Option<DiskGuard>>,
@@ -345,7 +377,31 @@ pub struct BuildProgress {
     /// When the export's counts (bytes, rows, tables) last changed; the
     /// build's start until it reports any (issue #339: the stall check).
     pub last_change: std::time::Instant,
+    /// The step the build is in (issue #373): [`PHASE_COPY`], then the
+    /// post-copy steps ([`PHASE_OPEN`] ...). Entering a step is progress, so
+    /// a stall means "this step has not moved for the threshold". Empty for
+    /// a compact.
+    pub phase: &'static str,
 }
+
+/// Build steps (issue #373), as `cluster status` shows them.
+pub const PHASE_COPY: &str = "copy";
+/// Opening the copy and reading its marker.
+pub const PHASE_OPEN: &str = "open";
+/// Waiting for the promote lock.
+pub const PHASE_PROMOTE_LOCK: &str = "promote_lock";
+/// The copy's sha256 (each block hashed is progress).
+pub const PHASE_HASH: &str = "hash";
+/// Renaming the copy to its final name.
+pub const PHASE_RENAME: &str = "rename";
+/// Syncing the data file.
+pub const PHASE_FSYNC: &str = "fsync";
+/// Writing the meta durably and pruning older pairs.
+pub const PHASE_META: &str = "meta";
+
+/// Test hook run as a build enters each post-copy step (issue #373), with
+/// the step's name: one that blocks stands for a hung hash, fsync or lock.
+pub type PhaseHook = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
 
 impl BuildProgress {
     /// Rows copied against the rows the export copies, clamped to 100
@@ -741,6 +797,7 @@ impl SnapshotDir {
             temp_seq: AtomicU64::new(0),
             state: Default::default(),
             build_hook: std::sync::RwLock::new(None),
+            phase_hook: std::sync::RwLock::new(None),
             disk_guard: std::sync::RwLock::new(None),
             progress_every: std::sync::Mutex::new(BUILD_PROGRESS_EVERY),
             progress_reports: AtomicU64::new(0),
@@ -928,6 +985,7 @@ impl SnapshotDir {
                 store_bytes,
                 started,
                 last_change: started,
+                phase: "",
             },
         );
         let _progress = self.progress_in(&self.compact_now, id, "compact");
@@ -949,6 +1007,7 @@ impl SnapshotDir {
                         store_bytes,
                         started,
                         last_change,
+                        phase: "",
                     },
                 );
             }
@@ -1053,6 +1112,46 @@ impl SnapshotDir {
             .build_hook
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = f;
+    }
+
+    /// Set (or clear) the test hook run as a build enters each post-copy
+    /// step ([`PhaseHook`], issue #373).
+    pub fn set_phase_hook(&self, f: Option<PhaseHook>) {
+        *self
+            .phase_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = f;
+    }
+
+    /// Build `id` is in step `phase` now (issue #373): its `last_change`
+    /// moves (entering a step, or a hash block, is progress) and the test
+    /// hook is told on entering a new step.
+    fn enter_phase(&self, id: u64, phase: &'static str) {
+        let entered = {
+            let mut map = self
+                .progress_now
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match map.get_mut(&id) {
+                Some(p) => {
+                    let entered = p.phase != phase;
+                    p.phase = phase;
+                    p.last_change = std::time::Instant::now();
+                    entered
+                }
+                None => false,
+            }
+        };
+        if entered {
+            let hook = self
+                .phase_hook
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(h) = hook {
+                h(phase);
+            }
+        }
     }
 
     /// Set (or clear) the disk guard every build checks first
@@ -1272,7 +1371,7 @@ impl SnapshotDir {
         membership: StoredMembership,
         snapshot_id: String,
     ) -> Result<(SnapshotSidecar, PathBuf, Promoted), StoreError> {
-        self.promote_with(data, last, membership, snapshot_id, false)
+        self.promote_with(data, last, membership, snapshot_id, false, &|_| {})
     }
 
     /// [`Self::promote`] for a build: if a complete pair of this build
@@ -1282,6 +1381,7 @@ impl SnapshotDir {
     /// promote, and the second's prune never removes the file the first
     /// already handed to openraft (#217). An outdated pair at `last` is
     /// still replaced (#151).
+    #[cfg(test)]
     pub(super) fn promote_built(
         &self,
         data: &Path,
@@ -1289,7 +1389,21 @@ impl SnapshotDir {
         membership: StoredMembership,
         snapshot_id: String,
     ) -> Result<(SnapshotSidecar, PathBuf, Promoted), StoreError> {
-        self.promote_with(data, last, membership, snapshot_id, true)
+        self.promote_built_phased(data, last, membership, snapshot_id, &|_| {})
+    }
+
+    /// [`Self::promote_built`], calling `phase` as it enters each step
+    /// (issue #373: the promote lock, the hash, and each block hashed, the
+    /// rename, the fsync, the meta).
+    pub(super) fn promote_built_phased(
+        &self,
+        data: &Path,
+        last: Option<LogId>,
+        membership: StoredMembership,
+        snapshot_id: String,
+        phase: &dyn Fn(&'static str),
+    ) -> Result<(SnapshotSidecar, PathBuf, Promoted), StoreError> {
+        self.promote_with(data, last, membership, snapshot_id, true, phase)
     }
 
     fn promote_with(
@@ -1299,7 +1413,9 @@ impl SnapshotDir {
         membership: StoredMembership,
         snapshot_id: String,
         reuse_same_index: bool,
+        phase: &dyn Fn(&'static str),
     ) -> Result<(SnapshotSidecar, PathBuf, Promoted), StoreError> {
+        phase(PHASE_PROMOTE_LOCK);
         let _guard = self
             .promote_lock
             .lock()
@@ -1324,7 +1440,11 @@ impl SnapshotDir {
             }
         }
         let io = |e: std::io::Error| StoreError::Storage(format!("snapshot: {e}"));
-        let (sha256, size) = sha256_file(data)?;
+        phase(PHASE_HASH);
+        // Progress every 64 MiB hashed (not every block: the callback
+        // takes the progress map's lock).
+        let (sha256, size) =
+            sha256_file_with(data, HASH_PROGRESS_EVERY, &mut || phase(PHASE_HASH))?;
         let st = stem(last.as_ref());
         let mut final_path = self.data_path(&st);
         if data != final_path && final_path.exists() {
@@ -1339,6 +1459,7 @@ impl SnapshotDir {
             final_path = self.data_path(&format!("{st}-r{nanos}"));
         }
         if data != final_path {
+            phase(PHASE_RENAME);
             replace_file(data, &final_path).map_err(io)?;
         }
         #[cfg(test)]
@@ -1364,6 +1485,7 @@ impl SnapshotDir {
             format: SIDECAR_FORMAT_COPY,
         };
         let meta = meta_path_of(&final_path);
+        phase(PHASE_FSYNC);
         // Durable: the data file is synced before its meta exists, and the
         // meta through a synced temp file and a rename, then the directory
         // (a meta must never describe bytes that a power cut lost).
@@ -1372,6 +1494,7 @@ impl SnapshotDir {
             .open(&final_path)
             .and_then(|f| f.sync_all())
             .map_err(io)?;
+        phase(PHASE_META);
         crate::paths::durable_write(
             &meta,
             serde_json::to_string_pretty(&side)
@@ -1559,6 +1682,7 @@ impl SnapshotDir {
                     store_bytes: std::fs::metadata(slot.path()).map_or(0, |m| m.len()),
                     started,
                     last_change: started,
+                    phase: PHASE_COPY,
                 },
             );
         let r = self.build_registered(slot, started, id, &token);
@@ -1803,6 +1927,7 @@ impl SnapshotDir {
                                 "compact stalled: no progress (bytes, rows) for \
                                  --snapshot-stall-warn",
                                 build = id,
+                                phase = p.phase,
                                 elapsed_s = p.started.elapsed().as_secs(),
                                 stalled_for_s = stalled_for.as_secs(),
                                 table = %p.export.table,
@@ -1818,6 +1943,7 @@ impl SnapshotDir {
                                 "snapshot build resumed after a stall",
                                 "compact resumed after a stall",
                                 build = id,
+                                phase = p.phase,
                                 elapsed_s = p.started.elapsed().as_secs(),
                                 stalled_for_s = stalled_for.as_secs(),
                                 table = %p.export.table,
@@ -1839,6 +1965,7 @@ impl SnapshotDir {
                         "compact in progress (written: key and value bytes copied; \
                          approx_percent: rows copied of the rows to copy)",
                         build = id,
+                        phase = p.phase,
                         written = p.export.bytes_written,
                         store_bytes = p.store_bytes,
                         approx_percent = p.approx_percent(),
@@ -1875,8 +2002,10 @@ impl SnapshotDir {
             temp = %tmp.0.display(),
             "snapshot build started (a full copy of the store)"
         );
+        // Logs progress and watches for a stall until the build ends: the
+        // copy, then its open, hash, rename, fsync and promote (issue #373).
+        let progress = self.progress(id);
         {
-            let _progress = self.progress(id);
             let hook = self
                 .build_hook
                 .read()
@@ -1896,6 +2025,7 @@ impl SnapshotDir {
                         store_bytes,
                         started,
                         last_change,
+                        phase: PHASE_COPY,
                     },
                 );
             };
@@ -1918,6 +2048,7 @@ impl SnapshotDir {
                 "snapshot build cancelled after its copy; the copy was removed".into(),
             ));
         }
+        self.enter_phase(id, PHASE_OPEN);
         let (last, membership) = {
             let copy = V2Store::open(&tmp.0)?;
             super::state_machine::StoreStateMachine::read_applied(&copy)?
@@ -1929,7 +2060,11 @@ impl SnapshotDir {
             .map(|d| d.as_nanos())
             .unwrap_or_default();
         let snapshot_id = format!("{}-{nanos}", stem(last.as_ref()));
-        let (side, path, promoted) = self.promote_built(&tmp.0, last, membership, snapshot_id)?;
+        let (side, path, promoted) =
+            self.promote_built_phased(&tmp.0, last, membership, snapshot_id, &|phase| {
+                self.enter_phase(id, phase)
+            })?;
+        drop(progress);
         drop(tmp);
         if promoted == Promoted::New {
             self.built.fetch_add(1, Ordering::SeqCst);
@@ -1990,6 +2125,7 @@ impl SnapshotDir {
                     store_bytes,
                     started,
                     last_change: started,
+                    phase: PHASE_COPY,
                 },
             );
         if token.is_cancelled() {
@@ -2030,6 +2166,7 @@ impl SnapshotDir {
                         store_bytes,
                         started,
                         last_change,
+                        phase: PHASE_COPY,
                     },
                 );
             };
@@ -2228,5 +2365,39 @@ impl SnapshotDir {
         }
         self.installed.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+/// Issue #373 (review): the hash ticks once per `every` bytes even when
+/// the reader returns short reads, and its digest is unchanged.
+#[cfg(test)]
+mod hash_progress_tests {
+    use super::*;
+
+    /// Returns at most `max` bytes per read, an odd size so no running
+    /// total lands on a multiple of `every`.
+    struct Short<'a>(&'a [u8], usize);
+    impl Read for Short<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let k = self.0.len().min(self.1).min(buf.len());
+            buf[..k].copy_from_slice(&self.0[..k]);
+            self.0 = &self.0[k..];
+            Ok(k)
+        }
+    }
+
+    #[test]
+    fn short_reads_still_tick_once_per_interval() {
+        let data: Vec<u8> = (0..1_000_003u32).map(|i| i as u8).collect();
+        let every = 64 * 1024;
+        let mut ticks = 0u64;
+        let (sha, n) = sha256_reader(Short(&data, 4097), every, &mut || ticks += 1).unwrap();
+        assert_eq!(n, data.len() as u64);
+        assert_eq!(ticks, n / every, "one tick per {every} bytes");
+        let (whole, _) = sha256_reader(&data[..], every, &mut || {}).unwrap();
+        assert_eq!(sha, whole);
+        let mut none = 0;
+        sha256_reader(Short(&data[..1000], 7), every, &mut || none += 1).unwrap();
+        assert_eq!(none, 0, "under one interval: no tick");
     }
 }

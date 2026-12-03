@@ -89,6 +89,7 @@ impl AdminService {
             rows_written: p.export.rows_written,
             rows_total: p.export.rows_total,
             table: p.export.table,
+            phase: p.phase.to_string(),
         }
     }
 }
