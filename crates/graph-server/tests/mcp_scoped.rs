@@ -74,6 +74,15 @@ fn content(v: &Value) -> Value {
     let mut s = v["result"]["structuredContent"].clone();
     if let Some(m) = s.as_object_mut() {
         m.remove("stale_possible");
+        // ADR 0015: the server records its own hash for every run; the
+        // embedded reference records none.
+        if let Some(repos) = m.get_mut("repos").and_then(Value::as_array_mut) {
+            for r in repos {
+                if let Some(r) = r.as_object_mut() {
+                    r.remove("indexed_extractors_hash");
+                }
+            }
+        }
     }
     s
 }

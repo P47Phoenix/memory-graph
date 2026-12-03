@@ -32,6 +32,9 @@ message IndexHeader {
   string org = 1;
   string repo = 2;
   IndexOptions options = 3;
+  // ADR 0015: the revision the caller indexed (`index --revision`). The
+  // run's last entry records it, with the applying node's extractors hash.
+  optional string revision = 4;
 }
 
 message IndexRequest {

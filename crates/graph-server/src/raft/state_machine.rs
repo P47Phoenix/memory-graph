@@ -187,6 +187,8 @@ impl StoreStateMachine {
         stall: &DiskStall,
     ) -> Result<Vec<LogResponse>, StorageError> {
         let mut out = Vec::with_capacity(entries.len());
+        // ADR 0015 D3: the hash this node records for a completed run.
+        let hash = crate::extractors::extractors_hash(slot.extractors());
         for e in entries {
             if let Some(g) = gate {
                 g(e.log_id.index);
@@ -237,7 +239,7 @@ impl StoreStateMachine {
                             // Testing: the entry's transaction met a full disk.
                             return Err(StoreError::Storage(io.to_string()));
                         }
-                        Self::apply_one(s, &e)
+                        Self::apply_one(s, &e, &hash)
                     })
                 },
                 || {
@@ -264,7 +266,7 @@ impl StoreStateMachine {
 
     /// One entry: `Ok(response)` including a `Failed` refusal; `Err` only
     /// for an I/O-class error.
-    fn apply_one(store: &V2Store, e: &Entry) -> Result<LogResponse, StoreError> {
+    fn apply_one(store: &V2Store, e: &Entry, hash: &str) -> Result<LogResponse, StoreError> {
         let marker = marker_of(&e.log_id);
         if store
             .raft_marker()?
@@ -290,7 +292,7 @@ impl StoreStateMachine {
                     .map(|()| LogResponse::Marked)
             }
             EntryPayload::Normal(req) => match req.decode() {
-                Ok(cmd) => Self::apply_command(store, cmd, marker),
+                Ok(cmd) => Self::apply_command(store, cmd, marker, hash),
                 Err(e) => Err(e),
             },
         };
@@ -327,6 +329,7 @@ impl StoreStateMachine {
         store: &V2Store,
         cmd: pb::LogCommand,
         marker: RaftMarker,
+        extractors_hash: &str,
     ) -> Result<LogResponse, StoreError> {
         use pb::log_command::Cmd;
         let Some(cmd) = cmd.cmd else {
@@ -345,8 +348,14 @@ impl StoreStateMachine {
         span.record("files", files);
         match cmd {
             Cmd::IndexChunk(c) => {
+                // ADR 0015 D3: the run's last entry records its revision
+                // with this node's own extractors hash (each node parses).
                 let opts = IndexOptions {
                     reindex: c.reindex,
+                    indexed: c.last.then(|| graph_store::IndexedRun {
+                        revision: c.revision.clone(),
+                        extractors_hash: extractors_hash.to_string(),
+                    }),
                     ..Default::default()
                 };
                 let prepared = c
@@ -359,7 +368,10 @@ impl StoreStateMachine {
                             &c.repo,
                             &f.as_batch_file()
                                 .map_err(|e| StoreError::Protocol(e.to_string()))?,
-                            opts,
+                            IndexOptions {
+                                reindex: c.reindex,
+                                ..Default::default()
+                            },
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -625,9 +637,9 @@ mod tests {
             node_id: 1,
         };
         slot.with_store(|s| {
-            StoreStateMachine::apply_command(s, del("o", None, Some(&["a"])), m(1))?;
-            StoreStateMachine::apply_command(s, del("p", None, None), m(2))?;
-            StoreStateMachine::apply_command(s, del("q", Some("a"), Some(&[])), m(3))?;
+            StoreStateMachine::apply_command(s, del("o", None, Some(&["a"])), m(1), "h")?;
+            StoreStateMachine::apply_command(s, del("p", None, None), m(2), "h")?;
+            StoreStateMachine::apply_command(s, del("q", Some("a"), Some(&[])), m(3), "h")?;
             Ok(())
         })
         .unwrap();

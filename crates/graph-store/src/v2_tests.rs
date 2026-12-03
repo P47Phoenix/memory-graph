@@ -1814,8 +1814,13 @@ fn prepared_chunks_count_only_stored_files() {
     let opts = IndexOptions::default();
     // A big unchanged file must not count: with cap 6, only "small" (5
     // bytes) is stored before the bad file, so no chunk commits.
-    s.index_batch("o", "r", &[f("big.txt", b"0123456789", "text")], opts)
-        .unwrap();
+    s.index_batch(
+        "o",
+        "r",
+        &[f("big.txt", b"0123456789", "text")],
+        opts.clone(),
+    )
+    .unwrap();
     s.set_chunk_bytes(6);
     let files = [
         f("big.txt", b"0123456789", "text"),
@@ -1824,9 +1829,9 @@ fn prepared_chunks_count_only_stored_files() {
     ];
     let p: Vec<_> = files
         .iter()
-        .map(|x| Store::prepare(&s, "o", "r", x, opts).unwrap())
+        .map(|x| Store::prepare(&s, "o", "r", x, opts.clone()).unwrap())
         .collect();
-    assert!(Store::index_prepared(&s, "o", "r", p, opts).is_err());
+    assert!(Store::index_prepared(&s, "o", "r", p, opts.clone()).is_err());
     assert!(
         s.file_tokens("o", "r", "small.txt").unwrap().is_none(),
         "skipped file counted towards the chunk"
@@ -1837,7 +1842,7 @@ fn prepared_chunks_count_only_stored_files() {
     let files = [f("small.txt", b"abcde", "text"), f("bad.txt", b"x", "a\0b")];
     let p: Vec<_> = files
         .iter()
-        .map(|x| Store::prepare(&s, "o", "r", x, opts).unwrap())
+        .map(|x| Store::prepare(&s, "o", "r", x, opts.clone()).unwrap())
         .collect();
     assert!(Store::index_prepared(&s, "o", "r", p, opts).is_err());
     assert!(
@@ -1862,24 +1867,25 @@ fn prepare_with_reads_only_its_snapshot() {
         ..Default::default()
     };
     let opts = IndexOptions::default();
-    s.index_batch("o", "r", &[f(b"alpha beta")], opts).unwrap();
+    s.index_batch("o", "r", &[f(b"alpha beta")], opts.clone())
+        .unwrap();
     let snap = Store::fingerprint_snapshot(&s, "o", "r").unwrap();
     assert_eq!(snap.len(), 1);
     assert!(Store::fingerprint_snapshot(&s, "o", "none")
         .unwrap()
         .is_empty());
-    s.index_batch("o", "r", &[f(b"alpha CHANGED")], opts)
+    s.index_batch("o", "r", &[f(b"alpha CHANGED")], opts.clone())
         .unwrap();
-    let p = Store::prepare_with(&s, "o", "r", &f(b"alpha beta"), opts, &snap).unwrap();
+    let p = Store::prepare_with(&s, "o", "r", &f(b"alpha beta"), opts.clone(), &snap).unwrap();
     assert!(p.is_unchanged(), "answered from the stale snapshot");
-    let out = Store::index_prepared(&s, "o", "r", vec![p], opts).unwrap();
+    let out = Store::index_prepared(&s, "o", "r", vec![p], opts.clone()).unwrap();
     let st = out[0].as_ref().unwrap();
     assert!(st.replaced && !st.unchanged, "{st:?}");
     assert_eq!(s.search(&Query::new("beta")).unwrap().len(), 1);
     // A snapshot of another repo (or none) falls back to `prepare`.
     let other = Store::fingerprint_snapshot(&s, "o", "other").unwrap();
     for known in [&other, &Default::default()] {
-        let p = Store::prepare_with(&s, "o", "r", &f(b"alpha beta"), opts, known).unwrap();
+        let p = Store::prepare_with(&s, "o", "r", &f(b"alpha beta"), opts.clone(), known).unwrap();
         assert!(p.is_unchanged(), "read from the store");
     }
 }
@@ -1921,7 +1927,7 @@ fn concurrent_prepares_leave_the_same_bytes() {
             let snap = Store::fingerprint_snapshot(&s, "o", "r").unwrap();
             let p: Vec<_> = files
                 .iter()
-                .map(|f| Store::prepare_with(&s, "o", "r", f, opts, &snap).unwrap())
+                .map(|f| Store::prepare_with(&s, "o", "r", f, opts.clone(), &snap).unwrap())
                 .collect();
             Store::index_prepared(&s, "o", "r", p, opts).unwrap();
         };

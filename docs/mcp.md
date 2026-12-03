@@ -151,7 +151,7 @@ All seven are read-only (`readOnlyHint: true`), address things by org, repo and 
 
 | Tool | Arguments | Answer |
 |---|---|---|
-| `describe` | `org?`, `repo?` | `{repos, stale_possible}`: per repo its files, languages, symbol kinds and token classes, `encodings` (files per non-UTF-8 source encoding) and `lossy` (the same as `describe --json`) |
+| `describe` | `org?`, `repo?` | `{repos, stale_possible}`: per repo its files, languages, symbol kinds and token classes, `encodings` (files per non-UTF-8 source encoding), `lossy`, and `indexed_revision` / `indexed_extractors_hash` when a completed run recorded them (ADR 0015; the same as `describe --json`) |
 | `list_repos` | `org?`, paging | items `{org, repo}` |
 | `search` | `text` (one whole token, exact and case-sensitive), `grain?` (`token`, `symbol` (default), `method`, `class`, `file`, `repo`, `org`), `language?`, `org?`, `repo?`, `token_class?`, `symbol_kind?`, paging | items as in `search --json`: `{grain, org, repo, file, language, symbol, symbol_kind, lang_kind, token_class, span, name_pos, count, no_symbols, no_matching_symbol}`, plus `encoding`/`lossy` for a non-UTF-8 file |
 | `find_symbols` | `pattern` (`name`, `prefix*`, `*needle*`, `*needle`, `*`), `kind?`, `language?`, `org?`, `repo?`, `file?`, `exact_case?` (default `false`: ASCII letters match in either case), paging. Infix and suffix as in `symbols` ([patterns](guide/querying.md#symbol-patterns)) | items as in `symbols --json`, with `name_pos` (without the CLI's flat `name_line`/`name_col`) |

@@ -12,7 +12,31 @@ Each file's fingerprint is the SHA-256 of its bytes plus the language, the extra
 | `--compact` | With `--reindex` (required): after a run that replaced at least one stored file, compact the database file as `vacuum --compact` does, bringing it back to about the size of a fresh index, when the rebuild is estimated to reclaim at least 15% of the file (the default `--compact-min-reclaim`, [storage](storage.md#reclaiming-space-vacuum---compact)); prints the decision and then `compact: <before> bytes -> <after> bytes`, or `compact: skipped, ...` (on stderr under `--json`). A skipped compact is forced with `vacuum --compact --force-compact`. A run that replaced nothing (a fresh database, an empty tree) does not compact, nor does a run that ends with failed files (it may print the hint instead; run `vacuum --compact` then). With `--prune`, a run that only deletes files (nothing replaced) does not compact either; run `vacuum --compact` to reclaim the deleted files' space. Needs free space for a full copy of the file while it runs. Embedded `--db` only: refused with `--server`, where `memory-graph --server <addr> vacuum --compact` after the re-index does the same on the server. |
 | `--prune` | Remove this repo's files that this run did not index (deleted, renamed, newly ignored). Only files last written by a directory run are considered (`index-file` clears that mark). Skipped when some paths were unreadable, and refused when the run indexed nothing, unless `--force`. |
 | `--force` | Index even when the repo holds symbols from an extractor that the store parsing the run lacks (this binary, or the cluster leader with `--server`): such a run is refused by default, since those files would be stored tokens-only and lose their symbols (see [adding a language](../adding-a-language.md)); with `--force` it only warns. The check is **repo-wide**: any such file anywhere in the repo refuses the run, whichever files the run indexes (`index-file` of a file in another language too). If the check itself fails, the run is refused as well unless `--force`, except against a server too old to have the check, which only warns. `index-file` has `--force` too. With `--prune`, the same `--force` **also overrides the empty-run guard** (allows removals even when nothing was indexed). `--reindex` bypasses neither check. |
+| `--revision REV` | Record REV (a git commit, for example) for the repo when the run completes, with the extractor hash of the binary that parsed the files. See [skipping unchanged repos](#skipping-unchanged-repos-indexed-revision). |
 | `--max-file-size N` | Skip files larger than N bytes (lockfiles, minified bundles, dumps). Off by default: the only built-in limit is the store's 4 GiB span limit, and such a file is skipped with the reason `larger than 4 GiB (span limit)` without being read. A file is parsed in memory whole and its parse takes about 25x its size (the measured growth per source byte), so a 1 GB file needs about 25 GB of RAM; the memory budget admits it alone. Set this flag when a tree may hold such files. |
+
+## Skipping unchanged repos (indexed revision)
+
+`index --revision <REV>` records two strings for the repo once the run completes ([ADR 0015](../adr/0015-indexed-revision.md)): `indexed_revision`, the REV you passed, and `indexed_extractors_hash`, the extractor hash of the binary that parsed the files. With `--server` the server parses, so it records its own hash, the `extractors_hash` that `cluster status` shows; in a cluster every node records its own. With `--db` this binary records its hash, which equals the one a server built from the same binary reports.
+
+`describe --json` returns both per repo, next to `open_batch` (the MCP `describe` tool too). Text `describe` prints `indexed: revision <REV>, extractors <hash>`. Both are absent for a repo that no completed run has recorded yet (indexed before this release, or only through `index-file`).
+
+- **When it is written.** Only when the run completes. A run without `--revision` clears the revision and still records the hash, so an old revision never outlives the data it described. A run stopped part way (killed, disk full, lost connection) leaves no revision: one run is several store transactions (and, with `--server`, several requests), and only the last records the revision, while the earlier ones clear it. A run whose files are all unchanged still records.
+- **Lifecycle.** `delete` removes the record; `index --prune` keeps it; `vacuum --compact`, `cluster snapshot --out` and a restore from a snapshot carry it.
+- **The revision is not checked.** The store records whatever you pass; it never compares it with the files.
+- **Server version.** `index --revision --server` against a server that predates this feature fails before the run starts (exit 5, "upgrade it"). `describe` from such a server just leaves both fields out.
+
+A loader that refreshes many repos can skip the clone of a repo when all three hold:
+
+```sh
+HASH=$(memory-graph --server "$S" cluster status --json | jq -r .extractors_hash)
+memory-graph --server "$S" describe --org acme --json |
+  jq -r --arg h "$HASH" '.repos[] | select(.open_batch == false and .indexed_extractors_hash == $h)
+                         | "\(.repo) \(.indexed_revision // "")"' > indexed.txt
+# For each repo: if the forge's default-branch head equals its line in indexed.txt, skip it;
+# otherwise clone it and run:
+memory-graph --server "$S" index --org acme --repo "$REPO" --revision "$HEAD" "$CHECKOUT"
+```
 
 ## Paths
 

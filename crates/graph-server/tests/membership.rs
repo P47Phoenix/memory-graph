@@ -123,6 +123,7 @@ fn write_via_follower_is_forwarded() {
                 org: "o".into(),
                 repo: "r".into(),
                 options: None,
+                revision: None,
             })),
         }];
         for i in 1..=10 {

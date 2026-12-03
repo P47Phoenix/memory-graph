@@ -352,9 +352,11 @@ fn repo_info() -> impl Strategy<Value = RepoInfo> {
         any::<bool>(),
         counts(),
         any::<usize>(),
+        proptest::option::of(text()),
+        proptest::option::of(text()),
     )
         .prop_map(
-            |(org, repo, files, languages, token_classes, open_batch, encodings, lossy)| RepoInfo {
+            |(
                 org,
                 repo,
                 files,
@@ -363,6 +365,19 @@ fn repo_info() -> impl Strategy<Value = RepoInfo> {
                 open_batch,
                 encodings,
                 lossy,
+                indexed_revision,
+                indexed_extractors_hash,
+            )| RepoInfo {
+                org,
+                repo,
+                files,
+                languages,
+                token_classes,
+                open_batch,
+                encodings,
+                lossy,
+                indexed_revision,
+                indexed_extractors_hash,
             },
         )
 }
@@ -620,7 +635,7 @@ proptest! {
     #[test]
     fn index_options_round_trips(reindex in any::<bool>()) {
         let o = IndexOptions { reindex, ..Default::default() };
-        prop_assert_eq!(IndexOptions::from(pb::IndexOptions::from(o)), o);
+        prop_assert_eq!(IndexOptions::from(pb::IndexOptions::from(o.clone())), o.clone());
     }
 
     #[test]

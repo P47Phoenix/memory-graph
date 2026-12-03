@@ -298,7 +298,7 @@ pub(crate) fn prepare_file(
     org: &str,
     repo: &str,
     f: &BatchFile<'_>,
-    opts: IndexOptions,
+    opts: &IndexOptions,
     unchanged: impl FnOnce(&str, &str, &str) -> Result<bool>,
 ) -> Result<PreparedFile> {
     let path = normalize_path(f.path);
@@ -429,7 +429,7 @@ pub(crate) fn commit_prepared(
     org: &str,
     repo: &str,
     mut p: PreparedFile,
-    opts: IndexOptions,
+    opts: &IndexOptions,
     ingest: impl FnOnce(&mut PreparedFile, &Extraction) -> Result<IngestStats>,
 ) -> Result<Result<IngestStats>> {
     if p.org != org || p.repo != repo {
@@ -654,6 +654,8 @@ pub(crate) fn describe_in(
                 open_batch: false,
                 encodings: BTreeMap::new(),
                 lossy: 0,
+                indexed_revision: None,
+                indexed_extractors_hash: None,
             });
         match (f[0], f.len()) {
             ("r", 3) => {}
@@ -699,7 +701,131 @@ pub(crate) fn describe_in(
             info.open_batch = true;
         }
     }
-    Ok(infos.into_values().collect())
+    let mut out: Vec<RepoInfo> = infos.into_values().collect();
+    fill_indexed(rt, &mut out)?;
+    Ok(out)
+}
+
+/// ADR 0015 D1: each repo's last completed run, key `org\0repo`, value
+/// [`encode_indexed`]. Never created by `open`: the first completed run
+/// that records one creates it, and readers treat a missing table as empty
+/// (as for `open_batch` and `raft_sm`), so existing files keep their bytes
+/// and no schema bump is needed.
+pub(crate) const INDEXED: TableDefinition<&str, &[u8]> = TableDefinition::new("indexed");
+
+/// The `indexed` row key of a repo.
+pub(crate) fn indexed_key(org: &str, repo: &str) -> String {
+    format!("{org}\0{repo}")
+}
+
+/// `[1u8 version][1u8 has revision][u32 LE revision length][revision][hash]`.
+pub(crate) fn encode_indexed(run: &crate::IndexedRun) -> Vec<u8> {
+    let rev = run.revision.as_deref().unwrap_or("");
+    let mut v = Vec::with_capacity(6 + rev.len() + run.extractors_hash.len());
+    v.push(1);
+    v.push(u8::from(run.revision.is_some()));
+    v.extend_from_slice(&(rev.len() as u32).to_le_bytes());
+    v.extend_from_slice(rev.as_bytes());
+    v.extend_from_slice(run.extractors_hash.as_bytes());
+    v
+}
+
+pub(crate) fn decode_indexed(v: &[u8]) -> Result<crate::IndexedRun> {
+    let bad = || StoreError::Corrupt("bad `indexed` row".into());
+    if v.len() < 6 || v[0] != 1 || v[1] > 1 {
+        return Err(bad());
+    }
+    let n = u32::from_le_bytes(v[2..6].try_into().map_err(|_| bad())?) as usize;
+    let rest = &v[6..];
+    if rest.len() < n {
+        return Err(bad());
+    }
+    let s = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| bad());
+    Ok(crate::IndexedRun {
+        revision: if v[1] == 1 {
+            Some(s(&rest[..n])?)
+        } else {
+            None
+        },
+        extractors_hash: s(&rest[n..])?,
+    })
+}
+
+/// Fill `indexed_revision` / `indexed_extractors_hash` of `infos` from the
+/// `indexed` table in `rt` (absent table: nothing recorded).
+pub(crate) fn fill_indexed(rt: &ReadTransaction, infos: &mut [RepoInfo]) -> Result<()> {
+    fill_indexed_with(open_indexed(rt)?.as_ref(), infos)
+}
+
+/// The `indexed` table of `rt`, or `None` when no run has created it.
+pub(crate) fn open_indexed(
+    rt: &ReadTransaction,
+) -> Result<Option<redb::ReadOnlyTable<&'static str, &'static [u8]>>> {
+    match rt.open_table(INDEXED) {
+        Ok(t) => Ok(Some(t)),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// [`fill_indexed`] from an already opened table.
+pub(crate) fn fill_indexed_with(
+    t: Option<&redb::ReadOnlyTable<&'static str, &'static [u8]>>,
+    infos: &mut [RepoInfo],
+) -> Result<()> {
+    let Some(t) = t else { return Ok(()) };
+    for info in infos {
+        if let Some(v) = t.get(indexed_key(&info.org, &info.repo).as_str())? {
+            let run = decode_indexed(v.value())?;
+            info.indexed_revision = run.revision;
+            info.indexed_extractors_hash = Some(run.extractors_hash);
+        }
+    }
+    Ok(())
+}
+
+/// Record `run` for `org`/`repo` in `wt` (ADR 0015 D2).
+pub(crate) fn record_indexed(
+    wt: &redb::WriteTransaction,
+    org: &str,
+    repo: &str,
+    run: &crate::IndexedRun,
+) -> Result<()> {
+    // Only a repo that exists (it has its catalog marker row) is recorded:
+    // a run that stored nothing in a new repo leaves no row that `describe`
+    // could not show and no delete would remove.
+    let exists = wt
+        .open_table(CATALOG)?
+        .get(format!("r\0{org}\0{repo}").as_str())?
+        .is_some();
+    if !exists {
+        return Ok(());
+    }
+    wt.open_table(INDEXED)?.insert(
+        indexed_key(org, repo).as_str(),
+        encode_indexed(run).as_slice(),
+    )?;
+    Ok(())
+}
+
+/// Drop the rows of the deleted `repos` of `org` (ADR 0015 D6). Opens the
+/// table only when it exists, so a delete never creates it.
+pub(crate) fn remove_indexed(
+    wt: &redb::WriteTransaction,
+    org: &str,
+    repos: &[String],
+) -> Result<()> {
+    let exists = wt
+        .list_tables()?
+        .any(|h| redb::TableHandle::name(&h) == "indexed");
+    if !exists || repos.is_empty() {
+        return Ok(());
+    }
+    let mut t = wt.open_table(INDEXED)?;
+    for r in repos {
+        t.remove(indexed_key(org, r).as_str())?;
+    }
+    Ok(())
 }
 
 /// The extractor version inside a fingerprint of a file stored as `lang`

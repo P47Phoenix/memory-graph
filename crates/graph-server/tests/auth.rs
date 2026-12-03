@@ -1372,6 +1372,7 @@ fn an_in_flight_index_stream_survives_a_reload_that_removes_its_token() {
                 org: "o".into(),
                 repo: "r".into(),
                 options: None,
+                revision: None,
             })),
         })
         .await

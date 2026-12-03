@@ -143,7 +143,175 @@ pub const CASES: &[(&str, Case)] = &[
         many_candidates_keep_full_order,
     ),
     ("symbol_pages_equal_slices", symbol_pages_equal_slices),
+    ("indexed_revision_lifecycle", indexed_revision_lifecycle),
 ];
+
+/// `infos` without `indexed_extractors_hash`: that hash is the parsing
+/// binary's own (a server records its own whatever the client passes, and
+/// records it for every `Index` run, ADR 0015 D3), so the differentials,
+/// which also compare a server with an embedded store, compare everything
+/// else. `indexed_revision_lifecycle` checks the hash itself.
+pub fn portable(mut infos: Vec<crate::RepoInfo>) -> Vec<crate::RepoInfo> {
+    for i in &mut infos {
+        i.indexed_extractors_hash = None;
+    }
+    infos
+}
+
+/// `IndexOptions` that record `revision` / `hash` when the batch completes.
+fn recording(revision: Option<&str>, hash: &str) -> IndexOptions {
+    IndexOptions {
+        indexed: Some(crate::IndexedRun {
+            revision: revision.map(str::to_string),
+            extractors_hash: hash.to_string(),
+        }),
+        ..Default::default()
+    }
+}
+
+/// ADR 0015: a completed batch records its revision and extractors hash for
+/// the repo; an interrupted one keeps the previous record; a batch without
+/// a revision clears it; prune keeps it; delete (repo and org) removes it;
+/// `describe` and `describe_by_scan` agree throughout. A client store sends
+/// only the revision: the server records its own hash, so there the hash is
+/// checked to be present and stable rather than equal to the one passed.
+fn indexed_revision_lifecycle(h: &Harness) {
+    let s = open(h);
+    let remote = h.accepts_remote_prepared;
+    let f = |p: &'static str, b: &'static [u8]| BatchFile {
+        path: p,
+        bytes: b,
+        language: Some("text"),
+        origin: Some(ORIGIN_DIRECTORY),
+        ..Default::default()
+    };
+    let row = |org: &str, repo: &str| {
+        let d = s.describe(Some(org), Some(repo)).unwrap();
+        assert_eq!(
+            d,
+            s.describe_by_scan(Some(org), Some(repo)).unwrap(),
+            "catalog vs scan"
+        );
+        let i = d.first().expect("repo is described");
+        assert!(!i.open_batch, "{i:?}");
+        (
+            i.indexed_revision.clone(),
+            i.indexed_extractors_hash.clone(),
+        )
+    };
+    // Nothing recorded before a recording run.
+    s.index_batch("o", "plain", &[f("x.txt", b"x")], IndexOptions::default())
+        .unwrap();
+    if !remote {
+        assert_eq!(row("o", "plain"), (None, None), "never recorded");
+    }
+    let r = s
+        .index_batch(
+            "o",
+            "r",
+            &[f("a.txt", b"foo"), f("b.txt", b"bar")],
+            recording(Some("rev-a"), "h1"),
+        )
+        .unwrap();
+    assert!(r.iter().all(|r| r.is_ok()), "{r:?}");
+    let (rev, hash) = row("o", "r");
+    assert_eq!(rev.as_deref(), Some("rev-a"));
+    let hash = hash.expect("a hash is recorded");
+    if !remote {
+        assert_eq!(hash, "h1");
+    }
+    // An interrupted batch (a storage error part-way) keeps the record.
+    let poisoned = [
+        f("c.txt", b"baz"),
+        BatchFile {
+            path: "nul.txt",
+            bytes: b"foo",
+            language: Some("a\0b"),
+            origin: Some(ORIGIN_DIRECTORY),
+            ..Default::default()
+        },
+    ];
+    assert!(s
+        .index_batch("o", "r", &poisoned, recording(Some("rev-b"), "h2"))
+        .is_err());
+    let d = s.describe(Some("o"), Some("r")).unwrap();
+    assert_eq!(d[0].indexed_revision.as_deref(), Some("rev-a"), "kept");
+    assert_eq!(d[0].indexed_extractors_hash.as_deref(), Some(hash.as_str()));
+    assert_eq!(d, s.describe_by_scan(Some("o"), Some("r")).unwrap());
+    // All files unchanged still completes a run, and records it.
+    s.index_batch(
+        "o",
+        "r",
+        &[f("a.txt", b"foo")],
+        recording(Some("rev-c"), "h1"),
+    )
+    .unwrap();
+    assert_eq!(row("o", "r"), (Some("rev-c".into()), Some(hash.clone())));
+    // A run without a revision clears it and still records the hash.
+    s.index_batch("o", "r", &[f("a.txt", b"foo")], recording(None, "h3"))
+        .unwrap();
+    let (rev, h3) = row("o", "r");
+    assert_eq!(rev, None, "cleared");
+    assert_eq!(
+        h3.as_deref(),
+        Some(if remote { hash.as_str() } else { "h3" })
+    );
+    // A run with no files records too (the client sends just the header).
+    s.index_prepared("o", "r", Vec::new(), recording(Some("rev-d"), "h1"))
+        .unwrap();
+    assert_eq!(row("o", "r"), (Some("rev-d".into()), Some(hash.clone())));
+    if !remote {
+        // An embedded batch that asks for no record leaves the row alone.
+        s.index_batch("o", "r", &[f("a.txt", b"foo2")], IndexOptions::default())
+            .unwrap();
+        assert_eq!(row("o", "r").0.as_deref(), Some("rev-d"));
+    }
+    let now = row("o", "r");
+    // Prune keeps it.
+    let keep: HashSet<String> = ["a.txt".to_string()].into_iter().collect();
+    s.prune_files("o", "r", &keep, false).unwrap();
+    assert_eq!(row("o", "r"), now, "prune keeps the record");
+    // Deleting one repo removes its record only; an org delete the rest.
+    s.index_batch(
+        "o",
+        "r2",
+        &[f("z.txt", b"z")],
+        recording(Some("rev-z"), "h1"),
+    )
+    .unwrap();
+    s.index_batch(
+        "p",
+        "q",
+        &[f("q.txt", b"q")],
+        recording(Some("rev-q"), "h1"),
+    )
+    .unwrap();
+    s.delete_scope("o", Some("r"), false).unwrap();
+    assert!(s.describe(Some("o"), Some("r")).unwrap().is_empty());
+    assert_eq!(row("o", "r2").0.as_deref(), Some("rev-z"));
+    // Re-creating the deleted repo starts without a record.
+    s.index_batch("o", "r", &[f("a.txt", b"foo")], IndexOptions::default())
+        .unwrap();
+    if !remote {
+        assert_eq!(row("o", "r"), (None, None), "the delete removed the row");
+    }
+    s.delete_scope("o", None, false).unwrap();
+    assert!(s.describe(Some("o"), None).unwrap().is_empty());
+    s.index_batch("o", "r2", &[f("z.txt", b"z")], IndexOptions::default())
+        .unwrap();
+    if !remote {
+        assert_eq!(row("o", "r2"), (None, None), "the org delete removed it");
+    }
+    assert_eq!(
+        row("p", "q").0.as_deref(),
+        Some("rev-q"),
+        "other orgs keep theirs"
+    );
+    assert_eq!(
+        s.describe(None, None).unwrap(),
+        s.describe_by_scan(None, None).unwrap()
+    );
+}
 
 /// Run every case; `make` builds a fresh harness (empty data) per case.
 pub fn run_all(make: &dyn Fn() -> Harness) {
@@ -729,21 +897,21 @@ fn invalid_symbol_spans_keep_tokens(h: &Harness) {
             "o",
             "r",
             &[f("ok.txt", "text"), f("bad.ov", "conf-overlap")],
-            d,
+            d.clone(),
         )
         .unwrap();
     assert!(out[0].as_ref().unwrap().span_warning.is_none());
     warned(out[1].as_ref().expect("degraded, not rejected"));
     let refs = s
-        .index_batch("o", "ref", &[f("bad.ov", "conf-tokens")], d)
+        .index_batch("o", "ref", &[f("bad.ov", "conf-tokens")], d.clone())
         .unwrap();
     assert!(refs[0].as_ref().unwrap().span_warning.is_none());
     // prepare + index_prepared, and the single-file path.
     let p = s
-        .prepare("o", "p", &f("bad.ov", "conf-overlap"), d)
+        .prepare("o", "p", &f("bad.ov", "conf-overlap"), d.clone())
         .unwrap();
     warned(
-        s.index_prepared("o", "p", vec![p], d).unwrap()[0]
+        s.index_prepared("o", "p", vec![p], d.clone()).unwrap()[0]
             .as_ref()
             .unwrap(),
     );
@@ -753,7 +921,7 @@ fn invalid_symbol_spans_keep_tokens(h: &Harness) {
     );
     // Unchanged on re-index: no warning (nothing was extracted).
     let again = s
-        .index_batch("o", "r", &[f("bad.ov", "conf-overlap")], d)
+        .index_batch("o", "r", &[f("bad.ov", "conf-overlap")], d.clone())
         .unwrap();
     let again = again[0].as_ref().unwrap();
     assert!(again.unchanged && again.span_warning.is_none(), "{again:?}");
@@ -838,13 +1006,13 @@ fn extractor_notes_are_warnings(h: &Harness) {
     };
     let d = IndexOptions::default();
     warned(
-        s.index_batch("o", "r", &[f("a.n")], d).unwrap()[0]
+        s.index_batch("o", "r", &[f("a.n")], d.clone()).unwrap()[0]
             .as_ref()
             .unwrap(),
     );
-    let p = s.prepare("o", "p", &f("a.n"), d).unwrap();
+    let p = s.prepare("o", "p", &f("a.n"), d.clone()).unwrap();
     warned(
-        s.index_prepared("o", "p", vec![p], d).unwrap()[0]
+        s.index_prepared("o", "p", vec![p], d.clone()).unwrap()[0]
             .as_ref()
             .unwrap(),
     );
@@ -852,7 +1020,7 @@ fn extractor_notes_are_warnings(h: &Harness) {
         &s.index_bytes("o", "solo", "a.n", OVERLAP_SRC, Some("conf-noted"))
             .unwrap(),
     );
-    let again = s.index_batch("o", "r", &[f("a.n")], d).unwrap();
+    let again = s.index_batch("o", "r", &[f("a.n")], d.clone()).unwrap();
     let again = again[0].as_ref().unwrap();
     assert!(again.unchanged && again.span_warning.is_none(), "{again:?}");
     let toks = s.file_tokens("o", "r", "a.n").unwrap().unwrap();
@@ -874,13 +1042,13 @@ pub fn run_invalid_symbol_span_differential(a: &dyn Store, b: &dyn Store) {
             ..Default::default()
         };
         let out = s
-            .index_batch("o1", "r1", &[f("a.ov"), f("b.ov")], d)
+            .index_batch("o1", "r1", &[f("a.ov"), f("b.ov")], d.clone())
             .unwrap();
         assert!(out
             .iter()
             .all(|r| r.as_ref().unwrap().span_warning.is_some()));
-        let p = s.prepare("o1", "r1", &f("c.ov"), d).unwrap();
-        assert!(s.index_prepared("o1", "r1", vec![p], d).unwrap()[0]
+        let p = s.prepare("o1", "r1", &f("c.ov"), d.clone()).unwrap();
+        assert!(s.index_prepared("o1", "r1", vec![p], d.clone()).unwrap()[0]
             .as_ref()
             .unwrap()
             .span_warning
@@ -1976,8 +2144,8 @@ pub fn run_differential(a: &dyn Store, b: &dyn Store) {
         (Some("o1"), Some("doomed")),
     ] {
         assert_eq!(
-            a.describe(o, r).unwrap(),
-            b.describe(o, r).unwrap(),
+            portable(a.describe(o, r).unwrap()),
+            portable(b.describe(o, r).unwrap()),
             "describe {o:?}/{r:?}"
         );
     }
@@ -2321,7 +2489,8 @@ pub fn run_export_is_point_in_time(
             "o",
             "r",
             &[file("a.txt", b"alpha beta"), file("b.txt", b"beta gamma")],
-            IndexOptions::default(),
+            // ADR 0015: the recorded run travels with the copy.
+            recording(Some("rev-1"), "h"),
         )
         .unwrap();
     assert!(r.iter().all(|r| r.is_ok()), "{r:?}");
@@ -2334,6 +2503,7 @@ pub fn run_export_is_point_in_time(
         )
     };
     let before = reads(s);
+    assert_eq!(before.3[0].indexed_revision.as_deref(), Some("rev-1"));
     let copy = dir.join("point-in-time.redb");
     let mut wrote = false;
     export(&copy, &CancelToken::new(), 1, &mut |_| {
@@ -2422,22 +2592,22 @@ pub fn run_crash_rerun_differential(fresh: &dyn Store, crashed: &dyn Store) {
     poisoned.extend_from_slice(&good[3..]);
     assert!(
         crashed
-            .index_batch("o", "r", &poisoned, IndexOptions::default())
+            .index_batch("o", "r", &poisoned, recording(Some("bad"), "h"))
             .is_err(),
         "the poisoned batch must fail"
     );
     let rerun = crashed
-        .index_batch("o", "r", &good, IndexOptions::default())
+        .index_batch("o", "r", &good, recording(Some("good"), "h"))
         .unwrap();
     assert!(rerun.iter().all(|r| r.is_ok()), "{rerun:?}");
     let once = fresh
-        .index_batch("o", "r", &good, IndexOptions::default())
+        .index_batch("o", "r", &good, recording(Some("good"), "h"))
         .unwrap();
     assert!(once.iter().all(|r| r.is_ok()), "{once:?}");
     let same = |what: &str| {
         assert_eq!(
-            fresh.describe(None, None).unwrap(),
-            crashed.describe(None, None).unwrap(),
+            portable(fresh.describe(None, None).unwrap()),
+            portable(crashed.describe(None, None).unwrap()),
             "describe {what}"
         );
         assert_eq!(
@@ -2508,6 +2678,13 @@ pub fn run_crash_rerun_differential(fresh: &dyn Store, crashed: &dyn Store) {
         );
     };
     same("after rerun");
+    // ADR 0015: the rerun, not the crashed batch, is the recorded run.
+    assert_eq!(
+        crashed.describe(Some("o"), Some("r")).unwrap()[0]
+            .indexed_revision
+            .as_deref(),
+        Some("good")
+    );
     // The rerun skipped whatever the crash had committed, and stored the rest.
     assert_eq!(crashed.count_nodes(NodeKind::File).unwrap(), names.len());
     let keep: HashSet<String> = ["a.txt", "d.txt"].iter().map(|s| s.to_string()).collect();
@@ -3098,7 +3275,7 @@ fn prepare_all(
 ) -> Vec<crate::PreparedFile> {
     files
         .iter()
-        .map(|f| s.prepare("o", repo, f, opts).unwrap())
+        .map(|f| s.prepare("o", repo, f, opts.clone()).unwrap())
         .collect()
 }
 
@@ -3119,11 +3296,13 @@ fn prepared_counted_matches_uncounted(h: &Harness) {
     let prep = |repo| {
         files
             .iter()
-            .map(|file| s.prepare("o", repo, file, d).unwrap())
+            .map(|file| s.prepare("o", repo, file, d.clone()).unwrap())
             .collect::<Vec<_>>()
     };
-    let plain = s.index_prepared("o", "a", prep("a"), d).unwrap();
-    let (counted, commits) = s.index_prepared_counted("o", "b", prep("b"), d).unwrap();
+    let plain = s.index_prepared("o", "a", prep("a"), d.clone()).unwrap();
+    let (counted, commits) = s
+        .index_prepared_counted("o", "b", prep("b"), d.clone())
+        .unwrap();
     assert!(commits >= 1, "a call commits at least once");
     let (x, y): (Vec<_>, Vec<_>) = (
         plain.iter().map(stats_proj).collect(),
@@ -3133,7 +3312,9 @@ fn prepared_counted_matches_uncounted(h: &Harness) {
     let toks = |repo| s.file_tokens("o", repo, "b.txt").unwrap().map(|v| v.len());
     assert_eq!(toks("a"), toks("b"));
     // An empty call still answers (and commits nothing visible).
-    let (none, _) = s.index_prepared_counted("o", "c", vec![], d).unwrap();
+    let (none, _) = s
+        .index_prepared_counted("o", "c", vec![], d.clone())
+        .unwrap();
     assert!(none.is_empty());
 }
 
@@ -3165,19 +3346,20 @@ fn prepared_matches_batch(h: &Harness) {
             ..Default::default()
         },
     ] {
-        let batch = s.index_batch("o", "a", &files, opts).unwrap();
+        let batch = s.index_batch("o", "a", &files, opts.clone()).unwrap();
         let prepared: Vec<_> = std::thread::scope(|sc| {
             let hs: Vec<_> = files
                 .iter()
                 .map(|file| {
                     let s = &*s;
+                    let opts = opts.clone();
                     sc.spawn(move || s.prepare("o", "b", file, opts).unwrap())
                 })
                 .collect();
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         assert_eq!(prepared[1].path(), "notes.md", "path is normalized");
-        let committed = s.index_prepared("o", "b", prepared, opts).unwrap();
+        let committed = s.index_prepared("o", "b", prepared, opts.clone()).unwrap();
         let (x, y): (Vec<_>, Vec<_>) = (
             batch.iter().map(stats_proj).collect(),
             committed.iter().map(stats_proj).collect(),
@@ -3323,8 +3505,13 @@ fn prepare_with_snapshot(h: &Harness) {
     let s = open(h);
     let d = IndexOptions::default();
     let local = !h.accepts_remote_prepared;
-    s.index_batch("o", "r", &[bf("a.txt", b"alpha"), bf("b.txt", b"beta")], d)
-        .unwrap();
+    s.index_batch(
+        "o",
+        "r",
+        &[bf("a.txt", b"alpha"), bf("b.txt", b"beta")],
+        d.clone(),
+    )
+    .unwrap();
     let snap = s.fingerprint_snapshot("o", "r").unwrap();
     if local {
         assert_eq!(snap.len(), 2);
@@ -3336,7 +3523,7 @@ fn prepare_with_snapshot(h: &Harness) {
     ];
     let p: Vec<_> = files
         .iter()
-        .map(|f| s.prepare_with("o", "r", f, d, &snap).unwrap())
+        .map(|f| s.prepare_with("o", "r", f, d.clone(), &snap).unwrap())
         .collect();
     if local {
         assert!(p[0].is_unchanged() && !p[1].is_unchanged() && !p[2].is_unchanged());
@@ -3344,7 +3531,7 @@ fn prepare_with_snapshot(h: &Harness) {
     // Stale: `a.txt` changes after the snapshot, before the commit.
     s.index_bytes("o", "r", "a.txt", b"alpha NEW", Some("text"))
         .unwrap();
-    let out = s.index_prepared("o", "r", p, d).unwrap();
+    let out = s.index_prepared("o", "r", p, d.clone()).unwrap();
     let st: Vec<_> = out.iter().map(|r| r.as_ref().unwrap()).collect();
     assert!(st[0].replaced && !st[0].unchanged, "{:?}", st[0]);
     assert!(st[1].replaced, "{:?}", st[1]);
@@ -3354,32 +3541,32 @@ fn prepare_with_snapshot(h: &Harness) {
     }
     // Paths in subdirectories key the snapshot by their stored
     // (normalized, `/`-separated) path, whatever separator the caller sent.
-    s.index_batch("o", "r", &[bf("a/b/c.txt", b"deep")], d)
+    s.index_batch("o", "r", &[bf("a/b/c.txt", b"deep")], d.clone())
         .unwrap();
     let snap = s.fingerprint_snapshot("o", "r").unwrap();
     for path in ["a/b/c.txt", "a\\b\\c.txt"] {
         let p = s
-            .prepare_with("o", "r", &bf(path, b"deep"), d, &snap)
+            .prepare_with("o", "r", &bf(path, b"deep"), d.clone(), &snap)
             .unwrap();
         if local {
             assert!(p.is_unchanged(), "{path}");
         }
-        let out = s.index_prepared("o", "r", vec![p], d).unwrap();
+        let out = s.index_prepared("o", "r", vec![p], d.clone()).unwrap();
         assert!(out[0].as_ref().unwrap().unchanged, "{path}");
     }
     let p = s
-        .prepare_with("o", "r", &bf("a/b/c.txt", b"deeper"), d, &snap)
+        .prepare_with("o", "r", &bf("a/b/c.txt", b"deeper"), d.clone(), &snap)
         .unwrap();
     assert!(!p.is_unchanged());
     // Another repo's snapshot: the same outcome as a plain `prepare`.
     let other = s.fingerprint_snapshot("o", "elsewhere").unwrap();
     let p = s
-        .prepare_with("o", "r", &bf("c.txt", b"gamma"), d, &other)
+        .prepare_with("o", "r", &bf("c.txt", b"gamma"), d.clone(), &other)
         .unwrap();
     if local {
         assert!(p.is_unchanged());
     }
-    let out = s.index_prepared("o", "r", vec![p], d).unwrap();
+    let out = s.index_prepared("o", "r", vec![p], d.clone()).unwrap();
     assert!(out[0].as_ref().unwrap().unchanged);
 }
 
@@ -3421,9 +3608,9 @@ fn prepared_rejections_in_order(h: &Harness) {
 fn prepared_changed_since_prepare(h: &Harness) {
     let s = open(h);
     let d = IndexOptions::default();
-    s.index_batch("o", "r", &[bf("a.txt", b"foo bar")], d)
+    s.index_batch("o", "r", &[bf("a.txt", b"foo bar")], d.clone())
         .unwrap();
-    let p = prepare_all(&*s, "r", &[bf("a.txt", b"foo bar")], d);
+    let p = prepare_all(&*s, "r", &[bf("a.txt", b"foo bar")], d.clone());
     // A remote backend defers the check to the server (never `unchanged`
     // at prepare time); the commit-time outcome below is the same.
     if !h.accepts_remote_prepared {
@@ -3431,17 +3618,17 @@ fn prepared_changed_since_prepare(h: &Harness) {
     }
     s.index_bytes("o", "r", "a.txt", b"foo CHANGED", Some("text"))
         .unwrap();
-    let out = s.index_prepared("o", "r", p, d).unwrap();
+    let out = s.index_prepared("o", "r", p, d.clone()).unwrap();
     let st = out[0].as_ref().unwrap();
     assert!(st.replaced && !st.unchanged && st.tokens == 2, "{st:?}");
     assert_eq!(s.search(&Query::new("bar")).unwrap().len(), 1);
     assert_eq!(s.search(&Query::new("CHANGED")).unwrap().len(), 0);
 
-    let p = prepare_all(&*s, "r", &[bf("a.txt", b"foo new")], d);
+    let p = prepare_all(&*s, "r", &[bf("a.txt", b"foo new")], d.clone());
     assert!(!p[0].is_unchanged());
-    s.index_batch("o", "r", &[bf("a.txt", b"foo new")], d)
+    s.index_batch("o", "r", &[bf("a.txt", b"foo new")], d.clone())
         .unwrap();
-    let out = s.index_prepared("o", "r", p, d).unwrap();
+    let out = s.index_prepared("o", "r", p, d.clone()).unwrap();
     assert!(out[0].as_ref().unwrap().unchanged, "stored meanwhile");
 }
 
@@ -3450,11 +3637,12 @@ fn prepared_changed_since_prepare(h: &Harness) {
 fn prepared_changed_file_replaces(h: &Harness) {
     let s = open(h);
     let d = IndexOptions::default();
-    s.index_batch("o", "r", &[bf("a.txt", b"foo")], d).unwrap();
-    let p = prepare_all(&*s, "r", &[bf("a.txt", b"foo bar")], d);
+    s.index_batch("o", "r", &[bf("a.txt", b"foo")], d.clone())
+        .unwrap();
+    let p = prepare_all(&*s, "r", &[bf("a.txt", b"foo bar")], d.clone());
     assert!(!p[0].is_unchanged());
     assert_eq!(p[0].language(), "text");
-    let out = s.index_prepared("o", "r", p, d).unwrap();
+    let out = s.index_prepared("o", "r", p, d.clone()).unwrap();
     let st = out[0].as_ref().unwrap();
     assert!(st.replaced && !st.unchanged, "{st:?}");
     assert_eq!(s.search(&Query::new("bar")).unwrap().len(), 1);
@@ -3479,11 +3667,11 @@ fn backslash_paths(h: &Harness) {
         "o",
         "r",
         &[auto(r"dir\.gitignore"), bf(r"src\a.txt", b"foo")],
-        d,
+        d.clone(),
     )
     .unwrap();
-    let p = prepare_all(&*s, "r", &[bf(r"src\b.txt", b"foo")], d);
-    s.index_prepared("o", "r", p, d).unwrap();
+    let p = prepare_all(&*s, "r", &[bf(r"src\b.txt", b"foo")], d.clone());
+    s.index_prepared("o", "r", p, d.clone()).unwrap();
     s.index_bytes("o", "r", r".\src\c.txt", b"foo", Some("text"))
         .unwrap();
     s.ingest_file("o", "r", r"src\lib.rs", "rust", &rust_extraction(RUST))
@@ -3505,7 +3693,7 @@ fn backslash_paths(h: &Harness) {
     assert_eq!(langs, ["rust", "text", "unknown"], "{info:?}");
     // The `/` twin of an indexed `\` path is the same, unchanged file.
     let st = s
-        .index_batch("o", "r", &[bf("src/a.txt", b"foo")], d)
+        .index_batch("o", "r", &[bf("src/a.txt", b"foo")], d.clone())
         .unwrap();
     assert!(st[0].as_ref().unwrap().unchanged, "{st:?}");
     let mut files: Vec<_> = s
@@ -3545,13 +3733,13 @@ fn prepared_duplicate_paths(h: &Harness) {
     let s = open(h);
     let d = IndexOptions::default();
     for repo in ["a", "b"] {
-        s.index_batch("o", repo, &[bf("x.txt", b"foo B")], d)
+        s.index_batch("o", repo, &[bf("x.txt", b"foo B")], d.clone())
             .unwrap();
     }
     let files = [bf("x.txt", b"foo A"), bf("./x.txt", b"foo B")];
-    let batch = s.index_batch("o", "a", &files, d).unwrap();
-    let p = prepare_all(&*s, "b", &files, d);
-    let prepared = s.index_prepared("o", "b", p, d).unwrap();
+    let batch = s.index_batch("o", "a", &files, d.clone()).unwrap();
+    let p = prepare_all(&*s, "b", &files, d.clone());
+    let prepared = s.index_prepared("o", "b", p, d.clone()).unwrap();
     let (x, y): (Vec<_>, Vec<_>) = (
         batch.iter().map(stats_proj).collect(),
         prepared.iter().map(stats_proj).collect(),
@@ -3566,9 +3754,9 @@ fn prepared_duplicate_paths(h: &Harness) {
         assert_eq!(toks[1].name, "B", "{repo}: last copy wins");
     }
     // Committing to another repo than the one prepared for is refused.
-    let p = prepare_all(&*s, "b", &[bf("y.txt", b"y")], d);
+    let p = prepare_all(&*s, "b", &[bf("y.txt", b"y")], d.clone());
     assert!(matches!(
-        s.index_prepared("o", "a", p, d),
+        s.index_prepared("o", "a", p, d.clone()),
         Err(StoreError::Rejected(_))
     ));
     assert!(s.file_tokens("o", "a", "y.txt").unwrap().is_none());
@@ -4333,7 +4521,7 @@ fn encoded_files(h: &Harness) {
             ..Default::default()
         };
         let one = s
-            .index_bytes_opts("o", "single", fx.path, &fx.bytes, None, None, opts)
+            .index_bytes_opts("o", "single", fx.path, &fx.bytes, None, None, opts.clone())
             .unwrap();
         let file = BatchFile {
             path: fx.path,
@@ -4384,7 +4572,7 @@ fn encoded_files(h: &Harness) {
         fingerprints.push(seen.remove(0));
         // Unchanged bytes and hint: a no-op on every path.
         let again = s
-            .index_bytes_opts("o", "single", fx.path, &fx.bytes, None, None, opts)
+            .index_bytes_opts("o", "single", fx.path, &fx.bytes, None, None, opts.clone())
             .unwrap();
         assert!(again.unchanged, "{}", fx.path);
     }
@@ -4808,9 +4996,9 @@ fn batch_level_encoding_hint(h: &Harness) {
             ..Default::default()
         },
     ];
-    let out = s.index_batch("o", "r", &files, opts).unwrap();
-    let prepared = prepare_all(&*s, "p", &files, opts);
-    let out2 = s.index_prepared("o", "p", prepared, opts).unwrap();
+    let out = s.index_batch("o", "r", &files, opts.clone()).unwrap();
+    let prepared = prepare_all(&*s, "p", &files, opts.clone());
+    let out2 = s.index_prepared("o", "p", prepared, opts.clone()).unwrap();
     for st in out.iter().chain(&out2) {
         let st = st.as_ref().unwrap();
         let f = file_node(&*s, st);

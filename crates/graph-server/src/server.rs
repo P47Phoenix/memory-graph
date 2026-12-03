@@ -198,6 +198,9 @@ pub struct TestingHooks {
     /// Leave `symbol_infix` out of `Hello`'s capabilities, as a server
     /// older than ADR 0011 would (the client then refuses infix patterns).
     pub without_symbol_infix: bool,
+    /// Leave `indexed_revision` out of `Hello`'s capabilities, as a server
+    /// older than ADR 0015 (tests the client's refusal of `--revision`).
+    pub without_indexed_revision: bool,
     /// Leave `delete` out of `Hello`'s capabilities, as a server older than
     /// issue #323 would (the client then refuses `delete_scope`).
     pub without_delete: bool,
@@ -1040,6 +1043,10 @@ pub async fn start(
                     cfg.testing.without_symbol_infix,
                 ),
                 (graph_store::CAPABILITY_DELETE, cfg.testing.without_delete),
+                (
+                    graph_store::CAPABILITY_INDEXED_REVISION,
+                    cfg.testing.without_indexed_revision,
+                ),
             ]
             .into_iter()
             .filter(|(_, off)| !off)

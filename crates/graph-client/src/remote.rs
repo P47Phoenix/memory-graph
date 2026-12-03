@@ -445,12 +445,26 @@ impl RemoteStore {
         files: &[PreparedFile],
         opts: IndexOptions,
     ) -> Result<Vec<Result<IngestStats>>> {
+        // ADR 0015 D4: the revision travels in the header; the server
+        // records it with its own extractors hash (the one in `opts` is the
+        // embedded store's business and is not sent).
+        let revision = opts.indexed.as_ref().and_then(|r| r.revision.clone());
+        let requires = revision.is_some().then_some(Requires {
+            capability: graph_store::CAPABILITY_INDEXED_REVISION,
+            missing: || {
+                StoreError::Protocol(
+                    "this server does not record an indexed revision (`index --revision`); upgrade it"
+                        .into(),
+                )
+            },
+        });
         let mut msgs = Vec::with_capacity(files.len() + 1);
         msgs.push(pb::IndexRequest {
             msg: Some(pb::index_request::Msg::Header(pb::IndexHeader {
                 org: org.into(),
                 repo: repo.into(),
                 options: Some(opts.into()),
+                revision,
             })),
         });
         for f in files {
@@ -479,13 +493,17 @@ impl RemoteStore {
             });
         }
         let msgs = Arc::new(msgs);
-        let resp = self.run(self.conn.call(Kind::Write, |ch| {
+        let send = |ch| {
             let msgs = Arc::clone(&msgs);
             async move {
                 let stream = tokio_stream::iter((*msgs).clone());
                 write_client(ch).index(stream).await
             }
-        }))?;
+        };
+        let resp = match requires {
+            Some(r) => self.run(self.conn.call_requiring(Kind::Write, r, send))?,
+            None => self.run(self.conn.call(Kind::Write, send))?,
+        };
         let resp = resp.into_inner();
         self.applied
             .fetch_max(resp.applied_index, Ordering::Relaxed);
@@ -751,9 +769,9 @@ impl Store for RemoteStore {
     ) -> Result<Vec<Result<IngestStats>>> {
         let prepared = files
             .iter()
-            .map(|f| self.prepare(org, repo, f, opts))
+            .map(|f| self.prepare(org, repo, f, opts.clone()))
             .collect::<Result<Vec<_>>>()?;
-        self.index_prepared(org, repo, prepared, opts)
+        self.index_prepared(org, repo, prepared, opts.clone())
     }
 
     fn prepare(
@@ -785,7 +803,9 @@ impl Store for RemoteStore {
         files: Vec<PreparedFile>,
         opts: IndexOptions,
     ) -> Result<Vec<Result<IngestStats>>> {
-        if files.is_empty() {
+        // A call that records a run (ADR 0015) is sent even without files:
+        // the server records it when the stream ends.
+        if files.is_empty() && opts.indexed.is_none() {
             return Ok(Vec::new());
         }
         self.index_remote(org, repo, &files, opts)

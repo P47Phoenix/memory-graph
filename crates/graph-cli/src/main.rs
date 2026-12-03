@@ -910,6 +910,12 @@ enum Cmd {
         /// content indexed before, as other skips do
         #[arg(long)]
         strict_encoding: bool,
+        /// The revision the directory holds (a git commit, for example), recorded for the repo when the run
+        /// completes; `describe` shows it as `indexed_revision`, next to the `indexed_extractors_hash` of the
+        /// binary that parsed the files. A run without it clears a recorded revision. A loader can skip a repo
+        /// whose revision, hash and `open_batch` are unchanged (docs/guide/cli.md)
+        #[arg(long, value_name = "REV", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        revision: Option<String>,
         /// The directory to index as one repo; files are stored by their path relative to it
         dir: PathBuf,
     },
@@ -2601,6 +2607,7 @@ fn run() -> Result<i32> {
                     reindex,
                     encoding: encoding.and_then(|e| e.0),
                     strict_encoding,
+                    indexed: None,
                 },
             )?;
             let lang = st.language.clone();
@@ -2638,6 +2645,7 @@ fn run() -> Result<i32> {
             no_disk_check,
             encoding,
             strict_encoding,
+            revision,
             dir,
         } => {
             // Validate .memory-graph.toml before connecting, so a config error
@@ -2656,6 +2664,20 @@ fn run() -> Result<i32> {
                         );
                     }
                     let s = remote(addr, *read, overrides)?;
+                    // ADR 0015 D4: refuse `--revision` before the walk when the
+                    // server would not record it.
+                    if revision.is_some()
+                        && !s
+                            .hello()
+                            .capabilities
+                            .iter()
+                            .any(|c| c == graph_store::CAPABILITY_INDEXED_REVISION)
+                    {
+                        return Err(graph_store::StoreError::Protocol(
+                            "this server does not record an indexed revision (`index --revision`); upgrade it".into(),
+                        )
+                        .into());
+                    }
                     if jobs != 0 {
                         eprintln!(
                             "warning: with --server, --jobs sizes the threads that read and send files; the server parses them"
@@ -2692,6 +2714,13 @@ fn run() -> Result<i32> {
                 },
                 Target::Remote { .. } => overrides,
             };
+            // ADR 0015 D5: an embedded run records this binary's hash; a
+            // server records its own.
+            let embedded_hash = matches!(target, Target::Embedded(_)).then(|| {
+                graph_server::extractors_hash(&graph_server::extractors::share(
+                    graph_cli::shipped_extractors(),
+                ))
+            });
             let replaced = index_dir(
                 DirOpts {
                     db: &db,
@@ -2724,6 +2753,8 @@ fn run() -> Result<i32> {
                     // #236: comes off the ingest budget (0 with --server,
                     // whose cache is the server's).
                     page_cache_bytes,
+                    revision: revision.as_deref(),
+                    extractors_hash: embedded_hash.as_deref(),
                 },
                 |_| match remote_store.take() {
                     Some(s) => Ok(Box::new(s) as Box<dyn Store>),
@@ -2972,6 +3003,13 @@ fn run() -> Result<i32> {
                         let mut parts = vec![format!("utf-8 {utf8}")];
                         parts.extend(i.encodings.iter().map(|(e, n)| format!("{e} {n}")));
                         out!("  encodings: {} (lossy {})", parts.join(", "), i.lossy);
+                    }
+                    // ADR 0015: the last completed run.
+                    if let Some(h) = &i.indexed_extractors_hash {
+                        out!(
+                            "  indexed: revision {}, extractors {h}",
+                            i.indexed_revision.as_deref().unwrap_or("(none)")
+                        );
                     }
                     if i.open_batch {
                         out!(
@@ -3364,7 +3402,7 @@ mod chunk_bytes_flag_tests {
         )
         .unwrap();
         assert!(small
-            .index_batch("o", "r", &batch(&srcs, &paths), opts)
+            .index_batch("o", "r", &batch(&srcs, &paths), opts.clone())
             .is_err());
         let files_small: usize = small
             .describe(None, None)
@@ -3388,7 +3426,7 @@ mod chunk_bytes_flag_tests {
         )
         .unwrap();
         assert!(big
-            .index_batch("o", "r", &batch(&srcs, &paths), opts)
+            .index_batch("o", "r", &batch(&srcs, &paths), opts.clone())
             .is_err());
         let files_big: usize = big
             .describe(None, None)

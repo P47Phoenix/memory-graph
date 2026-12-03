@@ -348,7 +348,15 @@ fn mcp_write_tools_over_stdio_equal_the_index_command() {
         corpus.to_str().unwrap(),
     ]);
     let describe = |db: &Path| -> Value {
-        serde_json::from_str(&ok(&["--db", db.to_str().unwrap(), "describe", "--json"])).unwrap()
+        let mut v: Value =
+            serde_json::from_str(&ok(&["--db", db.to_str().unwrap(), "describe", "--json"]))
+                .unwrap();
+        // ADR 0015: `index` records its extractor hash, the MCP write tool
+        // (an embedded batch) records nothing; the data is compared.
+        for r in v["repos"].as_array_mut().unwrap() {
+            r.as_object_mut().unwrap().remove("indexed_extractors_hash");
+        }
+        v
     };
     assert_eq!(describe(&via_mcp), describe(&via_cli));
     let search = |db: &Path| -> Value {

@@ -293,6 +293,11 @@ pub struct RepoInfo {
     /// Files decoded lossily.
     #[prost(uint64, tag = "8")]
     pub lossy: u64,
+    /// ADR 0015: the revision and extractors hash of the last completed run.
+    #[prost(string, optional, tag = "9")]
+    pub indexed_revision: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "10")]
+    pub indexed_extractors_hash: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// graph_store::IngestStats: the outcome of indexing one file.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2759,6 +2764,10 @@ pub struct IndexHeader {
     pub repo: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "3")]
     pub options: ::core::option::Option<IndexOptions>,
+    /// ADR 0015: the revision the caller indexed (`index --revision`). The
+    /// run's last entry records it, with the applying node's extractors hash.
+    #[prost(string, optional, tag = "4")]
+    pub revision: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct IndexRequest {
@@ -5813,6 +5822,12 @@ pub mod log_command {
         pub reindex: bool,
         #[prost(message, repeated, tag = "4")]
         pub files: ::prost::alloc::vec::Vec<super::FileBytes>,
+        /// ADR 0015: set on the final entry of one `Index` run only. The node
+        /// applying it records `revision` and its own extractors hash.
+        #[prost(string, optional, tag = "5")]
+        pub revision: ::core::option::Option<::prost::alloc::string::String>,
+        #[prost(bool, tag = "6")]
+        pub last: bool,
     }
     /// A caller-supplied extraction (the one command that ships one).
     #[derive(Clone, PartialEq, ::prost::Message)]

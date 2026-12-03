@@ -372,7 +372,9 @@ fn repo_info_schema() -> Value {
                 "type": "object", "additionalProperties": count,
                 "description": "Files per non-UTF-8 source encoding (WHATWG name); the rest of files are UTF-8"
             },
-            "lossy": {"type": "integer", "minimum": 0, "description": "Files decoded lossily (invalid sequences replaced with U+FFFD)"}
+            "lossy": {"type": "integer", "minimum": 0, "description": "Files decoded lossily (invalid sequences replaced with U+FFFD)"},
+            "indexed_revision": {"type": "string", "description": "The revision (`index --revision`) of the repo's last completed run; absent when that run gave none"},
+            "indexed_extractors_hash": {"type": "string", "description": "The extractors hash the repo's last completed run was parsed under; absent when unknown"}
         },
         "required": ["org", "repo", "files", "languages", "token_classes", "open_batch", "encodings", "lossy"],
         "additionalProperties": false

@@ -132,10 +132,11 @@ impl WriteService {
             None => return Err(ConvertError("empty Index stream".into()).into()),
         };
         let reindex = header.options.map(|o| o.reindex).unwrap_or(false);
+        // ADR 0015 D3: the stream's last entry records the run.
+        let revision = header.revision.clone();
         let target = (header.org.clone(), header.repo.clone());
         authorize_index(&self.ctx.auth, &target)?;
         let mut results = Vec::new();
-        let mut applied_index = 0;
         let mut entries = 0usize;
         let mut pending: Vec<pb::FileBytes> = Vec::new();
         let mut pending_bytes = 0usize;
@@ -153,30 +154,30 @@ impl WriteService {
             // A bad encoding hint is refused before anything is proposed.
             file.resolved_encoding_hint()?;
             if !pending.is_empty() && pending_bytes + file.bytes.len() > RAFT_ENTRY_MAX_BYTES {
-                let (r, idx) = self
+                let (r, _) = self
                     .index_chunk(
                         &header.org,
                         &header.repo,
                         reindex,
                         std::mem::take(&mut pending),
+                        None,
                     )
                     .await?;
                 results.extend(r);
-                applied_index = idx;
                 entries += 1;
                 pending_bytes = 0;
             }
             pending_bytes += file.bytes.len();
             pending.push(file);
         }
-        if !pending.is_empty() {
-            let (r, idx) = self
-                .index_chunk(&header.org, &header.repo, reindex, pending)
-                .await?;
-            results.extend(r);
-            applied_index = idx;
-            entries += 1;
-        }
+        // The leftover files are the final entry; a stream without files
+        // still proposes an empty one, so the run is recorded.
+        let (r, idx) = self
+            .index_chunk(&header.org, &header.repo, reindex, pending, Some(revision))
+            .await?;
+        results.extend(r);
+        let applied_index = idx;
+        entries += 1;
         span.record("memory_graph.files", results.len());
         span.record("memory_graph.entries", entries);
         Ok(Response::new(pb::IndexResponse {
@@ -216,6 +217,7 @@ impl WriteService {
                     org: org.into(),
                     repo: repo.into(),
                     options: Some(pb::IndexOptions { reindex }),
+                    revision: None,
                 })),
             };
             let msgs: Vec<pb::IndexRequest> = std::iter::once(header)
@@ -233,11 +235,19 @@ impl WriteService {
             self.ctx.fwd.count();
             return Ok(resp.into_inner().results);
         }
+        // As on the forwarded path (through `index_here`), the last entry
+        // records the run (ADR 0015), an empty one when there are no files.
         let mut results = Vec::new();
-        for chunk in cut_chunks(files) {
-            let (r, _) = self.index_chunk(org, repo, reindex, chunk).await?;
+        let mut chunks = cut_chunks(files);
+        let last = chunks.pop().unwrap_or_default();
+        for chunk in chunks {
+            let (r, _) = self.index_chunk(org, repo, reindex, chunk, None).await?;
             results.extend(r);
         }
+        let (r, _) = self
+            .index_chunk(org, repo, reindex, last, Some(None))
+            .await?;
+        results.extend(r);
         Ok(results)
     }
 
@@ -273,6 +283,8 @@ impl WriteService {
         repo: &str,
         reindex: bool,
         files: Vec<pb::FileBytes>,
+        // `Some(revision)` on a run's last entry (ADR 0015 D3).
+        last: Option<Option<String>>,
     ) -> Result<(Vec<pb::FileResult>, u64), Status> {
         let n = files.len();
         let (resp, index) = self
@@ -281,6 +293,8 @@ impl WriteService {
                 repo: repo.into(),
                 reindex,
                 files,
+                revision: last.clone().flatten(),
+                last: last.is_some(),
             }))
             .await?;
         match resp {
@@ -406,7 +420,7 @@ impl pb::write_server::Write for WriteService {
         file.resolved_encoding_hint()?;
         let reindex = r.options.map(|o| o.reindex).unwrap_or(false);
         let (mut results, applied_index) = self
-            .index_chunk(&r.org, &r.repo, reindex, vec![file])
+            .index_chunk(&r.org, &r.repo, reindex, vec![file], None)
             .await?;
         let outcome: Result<IngestStats, StoreError> = results.remove(0).try_into()?;
         let stats = outcome.map_err(status)?;
