@@ -88,18 +88,18 @@ fn main() {
             let snap = s.fingerprint_snapshot("o", "r").unwrap();
             let prepared: Vec<_> = files
                 .iter()
-                .map(|f| s.prepare_with("o", "r", f, opts, &snap).unwrap())
+                .map(|f| s.prepare_with("o", "r", f, opts.clone(), &snap).unwrap())
                 .collect();
             let prep = t.elapsed();
             let t = Instant::now();
             let out = s
-                .index_prepared_marked("o", "r", prepared, opts, marker(), None)
+                .index_prepared_marked("o", "r", prepared, opts.clone(), marker(), None)
                 .unwrap();
             let commit = t.elapsed();
             assert!(out.iter().all(Result::is_ok));
             if std::env::var_os("BATCH_APPLY_SPLIT").is_some() {
                 let t = Instant::now();
-                s.index_prepared_marked("o", "r", Vec::new(), opts, marker(), None)
+                s.index_prepared_marked("o", "r", Vec::new(), opts.clone(), marker(), None)
                     .unwrap();
                 let empty = t.elapsed();
                 let one = small(500 + round, round);

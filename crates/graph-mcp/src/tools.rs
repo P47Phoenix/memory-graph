@@ -372,7 +372,9 @@ fn repo_info_schema() -> Value {
                 "type": "object", "additionalProperties": count,
                 "description": "Files per non-UTF-8 source encoding (WHATWG name); the rest of files are UTF-8"
             },
-            "lossy": {"type": "integer", "minimum": 0, "description": "Files decoded lossily (invalid sequences replaced with U+FFFD)"}
+            "lossy": {"type": "integer", "minimum": 0, "description": "Files decoded lossily (invalid sequences replaced with U+FFFD)"},
+            "indexed_revision": {"type": "string", "description": "The revision (`index --revision`) of the repo's last completed run; absent when that run gave none"},
+            "indexed_extractors_hash": {"type": "string", "description": "The extractors hash the repo's last completed run was parsed under; absent when unknown"}
         },
         "required": ["org", "repo", "files", "languages", "token_classes", "open_batch", "encodings", "lossy"],
         "additionalProperties": false
@@ -1555,6 +1557,31 @@ mod tests {
         }
     }
 
+    /// ADR 0015: a describe row with both indexed fields set (as the store
+    /// serializes it) validates against the tool's output schema.
+    #[test]
+    fn describe_output_with_indexed_fields_validates() {
+        let info = graph_store::RepoInfo {
+            org: "o".into(),
+            repo: "r".into(),
+            indexed_revision: Some("abc123".into()),
+            indexed_extractors_hash: Some("h".into()),
+            files: 1,
+            languages: Default::default(),
+            token_classes: Default::default(),
+            open_batch: false,
+            encodings: Default::default(),
+            lossy: 0,
+        };
+        let row = serde_json::to_value(&info).unwrap();
+        assert_eq!(row["indexed_revision"], "abc123");
+        crate::schema::validate(&repo_info_schema(), &row).unwrap();
+        let out = json!({"repos": [row], "stale_possible": false});
+        crate::schema::validate(&output_schema("describe").unwrap(), &out).unwrap();
+        let mut bad = out.clone();
+        bad["repos"][0]["indexed_revision"] = json!(7);
+        assert!(crate::schema::validate(&output_schema("describe").unwrap(), &bad).is_err());
+    }
     #[test]
     fn every_definition_is_read_only_and_every_schema_is_checkable() {
         let defs = tool_definitions();

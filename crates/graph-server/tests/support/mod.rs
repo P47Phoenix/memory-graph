@@ -252,7 +252,12 @@ pub fn summary(s: &dyn StoreRead) -> (Vec<usize>, Vec<RepoInfo>) {
     .iter()
     .map(|k| s.count_nodes(*k).unwrap())
     .collect();
-    (counts, s.describe(None, None).unwrap())
+    // ADR 0015: a server records every run's hash, an embedded oracle only
+    // when asked; the hash itself is checked where it is recorded.
+    (
+        counts,
+        graph_store::conformance::portable(s.describe(None, None).unwrap()),
+    )
 }
 
 pub fn oracle(dir: &Path) -> Box<dyn Store> {

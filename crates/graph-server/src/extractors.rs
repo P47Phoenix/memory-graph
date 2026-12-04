@@ -64,8 +64,9 @@ pub fn extractors_hash(extractors: &[Arc<dyn Extractor>]) -> String {
 /// replicating. 2: `LogCommand.Delete` (issue #323). 3: the admission-time
 /// repo list of an org-wide `Delete` (ADR 0013 D6): a node that ignored it
 /// would delete the whole org where the others keep a repo created after
-/// admission.
-pub const LOG_COMMANDS_VERSION: u32 = 3;
+/// admission. 4: `IndexChunk.revision` / `last` (ADR 0015): a node that
+/// dropped them would never record a run's indexed revision.
+pub const LOG_COMMANDS_VERSION: u32 = 4;
 
 fn hash_with(extractors: &[Arc<dyn Extractor>], decoder_version: u32, log_commands: u32) -> String {
     let mut lines: Vec<String> = extractors
@@ -137,7 +138,9 @@ mod tests {
         let a: Vec<Arc<dyn Extractor>> = vec![Arc::new(Toy("a", "1"))];
         let now = graph_core::encoding::DECODER_VERSION;
         // ADR 0013 D6: the org-wide delete's repo list (log commands 3).
-        assert_eq!(LOG_COMMANDS_VERSION, 3);
+        // ADR 0015: IndexChunk.revision / last (log commands 4).
+        assert_eq!(LOG_COMMANDS_VERSION, 4);
+        assert_ne!(hash_with(&a, now, 4), hash_with(&a, now, 3));
         assert_ne!(hash_with(&a, now, 2), hash_with(&a, now, 1));
         assert_ne!(hash_with(&a, now, 3), hash_with(&a, now, 2));
     }

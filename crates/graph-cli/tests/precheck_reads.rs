@@ -38,6 +38,8 @@ fn run(db: &Path, dir: &Path, reindex: bool) -> String {
             strict_encoding: false,
             compact: false,
             page_cache_bytes: 0,
+            revision: None,
+            extractors_hash: None,
         },
         open,
         &mut out,

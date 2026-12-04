@@ -141,6 +141,37 @@ pub struct DirOpts<'a> {
     /// two do not double-claim RAM (#236); 0 subtracts nothing (a remote
     /// store, whose cache lives in the server).
     pub page_cache_bytes: u64,
+    /// `--revision` (ADR 0015): recorded for the repo when the run
+    /// completes.
+    pub revision: Option<&'a str>,
+    /// The extractors hash an embedded run records (ADR 0015 D5);
+    /// `None` records nothing. A remote store ignores it: the server
+    /// records its own.
+    pub extractors_hash: Option<&'a str>,
+}
+
+impl DirOpts<'_> {
+    /// What a flush records for the repo: every flush records the hash, and
+    /// only the run's `last` one the revision, so a run that stops part way
+    /// leaves no revision behind (ADR 0015 D2; one CLI run is several store
+    /// batches).
+    fn indexed_run(&self, last: bool) -> Option<graph_store::IndexedRun> {
+        // A server records every run with its own hash, and takes only the
+        // revision from the client; an embedded run records when it has a
+        // hash (`index` always passes one).
+        if self.extractors_hash.is_none() && self.revision.is_none() {
+            return None;
+        }
+        let hash = self.extractors_hash.unwrap_or("");
+        Some(graph_store::IndexedRun {
+            revision: if last {
+                self.revision.map(str::to_string)
+            } else {
+                None
+            },
+            extractors_hash: hash.to_string(),
+        })
+    }
 }
 
 /// Source bytes per redb transaction unless `--chunk-bytes` says otherwise
@@ -437,6 +468,7 @@ fn flush_batch(
     pending: &mut Vec<(String, PreparedFile)>,
     t: &mut Tally,
     board_remote: Option<&progress::RemoteBoard>,
+    last: bool,
 ) -> Result<(u64, u64)> {
     if pending.is_empty() {
         return Ok((0, 0));
@@ -451,6 +483,7 @@ fn flush_batch(
         prepared,
         IndexOptions {
             reindex: o.reindex,
+            indexed: o.indexed_run(last),
             ..Default::default()
         },
     );
@@ -1075,6 +1108,7 @@ fn commit_all(
     let mut next = 0u64;
     let mut pending: Vec<(String, PreparedFile)> = Vec::new();
     let (mut pending_bytes, mut held, mut held_fp, mut held_prepared) = (0u64, 0u64, 0u64, 0u64);
+    let mut recorded = false;
     loop {
         let group_cap = group_cap(board, o);
         // Take everything that has arrived.
@@ -1100,7 +1134,14 @@ fn commit_all(
                     board
                         .commit
                         .busy(0, "committing", &format!("last {n} files"), || {
-                            flush_batch(store, o, &mut pending, &mut c.tally, board.remote.as_ref())
+                            flush_batch(
+                                store,
+                                o,
+                                &mut pending,
+                                &mut c.tally,
+                                board.remote.as_ref(),
+                                false,
+                            )
                         })?;
                 board.unchanged_bytes.fetch_add(unchanged, Relaxed);
                 board.txns.fetch_add(commits, Relaxed);
@@ -1204,8 +1245,19 @@ fn commit_all(
                 pending_bytes as f64 / 1048576.0
             );
             let t0 = std::time::Instant::now();
+            // ADR 0015: the flush that takes the walk's last file is the
+            // run's last, and records it.
+            let last = all_in;
+            recorded |= last;
             let (unchanged, commits) = board.commit.busy(0, "committing", &label, || {
-                flush_batch(store, o, &mut pending, &mut c.tally, board.remote.as_ref())
+                flush_batch(
+                    store,
+                    o,
+                    &mut pending,
+                    &mut c.tally,
+                    board.remote.as_ref(),
+                    last,
+                )
             })?;
             board.unchanged_bytes.fetch_add(unchanged, Relaxed);
             board.txns.fetch_add(commits, Relaxed);
@@ -1244,6 +1296,22 @@ fn commit_all(
                     c.tally.files,
                     board.txns.load(Relaxed)
                 );
+            }
+            // No flush took the last file (it was skipped, or there were
+            // no files): record the run with a call of its own (ADR 0015).
+            if !recorded {
+                store
+                    .index_prepared_counted(
+                        o.org,
+                        o.repo,
+                        Vec::new(),
+                        IndexOptions {
+                            reindex: o.reindex,
+                            indexed: o.indexed_run(true),
+                            ..Default::default()
+                        },
+                    )
+                    .context("database error while recording the indexed revision")?;
             }
             board.commit.done(0);
             return Ok(c);

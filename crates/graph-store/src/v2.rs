@@ -896,6 +896,11 @@ impl ExportSource {
                 Err(redb::TableError::TableDoesNotExist(_)) => None,
                 Err(e) => return Err(e.into()),
             };
+            // ADR 0015 D6: likewise lazily created, copied when present.
+            let indexed_rows = match crate::common::open_indexed(rt)? {
+                Some(t) => Some(t.len()?),
+                None => None,
+            };
             let rows_total = table_len(rt, META)?
                 + table_len(rt, CATALOG)?
                 + table_len(rt, NODES)?
@@ -911,7 +916,8 @@ impl ExportSource {
                 + table_len(rt, REFS)?
                 + multimap_len(rt, CONTENT_FILES)?
                 + table_len(rt, OPEN_BATCH)?
-                + raft_rows.unwrap_or(0);
+                + raft_rows.unwrap_or(0)
+                + indexed_rows.unwrap_or(0);
             let mut ctl = ExportCtl {
                 cancel,
                 progress: &mut *progress,
@@ -919,7 +925,9 @@ impl ExportSource {
                 since_report: 0,
                 p: ExportProgress {
                     rows_total,
-                    tables_total: 15 + u32::from(raft_rows.is_some()),
+                    tables_total: 15
+                        + u32::from(raft_rows.is_some())
+                        + u32::from(indexed_rows.is_some()),
                     ..Default::default()
                 },
             };
@@ -945,6 +953,9 @@ impl ExportSource {
             copy_table(rt, &wt, OPEN_BATCH, c)?;
             if raft_rows.is_some() {
                 copy_table(rt, &wt, RAFT_SM, c)?;
+            }
+            if indexed_rows.is_some() {
+                copy_table(rt, &wt, crate::common::INDEXED, c)?;
             }
             debug_assert_eq!(
                 c.p.tables_done, c.p.tables_total,
@@ -1093,6 +1104,9 @@ pub(crate) struct R {
     /// `describe_by_scan` alongside `describe_in`, from this same read
     /// transaction, so the reference scan agrees with the fast catalog path.
     open_batch: redb::ReadOnlyTable<&'static str, &'static str>,
+    /// ADR 0015's `indexed` table (`None` before any run created it), read
+    /// by `describe_by_scan` as `describe_in` reads it.
+    indexed: Option<redb::ReadOnlyTable<&'static str, &'static [u8]>>,
     /// Per-query caches: dictionary texts and org/repo rows are read once.
     texts: RefCell<HashMap<u64, Rc<str>>>,
     ents: RefCell<HashMap<u64, Rc<Node>>>,
@@ -1311,6 +1325,7 @@ impl R {
             refs: rt.open_table(REFS)?,
             content_files: rt.open_multimap_table(CONTENT_FILES)?,
             open_batch: rt.open_table(OPEN_BATCH)?,
+            indexed: crate::common::open_indexed(rt)?,
         })
     }
 
@@ -2189,6 +2204,8 @@ impl R {
                         open_batch: false,
                         encodings: BTreeMap::new(),
                         lossy: 0,
+                        indexed_revision: None,
+                        indexed_extractors_hash: None,
                     });
                     repo_key.insert(n.id, key);
                 }
@@ -2231,10 +2248,12 @@ impl R {
                 info.open_batch = true;
             }
         }
-        Ok(infos
+        let mut out: Vec<RepoInfo> = infos
             .into_values()
             .filter(|i| org.is_none_or(|o| i.org == o) && repo.is_none_or(|r| i.repo == r))
-            .collect())
+            .collect();
+        crate::common::fill_indexed_with(self.indexed.as_ref(), &mut out)?;
+        Ok(out)
     }
 
     /// `names`: the store's name caches and the write generation this read
@@ -4732,7 +4751,7 @@ impl V2Store {
         // authoritative, and nothing is extracted for an unchanged file.
         let wt = self.db.begin_write()?;
         let mut unchanged = None;
-        let mut p = prepare_file(&self.registry, org, repo, &f, opts, |p, l, fp| {
+        let mut p = prepare_file(&self.registry, org, repo, &f, &opts, |p, l, fp| {
             unchanged = check_unchanged(&wt, org, repo, p, l, fp, origin)?;
             Ok(unchanged.is_some())
         })?;
@@ -4825,12 +4844,12 @@ impl V2Store {
             org,
             repo,
             files.len(),
-            opts,
+            opts.clone(),
             self.chunk_bytes,
             None,
             |wt, i| {
                 let f = &files[i];
-                prepare_file(&self.registry, org, repo, f, opts, |path, lang, fp| {
+                prepare_file(&self.registry, org, repo, f, &opts, |path, lang, fp| {
                     Ok(check_unchanged(wt, org, repo, path, lang, fp, f.origin)?.is_some())
                 })
             },
@@ -4853,7 +4872,7 @@ impl V2Store {
         f: &BatchFile<'_>,
         opts: IndexOptions,
     ) -> Result<PreparedFile> {
-        let mut p = prepare_file(&self.registry, org, repo, f, opts, |path, _, fp| {
+        let mut p = prepare_file(&self.registry, org, repo, f, &opts, |path, _, fp| {
             PRECHECK_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             stored_fingerprint_matches(&self.db.begin_read()?, org, repo, path, fp)
         })?;
@@ -4894,7 +4913,7 @@ impl V2Store {
         if !known.is_for(org, repo) {
             return self.prepare(org, repo, f, opts);
         }
-        let mut p = prepare_file(&self.registry, org, repo, f, opts, |path, _, fp| {
+        let mut p = prepare_file(&self.registry, org, repo, f, &opts, |path, _, fp| {
             Ok(known.matches(org, repo, path, fp).unwrap_or(false))
         })?;
         Self::build_v2_prep(&mut p);
@@ -4999,7 +5018,7 @@ impl V2Store {
         for i in 0..n {
             let p = next(&wt, i)?;
             let len = p.bytes_len;
-            let r = commit_prepared(&wt, &self.registry, org, repo, p, opts, |p, ex| {
+            let r = commit_prepared(&wt, &self.registry, org, repo, p, &opts, |p, ex| {
                 let prep = p.v2.take();
                 Self::ingest_prepped(
                     &wt,
@@ -5039,6 +5058,13 @@ impl V2Store {
         // immediately after) the last chunk's data.
         if !skip_marker {
             Self::clear_open_batch(&wt)?;
+        }
+        // ADR 0015 D2: the record goes in the transaction that completes this
+        // store batch, so an interrupted batch keeps the previous row. A CLI
+        // run is several batches: each records the hash and only the last the
+        // revision, so a stopped run clears it (docs/guide/indexing.md).
+        if let Some(run) = &opts.indexed {
+            crate::common::record_indexed(&wt, org, repo, run)?;
         }
         if let Some((m, _)) = &marker {
             self.before_marked_commit(m)?;
@@ -5385,6 +5411,8 @@ impl V2Store {
                 Self::clear_open_batch(wt)?;
             }
         }
+        // ADR 0015 D6: the deleted repos' recorded runs go too.
+        crate::common::remove_indexed(wt, org, &stats.repos)?;
         Ok(stats)
     }
 

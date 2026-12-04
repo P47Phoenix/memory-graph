@@ -500,6 +500,7 @@ fn a_malformed_index_stream_is_refused_before_any_write() {
             org: "acme".into(),
             repo: "api".into(),
             options: None,
+            revision: None,
         })),
     };
     let file = |p: &str| pb::IndexRequest {
@@ -598,6 +599,7 @@ fn a_revoking_reload_stops_an_index_stream_at_the_next_file() {
                 org: "acme".into(),
                 repo: "web".into(),
                 options: None,
+                revision: None,
             })),
         })
         .await

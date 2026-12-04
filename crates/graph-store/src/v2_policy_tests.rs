@@ -321,13 +321,13 @@ fn chunked_batches_are_atomic_per_chunk() {
     let mut small = V2Store::open(d.path().join("s.redb")).unwrap();
     small.register(Box::new(Poison));
     small.set_chunk_bytes(20);
-    assert!(V2Store::index_batch(&small, "o", "r", &batch(&srcs, &ps), opts).is_err());
+    assert!(V2Store::index_batch(&small, "o", "r", &batch(&srcs, &ps), opts.clone()).is_err());
     assert_eq!(file_count(&small), 2, "earlier chunks stay committed");
     small.check_consistency(false);
     // Re-running without the bad file skips what is stored and stores the rest.
     let ok = [srcs[0].clone(), srcs[1].clone(), srcs[3].clone()];
     let ok_paths = [ps[0].clone(), ps[1].clone(), ps[3].clone()];
-    let res = V2Store::index_batch(&small, "o", "r", &batch(&ok, &ok_paths), opts).unwrap();
+    let res = V2Store::index_batch(&small, "o", "r", &batch(&ok, &ok_paths), opts.clone()).unwrap();
     let unchanged: Vec<bool> = res.iter().map(|r| r.as_ref().unwrap().unchanged).collect();
     assert_eq!(unchanged, [true, true, false]);
     assert_eq!(file_count(&small), 3);
@@ -336,7 +336,7 @@ fn chunked_batches_are_atomic_per_chunk() {
     // Default cap: the same batch is one transaction, all or nothing.
     let mut big = V2Store::open(d.path().join("b.redb")).unwrap();
     big.register(Box::new(Poison));
-    assert!(V2Store::index_batch(&big, "o", "r", &batch(&srcs, &ps), opts).is_err());
+    assert!(V2Store::index_batch(&big, "o", "r", &batch(&srcs, &ps), opts.clone()).is_err());
     assert_eq!(file_count(&big), 0, "one chunk: nothing stored");
 
     // A chunk that holds the failure loses everything in it: cap 40 puts
@@ -344,7 +344,7 @@ fn chunked_batches_are_atomic_per_chunk() {
     let mut mid = V2Store::open(d.path().join("m.redb")).unwrap();
     mid.register(Box::new(Poison));
     mid.set_chunk_bytes(40);
-    assert!(V2Store::index_batch(&mid, "o", "r", &batch(&srcs, &ps), opts).is_err());
+    assert!(V2Store::index_batch(&mid, "o", "r", &batch(&srcs, &ps), opts.clone()).is_err());
     assert_eq!(file_count(&mid), 0);
 }
 
@@ -405,9 +405,9 @@ fn sibling_owner_hints_ignore_batching_and_order() {
     many.set_chunk_bytes(1);
     let all = batch(PKG_FILES);
     let opts = IndexOptions::default();
-    V2Store::index_batch(&one, "o", "r", &all, opts).unwrap();
+    V2Store::index_batch(&one, "o", "r", &all, opts.clone()).unwrap();
     for f in all.iter().rev() {
-        V2Store::index_batch(&many, "o", "r", std::slice::from_ref(f), opts).unwrap();
+        V2Store::index_batch(&many, "o", "r", std::slice::from_ref(f), opts.clone()).unwrap();
     }
     let mut q = crate::Query::new("foo");
     q.grain = crate::Grain::Class;
@@ -1330,6 +1330,99 @@ fn compact_does_not_change_query_results() {
     assert_eq!(s.describe(None, None).unwrap(), before_describe);
     assert_eq!(s.file_tokens("o", "r1", "a.rs").unwrap(), before_tokens);
     s.check_consistency(false);
+}
+
+fn has_indexed_table(p: &std::path::Path) -> bool {
+    let db = redb::Database::open(p).unwrap();
+    let rt = db.begin_read().unwrap();
+    let found = rt
+        .list_tables()
+        .unwrap()
+        .any(|t| redb::TableHandle::name(&t) == "indexed");
+    found
+}
+
+/// ADR 0015 D1/D6: the `indexed` table is never created by `open`, by a
+/// batch that records nothing or by a delete; the first recording run
+/// creates it; compact and `export_snapshot` copy it.
+#[test]
+fn indexed_table_is_lazy_and_survives_compact_and_export() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("v.redb");
+    let s = V2Store::open(&p).unwrap();
+    let f = |path, bytes| crate::BatchFile {
+        path,
+        bytes,
+        language: Some("text"),
+        ..Default::default()
+    };
+    V2Store::index_batch(
+        &s,
+        "o",
+        "r",
+        &[f("a.txt", b"alpha")],
+        IndexOptions::default(),
+    )
+    .unwrap();
+    s.delete_scope("o", Some("r"), false).unwrap();
+    drop(s);
+    assert!(!has_indexed_table(&p), "nothing recorded, no table");
+    let s = V2Store::open(&p).unwrap();
+    let rec = IndexOptions {
+        indexed: Some(crate::IndexedRun {
+            revision: Some("abc".into()),
+            extractors_hash: "h".into(),
+        }),
+        ..Default::default()
+    };
+    V2Store::index_batch(&s, "o", "r", &[f("a.txt", b"alpha")], rec).unwrap();
+    let want = s.describe(None, None).unwrap();
+    assert_eq!(want[0].indexed_revision.as_deref(), Some("abc"));
+    assert_eq!(want[0].indexed_extractors_hash.as_deref(), Some("h"));
+    let exported = d.path().join("snap.redb");
+    s.export_snapshot(&exported).unwrap();
+    let (s, _) = s.compact().unwrap();
+    assert_eq!(s.describe(None, None).unwrap(), want, "compact keeps it");
+    assert_eq!(s.describe_by_scan(None, None).unwrap(), want);
+    let copy = V2Store::open(&exported).unwrap();
+    assert_eq!(copy.describe(None, None).unwrap(), want, "export keeps it");
+}
+
+#[test]
+fn indexed_row_codec_round_trips_and_rejects_garbage() {
+    use crate::common::{decode_indexed, encode_indexed};
+    for run in [
+        crate::IndexedRun {
+            revision: Some("37f0630c".into()),
+            extractors_hash: "12d94d0b".into(),
+        },
+        crate::IndexedRun {
+            revision: None,
+            extractors_hash: "h".into(),
+        },
+        crate::IndexedRun {
+            revision: Some(String::new()),
+            extractors_hash: String::new(),
+        },
+    ] {
+        assert_eq!(decode_indexed(&encode_indexed(&run)).unwrap(), run);
+    }
+    // Golden bytes: the row layout is part of the file format.
+    assert_eq!(
+        encode_indexed(&crate::IndexedRun {
+            revision: Some("ab".into()),
+            extractors_hash: "h".into(),
+        }),
+        [1, 1, 2, 0, 0, 0, b'a', b'b', b'h']
+    );
+    for bad in [
+        &[][..],
+        &[2, 0, 0, 0, 0, 0],
+        &[1, 2, 0, 0, 0, 0],
+        &[1, 1, 9, 0, 0, 0, b'a'],
+    ] {
+        assert!(decode_indexed(bad).is_err(), "{bad:?}");
+    }
 }
 
 /// The core story-3 gate: after pruning most of a store down to one file and
@@ -4411,4 +4504,49 @@ fn an_infix_scan_past_its_deadline_returns_no_rows() {
     let past = std::time::Instant::now();
     let r = crate::with_query_deadline(Some(past), || s.search_symbols(&q));
     assert!(matches!(r, Err(StoreError::DeadlineExceeded(_))), "{r:?}");
+}
+
+/// ADR 0015: the row is per repo and the hash opaque: recording repo2
+/// under another hash leaves repo1's row as it was.
+#[test]
+fn indexed_rows_are_per_repo() {
+    let d = tempfile::tempdir().unwrap();
+    let s = V2Store::open(d.path().join("v.redb")).unwrap();
+    let rec = |rev: &str, hash: &str| IndexOptions {
+        indexed: Some(crate::IndexedRun {
+            revision: Some(rev.into()),
+            extractors_hash: hash.into(),
+        }),
+        ..Default::default()
+    };
+    let f = crate::BatchFile {
+        path: "a.txt",
+        bytes: b"alpha",
+        language: Some("text"),
+        ..Default::default()
+    };
+    V2Store::index_batch(&s, "o", "repo1", std::slice::from_ref(&f), rec("r1", "A")).unwrap();
+    V2Store::index_batch(&s, "o", "repo2", std::slice::from_ref(&f), rec("r2", "B")).unwrap();
+    for rows in [
+        s.describe(None, None).unwrap(),
+        s.describe_by_scan(None, None).unwrap(),
+    ] {
+        let got: Vec<_> = rows
+            .iter()
+            .map(|i| {
+                (
+                    i.repo.as_str(),
+                    i.indexed_revision.as_deref(),
+                    i.indexed_extractors_hash.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("repo1", Some("r1"), Some("A")),
+                ("repo2", Some("r2"), Some("B"))
+            ]
+        );
+    }
 }

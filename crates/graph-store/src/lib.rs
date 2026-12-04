@@ -53,8 +53,8 @@ pub(crate) use common::{
 };
 pub use common::{FINGERPRINT_FORMAT_VERSION, MAX_SOURCE_BYTES};
 pub use pattern::{
-    parse_symbol_pattern, SymbolPattern, CAPABILITY_DELETE, CAPABILITY_SYMBOL_INFIX,
-    MAX_NEEDLE_BYTES, MIN_NEEDLE_BYTES,
+    parse_symbol_pattern, SymbolPattern, CAPABILITY_DELETE, CAPABILITY_INDEXED_REVISION,
+    CAPABILITY_SYMBOL_INFIX, MAX_NEEDLE_BYTES, MIN_NEEDLE_BYTES,
 };
 pub use scope::{permission_denied, ReadOpts, ReadScope, ScopeRules, ScopedView};
 /// Older schema versions an open upgrades in place (see `SCHEMA_VERSION`).
@@ -236,7 +236,7 @@ impl<E: Into<redb::Error>> From<E> for StoreError {
 }
 
 /// Options for `index_bytes_opts` / `index_batch`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexOptions {
     /// Re-index files even when their fingerprint is unchanged.
     pub reindex: bool,
@@ -247,6 +247,23 @@ pub struct IndexOptions {
     /// Refuse a file whose decode is lossy (`--strict-encoding`); for a
     /// batch, a file is strict when this or its own flag is set.
     pub strict_encoding: bool,
+    /// ADR 0015: record this in the repo's `indexed` row when the batch
+    /// completes (in the transaction that clears its open-batch marker).
+    /// `None` leaves the row as it is on an embedded store. With a `RemoteStore` the
+    /// server records every `Index` stream with its own hash, whatever this
+    /// holds; only the revision comes from here.
+    pub indexed: Option<IndexedRun>,
+}
+
+/// What a completed run records for its repo (ADR 0015 D1/D2). Both
+/// strings are opaque to the store: it stores and returns them, and never
+/// computes the hash itself (D5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedRun {
+    /// The revision the caller indexed; `None` clears a recorded one.
+    pub revision: Option<String>,
+    /// The extractors hash of the binary that parsed the files.
+    pub extractors_hash: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,6 +532,13 @@ pub struct RepoInfo {
     /// Files decoded lossily (U+FFFD replacements).
     #[serde(default)]
     pub lossy: usize,
+    /// ADR 0015: the revision the last completed run was given, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed_revision: Option<String>,
+    /// ADR 0015: the extractors hash the last completed run was parsed
+    /// under (on a server, the hash of the node answering).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed_extractors_hash: Option<String>,
 }
 
 impl RepoInfo {

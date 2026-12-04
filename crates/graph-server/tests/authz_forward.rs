@@ -210,11 +210,12 @@ fn forwarded_calls_are_rechecked_by_the_leader() {
         })
         .collect();
     let opts = graph_store::IndexOptions::default();
-    for r in ix.index_batch("acme", "web", &files, opts).unwrap() {
+    for r in ix.index_batch("acme", "web", &files, opts.clone()).unwrap() {
         r.unwrap();
     }
     denied(
-        ix.index_batch("acme", "api", &files, opts).map(|_| ()),
+        ix.index_batch("acme", "api", &files, opts.clone())
+            .map(|_| ()),
         "a forwarded stream, follower-only group",
     );
     // A forwarded membership change the follower allows (`ix` holds

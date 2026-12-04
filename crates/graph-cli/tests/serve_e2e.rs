@@ -745,6 +745,101 @@ fn delete_over_server() {
     server.shutdown();
 }
 
+/// ADR 0015 with `--server`: `index --revision` is recorded with the
+/// server's extractors hash (the one `cluster status` reports, which an
+/// embedded `--db` run of this binary records too); `describe --json`
+/// shows both; the record survives `cluster snapshot --out` and a restore
+/// from it; `delete` removes it.
+#[test]
+fn index_revision_over_server() {
+    let d = tempfile::tempdir().unwrap();
+    let server = Server::start(&d.path().join("g.redb"));
+    let addr = server.addr.clone();
+    let src = d.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "fn a() {}\n").unwrap();
+    let s = src.to_str().unwrap();
+    ok(&[
+        "--server",
+        &addr,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        "--revision",
+        "abc123",
+        s,
+    ]);
+    let repo = |target: &[&str]| -> serde_json::Value {
+        let mut a = target.to_vec();
+        a.extend(["describe", "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&ok(&a)).unwrap();
+        v["repos"][0].clone()
+    };
+    let st: serde_json::Value =
+        serde_json::from_str(&ok(&["--server", &addr, "cluster", "status", "--json"])).unwrap();
+    let hash = st["extractors_hash"].as_str().unwrap().to_string();
+    let r = repo(&["--server", &addr]);
+    assert_eq!(r["indexed_revision"], "abc123", "{r}");
+    assert_eq!(r["indexed_extractors_hash"], hash.as_str(), "{r}");
+    assert_eq!(r["open_batch"], false);
+    // D5: the embedded run records the same hash as the server.
+    let local = d.path().join("local.redb");
+    let local = local.to_str().unwrap();
+    ok(&[
+        "--db",
+        local,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        "--revision",
+        "abc123",
+        s,
+    ]);
+    assert_eq!(
+        repo(&["--db", local])["indexed_extractors_hash"],
+        hash.as_str()
+    );
+    // A snapshot carries it, and a store restored from it answers it.
+    let snap = d.path().join("snap.redb");
+    ok(&[
+        "--server",
+        &addr,
+        "cluster",
+        "snapshot",
+        "--out",
+        snap.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        repo(&["--db", snap.to_str().unwrap()])["indexed_revision"],
+        "abc123"
+    );
+    let restored = d.path().join("restored");
+    let rs = {
+        let mut c = cmd();
+        c.args(["serve", "--data-dir"])
+            .arg(&restored)
+            .args(["--node-id", "1", "--bootstrap", "--restore"])
+            .arg(&snap);
+        Server::spawn(c, &restored.join("graph.redb"))
+    };
+    let r = repo(&["--server", &rs.addr]);
+    assert_eq!(r["indexed_revision"], "abc123", "after restore: {r}");
+    rs.shutdown();
+    // Delete removes it: a re-created repo starts with no revision.
+    ok(&[
+        "--server", &addr, "delete", "--org", "o", "--repo", "r", "--yes",
+    ]);
+    ok(&["--server", &addr, "index", "--org", "o", "--repo", "r", s]);
+    let r = repo(&["--server", &addr]);
+    assert!(r.get("indexed_revision").is_none(), "{r}");
+    assert_eq!(r["indexed_extractors_hash"], hash.as_str());
+    server.shutdown();
+}
+
 /// `serve --worker-threads 2` (issue #205) starts and serves writes and
 /// reads; the env var works too; 0 is refused before anything opens.
 #[test]

@@ -62,11 +62,11 @@ Run the same `index` again and every file is reported as `unchanged`: nothing is
 
 | Command | What it does |
 |---|---|
-| `index --org O --repo R <DIR>` | Index a directory as one repo. Honors `.gitignore`, skips binary files and, with `--max-file-size`, large ones. |
+| `index --org O --repo R <DIR>` | Index a directory as one repo. Honors `.gitignore`, skips binary files and, with `--max-file-size`, large ones. `--revision REV` records the revision for the repo when the run completes ([skipping unchanged repos](docs/guide/indexing.md#skipping-unchanged-repos-indexed-revision)). |
 | `index-file --org O --repo R <PATH>` | Index a single file (`--language` overrides detection). Re-indexing replaces it. |
 | `search <TEXT>` | Find whole tokens by exact text (case-sensitive; no wildcards or partial words). Filters: `--language`, `--org`, `--repo`, `--kind` (token class), `--grain` (token, symbol, method, class, file, repo, org), `--symbol-kind`. |
 | `symbols <PATTERN>` | Find symbol definitions by name: exact, `prefix*`, `'*needle*'` (inside a name), `'*needle'` (end of a name), or `*` for everything: `symbols '*get*'` finds `Gadget`, a bare `symbols Get` does not ([what matches](docs/guide/querying.md#what-matches-whole-tokens-prefixes-infix), [patterns](docs/guide/querying.md#symbol-patterns)). ASCII letters match in either case (`widget` finds `Widget`); `--exact-case` matches case exactly ([case](docs/guide/querying.md#case)). Filters: `--kind` (symbol kind), `--language`, `--org`, `--repo`, `--file`. Each hit points at the line and column of its name, not at an attribute above it ([declaration position](docs/guide/querying.md#declaration-position)); `--json` also keeps the full span. |
-| `describe` | Per repo: files, languages, symbols, tokens and the symbol kinds present (`--org`/`--repo` to narrow). |
+| `describe` | Per repo: files, languages, symbols, tokens and the symbol kinds present (`--org`/`--repo` to narrow), and the `indexed_revision` / `indexed_extractors_hash` of the last completed `index` run. |
 | `sysinfo` | What `index` sizes itself from on this machine: CPUs, memory and its source, the starting budget, free disk on the database's volume. |
 | `vacuum [--compact]` | Drop dictionary terms no file uses; `--compact` rebuilds the file to give the space back when that is estimated to reclaim at least `--compact-min-reclaim` percent (default 15; `--force-compact` always rebuilds). See [storage](docs/guide/storage.md#reclaiming-space-vacuum---compact). |
 | `delete --org O [--repo R] (--dry-run \| --yes) [--compact]` | Remove a repo, or a whole org with every repo in it, so `describe` and every query stop showing it. `--dry-run` prints what would go; without it `--yes` is required. `--compact` reclaims the space afterwards. A missing org or repo is a no-op (exit 0). On `--db` and `--server` ([details](docs/guide/storage.md#deleting-an-org-or-a-repo)). |
@@ -92,6 +92,8 @@ Languages are detected per file from the extension, the filename or a `#!` line,
 Rust (`syn`), C#, JavaScript, TypeScript, Python, Java, HTML, ASP.NET markup, SQL, shell, R, F#, Haskell, Elixir, GDScript, C, C++, Go, Scala, COBOL, RPG IV and assembly.
 
 Extensions and what each extractor finds: [docs/guide/languages.md](docs/guide/languages.md). To add one: [docs/adding-a-language.md](docs/adding-a-language.md).
+
+Library users: `graph_store::IndexOptions` is no longer `Copy` (it now holds the ADR 0015 `indexed` run); clone it instead. See [Using it as a library](docs/guide/development.md#using-it-as-a-library).
 
 ## Server mode
 

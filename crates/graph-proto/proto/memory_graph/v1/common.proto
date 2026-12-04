@@ -246,6 +246,9 @@ message RepoInfo {
   map<string, uint64> encodings = 7;
   // Files decoded lossily.
   uint64 lossy = 8;
+  // ADR 0015: the revision and extractors hash of the last completed run.
+  optional string indexed_revision = 9;
+  optional string indexed_extractors_hash = 10;
 }
 
 // graph_store::IngestStats: the outcome of indexing one file.

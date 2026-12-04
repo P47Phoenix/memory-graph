@@ -30,6 +30,11 @@ pub const CAPABILITY_SYMBOL_INFIX: &str = "symbol_infix";
 /// sends a delete, is unaffected).
 pub const CAPABILITY_DELETE: &str = "delete";
 
+/// The server capability that says it records an `Index` run's revision
+/// (`IndexHeader.revision`, ADR 0015 D4). A client sends a revision only
+/// to a server that lists it.
+pub const CAPABILITY_INDEXED_REVISION: &str = "indexed_revision";
+
 /// A parsed symbol pattern. The strings are the name bytes to match, with
 /// markers and escapes removed.
 #[derive(Debug, Clone, PartialEq, Eq)]

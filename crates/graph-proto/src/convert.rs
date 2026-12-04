@@ -510,6 +510,8 @@ impl From<RepoInfo> for pb::RepoInfo {
             open_batch: r.open_batch,
             encodings: counts_into(r.encodings),
             lossy: to_u64(r.lossy),
+            indexed_revision: r.indexed_revision,
+            indexed_extractors_hash: r.indexed_extractors_hash,
         }
     }
 }
@@ -530,6 +532,8 @@ impl TryFrom<pb::RepoInfo> for RepoInfo {
             open_batch: r.open_batch,
             encodings: counts_from("RepoInfo.encodings", r.encodings)?,
             lossy: to_usize("RepoInfo.lossy", r.lossy)?,
+            indexed_revision: r.indexed_revision,
+            indexed_extractors_hash: r.indexed_extractors_hash,
         })
     }
 }

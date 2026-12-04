@@ -416,10 +416,17 @@ pub fn scoped_queries(a: &dyn Store, b: &dyn Store, scope: &ReadScope, apply: bo
             _ => {}
         }
         let describe = a.describe_with(o, r, &opts).unwrap();
-        assert_eq!(describe, b.describe(o, r).unwrap(), "describe {what}");
+        // ADR 0015: compare without the parsing binary's hash (a server
+        // records its own for every run).
+        let portable = crate::conformance::portable;
         assert_eq!(
-            a.describe_by_scan_with(o, r, &opts).unwrap(),
-            b.describe_by_scan(o, r).unwrap(),
+            portable(describe.clone()),
+            portable(b.describe(o, r).unwrap()),
+            "describe {what}"
+        );
+        assert_eq!(
+            portable(a.describe_by_scan_with(o, r, &opts).unwrap()),
+            portable(b.describe_by_scan(o, r).unwrap()),
             "describe_by_scan {what}"
         );
         assert_eq!(

@@ -2512,6 +2512,12 @@ fn directory_batch_ingest_matches_individual_index_file() {
         let syms = symbols_json(db, &["*"]);
         let (_, toks, _) = run(&["--db", db, "search", "foo", "--json"]);
         let (_, desc, _) = run(&["--db", db, "describe", "--json"]);
+        // ADR 0015: a directory run records its extractor hash, index-file
+        // does not; the data is what is compared.
+        let mut desc: serde_json::Value = serde_json::from_str(desc.trim()).unwrap();
+        for r in desc["repos"].as_array_mut().unwrap() {
+            r.as_object_mut().unwrap().remove("indexed_extractors_hash");
+        }
         (syms, toks, desc)
     };
     assert_eq!(dump(&db_a), dump(&db_b));
@@ -3599,4 +3605,121 @@ fn auth_check_exit_codes() {
         missing.to_str().unwrap(),
     ]);
     assert!(!o.status.success());
+}
+
+/// ADR 0015 with `--db`: `index --revision` records the revision and this
+/// binary's extractors hash; `describe` (JSON and text) shows them; a run
+/// without `--revision` clears the revision and keeps the hash; an empty
+/// directory and an all-unchanged run still record; a run spread over many
+/// store batches (`--deterministic` with more files than a batch) records
+/// once, at its end.
+#[test]
+fn index_revision_is_recorded_and_described_embedded() {
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    for i in 0..300 {
+        std::fs::write(src.join(format!("f{i}.rs")), format!("fn f{i}() {{}}\n")).unwrap();
+    }
+    let db = d.path().join("g.redb").display().to_string();
+    let s = src.display().to_string();
+    let index = |dir: &str, extra: &[&str]| {
+        let mut a = vec!["--db", &db, "index", "--org", "o", "--repo", "r"];
+        a.extend_from_slice(extra);
+        a.push(dir);
+        let (ok, out, err) = run(&a);
+        assert!(ok, "{out}{err}");
+    };
+    let repo = || -> serde_json::Value {
+        let (ok, out, err) = run(&["--db", &db, "describe", "--json"]);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["repos"][0].clone()
+    };
+    // Before any recording run the fields are absent.
+    let (ok, _, err) = run(&[
+        "--db",
+        &db,
+        "index-file",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        &format!("{s}/f0.rs"),
+    ]);
+    assert!(ok, "{err}");
+    let r = repo();
+    assert!(
+        r.get("indexed_revision").is_none() && r.get("indexed_extractors_hash").is_none(),
+        "{r}"
+    );
+    index(&s, &["--revision", "37f0630c", "--deterministic"]);
+    let r = repo();
+    assert_eq!(r["indexed_revision"], "37f0630c", "{r}");
+    assert_eq!(r["open_batch"], false);
+    let hash = r["indexed_extractors_hash"].as_str().unwrap().to_string();
+    assert_eq!(hash.len(), 64, "{r}");
+    let (_, text, _) = run(&["--db", &db, "describe"]);
+    assert!(
+        text.contains(&format!("indexed: revision 37f0630c, extractors {hash}")),
+        "{text}"
+    );
+    // All unchanged: still a completed run.
+    index(&s, &["--revision", "next"]);
+    assert_eq!(repo()["indexed_revision"], "next");
+    // Without --revision: cleared, the hash stays.
+    index(&s, &[]);
+    let r = repo();
+    assert!(r.get("indexed_revision").is_none(), "{r}");
+    assert_eq!(r["indexed_extractors_hash"], hash.as_str());
+    let (_, text, _) = run(&["--db", &db, "describe"]);
+    assert!(text.contains("indexed: revision (none)"), "{text}");
+    // An empty directory records too.
+    let empty = d.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "e",
+        "--revision",
+        "e1",
+        empty.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    let (_, out, _) = run(&["--db", &db, "describe", "--repo", "e", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    // An empty run creates no repo, so there is nothing to describe (and
+    // no record is kept for it).
+    assert_eq!(v["repos"], serde_json::json!([]), "{out}");
+    // An existing repo whose run finds nothing to index still records:
+    // every file of `r` is now ignored.
+    std::fs::write(src.join(".gitignore"), "*.rs\n").unwrap();
+    index(&s, &["--revision", "ignored-all"]);
+    assert_eq!(repo()["indexed_revision"], "ignored-all");
+    // An empty or whitespace-only revision is a usage error (exit 2).
+    for rev in ["", "  \t"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_memory-graph"))
+            .args([
+                "--db",
+                &db,
+                "index",
+                "--org",
+                "o",
+                "--repo",
+                "r",
+                "--revision",
+                rev,
+                &s,
+            ])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{rev:?}: {err}");
+        assert!(err.contains("revision"), "{err}");
+    }
+    assert_eq!(repo()["indexed_revision"], "ignored-all", "nothing written");
 }

@@ -189,7 +189,12 @@ fn backslash_batch_through_server_equals_embedded() {
     };
     run(&*embedded, "/");
     run(&remote, "\\");
-    let describe = |s: &dyn Store| format!("{:?}", s.describe(None, None).unwrap());
+    let describe = |s: &dyn Store| {
+        format!(
+            "{:?}",
+            conformance::portable(s.describe(None, None).unwrap())
+        )
+    };
     assert_eq!(describe(&*embedded), describe(&remote));
     assert!(
         !describe(&remote).contains("gitignore"),
@@ -720,7 +725,7 @@ fn raw_index_rpc_honours_the_encoding_hint() {
     };
     let via_trait = |s: &dyn Store, path: &str| {
         let st = s
-            .index_bytes_opts("o", "r", path, &sjis, None, None, opts)
+            .index_bytes_opts("o", "r", path, &sjis, None, None, opts.clone())
             .unwrap();
         s.get(st.file_id).unwrap().unwrap()
     };
@@ -752,6 +757,7 @@ fn raw_index_rpc_honours_the_encoding_hint() {
                     org: "o".into(),
                     repo: "r".into(),
                     options: None,
+                    revision: None,
                 })),
             },
             pb::IndexRequest {
@@ -920,6 +926,59 @@ fn delete_needs_a_server_that_lists_the_capability() {
     }
     assert_eq!(r.describe(None, None).unwrap().len(), 2, "nothing deleted");
     r.index_bytes("old", "r", "b.rs", b"fn b() {}", None)
+        .unwrap();
+}
+
+/// ADR 0015 D4: a server lists `indexed_revision`, and the client sends a
+/// revision only to one that does. Against an older server (simulated by a
+/// hook) a recording call with a revision is refused with a `Protocol`
+/// error before anything is sent; one without a revision is sent as usual.
+#[test]
+fn a_revision_needs_a_server_that_lists_the_capability() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let rec = |rev: Option<&str>| IndexOptions {
+        indexed: Some(graph_store::IndexedRun {
+            revision: rev.map(str::to_string),
+            extractors_hash: String::new(),
+        }),
+        ..Default::default()
+    };
+    let file = BatchFile {
+        path: "a.rs",
+        bytes: b"fn a() {}",
+        language: None,
+        ..Default::default()
+    };
+    {
+        let ts = TestServer::start(&db, rust());
+        let r = connect(&ts);
+        assert!(r
+            .hello()
+            .capabilities
+            .iter()
+            .any(|c| c == graph_store::CAPABILITY_INDEXED_REVISION));
+        r.index_batch("o", "r", std::slice::from_ref(&file), rec(Some("abc")))
+            .unwrap();
+        let i = &r.describe(Some("o"), Some("r")).unwrap()[0];
+        assert_eq!(i.indexed_revision.as_deref(), Some("abc"));
+        assert_eq!(
+            i.indexed_extractors_hash.as_deref(),
+            Some(r.admin_status().unwrap().extractors_hash.as_str()),
+            "the server's own hash, not the client's"
+        );
+    }
+    let ts = TestServer::start_with(&db, rust(), |c| {
+        c.testing.without_indexed_revision = true;
+    });
+    let r = connect(&ts);
+    match r.index_batch("o", "r", std::slice::from_ref(&file), rec(Some("def"))) {
+        Err(StoreError::Protocol(m)) => assert!(m.contains("index --revision"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    let i = &r.describe(Some("o"), Some("r")).unwrap()[0];
+    assert_eq!(i.indexed_revision.as_deref(), Some("abc"), "nothing sent");
+    r.index_batch("o", "r", std::slice::from_ref(&file), rec(None))
         .unwrap();
 }
 

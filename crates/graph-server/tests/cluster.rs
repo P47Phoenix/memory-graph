@@ -2152,7 +2152,7 @@ fn degraded_tokens_only_file_replicates_identically() {
     tb.form();
     let out = tb
         .client(tb.leader())
-        .index_batch("o", "r", &files, d)
+        .index_batch("o", "r", &files, d.clone())
         .unwrap();
     assert!(out[0].as_ref().unwrap().span_warning.is_none());
     let st = out[1].as_ref().expect("degraded, not rejected");
@@ -2168,7 +2168,7 @@ fn degraded_tokens_only_file_replicates_identically() {
     let embedded =
         graph_store::open_store(&dir.path().join("e.redb"), invalid_symbol_span_extractors())
             .unwrap();
-    embedded.index_batch("o", "r", &files, d).unwrap();
+    embedded.index_batch("o", "r", &files, d.clone()).unwrap();
     tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
     for id in tb.ids() {
         assert_eq!(
@@ -3630,4 +3630,181 @@ fn health_answers_not_serving_during_the_start_up_compaction() {
     tb.client(1)
         .index_bytes("o", "r", &f.0, &f.1, None)
         .unwrap();
+}
+
+/// `IndexOptions` asking the store to record `revision` (ADR 0015); a
+/// client sends only the revision, the server records its own hash.
+fn recording(revision: &str) -> IndexOptions {
+    IndexOptions {
+        indexed: Some(graph_store::IndexedRun {
+            revision: Some(revision.into()),
+            extractors_hash: String::new(),
+        }),
+        ..Default::default()
+    }
+}
+
+fn indexed_of(s: &dyn StoreRead, org: &str, repo: &str) -> (Option<String>, Option<String>, bool) {
+    let d = s.describe(Some(org), Some(repo)).unwrap();
+    let i = d.first().expect("repo is described");
+    (
+        i.indexed_revision.clone(),
+        i.indexed_extractors_hash.clone(),
+        i.open_batch,
+    )
+}
+
+/// ADR 0015 D3: a run sent to a follower and cut into several `IndexChunk`
+/// entries is recorded once its last entry applies, on every node, with
+/// each node's own extractors hash (here all equal: one build).
+#[test]
+fn a_multi_entry_run_through_a_follower_records_on_every_node() {
+    let mut tb = ClusterTestbed::new(3, exts());
+    tb.form();
+    let leader = tb.leader();
+    let follower = tb.ids().into_iter().find(|i| *i != leader).unwrap();
+    let files: Vec<(String, Vec<u8>)> = (0..3u8)
+        .map(|i| (format!("m{i}.js"), comment_js(3 << 20, i)))
+        .collect();
+    let batch: Vec<BatchFile<'_>> = files
+        .iter()
+        .map(|(p, b)| BatchFile {
+            path: p,
+            bytes: b,
+            language: None,
+            origin: Some(ORIGIN_DIRECTORY),
+            ..Default::default()
+        })
+        .collect();
+    let before = tb.leader_last_log_index();
+    let r = tb
+        .client(follower)
+        .index_batch("o", "r", &batch, recording("rev-1"))
+        .unwrap();
+    assert!(r.iter().all(|r| r.is_ok()), "{r:?}");
+    let after = tb.leader_last_log_index();
+    assert!(
+        after >= before + 2,
+        "the run took several entries ({before} -> {after})"
+    );
+    tb.wait_applied(after, CLUSTER_WAIT);
+    let want = graph_server::extractors_hash(&graph_server::extractors::share(exts()));
+    for id in tb.ids() {
+        assert_eq!(
+            indexed_of(&tb.client(id), "o", "r"),
+            (Some("rev-1".into()), Some(want.clone()), false),
+            "node {id}"
+        );
+    }
+    // A later run without a revision clears it on every node.
+    tb.client(follower)
+        .index_batch("o", "r", &batch[..1], IndexOptions::default())
+        .unwrap();
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    for id in tb.ids() {
+        assert_eq!(
+            indexed_of(&tb.client(id), "o", "r"),
+            (None, Some(want.clone()), false),
+            "node {id}"
+        );
+    }
+}
+
+/// ADR 0015 D2/D3: an `Index` stream cut off after its first entry was
+/// proposed (the client goes away mid-stream) commits that entry, but it
+/// was not the run's last, so no node records the run: the previous record
+/// stays.
+#[test]
+fn a_run_killed_mid_stream_is_not_recorded() {
+    let mut tb = ClusterTestbed::new(3, exts());
+    tb.form();
+    let leader = tb.leader();
+    let first = small_file(0);
+    tb.client(leader)
+        .index_batch(
+            "o",
+            "r",
+            &[BatchFile {
+                path: &first.0,
+                bytes: &first.1,
+                language: None,
+                origin: Some(ORIGIN_DIRECTORY),
+                ..Default::default()
+            }],
+            recording("old"),
+        )
+        .unwrap();
+    let before = tb.leader_last_log_index();
+    let ep = tb.node(leader).endpoint();
+    let (tx, rx) = tokio::sync::mpsc::channel::<graph_proto::pb::IndexRequest>(4);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let call = rt.spawn(async move {
+        let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut c = graph_proto::pb::write_client::WriteClient::with_interceptor(
+            ch,
+            graph_proto::SendVersion,
+        );
+        c.index(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .map(|r| r.into_inner())
+    });
+    use graph_proto::pb;
+    let file = |p: &str, bytes: Vec<u8>| pb::IndexRequest {
+        msg: Some(pb::index_request::Msg::File(pb::FileBytes {
+            path: p.into(),
+            bytes,
+            ..Default::default()
+        })),
+    };
+    rt.block_on(async {
+        tx.send(pb::IndexRequest {
+            msg: Some(pb::index_request::Msg::Header(pb::IndexHeader {
+                org: "o".into(),
+                repo: "r".into(),
+                options: None,
+                revision: Some("new".into()),
+            })),
+        })
+        .await
+        .unwrap();
+        // Two files over half the entry cap: the second one closes the
+        // first entry, which is proposed while the stream stays open.
+        tx.send(file("a.js", comment_js(5 << 20, 1))).await.unwrap();
+        tx.send(file("b.js", comment_js(5 << 20, 2))).await.unwrap();
+    });
+    poll_until("the first entry is proposed", || {
+        tb.leader_last_log_index() > before
+    });
+    // The client goes away: the call is cancelled, the stream never ends
+    // cleanly, so the server proposes no last entry.
+    call.abort();
+    drop(rt);
+    drop(tx);
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    for id in tb.ids() {
+        let c = tb.client(id);
+        assert!(
+            c.file_tokens("o", "r", "a.js").unwrap().is_some(),
+            "node {id}: the proposed entry committed"
+        );
+        assert!(
+            c.file_tokens("o", "r", "b.js").unwrap().is_none(),
+            "node {id}"
+        );
+        let (rev, hash, open) = indexed_of(&c, "o", "r");
+        assert_eq!(
+            rev.as_deref(),
+            Some("old"),
+            "node {id}: the run is not recorded"
+        );
+        assert!(hash.is_some() && !open, "node {id}");
+    }
 }
