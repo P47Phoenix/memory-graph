@@ -1576,7 +1576,39 @@ fn a_write_to_a_follower_is_one_trace_across_three_processes() {
         ..Default::default()
     };
     let guard = telemetry::init(&cfg).unwrap().expect("traces on");
-    let subscriber = tracing_subscriber::registry().with(telemetry::tracing_layer(&guard).unwrap());
+    let subscriber = tracing::Dispatch::new(
+        tracing_subscriber::registry().with(telemetry::tracing_layer(&guard).unwrap()),
+    );
+    // #389: tracing caches each callsite's interest globally, and while only
+    // one dispatcher is registered (tracing-core's `Rebuilder::JustOne`) it
+    // computes that interest from the *registering thread's* default, not
+    // from the registered list. Other tests in this binary run in parallel
+    // with no subscriber; when one of them reaches graph-client's `client`
+    // span first, the callsite is cached as "never" and the span is never
+    // created here either (the trace went test -> node 2's rpc with no client
+    // span between). A second live dispatcher makes every registration ask
+    // all registered dispatchers, this test's included.
+    let _second_dispatcher = tracing::Dispatch::new(tracing_subscriber::registry());
+    let flush = || guard.tracer_provider().unwrap().force_flush().unwrap();
+    // #389: the test process's exporter opens its OTLP connection lazily,
+    // and a batch lost on that first, cold export is not retried. Warm it
+    // up with a throwaway span before the write, so the spans under test
+    // go over a connection known to work.
+    tracing::dispatcher::with_default(&subscriber, || {
+        tracing::info_span!(target: "graph_cli_e2e", "warmup").in_scope(|| {});
+    });
+    let mut warm = false;
+    let warm_until = Instant::now() + WAIT;
+    while !warm && Instant::now() < warm_until {
+        flush();
+        warm = collector
+            .wait_spans(Duration::from_millis(500), |all| {
+                all.iter().any(|s| s.name == "warmup")
+            })
+            .iter()
+            .any(|s| s.name == "warmup");
+    }
+    assert!(warm, "test exporter never reached the collector");
     let endpoint = collector.endpoint();
     let otlp = [
         "--otlp-endpoint",
@@ -1610,7 +1642,7 @@ fn a_write_to_a_follower_is_one_trace_across_three_processes() {
     assert_eq!(n1.leader(), Some(1));
 
     // The write, sent to node 2 (a follower) inside the test's span.
-    let (trace, test_span_id) = tracing::subscriber::with_default(subscriber, || {
+    let (trace, test_span_id) = tracing::dispatcher::with_default(&subscriber, || {
         use opentelemetry::trace::TraceContextExt;
         use tracing_opentelemetry::OpenTelemetrySpanExt;
         let root = tracing::info_span!(target: "graph_cli_e2e", "test");
@@ -1624,9 +1656,6 @@ fn a_write_to_a_follower_is_one_trace_across_three_processes() {
             .unwrap();
         (sc.trace_id().to_string(), sc.span_id().to_string())
     });
-    // This process's spans (the caller's and the client's) ended above:
-    // send them now rather than on the batch schedule.
-    guard.tracer_provider().unwrap().force_flush().unwrap();
     // A call on node 3 too, so its own spans are exported.
     assert!(n3.status().is_some());
 
@@ -1636,7 +1665,7 @@ fn a_write_to_a_follower_is_one_trace_across_three_processes() {
     let is_write_on = |s: &CollectedSpan, node: u64| {
         is_rpc_on(s, node) && s.attr("rpc.method") == Some("IndexFile")
     };
-    let spans = collector.wait_spans(WAIT, |all| {
+    let complete = |all: &[CollectedSpan]| {
         let t: Vec<_> = all.iter().filter(|s| s.trace_id == trace).collect();
         let leader_rpc = t.iter().find(|s| is_write_on(s, 1));
         leader_rpc.is_some_and(|r| {
@@ -1646,13 +1675,41 @@ fn a_write_to_a_follower_is_one_trace_across_three_processes() {
             && t.iter().any(|s| is_write_on(s, 2))
             && t.iter().any(|s| s.name == "forward")
             && all.iter().any(|s| is_rpc_on(s, n3_id))
-    });
+    };
+    // This process's spans (the caller's and the client's) ended above:
+    // flush them now rather than on the batch schedule, and again while
+    // waiting, so nothing sits in this process's batch queue.
+    let until = Instant::now() + WAIT;
+    let spans = loop {
+        flush();
+        let spans = collector.wait_spans(Duration::from_millis(500), complete);
+        if complete(&spans) || Instant::now() >= until {
+            break spans;
+        }
+    };
     let t: Vec<_> = spans.iter().filter(|s| s.trace_id == trace).collect();
+    // On a miss, say what came from this process (its resource has no
+    // host.name and no node id) and which traces arrived at all.
+    let diagnostics = || {
+        let local: Vec<_> = spans
+            .iter()
+            .filter(|s| {
+                !s.resource.contains_key("host.name")
+                    && !s.resource.contains_key("service.instance.id")
+            })
+            .map(|s| (s.name.as_str(), s.trace_id.as_str()))
+            .collect();
+        let traces: std::collections::BTreeSet<_> =
+            spans.iter().map(|s| s.trace_id.as_str()).collect();
+        format!(
+            "expected trace {trace}; test-process spans received: {local:?}; trace ids received: {traces:?}"
+        )
+    };
     let find = |what: &str, f: &dyn Fn(&CollectedSpan) -> bool| {
         t.iter()
             .copied()
             .find(|s| f(s))
-            .unwrap_or_else(|| panic!("{what} in the trace: {t:#?}"))
+            .unwrap_or_else(|| panic!("{what} in the trace: {t:#?}\n{}", diagnostics()))
     };
     let client = find("the client span", &|s| s.name == "client");
     assert_eq!(
