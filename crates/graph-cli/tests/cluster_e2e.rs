@@ -1589,24 +1589,24 @@ fn a_write_to_a_follower_is_one_trace_across_three_processes() {
     // span between). A second live dispatcher makes every registration ask
     // all registered dispatchers, this test's included.
     let _second_dispatcher = tracing::Dispatch::new(tracing_subscriber::registry());
-    let flush = || guard.tracer_provider().unwrap().force_flush().unwrap();
-    // #389: the test process's exporter opens its OTLP connection lazily,
-    // and a batch lost on that first, cold export is not retried. Warm it
-    // up with a throwaway span before the write, so the spans under test
-    // go over a connection known to work.
+    // A failed flush (say, a cold first export) is retried by the loops
+    // below, not a panic.
+    let flush = || {
+        let _ = guard.tracer_provider().unwrap().force_flush();
+    };
+    // Belt and braces next to the root cause above: the test process's
+    // exporter opens its OTLP connection lazily, and a batch on that first,
+    // cold export may be lost. Warm it up with a throwaway span before the
+    // write, so the spans under test go over a connection known to work.
     tracing::dispatcher::with_default(&subscriber, || {
         tracing::info_span!(target: "graph_cli_e2e", "warmup").in_scope(|| {});
     });
+    let warmed = |all: &[CollectedSpan]| all.iter().any(|s| s.name == "warmup");
     let mut warm = false;
     let warm_until = Instant::now() + WAIT;
     while !warm && Instant::now() < warm_until {
         flush();
-        warm = collector
-            .wait_spans(Duration::from_millis(500), |all| {
-                all.iter().any(|s| s.name == "warmup")
-            })
-            .iter()
-            .any(|s| s.name == "warmup");
+        warm = warmed(&collector.wait_spans(Duration::from_millis(500), warmed));
     }
     assert!(warm, "test exporter never reached the collector");
     let endpoint = collector.endpoint();
@@ -1688,8 +1688,11 @@ fn a_write_to_a_follower_is_one_trace_across_three_processes() {
         }
     };
     let t: Vec<_> = spans.iter().filter(|s| s.trace_id == trace).collect();
-    // On a miss, say what came from this process (its resource has no
-    // host.name and no node id) and which traces arrived at all.
+    // On a miss, say what came from this process and how many traces
+    // arrived. This process's resource has neither host.name nor
+    // service.instance.id: it was resolved from `NodeIdentity::default()`
+    // with an empty environment and never gets `set_node_identity` (only
+    // `serve` does), so it carries just service.name and service.version.
     let diagnostics = || {
         let local: Vec<_> = spans
             .iter()
@@ -1702,7 +1705,8 @@ fn a_write_to_a_follower_is_one_trace_across_three_processes() {
         let traces: std::collections::BTreeSet<_> =
             spans.iter().map(|s| s.trace_id.as_str()).collect();
         format!(
-            "expected trace {trace}; test-process spans received: {local:?}; trace ids received: {traces:?}"
+            "expected trace {trace}; test-process spans received: {local:?}; {} trace ids received",
+            traces.len()
         )
     };
     let find = |what: &str, f: &dyn Fn(&CollectedSpan) -> bool| {
