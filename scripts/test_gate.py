@@ -58,6 +58,32 @@ with tempfile.TemporaryDirectory() as d:
     write(f"{d}/denied/src/lib.rs", "")
     r = run(f"{d}/denied", {"C_DEPS_EXCEPTIONS": f"{d}/none.txt"})
     assert r.returncode == 1 and "libz-sys" in r.stdout and "deny-listed" in r.stdout, r.stdout + r.stderr
+    # Issue #104: a deny-listed crate kept in `cargo metadata`'s resolve only by a weak
+    # feature (`alloc = ["ring?/alloc"]`, as in rustls-webpki) is never built: not flagged.
+    write(f"{d}/ring/Cargo.toml", '[package]\nname="ring"\nversion="0.1.0"\nedition="2021"\n[features]\nalloc=[]\n')
+    write(f"{d}/ring/src/lib.rs", "")
+    write(f"{d}/webpki/Cargo.toml", '[package]\nname="webpki"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nring={path="../ring",optional=true}\n[features]\ndefault=["alloc"]\nalloc=["ring?/alloc"]\nring=["dep:ring"]\n')
+    write(f"{d}/webpki/src/lib.rs", "")
+    write(f"{d}/weak/Cargo.toml", '[package]\nname="weak"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nwebpki={path="../webpki"}\n')
+    write(f"{d}/weak/src/lib.rs", "")
+    r = run(f"{d}/weak", args=["--list"])
+    assert r.returncode == 0 and "checked 1 dependencies" in r.stdout and "crate: ring" not in r.stdout, r.stdout + r.stderr
+    # The same crate, activated through the feature, still fails by name.
+    write(f"{d}/strong/Cargo.toml", '[package]\nname="strong"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nwebpki={path="../webpki",features=["ring"]}\n')
+    write(f"{d}/strong/src/lib.rs", "")
+    r = run(f"{d}/strong")
+    assert r.returncode == 1 and "ring 0.1.0: deny-listed" in r.stdout and "all targets" in r.stdout, r.stdout + r.stderr
+    # A crate whose build script uses `cc` (no `links` key) is still flagged; the
+    # stand-in `cc` is never compiled since the gate only resolves, never builds.
+    write(f"{d}/cc/Cargo.toml", '[package]\nname="cc"\nversion="1.0.0"\nedition="2021"\n')
+    write(f"{d}/cc/src/lib.rs", "")
+    write(f"{d}/cbuild/Cargo.toml", '[package]\nname="cbuild"\nversion="0.1.0"\nedition="2021"\nbuild="build.rs"\n[build-dependencies]\ncc={path="../cc"}\n')
+    write(f"{d}/cbuild/build.rs", "fn main(){}\n")
+    write(f"{d}/cbuild/src/lib.rs", "")
+    write(f"{d}/uses-c/Cargo.toml", '[package]\nname="uses-c"\nversion="0.1.0"\nedition="2021"\n[dependencies]\ncbuild={path="../cbuild"}\n')
+    write(f"{d}/uses-c/src/lib.rs", "")
+    r = run(f"{d}/uses-c")
+    assert r.returncode == 1 and "cbuild 0.1.0: build.rs uses cc" in r.stdout, r.stdout + r.stderr
 
 # The workspace itself must not pull a deny-listed crate on any platform
 # (`cargo tree -i` inverts the tree). Absent means: cargo refuses the spec with
