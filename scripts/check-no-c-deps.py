@@ -15,9 +15,13 @@ Activated crates only (issue #104): `cargo metadata`'s `resolve` keeps a crate t
 reachable only through a weak dependency feature (`feat = ["dep?/feat"]`, e.g.
 rustls-webpki's `alloc = ["ring?/alloc"]`) even when nothing turns `dep` on, so it is
 never compiled. The crates checked per target are therefore the ones listed by
-`cargo tree --workspace -e normal,build,dev --target <triple> --prefix none -f '{p}'`:
-that is cargo's own feature resolver (resolver 2, weak `?` semantics, per-target feature
-unification), so it names exactly what building and testing the workspace compiles.
+`cargo tree --workspace --all-features -e normal,build,dev --target <triple> --prefix none
+-f '{p}'`: that is cargo's own feature resolver (resolver 2, weak `?` semantics, per-target
+feature unification). `--all-features` over-approximates on purpose, so a C crate behind
+an off-by-default workspace feature is still checked; a weak `?` edge is still not
+followed unless some feature turns the dependency on. The parse fails closed: an
+unparseable tree line, a workspace member missing from a target's tree, or a tree crate
+no target's metadata knows all exit with an error.
 Re-implementing feature resolution over the metadata (`dep:`, `?/`, renames, default
 features, unification) was rejected as easy to get subtly wrong. `cargo metadata` still
 supplies each crate's facts (links key, build script, build deps); the tree's
@@ -52,7 +56,7 @@ TARGETS = [
 
 ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 ap.add_argument("--manifest-path", help="Cargo.toml to resolve (default: current directory)")
-ap.add_argument("--list", action="store_true", help="print every checked crate")
+ap.add_argument("--list", action="store_true", help="print every checked (non-workspace) crate")
 args = ap.parse_args()
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -63,7 +67,7 @@ if os.path.exists(exc_file):
 
 
 def metadata(target):
-    cmd = ["cargo", "metadata", "--format-version", "1", "--filter-platform", target]
+    cmd = ["cargo", "metadata", "--format-version", "1", "--all-features", "--filter-platform", target]
     if args.manifest_path:
         cmd += ["--manifest-path", args.manifest_path]
     try:
@@ -72,33 +76,43 @@ def metadata(target):
         sys.exit(f"cargo metadata failed for {target} (is Cargo.lock up to date?):\n" + e.stderr.decode())
 
 
-def activated(target, by_name_version):
-    """Package ids cargo compiles for the workspace on `target` (see the docstring)."""
-    cmd = ["cargo", "tree", "--workspace", "-e", "normal,build,dev", "--target", target,
-           "--prefix", "none", "-f", "{p}"]
-    if args.manifest_path:
-        cmd += ["--manifest-path", args.manifest_path]
-    try:
-        out = subprocess.check_output(cmd, stderr=subprocess.PIPE, text=True)
-    except subprocess.CalledProcessError as e:
-        sys.exit(f"cargo tree failed for {target}:\n" + e.stderr)
-    ids = set()
+TREE_LINE = re.compile(r"(\S+) v(\S+)(?: \(.*\))?$")
+
+
+def tree_crates(target):
+    """(name, version) pairs `cargo tree` lists for the workspace on `target`. Fails closed
+    on any line it cannot parse. C_DEPS_TREE_OUTPUT (tests only) names a file read
+    instead of running cargo tree."""
+    fake = os.environ.get("C_DEPS_TREE_OUTPUT")
+    if fake:
+        out = open(fake).read()
+    else:
+        cmd = ["cargo", "tree", "--workspace", "--all-features", "-e", "normal,build,dev",
+               "--target", target, "--prefix", "none", "-f", "{p}"]
+        if args.manifest_path:
+            cmd += ["--manifest-path", args.manifest_path]
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.PIPE, text=True)
+        except subprocess.CalledProcessError as e:
+            sys.exit(f"cargo tree failed for {target}:\n" + e.stderr)
+    crates = set()
     for line in out.splitlines():
-        m = re.match(r"(\S+) v(\S+)", line.strip())
-        if not m:
+        if not line.strip():
             continue
-        # A crate missing from this target's metadata is a host-only dependency of a
-        # proc-macro/build script as resolved on the machine running the gate; it is
-        # skipped so the result does not depend on that machine (as before #104).
-        ids |= by_name_version.get((m.group(1), m.group(2)), set())
-    return ids
+        m = TREE_LINE.match(line.strip())
+        if not m:
+            sys.exit(f"cannot parse cargo tree line for {target}: {line!r}")
+        crates.add((m.group(1), m.group(2)))
+    return crates
 
 
 print("targets: " + ", ".join(TARGETS))
 packages, workspace, per_target = {}, set(), {}
+known, tree_seen = set(), set()
 for target in TARGETS:
     meta = metadata(target)
-    workspace |= set(meta["workspace_members"])
+    members = set(meta["workspace_members"])
+    workspace |= members
     ids = set()
     for p in meta["packages"]:
         # `packages` lists every crate in the lockfile; `resolve` is the
@@ -109,7 +123,23 @@ for target in TARGETS:
     by_name_version = {}
     for p in meta["packages"]:
         by_name_version.setdefault((p["name"], p["version"]), set()).add(p["id"])
-    per_target[target] = ids & resolved & activated(target, by_name_version)
+    known |= set(by_name_version)
+    crates = tree_crates(target)
+    tree_seen |= crates
+    # A crate missing from this target's metadata is a host-only dependency of a
+    # proc-macro/build script as resolved on the machine running the gate; it is
+    # skipped for this target so the result does not depend on that machine.
+    active = set().union(*(by_name_version.get(c, set()) for c in crates))
+    missing = members - active
+    if missing:
+        sys.exit(f"cargo tree output for {target} lacks workspace members "
+                 f"{sorted(packages[m]['name'] for m in missing)}; cannot trust its parse")
+    per_target[target] = ids & resolved & active
+
+unknown = tree_seen - known
+if unknown:
+    sys.exit("cargo tree listed crates no target's cargo metadata knows: "
+             + ", ".join(f"{n} {v}" for n, v in sorted(unknown)))
 
 union = set().union(*per_target.values())
 checked, bad, used = 0, [], []
