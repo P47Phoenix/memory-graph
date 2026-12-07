@@ -1290,6 +1290,10 @@ impl Auth {
     /// Re-read both files now; returns what happened to (tokens, secret).
     /// A file that cannot be read or validated keeps the loaded set.
     pub fn reload_now(&self) -> (Option<Reload>, Option<Reload>) {
+        // The TLS files (ADR 0016 D3) reload with the auth files.
+        if let Some(t) = &self.tls {
+            t.reload_now();
+        }
         let tokens = self.tokens.as_ref().map(Source::reload);
         // `mg_authz_reload_total{result}` counts the token/policy pair only.
         if self.policies_on() {
@@ -1343,9 +1347,6 @@ impl Auth {
                 let me2 = Arc::clone(&me);
                 let _ = tokio::task::spawn_blocking(move || {
                     me2.reload_now();
-                    if let Some(t) = &me2.tls {
-                        t.reload_now();
-                    }
                 })
                 .await;
             }

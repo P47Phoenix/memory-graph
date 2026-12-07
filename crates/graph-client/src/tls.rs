@@ -784,60 +784,67 @@ impl tower_service::Service<Uri> for Connector {
 
 async fn dial(tcp: TcpStream, tls: Option<(TlsClient, String)>) -> io::Result<ClientStream> {
     let Some((t, name)) = tls else {
-        return Ok(ClientStream::Plain(Sniff::plain_checked(tcp).await?));
+        let s = Primed::prime(Sniff::new(tcp, None)).await.map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidData {
+                io_tls(TlsFailure::ServerSpeaksTls)
+            } else {
+                e
+            }
+        })?;
+        return Ok(ClientStream::Plain(s));
     };
     let server_name =
         ServerName::try_from(name.clone()).map_err(|_| io_tls(TlsFailure::BadName(name)))?;
     let first = Arc::new(AtomicU16::new(0));
-    let watched = Sniff::watching(tcp, Arc::clone(&first));
-    match tokio_rustls::TlsConnector::from((t.config)())
+    let watched = Sniff::new(tcp, Some(Arc::clone(&first)));
+    let handshake_failed = |e: io::Error| {
+        let b = first.load(Ordering::Relaxed);
+        // TLS records start with content type 20..=23.
+        if b != 0 && !(0x114..=0x117).contains(&b) {
+            return io_tls(TlsFailure::ServerSpeaksPlaintext);
+        }
+        match e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
+            Some(r) => io_tls(TlsFailure::Handshake(r.clone())),
+            None => e,
+        }
+    };
+    let s = tokio_rustls::TlsConnector::from((t.config)())
         .connect(server_name, watched)
         .await
-    {
-        Ok(s) => Ok(ClientStream::Tls(Box::new(s))),
-        Err(e) => {
-            let b = first.load(Ordering::Relaxed);
-            // TLS records start with content type 20..=23.
-            if b != 0 && !(0x114..=0x117).contains(&b) {
-                return Err(io_tls(TlsFailure::ServerSpeaksPlaintext));
-            }
-            match e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
-                Some(r) => Err(io_tls(TlsFailure::Handshake(r.clone()))),
-                None => Err(e),
-            }
-        }
-    }
+        .map_err(&handshake_failed)?;
+    // In TLS 1.3 a server refuses a client certificate (or the lack of
+    // one) only after the client finished its side of the handshake: the
+    // alert arrives with the first read. Prime the connection so that
+    // refusal fails the connect, typed, rather than a later h2 read.
+    let s = Primed::prime(s).await.map_err(handshake_failed)?;
+    Ok(ClientStream::Tls(Box::new(s)))
 }
 
 /// The HTTP/2 client connection preface (RFC 9113 3.4).
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-/// A TCP stream that looks at the first byte the server sends.
-///
-/// * Plaintext ([`Sniff::plain_checked`]): the connector sends the HTTP/2
-///   preface itself and reads the server's first byte before handing the
-///   stream to hyper (which then writes the preface again; those bytes are
-///   swallowed, and the byte read is replayed). A TLS record there (an
-///   alert, or a handshake) fails the *connect* with
-///   [`TlsFailure::ServerSpeaksTls`]: failing a later read would lose the
-///   type, since h2 keeps an I/O error only as its kind and text.
-/// * TLS ([`Sniff::watching`]): the first byte goes to a slot, so a failed
-///   handshake against a plaintext server says so.
-pub struct Sniff {
-    inner: TcpStream,
-    /// TLS mode: where the first byte goes (`0x100 | byte`).
-    first: Option<Arc<AtomicU16>>,
-    seen: bool,
-    /// Plaintext mode: the byte read before hyper had the stream.
+/// A connection the connector has already spoken on: it sent the HTTP/2
+/// preface and read the server's first byte, so a server that answers in
+/// the wrong protocol (or refuses the client's certificate) fails the
+/// *connect*, with its type. A failed read inside hyper would lose it:
+/// h2 keeps an I/O error only as its kind and text. Hyper then writes the
+/// preface again (those bytes are swallowed) and reads the byte replayed.
+pub struct Primed<S> {
+    inner: S,
+    /// The byte read before hyper had the stream.
     pending: Option<u8>,
-    /// Plaintext mode: how much of hyper's own preface is still to swallow.
+    /// How much of hyper's own preface is still to swallow.
     skip_write: usize,
 }
 
-impl Sniff {
-    async fn plain_checked(mut inner: TcpStream) -> io::Result<Self> {
+impl<S: AsyncRead + AsyncWrite + Unpin> Primed<S> {
+    /// Send the preface and read the first byte. A plaintext peer's first
+    /// byte that starts a TLS record (an alert or a handshake) is
+    /// `InvalidData`.
+    async fn prime(mut inner: S) -> io::Result<Self> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         inner.write_all(H2_PREFACE).await?;
+        inner.flush().await?;
         let mut b = [0u8; 1];
         let n = inner.read(&mut b).await?;
         if n == 0 {
@@ -846,60 +853,13 @@ impl Sniff {
                 "the server closed the connection before it answered",
             ));
         }
-        if b[0] == 0x15 || b[0] == 0x16 {
-            return Err(io_tls(TlsFailure::ServerSpeaksTls));
-        }
         Ok(Self {
             inner,
-            first: None,
-            seen: true,
             pending: Some(b[0]),
             skip_write: H2_PREFACE.len(),
         })
     }
 
-    fn watching(inner: TcpStream, first: Arc<AtomicU16>) -> Self {
-        Self {
-            inner,
-            first: Some(first),
-            seen: false,
-            pending: None,
-            skip_write: 0,
-        }
-    }
-}
-
-impl AsyncRead for Sniff {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if let Some(b) = self.pending {
-            if buf.remaining() == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            buf.put_slice(&[b]);
-            self.pending = None;
-            return Poll::Ready(Ok(()));
-        }
-        let before = buf.filled().len();
-        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = r {
-            if !self.seen {
-                if let Some(&b) = buf.filled().get(before) {
-                    self.seen = true;
-                    if let Some(f) = &self.first {
-                        f.store(0x100 | u16::from(b), Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-        r
-    }
-}
-
-impl Sniff {
     /// Swallow the part of `b` that is hyper's copy of the preface already
     /// sent; `Some(n)` when `n` bytes were swallowed.
     fn swallow(&mut self, b: &[u8]) -> Option<usize> {
@@ -914,7 +874,24 @@ impl Sniff {
     }
 }
 
-impl AsyncWrite for Sniff {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Primed<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(b) = self.pending {
+            if buf.remaining() > 0 {
+                buf.put_slice(&[b]);
+                self.pending = None;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Primed<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
         if let Some(n) = self.swallow(b) {
             return Poll::Ready(Ok(n));
@@ -943,10 +920,81 @@ impl AsyncWrite for Sniff {
     }
 }
 
+/// A TCP stream that records the first byte the server sends (TLS mode:
+/// a failed handshake against a plaintext server says so); a plaintext
+/// connection reports a TLS record there as `InvalidData`.
+pub struct Sniff {
+    inner: TcpStream,
+    /// Where the first byte goes (`0x100 | byte`), TLS mode.
+    first: Option<Arc<AtomicU16>>,
+    seen: bool,
+}
+
+impl Sniff {
+    fn new(inner: TcpStream, first: Option<Arc<AtomicU16>>) -> Self {
+        Self {
+            inner,
+            first,
+            seen: false,
+        }
+    }
+}
+
+impl AsyncRead for Sniff {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = r {
+            if !self.seen {
+                if let Some(&b) = buf.filled().get(before) {
+                    self.seen = true;
+                    match &self.first {
+                        Some(f) => f.store(0x100 | u16::from(b), Ordering::Relaxed),
+                        None if b == 0x15 || b == 0x16 => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "the server speaks TLS",
+                            )));
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        r
+    }
+}
+
+impl AsyncWrite for Sniff {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, b)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 /// What the [`Connector`] hands tonic: plaintext or TLS over TCP.
 pub enum ClientStream {
-    Plain(Sniff),
-    Tls(Box<tokio_rustls::client::TlsStream<Sniff>>),
+    Plain(Primed<Sniff>),
+    Tls(Box<Primed<tokio_rustls::client::TlsStream<Sniff>>>),
 }
 
 impl AsyncRead for ClientStream {

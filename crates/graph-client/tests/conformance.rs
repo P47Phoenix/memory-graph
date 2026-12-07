@@ -67,6 +67,51 @@ fn remote_store_passes_conformance_suite() {
     conformance::run_all(&remote_harness);
 }
 
+/// ADR 0016 D10: the same suite through a TLS server and client.
+#[test]
+fn tls_remote_store_passes_conformance_suite() {
+    fn fx(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/tls")
+            .join(name)
+    }
+    let harness = || {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("g.redb");
+        let server: Arc<Mutex<Option<TestServer>>> = Arc::new(Mutex::new(None));
+        let s2 = Arc::clone(&server);
+        Harness {
+            open: Box::new(move |ex| {
+                let mut g = s2.lock().unwrap();
+                if let Some(mut old) = g.take() {
+                    old.stop();
+                }
+                let ts = TestServer::start_with(&db, ex, |cfg| {
+                    cfg.tls = Some(graph_server::tls::TlsConfig::new(
+                        fx("server-p256.crt"),
+                        fx("server-p256.TEST-ONLY.key"),
+                    ))
+                });
+                let mut cfg = ClientConfig::new(format!("https://{}", ts.endpoint()));
+                cfg.tls = Some(
+                    graph_client::tls::TlsClient::from_options(&graph_client::tls::TlsOptions {
+                        ca: Some(fx("ca-p256.crt")),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                );
+                let store = RemoteStore::connect(cfg)?;
+                *g = Some(ts);
+                Ok(Box::new(store) as Box<dyn Store>)
+            }),
+            exclusive: false,
+            accepts_remote_prepared: true,
+            guard: Some(Box::new((d, server))),
+        }
+    };
+    conformance::run_all(&harness);
+}
+
 #[test]
 fn remote_matches_embedded_differential() {
     let d = tempfile::tempdir().unwrap();

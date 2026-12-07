@@ -1594,6 +1594,24 @@ impl pb::admin_server::Admin for AdminService {
 mod tests {
     use super::check_moved_member_cluster;
 
+    /// ADR 0016 D6: a joiner whose TLS mode differs from the cluster's is
+    /// refused with a typed, terminal `Tls` error naming the fix.
+    #[test]
+    fn a_join_across_tls_modes_is_refused() {
+        use super::tls_mismatch;
+        use graph_store::StoreError;
+        assert!(tls_mismatch(true, true).is_none());
+        assert!(tls_mismatch(false, false).is_none());
+        match tls_mismatch(true, false) {
+            Some(StoreError::Tls(m)) => assert!(m.contains("--tls-cert"), "{m}"),
+            e => panic!("{e:?}"),
+        }
+        match tls_mismatch(false, true) {
+            Some(StoreError::Tls(m)) => assert!(m.contains("plaintext"), "{m}"),
+            e => panic!("{e:?}"),
+        }
+    }
+
     /// Issue #260: the transfer catch-up wait tracks the election config,
     /// with the old 10 s as its floor; the worst case is pinned.
     #[test]
