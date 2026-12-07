@@ -3577,7 +3577,10 @@ fn a_restart_compacts_a_raft_log_left_sparse_above_the_cap() {
     // compaction keeps most of it.
     assert!(
         after + (1 << 20) <= before && after.saturating_sub(floor) <= (before - floor) / 2,
-        "compacted at start-up: {before} B -> {after} B (empty log {floor} B)"
+        "compacted at start-up: {before} B -> {after} B (empty log {floor} B; \
+         needs after <= {} B and excess <= {} B)",
+        before - (1 << 20),
+        (before - floor) / 2
     );
     assert_eq!(tb.client(1).count_nodes(NodeKind::File).unwrap(), files);
 }
