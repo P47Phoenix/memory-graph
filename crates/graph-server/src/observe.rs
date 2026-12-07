@@ -35,7 +35,7 @@ pub const DURATION_BUCKETS: [f64; 14] = [
 ];
 
 /// Every metric family `/metrics` exports (the contract).
-pub const METRIC_NAMES: [&str; 42] = [
+pub const METRIC_NAMES: [&str; 43] = [
     "mg_raft_term",
     "mg_raft_leader_id",
     "mg_raft_role",
@@ -53,6 +53,7 @@ pub const METRIC_NAMES: [&str; 42] = [
     "mg_rpc_total",
     "mg_writes_forwarded_total",
     "mg_auth_refusals_total",
+    "mg_tls_handshake_failures_total",
     "mg_authz_decisions_total",
     "mg_authz_policies",
     "mg_authz_reload_total",
@@ -712,6 +713,14 @@ fn cluster_families(ctx: &Ctx) -> Vec<MetricFamily> {
     for (reason, n) in ctx.auth.refusal_counts() {
         refusals.push(vec![("reason", reason.into())], SampleValue::Int(n));
     }
+    let mut tls_failures = MetricFamily::new(
+        "mg_tls_handshake_failures_total",
+        MetricKind::Counter,
+        TLS_FAILURES_HELP,
+    );
+    for (reason, n) in ctx.auth.tls_failure_counts() {
+        tls_failures.push(vec![("reason", reason.into())], SampleValue::Int(n));
+    }
     let mut decisions = MetricFamily::new(
         "mg_authz_decisions_total",
         MetricKind::Counter,
@@ -738,6 +747,7 @@ fn cluster_families(ctx: &Ctx) -> Vec<MetricFamily> {
             SampleValue::Int(ctx.fwd.forwarded_total()),
         ),
         refusals,
+        tls_failures,
         decisions,
         gauge(
             "mg_authz_policies",
@@ -755,6 +765,10 @@ fn cluster_families(ctx: &Ctx) -> Vec<MetricFamily> {
         mcp,
     ]
 }
+
+/// Help text of `mg_tls_handshake_failures_total` (ADR 0016 D7), shared
+/// with the golden renderer.
+pub const TLS_FAILURES_HELP: &str = "TLS handshakes this node's listeners dropped (ADR 0016), by reason (timeout, plaintext, certificate, handshake, overload); zero without --tls-cert.";
 
 /// Help texts of the `mg_authz_*` families (ADR 0013 D9), shared with the
 /// golden renderer.

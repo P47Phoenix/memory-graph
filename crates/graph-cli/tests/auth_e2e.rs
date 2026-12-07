@@ -277,13 +277,21 @@ fn a_readable_token_file_is_warned_about() {
 }
 
 #[test]
-fn https_servers_are_refused() {
+fn an_unreadable_tls_ca_exits_10() {
+    // ADR 0016: https:// is accepted now; a CA file that cannot be read is
+    // a TLS configuration error (exit 10) before anything is dialled.
     let o = cmd()
-        .args(["--server", "https://example.invalid:443", "describe"])
+        .args([
+            "--server",
+            "https://127.0.0.1:1",
+            "--tls-ca",
+            "no-such-ca.crt",
+            "describe",
+        ])
         .output()
         .unwrap();
-    assert!(!o.status.success());
-    assert!(text(&o).contains("TLS"), "{}", text(&o));
+    assert_eq!(o.status.code(), Some(10), "{}", text(&o));
+    assert!(text(&o).contains("no-such-ca.crt"), "{}", text(&o));
 }
 
 #[test]

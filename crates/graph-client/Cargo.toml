@@ -21,6 +21,16 @@ tracing.workspace = true
 # service over tonic's channel (both already in the tree).
 zeroize = "1"
 tower-service.workspace = true
+# TLS on the wire (ADR 0016): the one connector every client goes through.
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pure.workspace = true
+# Checks a key against its certificate (sign, then verify with the leaf's
+# public key: rustls-pure keys do not expose theirs). Already in the tree
+# through rustls, same version, no default features.
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
+webpki-roots.workspace = true
+hyper-util.workspace = true
 
 [dev-dependencies]
 # rpc_bench --otlp: the OpenTelemetry layer in the bench's subscriber.

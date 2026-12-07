@@ -64,7 +64,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tonic::service::interceptor::InterceptedService;
 use tonic::service::Interceptor;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 
 /// Soft cap on the entry bytes of one `AppendEntries` RPC: more entries
 /// than fit are answered locally with `PayloadTooLarge` and openraft sends
@@ -227,12 +227,22 @@ impl NetStats {
 /// waiting, as before this check existed; it is never a wrong answer.
 #[derive(Clone, Default)]
 pub struct Prober {
+    /// How peers are dialled (ADR 0016 D4): the node's own mode.
+    tls: Option<graph_client::tls::TlsClient>,
     round: Arc<tokio::sync::Mutex<()>>,
     channels: Arc<Mutex<HashMap<NodeId, (String, Channel)>>>,
     last_probe: Arc<Mutex<HashMap<NodeId, std::time::Instant>>>,
 }
 
 impl Prober {
+    /// A prober that dials peers with `tls` (the node's mode).
+    pub fn with_tls(tls: Option<graph_client::tls::TlsClient>) -> Self {
+        Self {
+            tls,
+            ..Self::default()
+        }
+    }
+
     fn channel(&self, id: NodeId, addr: &str, timeout: Duration) -> Option<Channel> {
         let mut g = self
             .channels
@@ -243,16 +253,7 @@ impl Prober {
                 return Some(ch.clone());
             }
         }
-        let uri = if addr.contains("://") {
-            addr.to_string()
-        } else {
-            format!("http://{addr}")
-        };
-        let ch = Endpoint::from_shared(uri)
-            .ok()?
-            .connect_timeout(timeout)
-            .tcp_nodelay(true)
-            .connect_lazy();
+        let ch = graph_client::tls::channel_lazy(addr, self.tls.as_ref(), timeout).ok()?;
         g.insert(id, (addr.to_string(), ch.clone()));
         Some(ch)
     }
@@ -444,16 +445,11 @@ impl GrpcNetwork {
                 return Ok(ch.clone());
             }
         }
-        let uri = if addr.contains("://") {
-            addr.to_string()
-        } else {
-            format!("http://{addr}")
-        };
-        let ch = Endpoint::from_shared(uri)
-            .map_err(|e| format!("bad address `{addr}`: {e}"))?
-            .connect_timeout(self.connect_timeout)
-            .tcp_nodelay(true)
-            .connect_lazy();
+        let ch = graph_client::tls::channel_lazy(
+            addr,
+            self.auth.peer_tls().as_ref(),
+            self.connect_timeout,
+        )?;
         g.insert(target, (addr.to_string(), ch.clone()));
         Ok(ch)
     }
@@ -1276,6 +1272,42 @@ mod tests {
         .expect("the detached round finished its probe");
         assert_eq!(stats.probes(), (0, 1), "a silent peer is not alive");
         assert!(prober.last_probe.lock().unwrap().contains_key(&2));
+    }
+
+    /// ADR 0016 D4: the quorum-loss liveness probe dials a TLS peer with
+    /// the node's TLS client; a plaintext prober finds it not alive.
+    #[test]
+    fn the_prober_dials_a_tls_peer_with_tls() {
+        let fx = |n: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/tls")
+                .join(n)
+        };
+        let d = tempfile::tempdir().unwrap();
+        let ts = crate::testing::TestServer::start_with(&d.path().join("g.redb"), vec![], |c| {
+            c.tls = Some(crate::tls::TlsConfig::new(
+                fx("server-p256.crt"),
+                fx("server-p256.TEST-ONLY.key"),
+            ))
+        });
+        let tls = graph_client::tls::TlsClient::from_options(&graph_client::tls::TlsOptions {
+            ca: Some(fx("ca-p256.crt")),
+            ..Default::default()
+        })
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let probes = |prober: Prober| {
+            let stats = NetStats::default();
+            let peers = vec![(2, ts.endpoint())];
+            let w = Duration::from_secs(10);
+            rt.block_on(prober.round(&stats, peers, w, w, Duration::from_secs(5)));
+            stats.probes()
+        };
+        assert_eq!(probes(Prober::with_tls(Some(tls))), (1, 0), "TLS prober");
+        assert_eq!(probes(Prober::default()), (0, 1), "plaintext prober");
     }
 
     fn connection(addr: &str, stats: &NetStats) -> GrpcConnection {

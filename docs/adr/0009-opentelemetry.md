@@ -174,6 +174,7 @@ Exact pins in `[workspace.dependencies]`, as the workspace does for tonic and pr
 | `mg_rpc_total` | none (the exception: the histogram's count) | none | none | none |
 | `mg_writes_forwarded_total` | `memory_graph.writes.forwarded` | counter | `{write}` | none |
 | `mg_auth_refusals_total` | `memory_graph.auth.refusals` | counter | `{call}` | `reason` |
+| `mg_tls_handshake_failures_total` (ADR 0016 D7) | `memory_graph.tls.handshake_failures` | counter | `{handshake}` | `reason` |
 | `mg_authz_decisions_total` (ADR 0013 D9) | `memory_graph.authz.decisions` | counter | `{decision}` | `action`, `decision` |
 | `mg_authz_policies` (ADR 0013 D9) | `memory_graph.authz.policies` | gauge | `{policy}` | none |
 | `mg_authz_reload_total` (ADR 0013 D9) | `memory_graph.authz.reloads` | counter | `{reload}` | `result` |

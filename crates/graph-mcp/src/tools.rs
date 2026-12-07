@@ -188,6 +188,7 @@ pub fn store_error_code(e: &StoreError) -> &'static str {
         StoreError::Cancelled(_) => "cancelled",
         StoreError::Unauthenticated(_) => "unauthenticated",
         StoreError::PermissionDenied { .. } => "permission_denied",
+        StoreError::Tls(_) => "tls_mismatch",
     }
 }
 

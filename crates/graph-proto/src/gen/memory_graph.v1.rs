@@ -462,7 +462,7 @@ pub struct Extraction {
 pub struct StoreErrorDetail {
     #[prost(
         oneof = "store_error_detail::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 19, 20"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 19, 20, 22"
     )]
     pub kind: ::core::option::Option<store_error_detail::Kind>,
 }
@@ -623,6 +623,14 @@ pub mod store_error_detail {
         #[prost(string, tag = "3")]
         pub action: ::prost::alloc::string::String,
     }
+    /// ADR 0016 D4/D8: the transport modes disagree (a plaintext node asked
+    /// to join a TLS cluster, or the reverse; `serve` exits 10). Clients map
+    /// it to exit code 10 too.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct TlsMismatch {
+        #[prost(string, tag = "1")]
+        pub msg: ::prost::alloc::string::String,
+    }
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Kind {
         #[prost(message, tag = "1")]
@@ -667,6 +675,8 @@ pub mod store_error_detail {
         Unauthenticated(Unauthenticated),
         #[prost(message, tag = "20")]
         PermissionDenied(PermissionDenied),
+        #[prost(message, tag = "22")]
+        TlsMismatch(TlsMismatch),
     }
 }
 /// The view every read request carries: a read mode, or a snapshot handle
@@ -3945,6 +3955,11 @@ pub struct JoinRequest {
     /// fresh `--join` from an empty directory) adds it again.
     #[prost(bool, tag = "7")]
     pub rejoin: bool,
+    /// ADR 0016 D4: the joiner serves TLS (`--tls-cert`). The leader refuses
+    /// a joiner whose mode differs from its own (`TlsMismatch`): a cluster is
+    /// all TLS or all plaintext.
+    #[prost(bool, tag = "8")]
+    pub tls: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct JoinResponse {

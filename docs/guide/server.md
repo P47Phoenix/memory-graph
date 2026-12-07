@@ -90,6 +90,9 @@ A served file opened directly waits up to 5 s for the lock (`MEMORY_GRAPH_LOCK_W
 | 5 | The server speaks another protocol or store format version, or lacks a capability the command needs (`delete` against a server older than issue #323) |
 | 6 | A data directory (or a node named in a membership change) belongs to another cluster (`WrongCluster`) |
 | 7 | `serve` refused its OpenTelemetry settings (an `https://` or malformed `--otlp-endpoint` / `otlp-endpoint`, a bad `--otlp-signals`) or could not build the exporters (`TELEMETRY_CONFIG`, [ADR 0009](../adr/0009-opentelemetry.md)). A problem in an `OTEL_*` environment variable is not fatal: it logs one error and `serve` runs with OpenTelemetry off |
+| 8 | The server requires a token and none was given, or it refused the one given ([ADR 0012](../adr/0012-authentication.md)) |
+| 9 | The token's role may not do this |
+| 10 | TLS ([ADR 0016](../adr/0016-tls-on-the-wire.md)): the server's certificate is not trusted or does not cover the name dialled, the client spoke plaintext to a TLS server or TLS to a plaintext one, a client certificate was missing or refused, a TLS file could not be read; or `serve` refused its TLS settings (RSA, a key that does not match, an expired certificate, a cluster node without `--tls-ca`, an `--advertise` scheme against the node's mode), or a joiner's TLS mode differs from the cluster's. Never retried |
 
 ## Retries and write deadlines
 
@@ -103,6 +106,44 @@ A served file opened directly waits up to 5 s for the lock (`MEMORY_GRAPH_LOCK_W
 
 Why: every replica applies a write itself, running its own build's code on it. Two builds can store the same file differently. For example, the build before the span safety net (#203) rejects a file whose symbol spans are invalid, while a later build stores its tokens with no symbols and a span warning. Replicas on different builds then hold different data and give different answers. Nodes refuse Raft traffic, snapshots and joins from a peer whose extractor versions (or store format, tokenizer or decoder versions) differ, so a bump of those stops replication rather than diverging. A change in behaviour that keeps those versions, like the one above, is not caught. So when an extractor's output changes, bump its version: the extractors hash then keeps mixed clusters apart.
 
-## Not yet: TLS and authentication
+## TLS
 
-TLS (issue #104, once a pure-Rust provider passes the no-C gate) and authentication (#105), see [ADR 0004](../adr/0004-client-server-and-replication.md); bind to loopback or a private network meanwhile.
+`serve` speaks TLS 1.3 itself ([ADR 0016](../adr/0016-tls-on-the-wire.md); pure Rust, always compiled in):
+
+```sh
+memory-graph serve --db graph.redb --listen 0.0.0.0:7443 \
+  --tls-cert server.crt --tls-key server.key
+memory-graph --server https://mg.example.com:7443 describe
+memory-graph --server https://10.0.0.5:7443 --tls-ca ca.crt --tls-server-name mg.internal describe
+```
+
+- **Server flags.** `--tls-cert` (the chain, leaf first, PEM) and `--tls-key` (PKCS#8 or SEC1 PEM) go together. `--tls-client-ca <pem>` additionally requires a client certificate signed by that CA (mTLS); a client certificate does not identify a principal, tokens still do (ADR 0012). The same certificate serves gRPC, `grpc.health.v1` and `--mcp-listen` (HTTPS); `--metrics-listen` stays plaintext, bind it to loopback.
+- **Handshakes.** Each runs in its own task with a 10 s limit, at most 1024 at once per node; a connection over that is closed at once (`mg_tls_handshake_failures_total{reason="overload"}`).
+- **Keys.** ECDSA P-256 / P-384 or Ed25519 (RSA certificates in a CA file are skipped with a warning). RSA is refused at start, as are a key that does not match the certificate and an expired certificate; a certificate that expires within 30 days is a warning. Make one with openssl:
+
+  ```sh
+  openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+  openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj "/CN=mg CA" -out ca.crt
+  openssl ecparam -name prime256v1 -genkey -noout -out server.key
+  openssl req -new -key server.key -subj "/CN=mg" -out server.csr
+  printf "subjectAltName=DNS:mg.internal,IP:10.0.0.5\nextendedKeyUsage=serverAuth,clientAuth\n" > ext.cnf
+  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -sha256 -extfile ext.cnf -out server.crt
+  ```
+
+  or with cert-manager (`privateKey: { algorithm: ECDSA, size: 256 }`). `scripts/gen-tls-fixtures.sh` makes the test set.
+- **Reload.** The certificate, key and client CA are re-read with the token files (every 5 s and on SIGHUP), by content: new connections get the new certificate, open ones keep theirs. A pair that does not load is logged and the last good one kept.
+- **Clients.** `https://` in `--server` / `MEMORY_GRAPH_SERVER` selects TLS; a bare `host:port` or `http://` stays plaintext. The server's certificate is checked against `--tls-ca` (`MEMORY_GRAPH_TLS_CA`) when given, else the public web roots built in (webpki-roots); the name checked is the host dialled, or `--tls-server-name` (`MEMORY_GRAPH_TLS_SERVER_NAME`). `--tls-client-cert` / `--tls-client-key` (`MEMORY_GRAPH_TLS_CLIENT_CERT` / `_KEY`) present a client certificate. Every TLS failure exits **10** with the fix in the message, and is never retried.
+- **The transport guard.** A TLS listener counts as secure: with `--auth-tokens` and TLS, a non-loopback `--listen` / `--advertise` / `--mcp-listen` needs no `--insecure-transport`.
+- **Health checks.** `memory-graph health` over `https://` honours the same flags and variables. With no server given it asks `127.0.0.1:7000`, over `https://` when `MEMORY_GRAPH_TLS_CA` or `MEMORY_GRAPH_TLS_SERVER_NAME` is set (or `--tls-ca` is passed), plaintext otherwise; a public-CA certificate with neither set is probed in plaintext, so set `MEMORY_GRAPH_TLS_SERVER_NAME` or pass the address. `MEMORY_GRAPH_TLS_CA` also doubles as `serve`'s peer CA when `--tls-ca` is not given. See the Docker guide for the image's `HEALTHCHECK`; in Kubernetes use an `exec` probe (the built-in gRPC probe cannot take a private CA):
+
+  ```yaml
+  livenessProbe:
+    exec:
+      command: ["/memory-graph", "health"]
+  env:
+  - { name: MEMORY_GRAPH_SERVER, value: "https://127.0.0.1:7000" }
+  - { name: MEMORY_GRAPH_TLS_CA, value: /etc/mg-tls/ca.crt }
+  - { name: MEMORY_GRAPH_TLS_SERVER_NAME, value: mg.internal }
+  ```
+
+See the cluster guide for TLS between nodes.

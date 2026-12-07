@@ -414,6 +414,10 @@ message StoreErrorDetail {
   // `search`, `index`, `prune`, `delete`, `snapshot`, `status`, `admin`);
   // empty for a role refusal. Never a resource name or a policy `@id`.
   message PermissionDenied { string msg = 1; string required_role = 2; string action = 3; }
+  // ADR 0016 D4/D8: the transport modes disagree (a plaintext node asked
+  // to join a TLS cluster, or the reverse; `serve` exits 10). Clients map
+  // it to exit code 10 too.
+  message TlsMismatch { string msg = 1; }
 
   oneof kind {
     Locked locked = 1;
@@ -437,6 +441,7 @@ message StoreErrorDetail {
     DeadlineExceeded deadline_exceeded = 21;
     Unauthenticated unauthenticated = 19;
     PermissionDenied permission_denied = 20;
+    TlsMismatch tls_mismatch = 22;
   }
 }
 

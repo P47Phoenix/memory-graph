@@ -72,8 +72,12 @@ VOLUME ["/data"]
 # The health check asks the server itself over gRPC (grpc.health.v1); in a
 # container that runs a one-shot command instead, there is nothing on 7000
 # and the check simply fails, which a one-shot run never waits for.
+# `health` with no server asks 127.0.0.1:7000. A TLS server (ADR 0016):
+# set MEMORY_GRAPH_TLS_CA (and MEMORY_GRAPH_TLS_SERVER_NAME when the cert
+# does not cover 127.0.0.1) and it asks https://127.0.0.1:7000 instead;
+# MEMORY_GRAPH_SERVER, when set, is used as given.
 EXPOSE 7000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --start-interval=1s --retries=3 \
-  CMD ["/memory-graph", "health", "--server", "127.0.0.1:7000"]
+  CMD ["/memory-graph", "health"]
 ENTRYPOINT ["/memory-graph"]
 CMD ["--help"]

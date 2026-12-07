@@ -68,6 +68,7 @@ pub mod slot;
 pub mod snapshots;
 pub mod telemetry;
 pub mod testing;
+pub mod tls;
 
 pub use auth::{AuthConfig, Role};
 pub use disk::{DiskGuard, FreeSpaceProbe};

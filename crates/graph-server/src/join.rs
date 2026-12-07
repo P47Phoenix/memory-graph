@@ -42,11 +42,21 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the restart check waits for the peer's cluster id.
 const PEER_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) fn uri(addr: &str) -> String {
-    if addr.contains("://") {
-        addr.to_string()
-    } else {
-        format!("http://{addr}")
+/// The status of a failed dial: `UNAVAILABLE` naming the address, with
+/// the connector's error kept as its source so a TLS failure stays
+/// findable by type (ADR 0016 D8, [`graph_client::tls::tls_failure`]).
+pub(crate) fn connect_status(addr: &str, e: &graph_client::tls::ConnectError) -> tonic::Status {
+    match e {
+        graph_client::tls::ConnectError::BadAddress(m) => {
+            tonic::Status::invalid_argument(m.clone())
+        }
+        graph_client::tls::ConnectError::Transport(_) => match e.tls() {
+            // A TLS failure is final: a typed refusal, never retried.
+            Some(t) => graph_proto::store_error_to_status(&StoreError::Tls(format!(
+                "cannot reach {addr}: {t}"
+            ))),
+            None => tonic::Status::unavailable(format!("cannot reach {addr}: {e}")),
+        },
     }
 }
 
@@ -76,12 +86,10 @@ pub(crate) async fn admin_with(
     >,
     tonic::Status,
 > {
-    let ch = tonic::transport::Endpoint::from_shared(uri(addr))
-        .map_err(|e| tonic::Status::invalid_argument(format!("bad address `{addr}`: {e}")))?
-        .connect_timeout(connect_timeout)
-        .connect()
+    let tls = headers.auth.peer_tls();
+    let ch = graph_client::tls::connect(addr, tls.as_ref(), connect_timeout)
         .await
-        .map_err(|e| tonic::Status::unavailable(format!("cannot reach {addr}: {e}")))?;
+        .map_err(|e| connect_status(addr, &e))?;
     Ok(pb::admin_client::AdminClient::with_interceptor(ch, headers))
 }
 
@@ -166,6 +174,7 @@ pub fn join_request(
         protocol_version: PROTOCOL_VERSION,
         auto_promote,
         rejoin: false,
+        tls: false,
     }
 }
 
@@ -205,6 +214,7 @@ pub async fn join(
                 Next::Fail(e) => {
                     return Err(match e {
                         e @ (StoreError::WrongCluster { .. }
+                        | StoreError::Tls(_)
                         | StoreError::Protocol(_)
                         | StoreError::SchemaMismatch { .. }) => e,
                         e => StoreError::Rejected(format!(

@@ -90,7 +90,7 @@ Any MCP client with a stdio transport works: the command is `memory-graph`, the 
 
 ## HTTP inside `serve`
 
-`memory-graph serve ... --mcp-listen 127.0.0.1:7071` also serves the tools at `http://127.0.0.1:7071/mcp` (the MCP streamable HTTP transport), on a port of its own: the gRPC port must reach the other cluster members, this one stays on loopback. Port 0 picks a free port; `serve` then prints `mcp on http://<addr>/mcp` before its `listening on` line. Without `--mcp-listen` no MCP endpoint listens.
+`memory-graph serve ... --mcp-listen 127.0.0.1:7071` also serves the tools at `http://127.0.0.1:7071/mcp` (the MCP streamable HTTP transport), on a port of its own: the gRPC port must reach the other cluster members, this one stays on loopback. Port 0 picks a free port; `serve` then prints `mcp on http://<addr>/mcp` before its `listening on` line. Without `--mcp-listen` no MCP endpoint listens. With `--tls-cert` / `--tls-key` ([ADR 0016](adr/0016-tls-on-the-wire.md)) the endpoint is `https://` with the same certificate (ALPN `http/1.1`; `--tls-client-ca` applies too) and the start line says `mcp on https://...`; plaintext HTTP to it is not answered.
 
 ```text
 +----------------------------------------------------------------------+

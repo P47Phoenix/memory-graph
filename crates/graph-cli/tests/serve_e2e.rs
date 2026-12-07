@@ -449,11 +449,18 @@ fn target_selection_errors() {
         stderr(&o)
     );
 
-    // `health` and `cluster` need a server.
+    // `health` with no server asks the default 127.0.0.1:7000 (the image's
+    // HEALTHCHECK, ADR 0016 D9); `cluster` needs a server.
     let o = run(&["health"]);
+    assert!(
+        o.status.success() || stderr(&o).contains("127.0.0.1:7000"),
+        "{}",
+        stderr(&o)
+    );
+    let o = run(&["cluster", "status"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(
-        stderr(&o).contains("health needs --server"),
+        stderr(&o).contains("cluster needs --server"),
         "{}",
         stderr(&o)
     );

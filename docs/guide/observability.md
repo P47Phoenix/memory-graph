@@ -36,6 +36,7 @@ Logs go to stderr. Stdout carries only the `listening on` start line, and `metri
 | `mg_rpc_total{rpc,outcome}` | counter | gRPC calls served |
 | `mg_writes_forwarded_total` | counter | Writes and membership changes forwarded to the leader |
 | `mg_auth_refusals_total` | counter | Calls refused by authentication or the role table (ADR 0012), by `reason` |
+| `mg_tls_handshake_failures_total` | counter | TLS handshakes the listeners dropped (ADR 0016), by `reason` (`timeout`, `plaintext`, `certificate`, `handshake`, `overload`); zero without `--tls-cert` |
 | `mg_authz_decisions_total` | counter | Policy decisions (ADR 0013), by `action` and `decision` (`allow`, `deny`); zero without `--auth-policies` |
 | `mg_authz_policies` | gauge | Policies in the loaded set (0 without `--auth-policies`) |
 | `mg_authz_reload_total` | counter | Reloads of the token and policy file pair, by `result` (`ok`, `error`: the last good pair kept) |

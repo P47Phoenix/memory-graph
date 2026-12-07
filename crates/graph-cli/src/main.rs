@@ -36,6 +36,25 @@ struct Cli {
     /// and shell history). Exit code 8: no or a refused token; 9: its role is too low
     #[arg(long, global = true, value_name = "FILE")]
     token_file: Option<PathBuf>,
+    /// TLS trust (ADR 0016): with an `https://` --server, the CA (PEM) the server's certificate must
+    /// chain to; without it the public roots (webpki-roots) are trusted. On `serve` with --tls-cert:
+    /// the CA a cluster node verifies its peers with. Also read from MEMORY_GRAPH_TLS_CA; the flag
+    /// wins. Exit code 10: a TLS failure
+    #[arg(long, global = true, value_name = "PEM")]
+    tls_ca: Option<PathBuf>,
+    /// With an `https://` --server: verify the server's certificate for this name instead of the
+    /// host dialled (an IP address the certificate does not cover). Also read from
+    /// MEMORY_GRAPH_TLS_SERVER_NAME
+    #[arg(long, global = true, value_name = "NAME")]
+    tls_server_name: Option<String>,
+    /// With an `https://` --server: present this client certificate (PEM) when the server asks for
+    /// one (mTLS, `serve --tls-client-ca`). Needs --tls-client-key. Also read from
+    /// MEMORY_GRAPH_TLS_CLIENT_CERT
+    #[arg(long, global = true, value_name = "PEM", requires = "tls_client_key")]
+    tls_client_cert: Option<PathBuf>,
+    /// The private key (PEM) of --tls-client-cert. Also read from MEMORY_GRAPH_TLS_CLIENT_KEY
+    #[arg(long, global = true, value_name = "PEM", requires = "tls_client_cert")]
+    tls_client_key: Option<PathBuf>,
     /// With --server: how reads are served, `local` (the node's store as it is) or `linearizable`
     /// (sees every acknowledged write). Also read from MEMORY_GRAPH_READ. Default local
     #[arg(long, global = true, value_parser = graph_cli::target::parse_read_mode)]
@@ -633,12 +652,27 @@ enum Cmd {
         /// decides `admin` on Cluster::"this" for that token; without it such a call is refused
         #[arg(long, value_name = "ID", requires = "auth_tokens")]
         auth_node_token_id: Option<String>,
-        /// With --auth-tokens: allow --listen, --advertise, --mcp-listen and --metrics-listen on
-        /// addresses other than loopback. This server has no TLS: tokens, the cluster secret and
-        /// all data then cross the network in clear text unless a TLS-terminating proxy or a
-        /// mesh is in front (docs/security.md)
+        /// With --auth-tokens: allow the plaintext listeners (--listen, --advertise, --mcp-listen
+        /// without --tls-cert; --metrics-listen always) on addresses other than loopback. Tokens,
+        /// the cluster secret and all data then cross the network in clear text unless a
+        /// TLS-terminating proxy or a mesh is in front (docs/security.md). Not needed for a
+        /// listener served with --tls-cert
         #[arg(long, requires = "auth_tokens")]
         insecure_transport: bool,
+        /// Serve TLS (ADR 0016) on --listen and --mcp-listen with this certificate chain (PEM, leaf
+        /// first). ECDSA P-256/P-384 or Ed25519 only (rustls-pure: RSA is refused), TLS 1.3. Needs
+        /// --tls-key. Cluster nodes then dial their peers over TLS too (with --tls-ca or
+        /// --tls-client-ca); a cluster is all TLS or all plaintext. Reloaded on change. Exit code
+        /// 10: refused TLS settings
+        #[arg(long, value_name = "PEM", requires = "tls_key")]
+        tls_cert: Option<PathBuf>,
+        /// The private key (PEM, PKCS#8 or SEC1) of --tls-cert
+        #[arg(long, value_name = "PEM", requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        /// With --tls-cert: require a client certificate signed by this CA (PEM) on every
+        /// connection (mTLS). A client certificate does not identify a principal; tokens still do
+        #[arg(long, value_name = "PEM", requires = "tls_cert")]
+        tls_client_ca: Option<PathBuf>,
         /// A browser Origin the MCP endpoint accepts, exactly (`http://localhost:6274`);
         /// repeatable. A request with any other Origin gets 403 (default: none; requests
         /// without an Origin, such as non-browser clients, are accepted)
@@ -1513,6 +1547,12 @@ fn run() -> Result<i32> {
         graph_cli::target::set_read_deadline(d);
     }
     graph_cli::target::set_token_file(cli.token_file.clone());
+    graph_cli::target::set_tls_flags(graph_client::tls::TlsOptions {
+        ca: cli.tls_ca.clone(),
+        server_name: cli.tls_server_name.clone(),
+        client_cert: cli.tls_client_cert.clone(),
+        client_key: cli.tls_client_key.clone(),
+    });
     if let Cmd::Auth { cmd } = &cli.cmd {
         return auth_cmd(cmd);
     }
@@ -1576,6 +1616,9 @@ fn run() -> Result<i32> {
         auth_builtins,
         auth_node_token_id,
         insecure_transport,
+        tls_cert,
+        tls_key,
+        tls_client_ca,
         mcp_allow_origin,
         mcp_read,
         mcp_max_inflight,
@@ -1906,6 +1949,15 @@ fn run() -> Result<i32> {
             node_token_id: auth_node_token_id.clone(),
         };
         cfg.insecure_transport = *insecure_transport;
+        // ADR 0016: --tls-ca (or MEMORY_GRAPH_TLS_CA) is the peers' CA.
+        cfg.tls = match (tls_cert, tls_key) {
+            (Some(cert), Some(key)) => Some(graph_server::tls::TlsConfig {
+                client_ca: tls_client_ca.clone(),
+                peer_ca: graph_cli::target::tls_options().ca,
+                ..graph_server::tls::TlsConfig::new(cert, key)
+            }),
+            _ => None,
+        };
         cfg.snapshot_max_age = *snapshot_max_age;
         cfg.snapshot_stall_warn = *snapshot_stall_warn;
         cfg.worker_threads = worker_threads;
@@ -1968,6 +2020,7 @@ fn run() -> Result<i32> {
             .as_ref()
             .and_then(|t| t.tracer_provider().cloned());
         cfg.otlp_metrics = telemetry.as_ref().and_then(|t| t.metrics());
+        let tls_on = cfg.tls.is_some();
         let served_result =
             graph_server::run_blocking_with(cfg, graph_cli::shipped_extractors(), move |r| {
                 // The node's identity as `start` resolved it: a first start
@@ -1993,7 +2046,11 @@ fn run() -> Result<i32> {
                     );
                 }
                 if let Some(m) = r.mcp_addr {
-                    let msg = format!("mcp on {}", mcp_url(&m.to_string()));
+                    let mut url = mcp_url(&m.to_string());
+                    if tls_on {
+                        url = url.replacen("http://", "https://", 1);
+                    }
+                    let msg = format!("mcp on {url}");
                     println!("{}", start_line(log_format, "mcp", &msg, &m.to_string()));
                 }
                 let msg = format!(
@@ -2113,7 +2170,28 @@ fn run() -> Result<i32> {
             eprintln!("memory-graph mcp: stdin closed, exiting");
         }
         Cmd::Health { ready } => {
-            let (addr, read) = need_server("health")?;
+            // With no server given, `health` asks the default listen
+            // address on this machine: the image's HEALTHCHECK (ADR 0016
+            // D9). It is `https://` when a TLS CA or server name is set in
+            // the environment, so a TLS container needs only those.
+            let (addr, read) = match need_server("health") {
+                Ok(t) => t,
+                Err(_) if remote_addr.is_none() && cli.db.is_none() => {
+                    let tls_env = [
+                        graph_cli::target::ENV_TLS_CA,
+                        graph_cli::target::ENV_TLS_SERVER_NAME,
+                    ]
+                    .iter()
+                    .any(|v| std::env::var_os(v).is_some_and(|s| !s.is_empty()));
+                    let scheme = if tls_env || cli.tls_ca.is_some() {
+                        "https://"
+                    } else {
+                        ""
+                    };
+                    (format!("{scheme}127.0.0.1:7000"), ReadMode::default())
+                }
+                Err(e) => return Err(e),
+            };
             let service = if ready {
                 graph_server::READY_SERVICE
             } else {
@@ -2123,9 +2201,22 @@ fn run() -> Result<i32> {
             // directly, the first endpoint that answers decides.
             let _ = read;
             let mut r = Err(anyhow::anyhow!("no endpoint"));
-            for ep in graph_cli::target::endpoints(&addr)? {
-                r = graph_client::probe_health(&ep, service, std::time::Duration::from_secs(2))
-                    .map_err(|e| anyhow::Error::new(e).context(format!("server {ep}")));
+            let eps = graph_cli::target::endpoints(&addr)?;
+            // ADR 0016 D9: `https://` probes over TLS (MEMORY_GRAPH_TLS_CA
+            // and MEMORY_GRAPH_TLS_SERVER_NAME for a Docker HEALTHCHECK).
+            let tls = graph_cli::target::tls_client_for(&eps)?;
+            for ep in eps {
+                r = graph_client::probe_health_tls(
+                    &ep,
+                    service,
+                    std::time::Duration::from_secs(2),
+                    tls.as_ref(),
+                )
+                .map_err(|e| match e {
+                    // Already names the server.
+                    graph_store::StoreError::Tls(_) => anyhow::Error::new(e),
+                    e => anyhow::Error::new(e).context(format!("server {ep}")),
+                });
                 if r.is_ok() {
                     break;
                 }
@@ -2142,7 +2233,11 @@ fn run() -> Result<i32> {
                 Err(e) => {
                     out!("NOT_SERVING");
                     eprintln!("{e:#}");
-                    graph_cli::target::exit::NOT_SERVING
+                    // A TLS failure is exit 10 (ADR 0016 D8), not "down".
+                    match graph_cli::target::exit_code(&e) {
+                        graph_cli::target::exit::TLS => graph_cli::target::exit::TLS,
+                        _ => graph_cli::target::exit::NOT_SERVING,
+                    }
                 }
             });
         }

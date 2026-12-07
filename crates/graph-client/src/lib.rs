@@ -52,11 +52,14 @@ mod conn;
 mod reads;
 mod remote;
 mod snapshot;
+pub mod tls;
 
 pub use auth::{AuthChannel, Credentials};
 pub use conn::{block_on, HelloInfo, ReadLog, QUICK_CONNECT_TIMEOUT};
 pub use graph_proto::ReadMeta;
-pub use remote::{probe_health, RemoteStore, RemoveOutcome, ENCODING_STORE_FORMAT};
+pub use remote::{
+    probe_health, probe_health_tls, RemoteStore, RemoveOutcome, ENCODING_STORE_FORMAT,
+};
 pub use snapshot::RemoteSnapshot;
 
 pub use graph_proto::{PROTOCOL_VERSION, RAFT_ENTRY_MAX_BYTES};
@@ -127,6 +130,12 @@ pub struct ClientConfig {
     /// The bearer token sent on every call (ADR 0012); `None`: none. Its
     /// `Debug` is redacted.
     pub credentials: Option<Credentials>,
+    /// TLS (ADR 0016 D3): `Some` makes every bare `host:port` (the
+    /// configured endpoints and the leader and member addresses servers
+    /// hand back) dial TLS with these settings; an `https://` endpoint
+    /// sets it to the public roots when `None`. `None` with no `https://`
+    /// endpoint: plaintext.
+    pub tls: Option<crate::tls::TlsClient>,
 }
 
 impl ClientConfig {
@@ -140,6 +149,7 @@ impl ClientConfig {
             admin_deadline: Duration::from_secs(180),
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             credentials: None,
+            tls: None,
         }
     }
 }

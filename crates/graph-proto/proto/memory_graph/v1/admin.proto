@@ -326,6 +326,10 @@ message JoinRequest {
   // longer a member was removed, and only `cluster add-learner` (or a
   // fresh `--join` from an empty directory) adds it again.
   bool rejoin = 7;
+  // ADR 0016 D4: the joiner serves TLS (`--tls-cert`). The leader refuses
+  // a joiner whose mode differs from its own (`TlsMismatch`): a cluster is
+  // all TLS or all plaintext.
+  bool tls = 8;
 }
 message JoinResponse {
   string cluster_id = 1;

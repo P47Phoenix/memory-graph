@@ -190,6 +190,18 @@ pub(super) fn render(ctx: &Ctx, read_stats: &graph_store::read_stats::ReadStats)
     }
     head(
         &mut out,
+        "mg_tls_handshake_failures_total",
+        "counter",
+        super::TLS_FAILURES_HELP,
+    );
+    for (reason, n) in ctx.auth.tls_failure_counts() {
+        let _ = writeln!(
+            out,
+            "mg_tls_handshake_failures_total{{reason=\"{reason}\"}} {n}"
+        );
+    }
+    head(
+        &mut out,
         "mg_authz_decisions_total",
         "counter",
         super::AUTHZ_DECISIONS_HELP,

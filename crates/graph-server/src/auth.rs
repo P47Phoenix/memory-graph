@@ -549,12 +549,12 @@ pub fn new_credential(prefix: &str) -> Zeroizing<String> {
 // Reloadable files.
 
 /// Parses the file(s) of a [`Source`]: their bytes, in path order.
-type ParseFn<T> = Box<dyn Fn(&[Vec<u8>]) -> Result<T, String> + Send + Sync>;
+pub(crate) type ParseFn<T> = Box<dyn Fn(&[Vec<u8>]) -> Result<T, String> + Send + Sync>;
 
 /// One reloadable set, read from one file or from a pair of files that are
 /// validated together (the token and policy files, ADR 0013 D2): if either
 /// fails, both keep the last good pair.
-struct Source<T> {
+pub(crate) struct Source<T> {
     what: &'static str,
     paths: Vec<PathBuf>,
     cur: ArcSwap<T>,
@@ -618,6 +618,17 @@ fn files_hash(files: &[Vec<u8>]) -> [u8; 32] {
 
 impl<T> Source<T> {
     fn load(what: &'static str, paths: &[&Path], parse: ParseFn<T>) -> Result<Self, String> {
+        Self::load_with(what, paths, parse, true)
+    }
+
+    /// [`Source::load`]; `warn_readable`: warn when a file is readable by
+    /// others (secrets; not certificates).
+    pub(crate) fn load_with(
+        what: &'static str,
+        paths: &[&Path],
+        parse: ParseFn<T>,
+        warn_readable: bool,
+    ) -> Result<Self, String> {
         let mut files = Vec::with_capacity(paths.len());
         for p in paths {
             files.push(read_file(p).map_err(|e| format!("cannot read `{}`: {e}", p.display()))?);
@@ -626,7 +637,7 @@ impl<T> Source<T> {
             [one] => format!("`{}`: {e}", one.display()),
             _ => e,
         })?;
-        for p in paths {
+        for p in paths.iter().filter(|_| warn_readable) {
             warn_if_readable_by_others(what, p);
         }
         Ok(Self {
@@ -649,7 +660,12 @@ impl<T> Source<T> {
             .join(" + ")
     }
 
-    fn reload(&self) -> Reload {
+    /// The set as loaded now.
+    pub(crate) fn current(&self) -> Arc<T> {
+        self.cur.load_full()
+    }
+
+    pub(crate) fn reload(&self) -> Reload {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut files = Vec::with_capacity(self.paths.len());
         for p in &self.paths {
@@ -1111,6 +1127,8 @@ pub struct Auth {
     authz: AuthzStats,
     /// `--auth-node-token-id`.
     node_token_id: Option<String>,
+    /// `--tls-cert` and friends (ADR 0016): reloaded in the same loop.
+    tls: Option<Arc<crate::tls::NodeTls>>,
 }
 
 impl std::fmt::Debug for Auth {
@@ -1133,12 +1151,24 @@ impl Auth {
             reload_lock: tokio::sync::Mutex::new(()),
             authz: AuthzStats::default(),
             node_token_id: None,
+            tls: None,
         })
     }
 
     /// Load both files (refused at start on any problem). `clustered`: a
     /// `--data-dir` node, which needs the cluster secret when auth is on.
     pub fn load(cfg: &AuthConfig, clustered: bool) -> Result<Arc<Self>, StoreError> {
+        Self::load_with_tls(cfg, clustered, None)
+    }
+
+    /// [`Auth::load`] plus the node's TLS state (ADR 0016), already
+    /// loaded, whose files the same loop reloads and whose peer client
+    /// every internal client dials with.
+    pub fn load_with_tls(
+        cfg: &AuthConfig,
+        clustered: bool,
+        tls: Option<Arc<crate::tls::NodeTls>>,
+    ) -> Result<Arc<Self>, StoreError> {
         let rejected = |flag: &str, e: String| StoreError::Rejected(format!("{flag} {e}"));
         if cfg.tokens.is_none() && cfg.policies.is_some() {
             return Err(StoreError::Rejected(
@@ -1230,7 +1260,26 @@ impl Auth {
             reload_lock: tokio::sync::Mutex::new(()),
             authz: AuthzStats::default(),
             node_token_id: cfg.node_token_id.clone(),
+            tls,
         }))
+    }
+
+    /// `mg_tls_handshake_failures_total{reason}`: every reason, zero
+    /// without TLS.
+    pub fn tls_failure_counts(&self) -> Vec<(&'static str, u64)> {
+        let n = self.tls.as_ref().map(|t| t.failures()).unwrap_or_default();
+        crate::tls::FAILURE_REASONS.iter().copied().zip(n).collect()
+    }
+
+    /// The node's TLS state (`--tls-cert`), if it serves TLS.
+    pub fn tls(&self) -> Option<&Arc<crate::tls::NodeTls>> {
+        self.tls.as_ref()
+    }
+
+    /// How this node dials its peers (ADR 0016 D4): TLS with its own
+    /// certificate as client identity when it serves TLS, else plaintext.
+    pub fn peer_tls(&self) -> Option<graph_client::tls::TlsClient> {
+        self.tls.as_ref().map(crate::tls::NodeTls::peer_client)
     }
 
     /// Whether calls are checked (`--auth-tokens` given).
@@ -1241,6 +1290,10 @@ impl Auth {
     /// Re-read both files now; returns what happened to (tokens, secret).
     /// A file that cannot be read or validated keeps the loaded set.
     pub fn reload_now(&self) -> (Option<Reload>, Option<Reload>) {
+        // The TLS files (ADR 0016 D3) reload with the auth files.
+        if let Some(t) = &self.tls {
+            t.reload_now();
+        }
         let tokens = self.tokens.as_ref().map(Source::reload);
         // `mg_authz_reload_total{result}` counts the token/policy pair only.
         if self.policies_on() {
@@ -1261,7 +1314,7 @@ impl Auth {
     /// `shutdown`. A poll and a signal that land together run one after
     /// the other (one lock), and identical content is a no-op.
     pub fn spawn_reloader(self: &Arc<Self>, shutdown: crate::ShutdownHandle) {
-        if self.tokens.is_none() && self.secret.is_none() {
+        if self.tokens.is_none() && self.secret.is_none() && self.tls.is_none() {
             return;
         }
         let me = Arc::clone(self);
@@ -1292,7 +1345,10 @@ impl Auth {
                 }
                 let _one = me.reload_lock.lock().await;
                 let me2 = Arc::clone(&me);
-                let _ = tokio::task::spawn_blocking(move || me2.reload_now()).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    me2.reload_now();
+                })
+                .await;
             }
         });
     }
