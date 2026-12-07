@@ -108,6 +108,9 @@ pub struct StartOptions {
     /// Copy every stderr line to the test's own stderr (what
     /// `Stdio::inherit()` gave before).
     pub echo_stderr: bool,
+    /// A TLS server (ADR 0016): the readiness probe dials `https://` and
+    /// trusts this CA (PEM).
+    pub tls_ca: Option<&'static str>,
 }
 
 impl Default for StartOptions {
@@ -115,6 +118,7 @@ impl Default for StartOptions {
         StartOptions {
             timeout: ready_timeout(),
             echo_stderr: true,
+            tls_ca: None,
         }
     }
 }
@@ -180,13 +184,14 @@ pub fn try_start_serve(
             }
         }
     };
-    if let Err(reason) = await_health(&mut child, &addr, deadline) {
+    if let Err(reason) = await_health(&mut child, &addr, deadline, options.tls_ca) {
         return Err(fail(child, start_lines, reason));
     }
     capture.stop();
     Ok(ServeProcess {
         child,
         mcp: endpoint(&start_lines, "mcp on http://", "/mcp")
+            .or_else(|| endpoint(&start_lines, "mcp on https://", "/mcp"))
             .or_else(|| wildcard_mcp(&start_lines)),
         metrics: endpoint(&start_lines, "metrics on http://", "/metrics"),
         addr,
@@ -223,9 +228,14 @@ fn wildcard_mcp(lines: &[String]) -> Option<SocketAddr> {
 
 /// Poll `memory-graph health` (liveness, no leader needed) until it
 /// passes, the process exits, or the deadline.
-fn await_health(child: &mut Child, addr: &str, deadline: Instant) -> Result<(), String> {
+fn await_health(
+    child: &mut Child,
+    addr: &str,
+    deadline: Instant,
+    tls_ca: Option<&str>,
+) -> Result<(), String> {
     loop {
-        if health_ok(addr, deadline) {
+        if health_ok(addr, deadline, tls_ca) {
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -242,13 +252,23 @@ fn await_health(child: &mut Child, addr: &str, deadline: Instant) -> Result<(), 
 
 /// One health probe, killed after [`PROBE_LIMIT`] or at `deadline`,
 /// whichever comes first.
-fn health_ok(addr: &str, deadline: Instant) -> bool {
+fn health_ok(addr: &str, deadline: Instant, tls_ca: Option<&str>) -> bool {
     let probe_deadline = deadline.min(Instant::now() + PROBE_LIMIT);
-    let spawned = Command::new(BIN)
+    let server = match tls_ca {
+        Some(_) => format!("https://{addr}"),
+        None => addr.to_string(),
+    };
+    let mut c = Command::new(BIN);
+    if let Some(ca) = tls_ca {
+        c.args(["--tls-ca", ca]);
+    }
+    let spawned = c
         .env_remove("MEMORY_GRAPH_SERVER")
         .env_remove("MEMORY_GRAPH_READ")
         .env_remove("MEMORY_GRAPH_CONFIG")
-        .args(["--server", addr, "health"])
+        .env_remove("MEMORY_GRAPH_TLS_CA")
+        .env_remove("MEMORY_GRAPH_TLS_SERVER_NAME")
+        .args(["--server", &server, "health"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

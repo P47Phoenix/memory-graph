@@ -1264,6 +1264,13 @@ impl Auth {
         }))
     }
 
+    /// `mg_tls_handshake_failures_total{reason}`: every reason, zero
+    /// without TLS.
+    pub fn tls_failure_counts(&self) -> Vec<(&'static str, u64)> {
+        let n = self.tls.as_ref().map(|t| t.failures()).unwrap_or_default();
+        crate::tls::FAILURE_REASONS.iter().copied().zip(n).collect()
+    }
+
     /// The node's TLS state (`--tls-cert`), if it serves TLS.
     pub fn tls(&self) -> Option<&Arc<crate::tls::NodeTls>> {
         self.tls.as_ref()

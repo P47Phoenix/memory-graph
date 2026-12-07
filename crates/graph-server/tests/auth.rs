@@ -1074,7 +1074,14 @@ fn every_internal_client_sends_the_cluster_secret() {
         if entry.components().any(|c| c.as_os_str() == "testing") {
             continue;
         }
-        if text.contains("Endpoint::from_shared") {
+        // ADR 0016: every dial goes through graph_client::tls (one
+        // connector, TLS or not); a raw Endpoint would bypass it.
+        assert!(
+            !text.contains("Endpoint::from_shared"),
+            "{} builds a raw Endpoint: dial through graph_client::tls",
+            entry.display()
+        );
+        if text.contains("tls::connect(") || text.contains("tls::channel_lazy(") {
             found.push(
                 entry
                     .strip_prefix(&src)

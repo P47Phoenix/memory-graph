@@ -847,7 +847,7 @@ const fn map(
 }
 
 /// Every `/metrics` family, in [`crate::observe::METRIC_NAMES`] order.
-pub const METRIC_MAPPING: [MetricMapping; 42] = {
+pub const METRIC_MAPPING: [MetricMapping; 43] = {
     use OtelInstrument::{Counter, Gauge, Histogram, UpDownCounter};
     [
         map(
@@ -972,6 +972,13 @@ pub const METRIC_MAPPING: [MetricMapping; 42] = {
             "memory_graph.auth.refusals",
             Counter,
             "{call}",
+            &["reason"],
+        ),
+        map(
+            "mg_tls_handshake_failures_total",
+            "memory_graph.tls.handshake_failures",
+            Counter,
+            "{handshake}",
             &["reason"],
         ),
         map(
