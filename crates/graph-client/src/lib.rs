@@ -52,6 +52,7 @@ mod conn;
 mod reads;
 mod remote;
 mod snapshot;
+pub mod tls;
 
 pub use auth::{AuthChannel, Credentials};
 pub use conn::{block_on, HelloInfo, ReadLog, QUICK_CONNECT_TIMEOUT};

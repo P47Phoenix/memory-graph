@@ -26,6 +26,18 @@ ignore = "0.4"
 indicatif = "=0.17.7"
 console = "0.15"
 crossbeam-channel = "0.5"
+# TLS on the wire (ADR 0016): rustls with the pure-Rust `rustls-pure`
+# provider (no C, no assembly; TLS 1.3, ECDSA P-256/P-384 and Ed25519 only).
+# No default features (rustls' and tokio-rustls' defaults pull ring or
+# aws-lc, which the pure-Rust gate refuses); tonic keeps no `tls*` feature.
+# rustls-pure is pinned exactly: review its updates like any security
+# dependency (ADR 0016, residual risk).
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+tokio-rustls = { version = "0.26", default-features = false }
+rustls-pure = "=0.15.6"
+# The client's trust when no --tls-ca is given (pure data, no code).
+webpki-roots = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 # Wire protocol (ADR 0004 D1), pinned exactly: the generated code under
 # crates/graph-proto/src/gen is checked in and must match these versions.
 # tonic without any `tls*` feature (the pure-Rust gate would refuse ring /
