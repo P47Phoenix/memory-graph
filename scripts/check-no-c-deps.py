@@ -85,6 +85,7 @@ def tree_crates(target):
     instead of running cargo tree."""
     fake = os.environ.get("C_DEPS_TREE_OUTPUT")
     if fake:
+        print(f"warning: C_DEPS_TREE_OUTPUT is set; reading the dependency tree from {fake} instead of cargo tree (tests only)", file=sys.stderr)
         out = open(fake).read()
     else:
         cmd = ["cargo", "tree", "--workspace", "--all-features", "-e", "normal,build,dev",
