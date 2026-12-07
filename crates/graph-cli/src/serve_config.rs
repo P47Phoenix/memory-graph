@@ -28,7 +28,7 @@ use std::ffi::OsString;
 pub const CONFIG_ARG: &str = "config";
 
 /// The global flags that apply to `serve` and so may be set in its file.
-const GLOBALS: [&str; 2] = ["db", "cache-bytes"];
+const GLOBALS: [&str; 3] = ["db", "cache-bytes", "tls-ca"];
 
 /// `args` with the settings of `serve --config <file>` appended (see the
 /// module docs); unchanged for any other command, without `--config`, or

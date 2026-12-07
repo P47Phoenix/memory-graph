@@ -50,6 +50,62 @@ pub mod exit {
     /// The token is valid but its role may not do this
     /// (`PERMISSION_DENIED`, ADR 0012 D8).
     pub const PERMISSION_DENIED: i32 = 9;
+    /// TLS (ADR 0016 D8): `serve` refused its TLS settings, or a client
+    /// could not complete a handshake (the server's certificate not trusted
+    /// or not valid for the name, a client certificate required or
+    /// refused), or one side speaks TLS and the other plaintext, or a
+    /// plaintext node asked to join a TLS cluster (or the reverse).
+    pub const TLS: i32 = 10;
+}
+
+/// `--tls-ca` when the flag is not given (ADR 0016 D3).
+pub const ENV_TLS_CA: &str = "MEMORY_GRAPH_TLS_CA";
+/// `--tls-server-name` when the flag is not given.
+pub const ENV_TLS_SERVER_NAME: &str = "MEMORY_GRAPH_TLS_SERVER_NAME";
+/// `--tls-client-cert` when the flag is not given.
+pub const ENV_TLS_CLIENT_CERT: &str = "MEMORY_GRAPH_TLS_CLIENT_CERT";
+/// `--tls-client-key` when the flag is not given.
+pub const ENV_TLS_CLIENT_KEY: &str = "MEMORY_GRAPH_TLS_CLIENT_KEY";
+
+/// The client TLS flags of this process (set once, before any connect).
+static TLS_FLAGS: std::sync::OnceLock<graph_client::tls::TlsOptions> = std::sync::OnceLock::new();
+
+/// Record the client TLS flags (once per process; a second call is ignored).
+pub fn set_tls_flags(o: graph_client::tls::TlsOptions) {
+    let _ = TLS_FLAGS.set(o);
+}
+
+/// The client TLS settings: each flag, else its environment variable (a
+/// flag wins over the environment, as for `--server`).
+pub fn tls_options() -> graph_client::tls::TlsOptions {
+    let f = TLS_FLAGS.get().cloned().unwrap_or_default();
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    graph_client::tls::TlsOptions {
+        ca: f.ca.or_else(|| env(ENV_TLS_CA).map(PathBuf::from)),
+        server_name: f.server_name.or_else(|| env(ENV_TLS_SERVER_NAME)),
+        client_cert: f
+            .client_cert
+            .or_else(|| env(ENV_TLS_CLIENT_CERT).map(PathBuf::from)),
+        client_key: f
+            .client_key
+            .or_else(|| env(ENV_TLS_CLIENT_KEY).map(PathBuf::from)),
+    }
+}
+
+/// The TLS client for these endpoints: `Some` when any is `https://`
+/// (ADR 0016 D3; a bare `host:port` stays plaintext whatever the TLS flags
+/// say). A bad CA, client certificate or key is exit code 10.
+pub fn tls_client_for(endpoints: &[String]) -> Result<Option<graph_client::tls::TlsClient>> {
+    use graph_client::tls::{scheme_of, Scheme, TlsClient};
+    if !endpoints
+        .iter()
+        .any(|e| scheme_of(e) == Some(Scheme::Https))
+    {
+        return Ok(None);
+    }
+    TlsClient::from_options(&tls_options())
+        .map(Some)
+        .map_err(|m| anyhow::Error::new(Exit { code: exit::TLS, message: m }))
 }
 
 /// The token file when `--token-file` is not given (ADR 0012 D2).
@@ -116,7 +172,8 @@ impl std::error::Error for Exit {}
 
 /// The exit code for a failed command: an [`Exit`] anywhere in the chain
 /// wins; then `NoLeader` (4), `Protocol` (5), `WrongCluster` (6),
-/// `Unauthenticated` (8) and `PermissionDenied` (9) store errors; else 1.
+/// `Unauthenticated` (8), `PermissionDenied` (9) and `Tls` (10) store
+/// errors; else 1.
 pub fn exit_code(e: &anyhow::Error) -> i32 {
     if let Some(x) = e.chain().find_map(|c| c.downcast_ref::<Exit>()) {
         return x.code;
@@ -127,6 +184,7 @@ pub fn exit_code(e: &anyhow::Error) -> i32 {
         Some(StoreError::NoLeader { .. }) => exit::WRITE_DEADLINE,
         Some(StoreError::Protocol(_)) => exit::PROTOCOL,
         Some(StoreError::WrongCluster { .. }) => exit::WRONG_CLUSTER,
+        Some(StoreError::Tls(_)) => exit::TLS,
         _ => 1,
     }
 }
@@ -436,6 +494,7 @@ pub fn connect_with(addr: &str, read: ReadMode, budget: Option<Duration>) -> Res
         cfg.retry.budget = b;
     }
     cfg.credentials = credentials()?;
+    cfg.tls = tls_client_for(&cfg.endpoints)?;
     let store = RemoteStore::connect(cfg).map_err(|e| match e {
         StoreError::Protocol(_) | StoreError::SchemaMismatch { .. } => anyhow::Error::new(Exit {
             code: exit::PROTOCOL,
@@ -461,16 +520,6 @@ pub fn endpoints(addr: &str) -> Result<Vec<String>> {
         .collect();
     if eps.is_empty() {
         bail!("--server `{addr}` names no endpoint (give host:port[,host:port...])");
-    }
-    if let Some(e) = eps.iter().find(|e| {
-        e.get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-    }) {
-        bail!(
-            "--server {e}: this client does not speak TLS (ADR 0012 D4, #104); reach a TLS \
-             server through a local TLS-terminating proxy or a mesh sidecar and give its plain \
-             host:port (docs/security.md)"
-        );
     }
     Ok(eps)
 }

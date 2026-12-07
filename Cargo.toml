@@ -37,7 +37,7 @@ tokio-rustls = { version = "0.26", default-features = false }
 rustls-pure = "=0.15.6"
 # The client's trust when no --tls-ca is given (pure data, no code).
 webpki-roots = "1"
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy"] }
 # Wire protocol (ADR 0004 D1), pinned exactly: the generated code under
 # crates/graph-proto/src/gen is checked in and must match these versions.
 # tonic without any `tls*` feature (the pure-Rust gate would refuse ring /

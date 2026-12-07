@@ -547,11 +547,16 @@ pub fn endpoint(
             .unwrap_or_else(|| host_of(hp).to_string());
         (t, name)
     });
+    let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+    http.enforce_http(false);
+    http.set_nodelay(true);
+    http.set_connect_timeout(Some(connect_timeout));
     Ok((
         ep,
         Connector {
             tls,
             timeout: connect_timeout,
+            http,
         },
     ))
 }
@@ -693,8 +698,27 @@ impl std::fmt::Display for TlsFailure {
 
 impl StdError for TlsFailure {}
 
+/// The `io::Error` a [`TlsFailure`] travels in. It sits one level down
+/// (as the source of [`Carrier`]): h2 reports an I/O error's *source*, and
+/// `io::Error::source` skips the wrapped error itself, so a failure stored
+/// directly would drop out of the chain.
 fn io_tls(f: TlsFailure) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, f)
+    io::Error::new(io::ErrorKind::InvalidData, Carrier(f))
+}
+
+#[derive(Debug)]
+struct Carrier(TlsFailure);
+
+impl std::fmt::Display for Carrier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl StdError for Carrier {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.0)
+    }
 }
 
 /// The TLS failure in an error chain, rendered; `None` when the error is
@@ -724,6 +748,9 @@ pub fn tls_failure(e: &(dyn StdError + 'static)) -> Option<String> {
 pub struct Connector {
     tls: Option<(TlsClient, String)>,
     timeout: Duration,
+    /// The TCP dial: hyper-util's, as tonic's own `Endpoint` uses (happy
+    /// eyeballs over the resolved addresses, `TCP_NODELAY`, the timeout).
+    http: hyper_util::client::legacy::connect::HttpConnector,
 }
 
 impl tower_service::Service<Uri> for Connector {
@@ -738,24 +765,26 @@ impl tower_service::Service<Uri> for Connector {
     fn call(&mut self, uri: Uri) -> Self::Future {
         let tls = self.tls.clone();
         let timeout = self.timeout;
+        let mut http = self.http.clone();
         Box::pin(async move {
-            let authority = uri
-                .authority()
-                .map(|a| a.as_str().to_string())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no host in URI"))?;
-            tokio::time::timeout(timeout, dial(authority, tls))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))?
-                .map(TokioIo::new)
+            // One deadline over the TCP connect and the handshake.
+            tokio::time::timeout(timeout, async move {
+                let tcp = tower_service::Service::call(&mut http, uri)
+                    .await
+                    .map_err(io::Error::other)?
+                    .into_inner();
+                dial(tcp, tls).await
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))?
+            .map(TokioIo::new)
         })
     }
 }
 
-async fn dial(authority: String, tls: Option<(TlsClient, String)>) -> io::Result<ClientStream> {
-    let tcp = TcpStream::connect(&authority).await?;
-    tcp.set_nodelay(true)?;
+async fn dial(tcp: TcpStream, tls: Option<(TlsClient, String)>) -> io::Result<ClientStream> {
     let Some((t, name)) = tls else {
-        return Ok(ClientStream::Plain(Sniff::new(tcp)));
+        return Ok(ClientStream::Plain(Sniff::plain_checked(tcp).await?));
     };
     let server_name =
         ServerName::try_from(name.clone()).map_err(|_| io_tls(TlsFailure::BadName(name)))?;
@@ -780,34 +809,62 @@ async fn dial(authority: String, tls: Option<(TlsClient, String)>) -> io::Result
     }
 }
 
-/// A TCP stream that looks at the first byte the server sends: under
-/// plaintext, a TLS record (alert or handshake) means the server speaks
-/// TLS; under TLS, it is kept for the error message.
+/// The HTTP/2 client connection preface (RFC 9113 3.4).
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// A TCP stream that looks at the first byte the server sends.
+///
+/// * Plaintext ([`Sniff::plain_checked`]): the connector sends the HTTP/2
+///   preface itself and reads the server's first byte before handing the
+///   stream to hyper (which then writes the preface again; those bytes are
+///   swallowed, and the byte read is replayed). A TLS record there (an
+///   alert, or a handshake) fails the *connect* with
+///   [`TlsFailure::ServerSpeaksTls`]: failing a later read would lose the
+///   type, since h2 keeps an I/O error only as its kind and text.
+/// * TLS ([`Sniff::watching`]): the first byte goes to a slot, so a failed
+///   handshake against a plaintext server says so.
 pub struct Sniff {
     inner: TcpStream,
-    /// Plaintext mode: refuse a TLS first byte.
-    refuse_tls: bool,
     /// TLS mode: where the first byte goes (`0x100 | byte`).
     first: Option<Arc<AtomicU16>>,
     seen: bool,
+    /// Plaintext mode: the byte read before hyper had the stream.
+    pending: Option<u8>,
+    /// Plaintext mode: how much of hyper's own preface is still to swallow.
+    skip_write: usize,
 }
 
 impl Sniff {
-    fn new(inner: TcpStream) -> Self {
-        Self {
-            inner,
-            refuse_tls: true,
-            first: None,
-            seen: false,
+    async fn plain_checked(mut inner: TcpStream) -> io::Result<Self> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        inner.write_all(H2_PREFACE).await?;
+        let mut b = [0u8; 1];
+        let n = inner.read(&mut b).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the server closed the connection before it answered",
+            ));
         }
+        if b[0] == 0x15 || b[0] == 0x16 {
+            return Err(io_tls(TlsFailure::ServerSpeaksTls));
+        }
+        Ok(Self {
+            inner,
+            first: None,
+            seen: true,
+            pending: Some(b[0]),
+            skip_write: H2_PREFACE.len(),
+        })
     }
 
     fn watching(inner: TcpStream, first: Arc<AtomicU16>) -> Self {
         Self {
             inner,
-            refuse_tls: false,
             first: Some(first),
             seen: false,
+            pending: None,
+            skip_write: 0,
         }
     }
 }
@@ -818,6 +875,14 @@ impl AsyncRead for Sniff {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if let Some(b) = self.pending {
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            buf.put_slice(&[b]);
+            self.pending = None;
+            return Poll::Ready(Ok(()));
+        }
         let before = buf.filled().len();
         let r = Pin::new(&mut self.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = r {
@@ -827,9 +892,6 @@ impl AsyncRead for Sniff {
                     if let Some(f) = &self.first {
                         f.store(0x100 | u16::from(b), Ordering::Relaxed);
                     }
-                    if self.refuse_tls && (b == 0x15 || b == 0x16) {
-                        return Poll::Ready(Err(io_tls(TlsFailure::ServerSpeaksTls)));
-                    }
                 }
             }
         }
@@ -837,8 +899,26 @@ impl AsyncRead for Sniff {
     }
 }
 
+impl Sniff {
+    /// Swallow the part of `b` that is hyper's copy of the preface already
+    /// sent; `Some(n)` when `n` bytes were swallowed.
+    fn swallow(&mut self, b: &[u8]) -> Option<usize> {
+        if self.skip_write == 0 || b.is_empty() {
+            return None;
+        }
+        let done = H2_PREFACE.len() - self.skip_write;
+        let n = self.skip_write.min(b.len());
+        debug_assert_eq!(&b[..n], &H2_PREFACE[done..done + n]);
+        self.skip_write -= n;
+        Some(n)
+    }
+}
+
 impl AsyncWrite for Sniff {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        if let Some(n) = self.swallow(b) {
+            return Poll::Ready(Ok(n));
+        }
         Pin::new(&mut self.inner).poll_write(cx, b)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -852,6 +932,10 @@ impl AsyncWrite for Sniff {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if self.skip_write > 0 {
+            let first = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b);
+            return self.poll_write(cx, first);
+        }
         Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
     }
     fn is_write_vectored(&self) -> bool {
