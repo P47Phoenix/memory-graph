@@ -88,7 +88,7 @@ def tree_crates(target):
         print(f"warning: C_DEPS_TREE_OUTPUT is set; reading the dependency tree from {fake} instead of cargo tree (tests only)", file=sys.stderr)
         out = open(fake).read()
     else:
-        cmd = ["cargo", "tree", "--workspace", "--all-features", "-e", "normal,build,dev",
+        cmd = ["cargo", "tree", "--color", "never", "--workspace", "--all-features", "-e", "normal,build,dev",
                "--target", target, "--prefix", "none", "-f", "{p}"]
         if args.manifest_path:
             cmd += ["--manifest-path", args.manifest_path]
