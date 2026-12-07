@@ -306,7 +306,10 @@ pub fn load_identity(cert_pem: &[u8], key_pem: &[u8], now: SystemTime) -> Result
 /// Whether `key` belongs to `cert`: sign a probe and verify it with the
 /// certificate's public key (rustls-pure keys do not expose their public
 /// half, so rustls' own `keys_match` cannot tell).
-fn key_matches(cert: &CertificateDer<'_>, key: &dyn rustls::sign::SigningKey) -> Result<(), String> {
+fn key_matches(
+    cert: &CertificateDer<'_>,
+    key: &dyn rustls::sign::SigningKey,
+) -> Result<(), String> {
     const SCHEMES: [SignatureScheme; 3] = [
         SignatureScheme::ECDSA_NISTP256_SHA256,
         SignatureScheme::ECDSA_NISTP384_SHA384,
@@ -670,7 +673,8 @@ impl std::fmt::Display for TlsFailure {
                     "the server's certificate does not cover the host dialled; connect by a \
                      name it covers or pass --tls-server-name (MEMORY_GRAPH_TLS_SERVER_NAME)",
                 ),
-                E::InvalidCertificate(C::Expired) | E::InvalidCertificate(C::ExpiredContext { .. }) => {
+                E::InvalidCertificate(C::Expired)
+                | E::InvalidCertificate(C::ExpiredContext { .. }) => {
                     f.write_str("the server's certificate has expired")
                 }
                 E::InvalidCertificate(c) => {
@@ -811,7 +815,7 @@ async fn dial(tcp: TcpStream, tls: Option<(TlsClient, String)>) -> io::Result<Cl
     let s = tokio_rustls::TlsConnector::from((t.config)())
         .connect(server_name, watched)
         .await
-        .map_err(&handshake_failed)?;
+        .map_err(handshake_failed)?;
     // In TLS 1.3 a server refuses a client certificate (or the lack of
     // one) only after the client finished its side of the handshake: the
     // alert arrives with the first read. Prime the connection so that
@@ -892,7 +896,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Primed<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Primed<S> {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &[u8],
+    ) -> Poll<io::Result<usize>> {
         if let Some(n) = self.swallow(b) {
             return Poll::Ready(Ok(n));
         }
@@ -910,7 +918,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Primed<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         if self.skip_write > 0 {
-            let first = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b);
+            let first = bufs
+                .iter()
+                .find(|b| !b.is_empty())
+                .map_or(&[][..], |b| &**b);
             return self.poll_write(cx, first);
         }
         Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
@@ -970,7 +981,11 @@ impl AsyncRead for Sniff {
 }
 
 impl AsyncWrite for Sniff {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &[u8],
+    ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.inner).poll_write(cx, b)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1055,11 +1070,26 @@ mod tests {
     fn dates_round_trip() {
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(format_date(0), "1970-01-01");
-        assert_eq!(format_date(days_from_civil(2126, 12, 7) * 86_400), "2126-12-07");
-        assert_eq!(format_date(days_from_civil(2000, 2, 29) * 86_400 + 5), "2000-02-29");
-        assert_eq!(parse_time(0x17, b"491231235959Z"), Some(days_from_civil(2049, 12, 31) * 86_400 + 86_399));
-        assert_eq!(parse_time(0x17, b"500101000000Z"), Some(days_from_civil(1950, 1, 1) * 86_400));
-        assert_eq!(parse_time(0x18, b"21261207000000Z"), Some(days_from_civil(2126, 12, 7) * 86_400));
+        assert_eq!(
+            format_date(days_from_civil(2126, 12, 7) * 86_400),
+            "2126-12-07"
+        );
+        assert_eq!(
+            format_date(days_from_civil(2000, 2, 29) * 86_400 + 5),
+            "2000-02-29"
+        );
+        assert_eq!(
+            parse_time(0x17, b"491231235959Z"),
+            Some(days_from_civil(2049, 12, 31) * 86_400 + 86_399)
+        );
+        assert_eq!(
+            parse_time(0x17, b"500101000000Z"),
+            Some(days_from_civil(1950, 1, 1) * 86_400)
+        );
+        assert_eq!(
+            parse_time(0x18, b"21261207000000Z"),
+            Some(days_from_civil(2126, 12, 7) * 86_400)
+        );
         assert_eq!(parse_time(0x18, b"2126120700000Z"), None);
     }
 
@@ -1089,7 +1119,9 @@ mod tests {
     }
 
     fn fixture(name: &str) -> Vec<u8> {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/tls").join(name);
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/tls")
+            .join(name);
         read_pem(&p).unwrap()
     }
 
@@ -1112,13 +1144,19 @@ mod tests {
         assert!(e.contains("does not match"), "{e}");
         let e = identity("expired-p256.crt", "expired-p256.TEST-ONLY.key").unwrap_err();
         assert!(e.contains("expired on 2020-01-02"), "{e}");
-        let e = load_identity(b"junk", &fixture("server-p256.TEST-ONLY.key"), SystemTime::now())
-            .unwrap_err();
+        let e = load_identity(
+            b"junk",
+            &fixture("server-p256.TEST-ONLY.key"),
+            SystemTime::now(),
+        )
+        .unwrap_err();
         assert!(e.contains("no certificate"), "{e}");
         let e = load_identity(&fixture("server-p256.crt"), b"junk", SystemTime::now()).unwrap_err();
         assert!(e.contains("key"), "{e}");
         assert!(roots_from_pem(&fixture("ca-p256.crt")).is_ok());
-        assert!(roots_from_pem(&fixture("rsa.crt")).unwrap_err().contains("RSA"));
+        assert!(roots_from_pem(&fixture("rsa.crt"))
+            .unwrap_err()
+            .contains("RSA"));
     }
 
     #[test]

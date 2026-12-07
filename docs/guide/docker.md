@@ -108,7 +108,7 @@ Add `-t` to see the live view while indexing, but not when piping or redirecting
 
 ## Serving from a container
 
-The image exposes port 7000 and has a `HEALTHCHECK` that asks the server itself (`health --server 127.0.0.1:7000`), so a served container reports `healthy`. There are two ways to serve, and they are alternatives: run one or the other (both publish port 7000; each keeps its data on its own volume). [Which should I run?](server.md#which-should-i-run) compares them.
+The image exposes port 7000 and has a `HEALTHCHECK` that asks the server itself (`memory-graph health`, which with no server given asks `127.0.0.1:7000`), so a served container reports `healthy`. There are two ways to serve, and they are alternatives: run one or the other (both publish port 7000; each keeps its data on its own volume). [Which should I run?](server.md#which-should-i-run) compares them.
 
 **Local / single machine** (`serve --db`): a personal or development store, one container, the smallest disk (the store plus a tiny log). Its snapshots are references, so there is no independent copy: back it up regularly (the server warns about this at start-up).
 
@@ -136,6 +136,20 @@ docker start mg-server                                    # same command again: 
 A server runs one worker thread per CPU it can see, and on Docker Desktop that is every core of the VM. For fewer threads, less memory and somewhat less idle CPU, give the container fewer CPUs (`docker run --cpus=2`, which also lowers the default) or set the count: `serve --worker-threads 2`, `-e MEMORY_GRAPH_WORKER_THREADS=2`, or tokio's own `-e TOKIO_WORKER_THREADS=2` ([server guide](server.md#serve-options-and-the-lock-file)). Idle workers park, so the idle wakeup rate hardly moves (measured 8.3 to 8.2 per second at `--cpus=2`); it comes from the Raft tick, which a server leading alone (`--db`, or a one-node `--data-dir`) suspends.
 
 See the [server](server.md) and [cluster](cluster.md) guides for what these flags do.
+
+### TLS
+
+Mount the certificate, key and CA and pass the TLS flags ([server guide](server.md#tls)). The `HEALTHCHECK` then needs the CA, and a server name when the certificate does not cover `127.0.0.1`; set them as environment variables and the same check asks `https://127.0.0.1:7000`:
+
+```sh
+docker run -d --name mg-server -p 7000:7000 -v mg-server:/data -v "$PWD/tls:/tls:ro" \
+  -e MEMORY_GRAPH_TLS_CA=/tls/ca.crt -e MEMORY_GRAPH_TLS_SERVER_NAME=mg.internal \
+  ghcr.io/p47phoenix/memory-graph:main serve --data-dir /data --bootstrap --node-id 1 \
+  --listen 0.0.0.0:7000 --tls-cert /tls/server.crt --tls-key /tls/server.key --tls-ca /tls/ca.crt
+memory-graph --server https://mg.internal:7000 --tls-ca tls/ca.crt describe
+```
+
+`MEMORY_GRAPH_TLS_CA` is also the CA a cluster node trusts for its peers when `--tls-ca` is not given. The key files must be readable by the image's user (uid 65532).
 
 ## Idle CPU on macOS (Docker Desktop)
 

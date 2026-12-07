@@ -1249,6 +1249,9 @@ mod tests {
         let mut cfg = ClientConfig::new("https://a:1");
         cfg.endpoints.push("http://b:2".into());
         assert!(settle_transport(cfg).is_err());
-        assert!(settle_transport(ClientConfig::new("a:1")).unwrap().tls.is_none());
+        assert!(settle_transport(ClientConfig::new("a:1"))
+            .unwrap()
+            .tls
+            .is_none());
     }
 }

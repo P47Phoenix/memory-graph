@@ -115,6 +115,24 @@ memory-graph --server 127.0.0.1:7001 cluster remove 3 --force
 - **`cluster transfer-leader <id>`** hands leadership to a voter that has caught up. openraft 0.9 has no transfer of its own, so the leader pauses new writes and membership changes (clients retry, as in an election), lets what is in flight finish, pauses its heartbeats and asks the target to call an election every 50 ms; the target wins as soon as the leader lease (`--election-timeout-max`) runs out, before any other node campaigns. Only one transfer runs at a time; if the target cannot be reached the transfer ends at once and the old leader keeps leading undisturbed, and if it does not take over within 20 s the old leader resumes.
 - **Exit code 6:** the data directory belongs to another cluster than `--join`'s peer (or a node named in `add-learner` does).
 
+## TLS between nodes
+
+A node started with `--tls-cert` / `--tls-key` serves TLS and dials every peer with TLS, using its own certificate as the client certificate; a node without dials plaintext ([ADR 0016](../adr/0016-tls-on-the-wire.md) D4). Stored addresses stay bare `host:port`: the scheme follows the node, so `--advertise` and `--join` take `host:port` (an `https://` that matches the node's mode is accepted, a scheme that disagrees is refused at start, exit 10).
+
+- **Every TLS node needs a CA** to verify its peers: `--tls-ca <pem>` (or `--tls-client-ca`, which then also requires client certificates from the peers and clients). Without one `serve` refuses to start (exit 10).
+- **Node certificates** need both `serverAuth` and `clientAuth` extended key usage, and a SAN for the address each node advertises.
+- **A joiner's TLS mode must match the cluster's.** A plaintext node joining a TLS cluster (or the reverse) fails at once with exit 10, not after the join timeout.
+- **Switching a cluster to TLS (or back) is stop-all, restart-all**: stop every node, restart each with the TLS flags and a CA. The stored addresses stay valid. A rolling switch is not supported (half the nodes could not reach the other half).
+- Certificates are reloaded with the token files, so a renewal needs no restart.
+
+```sh
+memory-graph serve --data-dir /data --bootstrap --node-id 1 --listen 0.0.0.0:7000 \
+  --advertise n1.internal:7000 --tls-cert n1.crt --tls-key n1.key --tls-ca ca.crt
+memory-graph serve --data-dir /data --join n1.internal:7000 --node-id 2 --listen 0.0.0.0:7000 \
+  --advertise n2.internal:7000 --tls-cert n2.crt --tls-key n2.key --tls-ca ca.crt
+memory-graph --server https://n1.internal:7000 --tls-ca ca.crt cluster status
+```
+
 ## Deployment
 
 - [docs/deploy/compose.md](../deploy/compose.md): a three-node cluster with `deploy/compose/cluster.yml`, checked end to end in CI.

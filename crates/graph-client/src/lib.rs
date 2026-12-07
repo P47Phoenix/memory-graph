@@ -57,7 +57,9 @@ pub mod tls;
 pub use auth::{AuthChannel, Credentials};
 pub use conn::{block_on, HelloInfo, ReadLog, QUICK_CONNECT_TIMEOUT};
 pub use graph_proto::ReadMeta;
-pub use remote::{probe_health, probe_health_tls, RemoteStore, RemoveOutcome, ENCODING_STORE_FORMAT};
+pub use remote::{
+    probe_health, probe_health_tls, RemoteStore, RemoveOutcome, ENCODING_STORE_FORMAT,
+};
 pub use snapshot::RemoteSnapshot;
 
 pub use graph_proto::{PROTOCOL_VERSION, RAFT_ENTRY_MAX_BYTES};

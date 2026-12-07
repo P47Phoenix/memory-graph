@@ -445,7 +445,11 @@ impl GrpcNetwork {
                 return Ok(ch.clone());
             }
         }
-        let ch = graph_client::tls::channel_lazy(addr, self.auth.peer_tls().as_ref(), self.connect_timeout)?;
+        let ch = graph_client::tls::channel_lazy(
+            addr,
+            self.auth.peer_tls().as_ref(),
+            self.connect_timeout,
+        )?;
         g.insert(target, (addr.to_string(), ch.clone()));
         Ok(ch)
     }

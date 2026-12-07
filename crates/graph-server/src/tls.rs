@@ -147,9 +147,9 @@ fn peer_parser(cfg: &TlsConfig, ca: Option<PathBuf>) -> ParseFn<Arc<rustls::Clie
             )
         })?;
         let roots = match (&ca, files.get(2)) {
-            (Some(p), Some(pem)) => ctls::roots_from_pem(pem).map_err(|e| {
-                format!("{}: {e}", label("--tls-ca", p))
-            })?,
+            (Some(p), Some(pem)) => {
+                ctls::roots_from_pem(pem).map_err(|e| format!("{}: {e}", label("--tls-ca", p)))?
+            }
             _ => ctls::public_roots(),
         };
         ctls::client_config(roots, Some(&id))
@@ -163,8 +163,7 @@ impl NodeTls {
     pub fn load(cfg: &TlsConfig, clustered: bool) -> Result<Arc<Self>, StoreError> {
         if clustered && cfg.peer_ca.is_none() && cfg.client_ca.is_none() {
             return Err(StoreError::Tls(
-                "a TLS cluster node needs --tls-ca (or --tls-client-ca) to verify its peers"
-                    .into(),
+                "a TLS cluster node needs --tls-ca (or --tls-client-ca) to verify its peers".into(),
             ));
         }
         let mut paths = vec![cfg.cert.as_path(), cfg.key.as_path()];
@@ -195,7 +194,7 @@ impl NodeTls {
                 "memory-graph serve: WARNING: --tls-cert `{}`: {w}",
                 cfg.cert.display()
             );
-            tracing::warn!(cert = %cfg.cert.display(), "{w}");
+            tracing::warn!(cert = %cfg.cert.display(), warning = %w, "TLS certificate expires soon");
         }
         Ok(me)
     }

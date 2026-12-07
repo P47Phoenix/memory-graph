@@ -2171,7 +2171,28 @@ fn run() -> Result<i32> {
             eprintln!("memory-graph mcp: stdin closed, exiting");
         }
         Cmd::Health { ready } => {
-            let (addr, read) = need_server("health")?;
+            // With no server given, `health` asks the default listen
+            // address on this machine: the image's HEALTHCHECK (ADR 0016
+            // D9). It is `https://` when a TLS CA or server name is set in
+            // the environment, so a TLS container needs only those.
+            let (addr, read) = match need_server("health") {
+                Ok(t) => t,
+                Err(_) if remote_addr.is_none() && cli.db.is_none() => {
+                    let tls_env = [
+                        graph_cli::target::ENV_TLS_CA,
+                        graph_cli::target::ENV_TLS_SERVER_NAME,
+                    ]
+                    .iter()
+                    .any(|v| std::env::var_os(v).is_some_and(|s| !s.is_empty()));
+                    let scheme = if tls_env || cli.tls_ca.is_some() {
+                        "https://"
+                    } else {
+                        ""
+                    };
+                    (format!("{scheme}127.0.0.1:7000"), ReadMode::default())
+                }
+                Err(e) => return Err(e),
+            };
             let service = if ready {
                 graph_server::READY_SERVICE
             } else {

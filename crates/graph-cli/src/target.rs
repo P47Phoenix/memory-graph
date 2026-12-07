@@ -105,7 +105,12 @@ pub fn tls_client_for(endpoints: &[String]) -> Result<Option<graph_client::tls::
     }
     TlsClient::from_options(&tls_options())
         .map(Some)
-        .map_err(|m| anyhow::Error::new(Exit { code: exit::TLS, message: m }))
+        .map_err(|m| {
+            anyhow::Error::new(Exit {
+                code: exit::TLS,
+                message: m,
+            })
+        })
 }
 
 /// The token file when `--token-file` is not given (ADR 0012 D2).
@@ -553,9 +558,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn https_is_refused_and_auth_errors_have_their_own_codes() {
-        let e = endpoints("a:1,HTTPS://b:2").unwrap_err().to_string();
-        assert!(e.contains("TLS") && e.contains("docs/security.md"), "{e}");
+    fn tls_and_auth_errors_have_their_own_codes() {
+        // ADR 0016: https:// is accepted; a TLS failure is exit 10.
+        assert!(endpoints("a:1,https://b:2").is_ok());
+        let e = anyhow::Error::from(StoreError::Tls("x".into())).context("ctx");
+        assert_eq!(exit_code(&e), exit::TLS);
         let e = anyhow::Error::from(StoreError::Unauthenticated("x".into())).context("ctx");
         assert_eq!(exit_code(&e), exit::UNAUTHENTICATED);
         let e = anyhow::Error::from(StoreError::PermissionDenied {

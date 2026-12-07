@@ -348,8 +348,9 @@ impl Forwarder {
         // target) is kept: a cluster that changes leaders or addresses over
         // months does not accumulate channels.
         map.clear();
-        let ch = graph_client::tls::channel_lazy(addr, self.auth.peer_tls().as_ref(), CONNECT_TIMEOUT)
-            .map_err(|e| Status::internal(format!("bad leader address `{addr}`: {e}")))?;
+        let ch =
+            graph_client::tls::channel_lazy(addr, self.auth.peer_tls().as_ref(), CONNECT_TIMEOUT)
+                .map_err(|e| Status::internal(format!("bad leader address `{addr}`: {e}")))?;
         map.insert(addr.to_string(), ch.clone());
         Ok(ch)
     }

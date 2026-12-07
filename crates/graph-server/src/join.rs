@@ -47,7 +47,9 @@ const PEER_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// findable by type (ADR 0016 D8, [`graph_client::tls::tls_failure`]).
 pub(crate) fn connect_status(addr: &str, e: &graph_client::tls::ConnectError) -> tonic::Status {
     match e {
-        graph_client::tls::ConnectError::BadAddress(m) => tonic::Status::invalid_argument(m.clone()),
+        graph_client::tls::ConnectError::BadAddress(m) => {
+            tonic::Status::invalid_argument(m.clone())
+        }
         graph_client::tls::ConnectError::Transport(_) => match e.tls() {
             // A TLS failure is final: a typed refusal, never retried.
             Some(t) => graph_proto::store_error_to_status(&StoreError::Tls(format!(

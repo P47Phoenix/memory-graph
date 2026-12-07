@@ -125,7 +125,10 @@ fn a_tls_server_end_to_end() {
 
     // A container HEALTHCHECK: env variables only, by name.
     let o = cmd()
-        .env("MEMORY_GRAPH_SERVER", format!("https://localhost:{}", port(&addr)))
+        .env(
+            "MEMORY_GRAPH_SERVER",
+            format!("https://localhost:{}", port(&addr)),
+        )
         .env("MEMORY_GRAPH_TLS_CA", &ca)
         .arg("health")
         .output()
@@ -139,7 +142,10 @@ fn a_tls_server_end_to_end() {
         assert!(text(&o).contains(want), "{args:?}: {}", text(&o));
     };
     let other = fx("other-ca.crt");
-    exit10(&["--server", &https, "--tls-ca", &other, "describe"], "--tls-ca");
+    exit10(
+        &["--server", &https, "--tls-ca", &other, "describe"],
+        "--tls-ca",
+    );
     exit10(&["--server", &addr, "describe"], "https://");
     exit10(&["--server", &addr, "health"], "https://");
     exit10(
@@ -203,10 +209,7 @@ fn serve_refuses_bad_tls_settings() {
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
     for (flags, want) in [
         (pair("rsa.crt", "rsa.TEST-ONLY.key"), "RSA"),
-        (
-            pair("server-p256.crt", "server2-p256.TEST-ONLY.key"),
-            "key",
-        ),
+        (pair("server-p256.crt", "server2-p256.TEST-ONLY.key"), "key"),
         (
             pair("expired-p256.crt", "expired-p256.TEST-ONLY.key"),
             "expired",

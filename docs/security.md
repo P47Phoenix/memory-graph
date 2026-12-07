@@ -127,9 +127,15 @@ memory-graph auth check --tokens docs/examples/policies/tokens.toml --policies d
 
 ## The transport guard
 
-With `--auth-tokens`, `serve` refuses to start when `--listen`, `--advertise`, `--mcp-listen` or `--metrics-listen` is not loopback (`127.0.0.0/8`, `::1`, `localhost`), unless `--insecure-transport` is given. `0.0.0.0` and `[::]` are not loopback. A multi-host cluster always needs the flag, because its advertised addresses are not loopback: that is the risk the box above describes, acknowledged on purpose.
+With `--auth-tokens`, `serve` refuses to start when `--listen`, `--advertise`, `--mcp-listen` or `--metrics-listen` is not loopback (`127.0.0.0/8`, `::1`, `localhost`), unless `--insecure-transport` is given. With `--tls-cert` the TLS listeners (`--listen`, `--advertise`, `--mcp-listen`) count as secure and need no flag; `--metrics-listen` is still checked. `0.0.0.0` and `[::]` are not loopback. A multi-host cluster always needs the flag, because its advertised addresses are not loopback: that is the risk the box above describes, acknowledged on purpose.
 
-## Putting TLS in front
+## TLS
+
+**First choice: native TLS** ([ADR 0016](adr/0016-tls-on-the-wire.md)). `serve --tls-cert server.crt --tls-key server.key` serves TLS 1.3 on gRPC, health and `--mcp-listen`; clients use `--server https://...` with `--tls-ca` for a private CA. `--tls-client-ca` adds mTLS: a client certificate is then required, but it does not identify a principal (tokens do; ADR 0012). Cluster nodes dial each other with TLS and need `--tls-ca`. Keys are ECDSA or Ed25519 (RSA is refused); files reload with the token files. See the [server guide](guide/server.md#tls) and the [cluster guide](guide/cluster.md#tls-between-nodes). Every TLS failure is exit code 10.
+
+`--metrics-listen` stays plaintext: bind it to loopback or scrape it through a proxy. `mg_tls_handshake_failures_total{reason}` counts dropped handshakes (`timeout`, `plaintext`, `certificate`, `handshake`).
+
+### The alternative: a proxy or a mesh
 
 Terminate TLS in a proxy next to the server and let the server listen on loopback, or use a mesh (Linkerd, Istio) with mTLS between pods.
 
@@ -179,7 +185,7 @@ mg.example.com {
 }
 ```
 
-The client does not speak TLS either: `--server https://...` is refused. On the client side, run a local proxy (or a mesh sidecar) that accepts plain gRPC on loopback and connects to the server over TLS, and point `--server` at it. Native TLS is [#104](https://github.com/P47Phoenix/memory-graph/issues/104).
+The client speaks TLS itself: point `--server https://mg.example.com` at the proxy (with `--tls-ca` for a private CA).
 
 ## Clients
 

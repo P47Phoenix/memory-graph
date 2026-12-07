@@ -158,7 +158,8 @@ fn a_reloaded_certificate_serves_new_connections_and_old_ones_keep_working() {
     std::fs::copy(key("server2-p256"), &k).unwrap();
     ts.running().unwrap().auth().reload_now();
     assert_eq!(served_leaf(ts.addr()), leaf_of("server2-p256"));
-    old.describe(None, None).expect("the old connection survives");
+    old.describe(None, None)
+        .expect("the old connection survives");
     client(&ts, trusting("ca-p256"))
         .unwrap()
         .describe(None, None)
@@ -173,12 +174,13 @@ fn a_reloaded_certificate_serves_new_connections_and_old_ones_keep_working() {
 #[test]
 fn bad_identities_are_refused_at_start() {
     let d = tempfile::tempdir().unwrap();
-    let refused = |c: &str, k: &str, want: &str| {
-        match tls_server(&d.path().join("g.redb"), TlsConfig::new(cert(c), key(k))) {
-            Err(StoreError::Tls(m)) => assert!(m.contains(want), "{c}/{k}: {m}"),
-            Err(e) => panic!("{c}/{k}: not a TLS error: {e}"),
-            Ok(_) => panic!("{c}/{k}: started"),
-        }
+    let refused = |c: &str, k: &str, want: &str| match tls_server(
+        &d.path().join("g.redb"),
+        TlsConfig::new(cert(c), key(k)),
+    ) {
+        Err(StoreError::Tls(m)) => assert!(m.contains(want), "{c}/{k}: {m}"),
+        Err(e) => panic!("{c}/{k}: not a TLS error: {e}"),
+        Ok(_) => panic!("{c}/{k}: started"),
     };
     refused("rsa", "rsa", "RSA");
     refused("server-p256", "server2-p256", "key");

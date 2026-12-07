@@ -97,7 +97,7 @@ Library users: `graph_store::IndexOptions` is no longer `Copy` (it now holds the
 
 ## Server mode
 
-One served database for many processes, machines and containers, exit codes, retries: [docs/guide/server.md](docs/guide/server.md).
+One served database for many processes, machines and containers, exit codes, retries, TLS (`serve --tls-cert/--tls-key`, `--server https://...`, exit code 10): [docs/guide/server.md](docs/guide/server.md).
 
 ## Cluster
 
