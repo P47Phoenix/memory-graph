@@ -185,6 +185,8 @@ fn bad_identities_are_refused_at_start() {
     refused("rsa", "rsa", "RSA");
     refused("server-p256", "server2-p256", "key");
     refused("expired-p256", "expired-p256", "expired");
+    // A P-256 leaf whose chain carries an RSA intermediate.
+    refused("chain-rsa-int", "leaf-under-rsa", "RSA");
 }
 
 #[test]
@@ -224,6 +226,37 @@ fn a_slow_handshake_does_not_stall_accepts() {
         "a client waited {:?} behind silent connections",
         t0.elapsed()
     );
+    drop(silent);
+}
+
+/// Handshakes are capped (ADR 0016 D7): connections over the cap are
+/// closed and counted `overload`, silent ones are dropped after the
+/// handshake timeout and counted `timeout`, and a real client connects
+/// once the silent ones have timed out.
+#[test]
+fn handshakes_are_capped_and_timed_out() {
+    let d = tempfile::tempdir().unwrap();
+    let mut tls = TlsConfig::new(cert("server-p256"), key("server-p256"));
+    tls.handshake_timeout = Duration::from_millis(500);
+    tls.max_handshakes = 4;
+    let ts = tls_server(&d.path().join("g.redb"), tls).unwrap();
+    let silent: Vec<std::net::TcpStream> = (0..12)
+        .map(|_| std::net::TcpStream::connect(ts.addr()).unwrap())
+        .collect();
+    let count = |r: &str| {
+        let f = ts.running().unwrap().auth().tls_failure_counts();
+        f.iter().find(|(k, _)| *k == r).unwrap().1
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while (count("overload") < 1 || count("timeout") < 4) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(count("overload") >= 1, "overload {}", count("overload"));
+    assert!(count("timeout") >= 4, "timeout {}", count("timeout"));
+    client(&ts, trusting("ca-p256"))
+        .unwrap()
+        .describe(None, None)
+        .unwrap();
     drop(silent);
 }
 

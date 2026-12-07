@@ -118,7 +118,8 @@ memory-graph --server https://10.0.0.5:7443 --tls-ca ca.crt --tls-server-name mg
 ```
 
 - **Server flags.** `--tls-cert` (the chain, leaf first, PEM) and `--tls-key` (PKCS#8 or SEC1 PEM) go together. `--tls-client-ca <pem>` additionally requires a client certificate signed by that CA (mTLS); a client certificate does not identify a principal, tokens still do (ADR 0012). The same certificate serves gRPC, `grpc.health.v1` and `--mcp-listen` (HTTPS); `--metrics-listen` stays plaintext, bind it to loopback.
-- **Keys.** ECDSA P-256 / P-384 or Ed25519. RSA is refused at start, as are a key that does not match the certificate and an expired certificate; a certificate that expires within 30 days is a warning. Make one with openssl:
+- **Handshakes.** Each runs in its own task with a 10 s limit, at most 1024 at once per node; a connection over that is closed at once (`mg_tls_handshake_failures_total{reason="overload"}`).
+- **Keys.** ECDSA P-256 / P-384 or Ed25519 (RSA certificates in a CA file are skipped with a warning). RSA is refused at start, as are a key that does not match the certificate and an expired certificate; a certificate that expires within 30 days is a warning. Make one with openssl:
 
   ```sh
   openssl ecparam -name prime256v1 -genkey -noout -out ca.key
@@ -133,7 +134,7 @@ memory-graph --server https://10.0.0.5:7443 --tls-ca ca.crt --tls-server-name mg
 - **Reload.** The certificate, key and client CA are re-read with the token files (every 5 s and on SIGHUP), by content: new connections get the new certificate, open ones keep theirs. A pair that does not load is logged and the last good one kept.
 - **Clients.** `https://` in `--server` / `MEMORY_GRAPH_SERVER` selects TLS; a bare `host:port` or `http://` stays plaintext. The server's certificate is checked against `--tls-ca` (`MEMORY_GRAPH_TLS_CA`) when given, else the public web roots built in (webpki-roots); the name checked is the host dialled, or `--tls-server-name` (`MEMORY_GRAPH_TLS_SERVER_NAME`). `--tls-client-cert` / `--tls-client-key` (`MEMORY_GRAPH_TLS_CLIENT_CERT` / `_KEY`) present a client certificate. Every TLS failure exits **10** with the fix in the message, and is never retried.
 - **The transport guard.** A TLS listener counts as secure: with `--auth-tokens` and TLS, a non-loopback `--listen` / `--advertise` / `--mcp-listen` needs no `--insecure-transport`.
-- **Health checks.** `memory-graph health` over `https://` honours the same flags and variables. See the Docker guide for the image's `HEALTHCHECK`; in Kubernetes use an `exec` probe (the built-in gRPC probe cannot take a private CA):
+- **Health checks.** `memory-graph health` over `https://` honours the same flags and variables. With no server given it asks `127.0.0.1:7000`, over `https://` when `MEMORY_GRAPH_TLS_CA` or `MEMORY_GRAPH_TLS_SERVER_NAME` is set (or `--tls-ca` is passed), plaintext otherwise; a public-CA certificate with neither set is probed in plaintext, so set `MEMORY_GRAPH_TLS_SERVER_NAME` or pass the address. `MEMORY_GRAPH_TLS_CA` also doubles as `serve`'s peer CA when `--tls-ca` is not given. See the Docker guide for the image's `HEALTHCHECK`; in Kubernetes use an `exec` probe (the built-in gRPC probe cannot take a private CA):
 
   ```yaml
   livenessProbe:

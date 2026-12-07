@@ -230,7 +230,8 @@ fn settle_transport(mut cfg: ClientConfig) -> Result<ClientConfig, StoreError> {
         .any(|e| scheme_of(e) == Some(Scheme::Http));
     if http && cfg.tls.is_some() {
         return Err(StoreError::Rejected(
-            "the server endpoints mix TLS (https://) and plaintext (http://); a cluster is all              one or the other"
+            "the server endpoints mix TLS (https://) and plaintext (http://); a cluster is all \
+             one or the other"
                 .into(),
         ));
     }

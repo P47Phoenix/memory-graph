@@ -19,6 +19,9 @@
 #   ca-ed25519.crt      an Ed25519 CA, and server-ed25519.crt its leaf
 #   other-ca.crt        an unrelated P-256 CA ("wrong CA" tests), and
 #   other-client.crt    a client leaf it signed (refused by --tls-client-ca)
+#   rsa-int.crt         an RSA intermediate CA under ca-p256; leaf-under-rsa.crt a
+#                       P-256 leaf it signed, chain-rsa-int.crt the two (leaf
+#                       first): a non-RSA leaf whose chain is refused
 set -eu
 OPENSSL=${OPENSSL:-openssl}
 DIR=${1:-"$(dirname "$0")/../testdata/tls"}
@@ -59,6 +62,14 @@ EOF
     -CAcreateserial -CAserial "$T/$issuer.srl" -extfile "$T/ext.cnf" -out "$name.crt" "$@"
 }
 
+sub_ca() { # name algorithm issuer cn: an intermediate CA
+  key "$1" "$2"
+  printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n' >"$T/ca.cnf"
+  "$OPENSSL" req -new -key "$1.TEST-ONLY.key" -subj "/CN=$4" -out "$T/$1.csr"
+  "$OPENSSL" x509 -req -in "$T/$1.csr" -CA "$3.crt" -CAkey "$3.TEST-ONLY.key" \
+    -CAcreateserial -CAserial "$T/$3.srl" -extfile "$T/ca.cnf" -out "$1.crt" -days "$DAYS"
+}
+
 ca ca-p256 p256 "memory-graph test CA (P-256)"
 leaf server-p256 p256 ca-p256 "memory-graph test server" serverAuth,clientAuth -days "$DAYS"
 leaf server2-p256 p256 ca-p256 "memory-graph test server 2" serverAuth,clientAuth -days "$DAYS"
@@ -70,4 +81,7 @@ ca ca-ed25519 ed25519 "memory-graph test CA (Ed25519)"
 leaf server-ed25519 ed25519 ca-ed25519 "memory-graph test server (Ed25519)" serverAuth,clientAuth -days "$DAYS"
 ca other-ca p256 "memory-graph unrelated test CA"
 leaf other-client p256 other-ca "memory-graph foreign client" clientAuth -days "$DAYS"
+sub_ca rsa-int rsa ca-p256 "memory-graph RSA intermediate CA"
+leaf leaf-under-rsa p256 rsa-int "memory-graph server under an RSA CA" serverAuth,clientAuth -days "$DAYS"
+cat leaf-under-rsa.crt rsa-int.crt >chain-rsa-int.crt
 echo "fixtures written to $DIR"

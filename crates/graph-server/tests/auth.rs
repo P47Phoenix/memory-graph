@@ -743,6 +743,28 @@ fn insecure_transport_matrix() {
         c.advertise = Some(ok.into());
         assert!(check_transport(&c, true).is_ok(), "{ok}");
     }
+    // ADR 0016 D5: with --tls-cert the TLS listeners are secure; the
+    // plaintext --metrics-listen is still guarded.
+    let tls = |c: &mut ServeConfig| {
+        c.tls = Some(graph_server::tls::TlsConfig::new("c.crt", "k.key"));
+    };
+    for bad in exposed {
+        let mut c = base(bad);
+        tls(&mut c);
+        assert!(check_transport(&c, true).is_ok(), "TLS listen {bad}");
+    }
+    for (flag, set) in &cases {
+        let mut c = base("127.0.0.1:7000");
+        tls(&mut c);
+        set(&mut c);
+        let r = check_transport(&c, true);
+        if *flag == "--metrics-listen" {
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("--metrics-listen"), "{e}");
+        } else {
+            assert!(r.is_ok(), "TLS {flag}: {r:?}");
+        }
+    }
 }
 
 /// The transport guard refuses a non-loopback listener before any port is

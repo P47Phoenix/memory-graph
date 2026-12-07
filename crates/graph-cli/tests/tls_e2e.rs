@@ -362,6 +362,96 @@ fn a_tls_cluster_forms_replicates_and_refuses_a_plaintext_joiner() {
     assert!(ok(&a).contains("delta"));
 }
 
+/// Auth over TLS (ADR 0016 D5): with `--auth-tokens` and TLS, a
+/// non-loopback `--advertise` needs no `--insecure-transport`, and a
+/// token over `https://` is accepted (no token: exit 8).
+#[test]
+fn auth_over_tls_needs_no_insecure_transport() {
+    let d = tempfile::tempdir().unwrap();
+    let tokens = d.path().join("tokens.toml");
+    let o = cmd()
+        .args([
+            "auth",
+            "new-token",
+            "--id",
+            "ci",
+            "--role",
+            "write",
+            "--append",
+        ])
+        .arg(&tokens)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let token_file = d.path().join("ci.token");
+    std::fs::write(&token_file, String::from_utf8_lossy(&o.stdout).trim()).unwrap();
+    let db = d.path().join("g.redb");
+    let (_p, addr) = serve(
+        &["--db", db.to_str().unwrap()],
+        &[
+            "--auth-tokens",
+            tokens.to_str().unwrap(),
+            // Not loopback: refused without TLS unless --insecure-transport.
+            "--advertise",
+            "10.0.0.1:7000", // wildcard-ok: an advertised address, nothing binds it
+        ],
+    );
+    let https = format!("https://{addr}");
+    let ca = fx("ca-p256.crt");
+    let o = run(&["--server", &https, "--tls-ca", &ca, "describe"]);
+    assert_eq!(o.status.code(), Some(8), "{}", text(&o));
+    ok(&[
+        "--server",
+        &https,
+        "--tls-ca",
+        &ca,
+        "--token-file",
+        token_file.to_str().unwrap(),
+        "describe",
+    ]);
+}
+
+/// A TLS node cannot join a plaintext cluster either: exit 10, at once.
+#[test]
+fn a_tls_joiner_is_refused_by_a_plaintext_cluster() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = cmd();
+    c.arg("serve")
+        .arg("--data-dir")
+        .arg(d.path().join("n1"))
+        .args(["--node-id", "1", "--bootstrap", "--listen", "127.0.0.1:0"])
+        .args(["--min-free-disk", "1"]);
+    let s = start_serve(
+        c,
+        StartOptions {
+            echo_stderr: false,
+            ..StartOptions::default()
+        },
+    );
+    let _n1 = Proc(s.child);
+    let t0 = Instant::now();
+    let o = cmd()
+        .arg("serve")
+        .arg("--data-dir")
+        .arg(d.path().join("n2"))
+        .args([
+            "--node-id",
+            "2",
+            "--listen",
+            "127.0.0.1:0",
+            "--join",
+            &s.addr,
+        ])
+        .args(["--min-free-disk", "1", "--join-timeout", "60s"])
+        .args(tls_flags())
+        .args(["--tls-ca", &fx("ca-p256.crt")])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(10), "{}", text(&o));
+    assert!(text(&o).contains("does not speak TLS"), "{}", text(&o));
+    assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
+}
+
 /// The image's HEALTHCHECK (`memory-graph health` with no server) asks
 /// 127.0.0.1:7000, over https:// when a TLS CA or server name is set in
 /// the environment.

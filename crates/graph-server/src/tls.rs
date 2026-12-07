@@ -36,6 +36,11 @@ use tokio_stream::wrappers::ReceiverStream;
 /// How long a TLS handshake may take before the connection is dropped.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Handshakes in flight at once, over every TLS listener of a node; a
+/// connection over the cap is closed at once (`reason="overload"`), so
+/// idle sockets cannot pile up tasks without bound.
+pub const MAX_HANDSHAKES: usize = 1024;
+
 /// Finished handshakes waiting for tonic.
 const ACCEPT_QUEUE: usize = 64;
 
@@ -51,6 +56,10 @@ pub struct TlsConfig {
     /// `--tls-ca`: the CA a cluster node trusts when it dials its peers
     /// (else `--tls-client-ca`, else the public roots).
     pub peer_ca: Option<PathBuf>,
+    /// [`HANDSHAKE_TIMEOUT`]; shorter in tests.
+    pub handshake_timeout: Duration,
+    /// [`MAX_HANDSHAKES`]; smaller in tests.
+    pub max_handshakes: usize,
 }
 
 impl TlsConfig {
@@ -60,6 +69,8 @@ impl TlsConfig {
             key: key.into(),
             client_ca: None,
             peer_ca: None,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            max_handshakes: MAX_HANDSHAKES,
         }
     }
 }
@@ -74,19 +85,38 @@ pub(crate) struct ServerTls {
 }
 
 /// Why handshakes failed (`tls_handshake_failures_total{reason}`).
-pub const FAILURE_REASONS: [&str; 4] = ["timeout", "plaintext", "certificate", "handshake"];
+pub const FAILURE_REASONS: [&str; 5] = [
+    "timeout",
+    "plaintext",
+    "certificate",
+    "handshake",
+    "overload",
+];
 
 /// A node's TLS state: the server side and the client side it dials its
 /// peers with, both reloadable.
 pub struct NodeTls {
     server: Source<ServerTls>,
-    peer: Source<Arc<rustls::ClientConfig>>,
+    /// The client side, for a cluster node only (a `--db` server dials no
+    /// peers, and does not reload a trust it never uses).
+    peer: Option<Source<Arc<rustls::ClientConfig>>>,
     failures: [AtomicU64; FAILURE_REASONS.len()],
+    handshakes: Arc<tokio::sync::Semaphore>,
+    timeout: Duration,
 }
 
 impl std::fmt::Debug for NodeTls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NodeTls").finish_non_exhaustive()
+    }
+}
+
+/// D2: RSA roots in a CA file are skipped (rustls-pure cannot verify
+/// them); say how many, on every load and reload.
+fn warn_rsa_skipped(flag: &str, p: &std::path::Path, skipped: usize) {
+    if let Some(w) = ctls::rsa_skipped_warning(skipped) {
+        eprintln!("memory-graph serve: WARNING: {}: {w}", label(flag, p));
+        tracing::warn!(file = %p.display(), flag, skipped, "RSA CA certificates skipped");
     }
 }
 
@@ -104,14 +134,20 @@ fn server_parser(cfg: &TlsConfig) -> ParseFn<ServerTls> {
                 label("--tls-key", &key)
             )
         })?;
+        // On every load and reload: a renewed certificate that is close
+        // to expiry is worth the same warning as one at start.
+        if let Some(w) = ctls::expiry_warning(id.not_after, SystemTime::now()) {
+            tracing::warn!(cert = %cert.display(), warning = %w, "TLS certificate expires soon");
+        }
         let build = |alpn: &[u8]| -> Result<Arc<ServerConfig>, String> {
             let b = ServerConfig::builder_with_provider(ctls::provider())
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .map_err(|e| e.to_string())?;
             let b = match (&ca, files.get(2)) {
                 (Some(p), Some(pem)) => {
-                    let roots = ctls::roots_from_pem(pem)
+                    let (roots, skipped) = ctls::roots_from_pem_counted(pem)
                         .map_err(|e| format!("{}: {e}", label("--tls-client-ca", p)))?;
+                    warn_rsa_skipped("--tls-client-ca", p, skipped);
                     let v = WebPkiClientVerifier::builder_with_provider(
                         Arc::new(roots),
                         ctls::provider(),
@@ -148,7 +184,10 @@ fn peer_parser(cfg: &TlsConfig, ca: Option<PathBuf>) -> ParseFn<Arc<rustls::Clie
         })?;
         let roots = match (&ca, files.get(2)) {
             (Some(p), Some(pem)) => {
-                ctls::roots_from_pem(pem).map_err(|e| format!("{}: {e}", label("--tls-ca", p)))?
+                let (r, skipped) = ctls::roots_from_pem_counted(pem)
+                    .map_err(|e| format!("{}: {e}", label("--tls-ca", p)))?;
+                warn_rsa_skipped("--tls-ca", p, skipped);
+                r
             }
             _ => ctls::public_roots(),
         };
@@ -172,36 +211,48 @@ impl NodeTls {
         }
         let server = Source::load_with("TLS certificate", &paths, server_parser(cfg), false)
             .map_err(StoreError::Tls)?;
-        let peer_ca = cfg.peer_ca.clone().or_else(|| cfg.client_ca.clone());
-        let mut paths = vec![cfg.cert.as_path(), cfg.key.as_path()];
-        if let Some(ca) = &peer_ca {
-            paths.push(ca.as_path());
-        }
-        let peer = Source::load_with(
-            "TLS peer trust",
-            &paths,
-            peer_parser(cfg, peer_ca.clone()),
-            false,
-        )
-        .map_err(StoreError::Tls)?;
+        let peer = if clustered {
+            let peer_ca = cfg.peer_ca.clone().or_else(|| cfg.client_ca.clone());
+            let mut paths = vec![cfg.cert.as_path(), cfg.key.as_path()];
+            if let Some(ca) = &peer_ca {
+                paths.push(ca.as_path());
+            }
+            Some(
+                Source::load_with(
+                    "TLS peer trust",
+                    &paths,
+                    peer_parser(cfg, peer_ca.clone()),
+                    false,
+                )
+                .map_err(StoreError::Tls)?,
+            )
+        } else {
+            None
+        };
         let me = Arc::new(Self {
             server,
             peer,
             failures: Default::default(),
+            handshakes: Arc::new(tokio::sync::Semaphore::new(cfg.max_handshakes.max(1))),
+            timeout: cfg.handshake_timeout,
         });
         if let Some(w) = ctls::expiry_warning(me.server.current().not_after, SystemTime::now()) {
             eprintln!(
                 "memory-graph serve: WARNING: --tls-cert `{}`: {w}",
                 cfg.cert.display()
             );
-            tracing::warn!(cert = %cfg.cert.display(), warning = %w, "TLS certificate expires soon");
         }
         Ok(me)
     }
 
-    /// Re-read the files (the auth reload loop): (server, peer).
-    pub fn reload_now(&self) -> (Reload, Reload) {
-        (self.server.reload(), self.peer.reload())
+    /// Re-read the files (the auth reload loop). The two results are
+    /// separate because the two sets are: the server side (certificate,
+    /// key, client CA) and the peer side (certificate, key, `--tls-ca`)
+    /// each keep their last good load on their own, so a broken
+    /// `--tls-ca` cannot take the listener down, nor a broken client CA
+    /// the dials. The peer side is `None` on a `--db` server.
+    pub fn reload_now(&self) -> (Reload, Option<Reload>) {
+        (self.server.reload(), self.peer.as_ref().map(Source::reload))
     }
 
     pub(crate) fn grpc_config(&self) -> Arc<ServerConfig> {
@@ -215,8 +266,18 @@ impl NodeTls {
     /// The client this node dials its peers with (D4): TLS, its own
     /// certificate as client identity, the CA as loaded at each dial.
     pub fn peer_client(self: &Arc<Self>) -> TlsClient {
+        if self.peer.is_none() {
+            return TlsClient::public();
+        }
         let me = Arc::clone(self);
-        TlsClient::dynamic(move || Arc::clone(&me.peer.current()))
+        TlsClient::dynamic(move || {
+            Arc::clone(
+                &me.peer
+                    .as_ref()
+                    .expect("a cluster node's peer trust")
+                    .current(),
+            )
+        })
     }
 
     fn note_failure(&self, reason: &'static str) {
@@ -250,7 +311,12 @@ pub(crate) async fn handshake(
     tcp: TcpStream,
 ) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
     let peer = tcp.peer_addr().ok();
-    let r = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_inner(tls, alpn, tcp)).await;
+    let Ok(_permit) = Arc::clone(&tls.handshakes).try_acquire_owned() else {
+        tracing::debug!(?peer, "too many TLS handshakes in flight; closing");
+        tls.note_failure("overload");
+        return None;
+    };
+    let r = tokio::time::timeout(tls.timeout, handshake_inner(tls, alpn, tcp)).await;
     let reason = match r {
         Ok(Ok(s)) => return Some(s),
         Ok(Err((reason, why))) => {

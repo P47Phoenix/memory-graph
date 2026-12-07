@@ -149,7 +149,10 @@ docker run -d --name mg-server -p 7000:7000 -v mg-server:/data -v "$PWD/tls:/tls
 memory-graph --server https://mg.internal:7000 --tls-ca tls/ca.crt describe
 ```
 
-`MEMORY_GRAPH_TLS_CA` is also the CA a cluster node trusts for its peers when `--tls-ca` is not given. The key files must be readable by the image's user (uid 65532).
+Things to know about these variables:
+
+- `MEMORY_GRAPH_TLS_CA` doubles as `serve`'s peer CA: a cluster node started without `--tls-ca` trusts its peers by it.
+- A bare `health` asks `https://127.0.0.1:7000` as soon as `MEMORY_GRAPH_TLS_CA` or `MEMORY_GRAPH_TLS_SERVER_NAME` is set, and plaintext `127.0.0.1:7000` otherwise. So a plaintext container that inherits one of them fails its health check (unset it), and a TLS container whose certificate is from a public CA, with neither set, is probed in plaintext and fails: set `MEMORY_GRAPH_TLS_SERVER_NAME` to a name the certificate covers, or set `MEMORY_GRAPH_SERVER=https://...` to give the address outright. The key files must be readable by the image's user (uid 65532).
 
 ## Idle CPU on macOS (Docker Desktop)
 

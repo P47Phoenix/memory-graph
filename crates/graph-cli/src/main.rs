@@ -1952,10 +1952,9 @@ fn run() -> Result<i32> {
         // ADR 0016: --tls-ca (or MEMORY_GRAPH_TLS_CA) is the peers' CA.
         cfg.tls = match (tls_cert, tls_key) {
             (Some(cert), Some(key)) => Some(graph_server::tls::TlsConfig {
-                cert: cert.clone(),
-                key: key.clone(),
                 client_ca: tls_client_ca.clone(),
                 peer_ca: graph_cli::target::tls_options().ca,
+                ..graph_server::tls::TlsConfig::new(cert, key)
             }),
             _ => None,
         };
@@ -2213,7 +2212,11 @@ fn run() -> Result<i32> {
                     std::time::Duration::from_secs(2),
                     tls.as_ref(),
                 )
-                .map_err(|e| anyhow::Error::new(e).context(format!("server {ep}")));
+                .map_err(|e| match e {
+                    // Already names the server.
+                    graph_store::StoreError::Tls(_) => anyhow::Error::new(e),
+                    e => anyhow::Error::new(e).context(format!("server {ep}")),
+                });
                 if r.is_ok() {
                     break;
                 }

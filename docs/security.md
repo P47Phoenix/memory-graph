@@ -133,7 +133,7 @@ With `--auth-tokens`, `serve` refuses to start when `--listen`, `--advertise`, `
 
 **First choice: native TLS** ([ADR 0016](adr/0016-tls-on-the-wire.md)). `serve --tls-cert server.crt --tls-key server.key` serves TLS 1.3 on gRPC, health and `--mcp-listen`; clients use `--server https://...` with `--tls-ca` for a private CA. `--tls-client-ca` adds mTLS: a client certificate is then required, but it does not identify a principal (tokens do; ADR 0012). Cluster nodes dial each other with TLS and need `--tls-ca`. Keys are ECDSA or Ed25519 (RSA is refused); files reload with the token files. See the [server guide](guide/server.md#tls) and the [cluster guide](guide/cluster.md#tls-between-nodes). Every TLS failure is exit code 10.
 
-`--metrics-listen` stays plaintext: bind it to loopback or scrape it through a proxy. `mg_tls_handshake_failures_total{reason}` counts dropped handshakes (`timeout`, `plaintext`, `certificate`, `handshake`).
+`--metrics-listen` stays plaintext: bind it to loopback or scrape it through a proxy. `mg_tls_handshake_failures_total{reason}` counts dropped handshakes (`timeout`, `plaintext`, `certificate`, `handshake`, `overload`).
 
 ### The alternative: a proxy or a mesh
 

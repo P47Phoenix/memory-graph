@@ -768,7 +768,7 @@ fn cluster_families(ctx: &Ctx) -> Vec<MetricFamily> {
 
 /// Help text of `mg_tls_handshake_failures_total` (ADR 0016 D7), shared
 /// with the golden renderer.
-pub const TLS_FAILURES_HELP: &str = "TLS handshakes this node's listeners dropped (ADR 0016), by reason (timeout, plaintext, certificate, handshake); zero without --tls-cert.";
+pub const TLS_FAILURES_HELP: &str = "TLS handshakes this node's listeners dropped (ADR 0016), by reason (timeout, plaintext, certificate, handshake, overload); zero without --tls-cert.";
 
 /// Help texts of the `mg_authz_*` families (ADR 0013 D9), shared with the
 /// golden renderer.

@@ -343,10 +343,18 @@ fn key_matches(
 /// certificates in it are skipped (rustls-pure cannot verify with them); a
 /// file with nothing else is refused.
 pub fn roots_from_pem(pem: &[u8]) -> Result<RootCertStore, String> {
+    roots_from_pem_counted(pem).map(|(r, _)| r)
+}
+
+/// [`roots_from_pem`], with how many RSA certificates were skipped (the
+/// callers warn about them).
+pub fn roots_from_pem_counted(pem: &[u8]) -> Result<(RootCertStore, usize), String> {
     let certs = parse_certs(pem)?;
     let mut roots = RootCertStore::empty();
+    let mut skipped = 0;
     for c in certs {
         if cert_facts(&c)?.rsa {
+            skipped += 1;
             continue;
         }
         roots
@@ -356,7 +364,17 @@ pub fn roots_from_pem(pem: &[u8]) -> Result<RootCertStore, String> {
     if roots.is_empty() {
         return Err(format!("every certificate in it uses RSA: {RSA_REFUSED}"));
     }
-    Ok(roots)
+    Ok((roots, skipped))
+}
+
+/// The warning for `skipped` RSA certificates left out of a CA file.
+pub fn rsa_skipped_warning(skipped: usize) -> Option<String> {
+    (skipped > 0).then(|| {
+        format!(
+            "{skipped} RSA certificate(s) in it skipped: {RSA_REFUSED}; servers signed by them \
+             will not be trusted"
+        )
+    })
 }
 
 /// The public roots (webpki-roots), the client's trust without `--tls-ca`.
@@ -452,7 +470,13 @@ impl TlsClient {
     /// client certificate and key (both or neither), the name override.
     pub fn from_options(o: &TlsOptions) -> Result<Self, String> {
         let roots = match &o.ca {
-            Some(p) => roots_from_pem(&read_pem(p).map_err(|e| format!("--tls-ca {e}"))?)
+            Some(p) => roots_from_pem_counted(&read_pem(p).map_err(|e| format!("--tls-ca {e}"))?)
+                .map(|(r, n)| {
+                    if let Some(w) = rsa_skipped_warning(n) {
+                        eprintln!("warning: --tls-ca `{}`: {w}", p.display());
+                    }
+                    r
+                })
                 .map_err(|e| format!("--tls-ca `{}`: {e}", p.display()))?,
             None => public_roots(),
         };
@@ -866,15 +890,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Primed<S> {
 
     /// Swallow the part of `b` that is hyper's copy of the preface already
     /// sent; `Some(n)` when `n` bytes were swallowed.
-    fn swallow(&mut self, b: &[u8]) -> Option<usize> {
+    fn swallow(&mut self, b: &[u8]) -> Option<io::Result<usize>> {
         if self.skip_write == 0 || b.is_empty() {
             return None;
         }
         let done = H2_PREFACE.len() - self.skip_write;
         let n = self.skip_write.min(b.len());
-        debug_assert_eq!(&b[..n], &H2_PREFACE[done..done + n]);
+        if b[..n] != H2_PREFACE[done..done + n] {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the HTTP/2 client did not start with the connection preface",
+            )));
+        }
         self.skip_write -= n;
-        Some(n)
+        Some(Ok(n))
     }
 }
 
@@ -901,8 +930,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Primed<S> {
         cx: &mut Context<'_>,
         b: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(n) = self.swallow(b) {
-            return Poll::Ready(Ok(n));
+        if let Some(r) = self.swallow(b) {
+            return Poll::Ready(r);
         }
         Pin::new(&mut self.inner).poll_write(cx, b)
     }

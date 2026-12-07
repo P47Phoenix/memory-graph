@@ -1274,6 +1274,42 @@ mod tests {
         assert!(prober.last_probe.lock().unwrap().contains_key(&2));
     }
 
+    /// ADR 0016 D4: the quorum-loss liveness probe dials a TLS peer with
+    /// the node's TLS client; a plaintext prober finds it not alive.
+    #[test]
+    fn the_prober_dials_a_tls_peer_with_tls() {
+        let fx = |n: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/tls")
+                .join(n)
+        };
+        let d = tempfile::tempdir().unwrap();
+        let ts = crate::testing::TestServer::start_with(&d.path().join("g.redb"), vec![], |c| {
+            c.tls = Some(crate::tls::TlsConfig::new(
+                fx("server-p256.crt"),
+                fx("server-p256.TEST-ONLY.key"),
+            ))
+        });
+        let tls = graph_client::tls::TlsClient::from_options(&graph_client::tls::TlsOptions {
+            ca: Some(fx("ca-p256.crt")),
+            ..Default::default()
+        })
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let probes = |prober: Prober| {
+            let stats = NetStats::default();
+            let peers = vec![(2, ts.endpoint())];
+            let w = Duration::from_secs(10);
+            rt.block_on(prober.round(&stats, peers, w, w, Duration::from_secs(5)));
+            stats.probes()
+        };
+        assert_eq!(probes(Prober::with_tls(Some(tls))), (1, 0), "TLS prober");
+        assert_eq!(probes(Prober::default()), (0, 1), "plaintext prober");
+    }
+
     fn connection(addr: &str, stats: &NetStats) -> GrpcConnection {
         GrpcConnection {
             target: 2,

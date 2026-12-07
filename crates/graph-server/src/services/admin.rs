@@ -706,9 +706,15 @@ pub fn spawn_auto_promote(ctx: Arc<Ctx>, id: NodeId) {
     });
 }
 
-/// `Join` on the leader.
 /// The refusal of a joiner whose transport mode (`JoinRequest.tls`)
 /// differs from this leader's (ADR 0016 D4); `None` when they agree.
+///
+/// Belt and braces: over a direct connection a mismatched joiner already
+/// fails at the transport (its dial is TLS against plaintext or the
+/// reverse, a terminal `TlsFailure`, exit 10), so this is reached only
+/// when something between them changes the transport (a TLS-terminating
+/// proxy in front of the leader). Unit-tested here; the transport path is
+/// tested end to end in `graph-cli/tests/tls_e2e.rs`.
 pub(crate) fn tls_mismatch(leader_tls: bool, joiner_tls: bool) -> Option<StoreError> {
     match (leader_tls, joiner_tls) {
         (true, false) => Some(StoreError::Tls(
@@ -723,6 +729,7 @@ pub(crate) fn tls_mismatch(leader_tls: bool, joiner_tls: bool) -> Option<StoreEr
     }
 }
 
+/// `Join` on the leader.
 async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResponse, Status> {
     ensure_multi_node(ctx)?;
     ensure_leader_idle(ctx)?;
