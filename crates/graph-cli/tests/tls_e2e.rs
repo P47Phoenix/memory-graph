@@ -266,7 +266,7 @@ fn a_tls_cluster_forms_replicates_and_refuses_a_plaintext_joiner() {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         serve(&refs, &[])
     };
-    let (_n1, a1) = node(1, &["--bootstrap"]);
+    let (n1, a1) = node(1, &["--bootstrap"]);
     let h1 = format!("https://{a1}");
     let t1 = ["--server", h1.as_str(), "--tls-ca", ca.as_str()];
     wait_for("node 1 to lead", || {
@@ -278,6 +278,18 @@ fn a_tls_cluster_forms_replicates_and_refuses_a_plaintext_joiner() {
     let (_n2, a2) = node(2, &["--join", &a1, "--auto-promote"]);
     let h2 = format!("https://{a2}");
     let t2 = ["--server", h2.as_str(), "--tls-ca", ca.as_str()];
+    let (_n3, _a3) = node(3, &["--join", &a1, "--auto-promote"]);
+    wait_for("three voters", || {
+        let mut a = t1.to_vec();
+        a.extend(["cluster", "status", "--json"]);
+        let o = run(&a);
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&o.stdout) else {
+            return false;
+        };
+        v["members"]
+            .as_array()
+            .is_some_and(|m| m.iter().filter(|m| m["role"] == "voter").count() == 3)
+    });
 
     let src = d.path().join("src");
     std::fs::create_dir(&src).unwrap();
@@ -306,8 +318,8 @@ fn a_tls_cluster_forms_replicates_and_refuses_a_plaintext_joiner() {
     let o = cmd()
         .arg("serve")
         .arg("--data-dir")
-        .arg(dir(3))
-        .args(["--node-id", "3", "--listen", "127.0.0.1:0", "--join", &a1])
+        .arg(dir(4))
+        .args(["--node-id", "4", "--listen", "127.0.0.1:0", "--join", &a1])
         .args(["--min-free-disk", "1", "--join-timeout", "60s"])
         .output()
         .unwrap();
@@ -317,5 +329,58 @@ fn a_tls_cluster_forms_replicates_and_refuses_a_plaintext_joiner() {
         t0.elapsed() < Duration::from_secs(30),
         "the refusal was retried for {:?}",
         t0.elapsed()
+    );
+
+    // Fail over: kill the leader; the survivors elect one over TLS and
+    // take a write through node 2.
+    drop(n1);
+    wait_for("a new leader", || {
+        let mut a = t2.to_vec();
+        a.extend(["cluster", "leader", "--json"]);
+        let o = run(&a);
+        serde_json::from_slice::<serde_json::Value>(&o.stdout)
+            .ok()
+            .and_then(|v| v["leader_id"].as_u64())
+            .is_some_and(|id| id != 1)
+    });
+    std::fs::write(src.join("more.rs"), "fn delta() {}\n").unwrap();
+    let mut a = t2.to_vec();
+    a.extend([
+        "--write-deadline",
+        "60s",
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        "--no-progress",
+        src.to_str().unwrap(),
+    ]);
+    ok(&a);
+    let mut a = t2.to_vec();
+    a.extend(["search", "delta"]);
+    assert!(ok(&a).contains("delta"));
+}
+
+/// The image's HEALTHCHECK (`memory-graph health` with no server) asks
+/// 127.0.0.1:7000, over https:// when a TLS CA or server name is set in
+/// the environment.
+#[test]
+fn health_with_no_server_asks_the_default_address() {
+    let o = cmd().arg("health").output().unwrap();
+    assert!(
+        o.status.success() || text(&o).contains("server 127.0.0.1:7000"),
+        "{}",
+        text(&o)
+    );
+    let o = cmd()
+        .env("MEMORY_GRAPH_TLS_CA", fx("ca-p256.crt"))
+        .arg("health")
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success() || text(&o).contains("https://127.0.0.1:7000"),
+        "{}",
+        text(&o)
     );
 }
