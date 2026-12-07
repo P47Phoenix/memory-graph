@@ -11,6 +11,23 @@ package sets is checked, so a crate that only exists on a platform we never buil
 by chrono/openraft) does not fail the gate, while anything reachable on any shipped
 target does. The targets are printed on every run.
 
+Activated crates only (issue #104): `cargo metadata`'s `resolve` keeps a crate that is
+reachable only through a weak dependency feature (`feat = ["dep?/feat"]`, e.g.
+rustls-webpki's `alloc = ["ring?/alloc"]`) even when nothing turns `dep` on, so it is
+never compiled. The crates checked per target are therefore the ones listed by
+`cargo tree --workspace --all-features -e normal,build,dev --target <triple> --prefix none
+-f '{p}'`: that is cargo's own feature resolver (resolver 2, weak `?` semantics, per-target
+feature unification). `--all-features` over-approximates on purpose, so a C crate behind
+an off-by-default workspace feature is still checked; a weak `?` edge is still not
+followed unless some feature turns the dependency on. The parse fails closed: an
+unparseable tree line, a workspace member missing from a target's tree, or a tree crate
+no target's metadata knows all exit with an error.
+Re-implementing feature resolution over the metadata (`dep:`, `?/`, renames, default
+features, unification) was rejected as easy to get subtly wrong. `cargo metadata` still
+supplies each crate's facts (links key, build script, build deps); the tree's
+`name vX.Y.Z` lines are mapped back to its package ids. Dev-dependencies stay in scope,
+as before.
+
 Deny-list: `ring`, `aws-lc-sys`, `openssl-sys`, `libz-sys` fail by name, whatever their
 build mechanism (a pure-Rust rewrite would need the name removed here first).
 
@@ -21,7 +38,7 @@ the mechanism check and the deny-list.
 Not gated: `xtask/` (dev-only proto codegen, excluded from the workspace, with its own
 lockfile; never shipped). Only the workspace's own dependency graph is checked.
 """
-import argparse, json, os, subprocess, sys
+import argparse, json, os, re, subprocess, sys
 
 C_BUILD_DEPS = {"cc", "cmake", "bindgen", "cxx-build", "pkg-config", "vcpkg"}
 DENY = {"ring", "aws-lc-sys", "openssl-sys", "libz-sys"}
@@ -39,6 +56,7 @@ TARGETS = [
 
 ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 ap.add_argument("--manifest-path", help="Cargo.toml to resolve (default: current directory)")
+ap.add_argument("--list", action="store_true", help="print every checked (non-workspace) crate")
 args = ap.parse_args()
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -49,7 +67,7 @@ if os.path.exists(exc_file):
 
 
 def metadata(target):
-    cmd = ["cargo", "metadata", "--format-version", "1", "--filter-platform", target]
+    cmd = ["cargo", "metadata", "--format-version", "1", "--all-features", "--filter-platform", target]
     if args.manifest_path:
         cmd += ["--manifest-path", args.manifest_path]
     try:
@@ -58,11 +76,44 @@ def metadata(target):
         sys.exit(f"cargo metadata failed for {target} (is Cargo.lock up to date?):\n" + e.stderr.decode())
 
 
+TREE_LINE = re.compile(r"(\S+) v(\S+)(?: \(.*\))?$")
+
+
+def tree_crates(target):
+    """(name, version) pairs `cargo tree` lists for the workspace on `target`. Fails closed
+    on any line it cannot parse. C_DEPS_TREE_OUTPUT (tests only) names a file read
+    instead of running cargo tree."""
+    fake = os.environ.get("C_DEPS_TREE_OUTPUT")
+    if fake:
+        print(f"warning: C_DEPS_TREE_OUTPUT is set; reading the dependency tree from {fake} instead of cargo tree (tests only)", file=sys.stderr)
+        out = open(fake).read()
+    else:
+        cmd = ["cargo", "tree", "--color", "never", "--workspace", "--all-features", "-e", "normal,build,dev",
+               "--target", target, "--prefix", "none", "-f", "{p}"]
+        if args.manifest_path:
+            cmd += ["--manifest-path", args.manifest_path]
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.PIPE, text=True)
+        except subprocess.CalledProcessError as e:
+            sys.exit(f"cargo tree failed for {target}:\n" + e.stderr)
+    crates = set()
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        m = TREE_LINE.match(line.strip())
+        if not m:
+            sys.exit(f"cannot parse cargo tree line for {target}: {line!r}")
+        crates.add((m.group(1), m.group(2)))
+    return crates
+
+
 print("targets: " + ", ".join(TARGETS))
 packages, workspace, per_target = {}, set(), {}
+known, tree_seen = set(), set()
 for target in TARGETS:
     meta = metadata(target)
-    workspace |= set(meta["workspace_members"])
+    members = set(meta["workspace_members"])
+    workspace |= members
     ids = set()
     for p in meta["packages"]:
         # `packages` lists every crate in the lockfile; `resolve` is the
@@ -70,7 +121,26 @@ for target in TARGETS:
         ids.add(p["id"])
         packages.setdefault(p["id"], p)
     resolved = {n["id"] for n in meta["resolve"]["nodes"]} if meta.get("resolve") else ids
-    per_target[target] = ids & resolved
+    by_name_version = {}
+    for p in meta["packages"]:
+        by_name_version.setdefault((p["name"], p["version"]), set()).add(p["id"])
+    known |= set(by_name_version)
+    crates = tree_crates(target)
+    tree_seen |= crates
+    # A crate missing from this target's metadata is a host-only dependency of a
+    # proc-macro/build script as resolved on the machine running the gate; it is
+    # skipped for this target so the result does not depend on that machine.
+    active = set().union(*(by_name_version.get(c, set()) for c in crates))
+    missing = members - active
+    if missing:
+        sys.exit(f"cargo tree output for {target} lacks workspace members "
+                 f"{sorted(packages[m]['name'] for m in missing)}; cannot trust its parse")
+    per_target[target] = ids & resolved & active
+
+unknown = tree_seen - known
+if unknown:
+    sys.exit("cargo tree listed crates no target's cargo metadata knows: "
+             + ", ".join(f"{n} {v}" for n, v in sorted(unknown)))
 
 union = set().union(*per_target.values())
 checked, bad, used = 0, [], []
@@ -79,6 +149,8 @@ for pid in sorted(union):
     if pid in workspace:
         continue
     checked += 1
+    if args.list:
+        print(f"crate: {p['name']} {p['version']}")
     reasons = []
     if p["name"] in DENY:
         reasons.append("deny-listed crate name")
