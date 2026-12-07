@@ -1,6 +1,6 @@
 # ADR 0016: TLS on the gRPC wire
 
-**Status:** Proposed (2026-12-07). Answers issue [#104](https://github.com/P47Phoenix/memory-graph/issues/104). Amends [ADR 0004](0004-client-server-and-replication.md) D1 ("gRPC without TLS; a sidecar terminates TLS") and closes its TLS revisit trigger. Builds on [ADR 0012](0012-authentication.md) (tokens, cluster secret, `--insecure-transport`) and the provider spike [docs/spikes/tls-provider.md](../spikes/tls-provider.md) (PR #393), plus the gate fix of PR #394.
+**Status:** Accepted (2026-12-07, by the owner, with its defaults; proposed the same day). Answers issue [#104](https://github.com/P47Phoenix/memory-graph/issues/104). Amends [ADR 0004](0004-client-server-and-replication.md) D1 ("gRPC without TLS; a sidecar terminates TLS") and closes its TLS revisit trigger. Builds on [ADR 0012](0012-authentication.md) (tokens, cluster secret, `--insecure-transport`) and the provider spike [docs/spikes/tls-provider.md](../spikes/tls-provider.md) (PR #393), plus the gate fix of PR #394.
 
 ## In plain words
 
