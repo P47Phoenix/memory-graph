@@ -30,7 +30,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tonic::service::interceptor::InterceptedService;
 use tonic::service::Interceptor;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 use tonic::{Code, Request, Status};
 
 /// The metadata key a forwarded request carries: the id of the node that
@@ -348,16 +348,8 @@ impl Forwarder {
         // target) is kept: a cluster that changes leaders or addresses over
         // months does not accumulate channels.
         map.clear();
-        let uri = if addr.contains("://") {
-            addr.to_string()
-        } else {
-            format!("http://{addr}")
-        };
-        let ch = Endpoint::from_shared(uri)
-            .map_err(|e| Status::internal(format!("bad leader address `{addr}`: {e}")))?
-            .tcp_nodelay(true)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .connect_lazy();
+        let ch = graph_client::tls::channel_lazy(addr, self.auth.peer_tls().as_ref(), CONNECT_TIMEOUT)
+            .map_err(|e| Status::internal(format!("bad leader address `{addr}`: {e}")))?;
         map.insert(addr.to_string(), ch.clone());
         Ok(ch)
     }

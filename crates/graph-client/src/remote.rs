@@ -75,30 +75,41 @@ pub struct RemoteStore {
 /// when SERVING; an unreachable server or no answer within `timeout` is an
 /// error.
 pub fn probe_health(addr: &str, service: &str, timeout: Duration) -> Result<bool> {
+    probe_health_tls(addr, service, timeout, None)
+}
+
+/// [`probe_health`] through the one connector (ADR 0016 D9): `https://`, or
+/// a bare address with `tls`, dials TLS. A TLS failure is
+/// [`StoreError::Tls`].
+pub fn probe_health_tls(
+    addr: &str,
+    service: &str,
+    timeout: Duration,
+    tls: Option<&crate::tls::TlsClient>,
+) -> Result<bool> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| StoreError::Storage(format!("tokio runtime: {e}")))?;
-    let uri = if addr.contains("://") {
-        addr.to_string()
-    } else {
-        format!("http://{addr}")
-    };
     let service = service.to_string();
     let addr = addr.to_string();
+    let tls = tls.cloned();
     block_on(&rt, async move {
-        let ep = tonic::transport::Endpoint::from_shared(uri)
-            .map_err(|e| StoreError::Rejected(format!("bad endpoint `{addr}`: {e}")))?
-            .connect_timeout(timeout);
         let check = async {
-            let ch = ep
-                .connect()
+            let ch = crate::tls::connect(&addr, tls.as_ref(), timeout)
                 .await
-                .map_err(|e| StoreError::Storage(format!("server {addr} unavailable: {e}")))?;
+                .map_err(|e| match (&e, e.tls()) {
+                    (crate::tls::ConnectError::BadAddress(m), _) => StoreError::Rejected(m.clone()),
+                    (_, Some(t)) => StoreError::Tls(format!("server {addr}: {t}")),
+                    _ => StoreError::Storage(format!("server {addr} unavailable: {e}")),
+                })?;
             tonic_health::pb::health_client::HealthClient::new(ch)
                 .check(tonic_health::pb::HealthCheckRequest { service })
                 .await
-                .map_err(|st| graph_proto::status_to_store_error(&st))
+                .map_err(|st| match crate::tls::tls_failure(&st) {
+                    Some(t) => StoreError::Tls(format!("server {addr}: {t}")),
+                    None => graph_proto::status_to_store_error(&st),
+                })
         };
         let r = tokio::time::timeout(timeout, check).await.map_err(|_| {
             StoreError::Storage(format!("server {addr}: no answer within {timeout:?}"))

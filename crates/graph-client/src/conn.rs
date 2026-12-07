@@ -16,7 +16,6 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Endpoint;
 use tonic::{Code, Status};
 
 /// What the server said in `Hello`.
@@ -201,23 +200,41 @@ impl ReadLog {
 /// file up to the store's 4 GiB cap and a `Children` answer a large file.
 const NO_LIMIT: usize = usize::MAX;
 
-fn endpoint_for(addr: &str, connect_timeout: Duration) -> Result<Endpoint, StoreError> {
-    let uri = if addr.contains("://") {
-        addr.to_string()
-    } else {
-        format!("http://{addr}")
-    };
-    Endpoint::from_shared(uri)
-        .map(|e| e.tcp_nodelay(true).connect_timeout(connect_timeout))
-        .map_err(|e| StoreError::Rejected(format!("bad endpoint `{addr}`: {e}")))
-}
-
-/// A lazily connecting channel to `addr` that carries `cfg`'s credentials.
+/// A lazily connecting channel to `addr` that carries `cfg`'s credentials,
+/// through the one connector (ADR 0016 D3): `https://` or a bare address
+/// of a TLS connection (`cfg.tls`) dials TLS.
 fn lazy(addr: &str, connect_timeout: Duration, cfg: &ClientConfig) -> Result<Channel, StoreError> {
     Ok(Channel::new(
-        endpoint_for(addr, connect_timeout)?.connect_lazy(),
+        crate::tls::channel_lazy(addr, cfg.tls.as_ref(), connect_timeout)
+            .map_err(StoreError::Rejected)?,
         cfg.credentials.as_ref(),
     ))
+}
+
+/// ADR 0016 D3: one transport per connection. Any `https://` endpoint makes
+/// it TLS (the public roots unless `cfg.tls` says otherwise), and every
+/// bare address the servers hand back (a leader, a member) is then dialled
+/// with TLS too; a mix of `https://` and `http://` endpoints is refused.
+fn settle_transport(mut cfg: ClientConfig) -> Result<ClientConfig, StoreError> {
+    use crate::tls::{scheme_of, Scheme, TlsClient};
+    let https = cfg
+        .endpoints
+        .iter()
+        .any(|e| scheme_of(e) == Some(Scheme::Https));
+    if https && cfg.tls.is_none() {
+        cfg.tls = Some(TlsClient::public());
+    }
+    let http = cfg
+        .endpoints
+        .iter()
+        .any(|e| scheme_of(e) == Some(Scheme::Http));
+    if http && cfg.tls.is_some() {
+        return Err(StoreError::Rejected(
+            "the server endpoints mix TLS (https://) and plaintext (http://); a cluster is all              one or the other"
+                .into(),
+        ));
+    }
+    Ok(cfg)
 }
 
 /// A status without a typed detail from the transport layer (connection
@@ -227,6 +244,10 @@ fn lazy(addr: &str, connect_timeout: Duration, cfg: &ClientConfig) -> Result<Cha
 /// `CANCELLED` or `DEADLINE_EXCEEDED`. Both name the endpoint, and neither
 /// is ever a protocol error.
 fn map_status(endpoint: &str, s: &Status) -> StoreError {
+    // ADR 0016 D8: a TLS failure under the call, found by type.
+    if let Some(m) = crate::tls::tls_failure(s) {
+        return StoreError::Tls(format!("server {endpoint}: {m}"));
+    }
     if s.details().is_empty() {
         if s.code() == Code::Unavailable {
             return StoreError::Storage(format!("server {endpoint} unavailable: {}", s.message()));
@@ -246,6 +267,10 @@ fn map_status(endpoint: &str, s: &Status) -> StoreError {
 /// transport loss (every write is idempotent on a retry of the same
 /// request, ADR 0004 D2/D7, so a write that did land is safe to resend).
 fn retryable(kind: Kind, s: &Status) -> bool {
+    if crate::tls::tls_failure(s).is_some() {
+        // Final: retrying cannot fix a certificate (ADR 0016 D8).
+        return false;
+    }
     s.code() == Code::Unavailable
         || (kind == Kind::Write
             && s.details().is_empty()
@@ -335,6 +360,7 @@ impl Conn {
         if cfg.endpoints.is_empty() {
             return Err(StoreError::Rejected("no server endpoint given".into()));
         }
+        let cfg = settle_transport(cfg)?;
         let mut last = None;
         // With several endpoints, one quick pass (no retries) first, so a
         // dead node early in the list costs one refused connect, not the
@@ -385,6 +411,7 @@ impl Conn {
                             StoreError::Protocol(_)
                                 | StoreError::Unauthenticated(_)
                                 | StoreError::PermissionDenied { .. }
+                                | StoreError::Tls(_)
                         ) {
                             return Err(e);
                         }
@@ -409,7 +436,12 @@ impl Conn {
             let r = client.hello(hello_request(cfg)).await;
             match r {
                 Ok(resp) => return check_hello(resp.into_inner(), cfg),
-                Err(st) if retry && st.code() == Code::Unavailable && st.details().is_empty() => {
+                Err(st)
+                    if retry
+                        && st.code() == Code::Unavailable
+                        && st.details().is_empty()
+                        && crate::tls::tls_failure(&st).is_none() =>
+                {
                     let delay = jitter(&cfg.retry, attempt);
                     if Instant::now() + delay > deadline {
                         return Err(map_status(endpoint, &st));
@@ -1206,8 +1238,17 @@ mod tests {
 
     #[test]
     fn endpoints_accept_host_port_or_uri() {
-        assert!(endpoint_for("127.0.0.1:7000", Duration::from_secs(1)).is_ok());
-        assert!(endpoint_for("http://h:1", Duration::from_secs(1)).is_ok());
-        assert!(endpoint_for("not a uri", Duration::from_secs(1)).is_err());
+        let t = Duration::from_secs(1);
+        assert!(crate::tls::endpoint("127.0.0.1:7000", None, t).is_ok());
+        assert!(crate::tls::endpoint("http://h:1", None, t).is_ok());
+        assert!(crate::tls::endpoint("https://h:1", None, t).is_ok());
+        assert!(crate::tls::endpoint("not a uri", None, t).is_err());
+        let mut cfg = ClientConfig::new("https://a:1");
+        cfg.endpoints.push("b:2".into());
+        assert!(settle_transport(cfg).unwrap().tls.is_some());
+        let mut cfg = ClientConfig::new("https://a:1");
+        cfg.endpoints.push("http://b:2".into());
+        assert!(settle_transport(cfg).is_err());
+        assert!(settle_transport(ClientConfig::new("a:1")).unwrap().tls.is_none());
     }
 }

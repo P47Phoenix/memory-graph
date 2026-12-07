@@ -215,6 +215,14 @@ pub enum StoreError {
         required_role: String,
         action: String,
     },
+    /// TLS failed or the transport modes disagree (ADR 0016 D8): a server
+    /// certificate not trusted or not valid for the name, a client
+    /// certificate missing or refused, a plaintext client talking to a TLS
+    /// server (or the reverse), or a plaintext node joining a TLS cluster
+    /// (`TlsMismatch` on the wire). Never produced by the embedded store.
+    /// The CLI exits 10.
+    #[error("TLS: {0}")]
+    Tls(String),
 }
 
 fn not_leader_hint(id: &Option<u64>, addr: &Option<String>) -> String {

@@ -218,7 +218,8 @@ impl WireError {
                 StoreError::SchemaMismatch { .. }
                 | StoreError::LegacyFormat { .. }
                 | StoreError::SnapshotExpired { .. }
-                | StoreError::WrongCluster { .. } => Code::FailedPrecondition,
+                | StoreError::WrongCluster { .. }
+                | StoreError::Tls(_) => Code::FailedPrecondition,
                 StoreError::Corrupt(_) => Code::DataLoss,
                 StoreError::Storage(msg) => {
                     if is_disk_full(msg) {
@@ -326,6 +327,7 @@ impl WireError {
                     required_role: required_role.clone(),
                     action: action.clone(),
                 }),
+                StoreError::Tls(msg) => K::TlsMismatch(d::TlsMismatch { msg: msg.clone() }),
             },
             WireError::NotLeader {
                 leader_id,
@@ -448,6 +450,7 @@ impl TryFrom<pb::StoreErrorDetail> for WireError {
                 action: x.action,
             }
             .into(),
+            K::TlsMismatch(x) => StoreError::Tls(x.msg).into(),
         })
     }
 }
@@ -573,6 +576,7 @@ pub fn wire_view(e: &StoreError) -> WireError {
             found: found.clone(),
         },
         StoreError::Unauthenticated(m) => StoreError::Unauthenticated(m.clone()),
+        StoreError::Tls(m) => StoreError::Tls(m.clone()),
         StoreError::PermissionDenied {
             msg,
             required_role,

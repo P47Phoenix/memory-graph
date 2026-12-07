@@ -64,7 +64,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tonic::service::interceptor::InterceptedService;
 use tonic::service::Interceptor;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 
 /// Soft cap on the entry bytes of one `AppendEntries` RPC: more entries
 /// than fit are answered locally with `PayloadTooLarge` and openraft sends
@@ -227,12 +227,22 @@ impl NetStats {
 /// waiting, as before this check existed; it is never a wrong answer.
 #[derive(Clone, Default)]
 pub struct Prober {
+    /// How peers are dialled (ADR 0016 D4): the node's own mode.
+    tls: Option<graph_client::tls::TlsClient>,
     round: Arc<tokio::sync::Mutex<()>>,
     channels: Arc<Mutex<HashMap<NodeId, (String, Channel)>>>,
     last_probe: Arc<Mutex<HashMap<NodeId, std::time::Instant>>>,
 }
 
 impl Prober {
+    /// A prober that dials peers with `tls` (the node's mode).
+    pub fn with_tls(tls: Option<graph_client::tls::TlsClient>) -> Self {
+        Self {
+            tls,
+            ..Self::default()
+        }
+    }
+
     fn channel(&self, id: NodeId, addr: &str, timeout: Duration) -> Option<Channel> {
         let mut g = self
             .channels
@@ -243,16 +253,7 @@ impl Prober {
                 return Some(ch.clone());
             }
         }
-        let uri = if addr.contains("://") {
-            addr.to_string()
-        } else {
-            format!("http://{addr}")
-        };
-        let ch = Endpoint::from_shared(uri)
-            .ok()?
-            .connect_timeout(timeout)
-            .tcp_nodelay(true)
-            .connect_lazy();
+        let ch = graph_client::tls::channel_lazy(addr, self.tls.as_ref(), timeout).ok()?;
         g.insert(id, (addr.to_string(), ch.clone()));
         Some(ch)
     }
@@ -444,16 +445,7 @@ impl GrpcNetwork {
                 return Ok(ch.clone());
             }
         }
-        let uri = if addr.contains("://") {
-            addr.to_string()
-        } else {
-            format!("http://{addr}")
-        };
-        let ch = Endpoint::from_shared(uri)
-            .map_err(|e| format!("bad address `{addr}`: {e}"))?
-            .connect_timeout(self.connect_timeout)
-            .tcp_nodelay(true)
-            .connect_lazy();
+        let ch = graph_client::tls::channel_lazy(addr, self.auth.peer_tls().as_ref(), self.connect_timeout)?;
         g.insert(target, (addr.to_string(), ch.clone()));
         Ok(ch)
     }

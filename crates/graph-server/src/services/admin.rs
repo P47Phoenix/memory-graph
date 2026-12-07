@@ -190,18 +190,14 @@ fn ensure_leader_idle(ctx: &Ctx) -> Result<(), Status> {
 /// member would sit in the membership, and a leader would replicate to it
 /// forever.
 async fn probe_node(ctx: &Ctx, id: NodeId, addr: &str) -> Result<pb::StatusResponse, Status> {
-    let uri = if addr.contains("://") {
-        addr.to_string()
-    } else {
-        format!("http://{addr}")
-    };
     let st = async {
-        let ch = tonic::transport::Endpoint::from_shared(uri)
-            .map_err(|e| Status::invalid_argument(format!("bad address `{addr}`: {e}")))?
-            .connect_timeout(PROBE_TIMEOUT)
-            .connect()
+        let tls = ctx.auth.peer_tls();
+        let ch = graph_client::tls::connect(addr, tls.as_ref(), PROBE_TIMEOUT)
             .await
-            .map_err(|e| Status::unavailable(format!("cannot reach node {id} at {addr}: {e}")))?;
+            .map_err(|e| match e {
+                graph_client::tls::ConnectError::BadAddress(m) => Status::invalid_argument(m),
+                e => Status::unavailable(format!("cannot reach node {id} at {addr}: {e}")),
+            })?;
         pb::admin_client::AdminClient::with_interceptor(
             ch,
             crate::auth::NodeHeaders::new(&ctx.auth),
@@ -711,6 +707,22 @@ pub fn spawn_auto_promote(ctx: Arc<Ctx>, id: NodeId) {
 }
 
 /// `Join` on the leader.
+/// The refusal of a joiner whose transport mode (`JoinRequest.tls`)
+/// differs from this leader's (ADR 0016 D4); `None` when they agree.
+pub(crate) fn tls_mismatch(leader_tls: bool, joiner_tls: bool) -> Option<StoreError> {
+    match (leader_tls, joiner_tls) {
+        (true, false) => Some(StoreError::Tls(
+            "cluster is TLS; restart the joiner with --tls-cert, --tls-key and --tls-ca".into(),
+        )),
+        (false, true) => Some(StoreError::Tls(
+            "cluster is plaintext; restart the joiner without --tls-cert (or switch the whole \
+             cluster to TLS: stop every node, restart each with the TLS flags)"
+                .into(),
+        )),
+        _ => None,
+    }
+}
+
 async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResponse, Status> {
     ensure_multi_node(ctx)?;
     ensure_leader_idle(ctx)?;
@@ -731,6 +743,11 @@ async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResp
             "node {id} speaks protocol version {}, this cluster {PROTOCOL_VERSION}",
             r.protocol_version
         ))));
+    }
+    // ADR 0016 D4: a cluster is all TLS or all plaintext. Checked here,
+    // after any forwarding, so always on the leader.
+    if let Some(e) = tls_mismatch(ctx.auth.tls().is_some(), r.tls) {
+        return Err(status(e));
     }
     let m = ctx.raft.metrics();
     let mem = m.membership_config.membership();

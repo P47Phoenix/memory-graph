@@ -178,6 +178,10 @@ pub struct ServeConfig {
     /// advertise on addresses other than loopback anyway (tokens then cross
     /// the network in clear text unless a proxy or mesh adds TLS).
     pub insecure_transport: bool,
+    /// `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-ca` (ADR 0016):
+    /// serve TLS on `--listen` and `--mcp-listen`, and dial peers with it;
+    /// `None` (the default): plaintext.
+    pub tls: Option<crate::tls::TlsConfig>,
 }
 
 /// How long a restart whose `node.json` address differs from the one its
@@ -294,6 +298,7 @@ impl ServeConfig {
             otlp_metrics: None,
             auth: crate::auth::AuthConfig::default(),
             insecure_transport: false,
+            tls: None,
         }
     }
 
@@ -344,6 +349,7 @@ impl std::fmt::Debug for ServeConfig {
             .field("otlp_metrics", &self.otlp_metrics.is_some())
             .field("auth", &self.auth)
             .field("insecure_transport", &self.insecure_transport)
+            .field("tls", &self.tls)
             .finish()
     }
 }
@@ -579,7 +585,17 @@ pub async fn start(
     // ADR 0012: the token and secret files are read (and refused on any
     // problem) and the transport guard checked before anything else, so a
     // misconfigured node never talks to its peers.
-    let auth = crate::auth::Auth::load(&cfg.auth, cfg.data_dir.is_some())?;
+    // ADR 0016: the TLS files are read and checked (D2) before anything is
+    // bound, and an advertised address's scheme must agree with the mode
+    // (D4); every refusal is `StoreError::Tls` (exit 10).
+    let clustered = cfg.data_dir.is_some()
+        || matches!(cfg.init, InitMode::Join(_) | InitMode::BootstrapOrJoin(_));
+    let tls = match &cfg.tls {
+        Some(t) => Some(crate::tls::NodeTls::load(t, clustered)?),
+        None => None,
+    };
+    settle_advertise_schemes(&mut cfg)?;
+    let auth = crate::auth::Auth::load_with_tls(&cfg.auth, cfg.data_dir.is_some(), tls)?;
     check_transport(&cfg, auth.enabled())?;
     // `--mcp-listen` (ADR 0005 D4): loopback unless allowed, refused before
     // any port is opened.
@@ -948,6 +964,7 @@ pub async fn start(
             &paths.log,
             listener,
             cfg.testing_start_compaction_gate.clone(),
+            auth.tls().cloned(),
         )
         .await
     } else {
@@ -1264,9 +1281,18 @@ pub async fn start(
             .max_encoding_message_size(no_limit),
             CheckVersion,
         ));
-    let incoming = {
+    let incoming: IncomingStream = {
         let weak = Arc::downgrade(&slot);
-        TcpListenerStream::new(listener).map(move |r| r.map(|t| ConnIo::for_slot(t, weak.clone())))
+        match auth.tls() {
+            None => Box::pin(
+                TcpListenerStream::new(listener)
+                    .map(move |r| r.map(|t| ConnIo::for_slot(t, weak.clone()))),
+            ),
+            // ADR 0016 D7: handshakes in their own tasks, off the accept loop.
+            Some(t) => Box::pin(crate::tls::incoming(listener, Arc::clone(t)).map(move |r| {
+                r.map(|(s, peer)| ConnIo::for_slot_with_peer(s, peer, weak.clone()))
+            })),
+        }
     };
     let signal = {
         let s = shutdown.clone();
@@ -1371,12 +1397,14 @@ pub async fn start(
     // adding it), so ask to be added; a refusal or the timeout stops the
     // server again and fails the start.
     if let InitMode::Join(spec) = &cfg.init {
-        let req = crate::join::join_request(
+        let mut req = crate::join::join_request(
             node_id,
             &ctx.info.advertise,
             &ctx.info.extractors_hash,
             spec.auto_promote,
         );
+        // ADR 0016 D4: the leader refuses a joiner of the other mode.
+        req.tls = auth.tls().is_some();
         if identity.get().is_none() {
             if let Err(e) = crate::join::join(spec, req.clone(), &identity, &auth).await {
                 shutdown.trigger();
@@ -1542,21 +1570,25 @@ pub fn check_transport(cfg: &ServeConfig, auth_on: bool) -> Result<(), StoreErro
     if !auth_on {
         return Ok(());
     }
+    // ADR 0016 D5: a listener served with TLS is secure; only the plaintext
+    // ones (all of them without --tls-cert, else just --metrics-listen) are
+    // checked.
+    let tls = cfg.tls.is_some();
     let mut exposed: Vec<String> = Vec::new();
-    if !cfg.listen.ip().is_loopback() {
+    if !tls && !cfg.listen.ip().is_loopback() {
         exposed.push(format!("--listen {}", cfg.listen));
     }
     for (flag, a) in [
         ("--advertise", cfg.advertise.as_deref()),
         ("--update-advertise", cfg.update_advertise.as_deref()),
     ] {
-        if let Some(a) = a {
+        if let Some(a) = a.filter(|_| !tls) {
             if !is_loopback_host(advertise_host(a)) {
                 exposed.push(format!("{flag} {a}"));
             }
         }
     }
-    if let Some(m) = &cfg.mcp {
+    if let Some(m) = cfg.mcp.as_ref().filter(|_| !tls) {
         if !m.listen.ip().is_loopback() {
             exposed.push(format!("--mcp-listen {}", m.listen));
         }
@@ -1583,12 +1615,52 @@ pub fn check_transport(cfg: &ServeConfig, auth_on: bool) -> Result<(), StoreErro
         );
         return Ok(());
     }
+    let advice = if tls {
+        "--metrics-listen is never TLS; bind it to loopback, or pass --insecure-transport to \
+         acknowledge it"
+    } else {
+        "Serve TLS (--tls-cert, --tls-key), or put a TLS-terminating proxy or mesh in front and \
+         pass --insecure-transport to acknowledge it"
+    };
     Err(StoreError::Rejected(format!(
-        "with --auth-tokens, {} must be loopback: this server has no TLS, so tokens would cross \
-         the network in clear text. Put a TLS-terminating proxy or mesh in front and pass \
-         --insecure-transport to acknowledge it (docs/security.md)",
+        "with --auth-tokens, {} must be loopback: it is plaintext, so tokens would cross the \
+         network in clear text. {advice} (docs/security.md)",
         exposed.join(", ")
     )))
+}
+
+/// What tonic serves from: plain or TLS connections.
+type IncomingStream =
+    std::pin::Pin<Box<dyn tokio_stream::Stream<Item = std::io::Result<ConnIo>> + Send>>;
+
+/// ADR 0016 D4: `--advertise` / `--update-advertise` stay `host:port`. A
+/// scheme that agrees with the node's mode is dropped (so `node.json` and
+/// the membership keep the bare address); one that disagrees is refused.
+fn settle_advertise_schemes(cfg: &mut ServeConfig) -> Result<(), StoreError> {
+    use graph_client::tls::{host_port, scheme_of, Scheme};
+    let tls = cfg.tls.is_some();
+    for (flag, a) in [
+        ("--advertise", &mut cfg.advertise),
+        ("--update-advertise", &mut cfg.update_advertise),
+    ] {
+        let Some(addr) = a.as_mut() else { continue };
+        match scheme_of(addr) {
+            None => {}
+            Some(s) if (s == Scheme::Https) == tls => *addr = host_port(addr).to_string(),
+            Some(Scheme::Https) => {
+                return Err(StoreError::Tls(format!(
+                    "{flag} {addr} names TLS, but this node serves plaintext (no --tls-cert)"
+                )))
+            }
+            Some(Scheme::Http) => {
+                return Err(StoreError::Tls(format!(
+                    "{flag} {addr} names plaintext, but this node serves TLS (--tls-cert); give \
+                     host:port"
+                )))
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A Raft log file smaller than this is never worth a start-up compaction.
@@ -1606,6 +1678,7 @@ async fn compact_log_at_start(
     log: &Path,
     listener: TcpListener,
     gate: Option<Arc<dyn Fn() + Send + Sync>>,
+    tls: Option<Arc<crate::tls::NodeTls>>,
 ) -> TcpListener {
     let size = std::fs::metadata(log).map_or(0, |m| m.len());
     if size < START_COMPACT_MIN && gate.is_none() {
@@ -1621,14 +1694,34 @@ async fn compact_log_at_start(
     // Connections are accepted by a task of ours (and handed over by a
     // channel), so the listener comes back once it is stopped.
     let listener = Arc::new(listener);
-    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<tokio::net::TcpStream>>(16);
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<ConnIo>>(16);
     let accept = {
         let l = Arc::clone(&listener);
         tokio::spawn(async move {
             loop {
-                let r = l.accept().await.map(|(s, _)| s);
-                if tx.send(r).await.is_err() {
-                    return;
+                let r = l.accept().await;
+                // ADR 0016 D9: with TLS this health server is TLS too (no
+                // plaintext side port), each handshake in its own task.
+                match (&tls, r) {
+                    (Some(tls), Ok((tcp, peer))) => {
+                        let (tls, tx2) = (Arc::clone(tls), tx.clone());
+                        tokio::spawn(async move {
+                            if let Some(s) =
+                                crate::tls::handshake(&tls, crate::tls::Alpn::H2, tcp).await
+                            {
+                                let s = crate::conn::ServerStream::Tls(Box::new(s));
+                                let _ = tx2.send(Ok(ConnIo::with_peer(s, Some(peer)))).await;
+                            }
+                        });
+                        if tx.is_closed() {
+                            return;
+                        }
+                    }
+                    (_, r) => {
+                        if tx.send(r.map(|(s, _)| ConnIo::new(s))).await.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
         })

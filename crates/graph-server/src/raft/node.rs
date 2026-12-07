@@ -761,7 +761,7 @@ impl RaftNode {
             disk: p.disk,
             net_stats,
             faults: p.faults,
-            prober: Prober::default(),
+            prober: Prober::with_tls(p.auth.peer_tls()),
             withhold_leader: false,
             settings: s,
             transferring: Arc::new(AtomicBool::new(false)),

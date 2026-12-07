@@ -333,6 +333,7 @@ struct McpPeer(Option<IpAddr>);
 
 /// Serve `/mcp` on `listener` until `shutdown`.
 pub async fn serve(listener: TcpListener, cfg: McpConfig, ctx: Arc<Ctx>, shutdown: ShutdownHandle) {
+    let tls = ctx.auth.tls().cloned();
     let bound = match listener.local_addr() {
         Ok(a) => a,
         Err(e) => {
@@ -383,6 +384,8 @@ pub async fn serve(listener: TcpListener, cfg: McpConfig, ctx: Arc<Ctx>, shutdow
         linger: cfg.testing_linger,
     };
     let mut conns = tokio::task::JoinSet::new();
+    // ADR 0016 D6: the same certificate as the gRPC listener, its own ALPN
+    // (`http/1.1`); the handshake runs in the connection's own task.
     loop {
         let stream = tokio::select! {
             r = listener.accept() => match r {
@@ -418,13 +421,29 @@ pub async fn serve(listener: TcpListener, cfg: McpConfig, ctx: Arc<Ctx>, shutdow
             drop(stream);
             continue;
         };
-        conns.spawn(serve_connection(
-            stream,
-            app.clone(),
-            shutdown.clone(),
-            limits,
-            slot,
-        ));
+        let peer = stream.peer_addr().ok();
+        match &tls {
+            None => {
+                conns.spawn(serve_connection(
+                    stream,
+                    peer,
+                    app.clone(),
+                    shutdown.clone(),
+                    limits,
+                    slot,
+                ));
+            }
+            Some(t) => {
+                let (t, app, shutdown) = (Arc::clone(t), app.clone(), shutdown.clone());
+                conns.spawn(async move {
+                    if let Some(s) =
+                        crate::tls::handshake(&t, crate::tls::Alpn::Http1, stream).await
+                    {
+                        serve_connection(s, peer, app, shutdown, limits, slot).await;
+                    }
+                });
+            }
+        }
     }
     drop(listener);
     // The connections are asked to finish the request they are on. This
@@ -501,13 +520,16 @@ impl Drop for InFlight {
 /// within `header_timeout` (hyper's timer), and a keep-alive connection with
 /// no request in flight for `idle_timeout` is closed (#234). `_slot` is the
 /// connection's `--mcp-max-connections` permit, held to the end.
-async fn serve_connection(
-    stream: tokio::net::TcpStream,
+async fn serve_connection<S>(
+    stream: S,
+    peer: Option<SocketAddr>,
     app: axum::Router,
     shutdown: ShutdownHandle,
     limits: ConnLimits,
     _slot: tokio::sync::OwnedSemaphorePermit,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     use hyper_util::rt::{TokioIo, TokioTimer};
     use tower_service::Service;
     let activity = Arc::new(Activity {
@@ -515,7 +537,7 @@ async fn serve_connection(
         last_done: Mutex::new(tokio::time::Instant::now()),
     });
     let svc_activity = Arc::clone(&activity);
-    let peer = McpPeer(stream.peer_addr().ok().map(|a| a.ip()));
+    let peer = McpPeer(peer.map(|a| a.ip()));
     let svc = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
         let mut app = app.clone();
         req.extensions_mut().insert(peer);
@@ -595,7 +617,10 @@ async fn serve_connection(
 /// reading it, a 403/404/405 answered before the body was read, all arrived
 /// as `ECONNRESET`/`WSAECONNABORTED` instead. Reading the rest first leaves
 /// nothing unread at the close.
-async fn linger(mut stream: tokio::net::TcpStream, bounds: Linger) {
+async fn linger<S>(mut stream: S, bounds: Linger)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if stream.shutdown().await.is_err() {
         return;
