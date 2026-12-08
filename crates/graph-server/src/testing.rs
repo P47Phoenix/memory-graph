@@ -38,6 +38,10 @@ pub use stub_proxy::StubProxy;
 /// callsite first caches it as "never", and the test's own subscriber then
 /// never sees it. With a second live dispatcher, registration asks every
 /// registered dispatcher, the test's included.
+///
+/// Bind it to a named variable for the whole test (`let _guard =
+/// second_dispatcher();`). `let _ = second_dispatcher();` drops it at once,
+/// and `must_use` does not warn about that.
 #[must_use = "the guard only works while it is held"]
 pub fn second_dispatcher() -> tracing::Dispatch {
     tracing::Dispatch::new(tracing_subscriber::registry())

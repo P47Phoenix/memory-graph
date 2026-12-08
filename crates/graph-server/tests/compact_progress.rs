@@ -64,7 +64,9 @@ fn sparse_log(path: &std::path::Path) {
 /// Compacts logs with no subscriber while the test below runs. It can reach
 /// the compaction callsites first, and without
 /// `graph_server::testing::second_dispatcher` tracing would then cache them
-/// as "never" for the other test's subscriber too (#391).
+/// as "never" for the other test's subscriber too (#391). It is the
+/// regression trigger for that guard: keep it, even though it asserts
+/// little itself.
 #[test]
 fn a_compaction_with_no_subscriber_does_not_hide_the_lines_from_another_test() {
     for _ in 0..3 {
