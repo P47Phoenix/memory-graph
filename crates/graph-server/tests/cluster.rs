@@ -3528,8 +3528,12 @@ fn a_restart_compacts_a_raft_log_left_sparse_above_the_cap() {
     // early and redb reuses freed pages, and redb trims a free tail when it
     // commits (CI saw 3.6 MB left after the file had grown past 5.2 MB).
     // So write 1 MiB entries, snapshot and purge in rounds until the purged
-    // file is at least 1 MiB past the empty log's size: free pages that
-    // only a compaction gives back.
+    // file is at least 3 MiB past the empty log's size: free pages that
+    // only a compaction gives back. Not 1 MiB (#392): the compacted file
+    // keeps about 1.1 MB above the empty log (what is still live, in redb's
+    // power-of-two allocations; CI saw 3686400 B -> 2711552 B over an empty
+    // 1589248 B), so a 1 MiB margin left less than 1 MiB to reclaim. With
+    // 3 MiB the reclaim asserted below stays well above that residue.
     let floor = std::fs::metadata(&log).unwrap().len();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3558,7 +3562,7 @@ fn a_restart_compacts_a_raft_log_left_sparse_above_the_cap() {
             node.metrics().purged.is_some_and(|p| p.index >= applied)
         });
         before = std::fs::metadata(&log).unwrap().len();
-        if before >= floor + (1 << 20) {
+        if before >= floor + (3 << 20) {
             break;
         }
     }
@@ -3567,10 +3571,16 @@ fn a_restart_compacts_a_raft_log_left_sparse_above_the_cap() {
     tb.node_mut(1).stop();
     tb.node_mut(1).restart();
     let after = std::fs::metadata(&log).unwrap().len();
-    // Only the start-up compaction can give those free pages back.
+    // Only the start-up compaction can give those free pages back. Without
+    // it redb still trims a free tail on open (about 1 MB here), so also
+    // require the excess over the empty log to at least halve: a skipped
+    // compaction keeps most of it.
     assert!(
-        after + (1 << 20) <= before,
-        "compacted at start-up: {before} B -> {after} B (empty log {floor} B)"
+        after + (1 << 20) <= before && after.saturating_sub(floor) <= (before - floor) / 2,
+        "compacted at start-up: {before} B -> {after} B (empty log {floor} B; \
+         needs after <= {} B and excess <= {} B)",
+        before - (1 << 20),
+        (before - floor) / 2
     );
     assert_eq!(tb.client(1).count_nodes(NodeKind::File).unwrap(), files);
 }
