@@ -73,6 +73,23 @@ impl TlsConfig {
             max_handshakes: MAX_HANDSHAKES,
         }
     }
+
+    /// Refuse settings that would fail every handshake (#397): a zero
+    /// `handshake_timeout` times out at once and a zero `max_handshakes`
+    /// leaves no permit. Checked by [`NodeTls::load`].
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.handshake_timeout.is_zero() {
+            return Err(StoreError::Tls(
+                "the TLS handshake timeout must be greater than zero".into(),
+            ));
+        }
+        if self.max_handshakes == 0 {
+            return Err(StoreError::Tls(
+                "the TLS handshake cap (max_handshakes) must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The server configurations of one load of the files.
@@ -200,6 +217,7 @@ impl NodeTls {
     /// `clustered`: a `--data-dir` or `--join` node, which must have a CA
     /// to verify its peers with (D4).
     pub fn load(cfg: &TlsConfig, clustered: bool) -> Result<Arc<Self>, StoreError> {
+        cfg.validate()?;
         if clustered && cfg.peer_ca.is_none() && cfg.client_ca.is_none() {
             return Err(StoreError::Tls(
                 "a TLS cluster node needs --tls-ca (or --tls-client-ca) to verify its peers".into(),
@@ -233,7 +251,7 @@ impl NodeTls {
             server,
             peer,
             failures: Default::default(),
-            handshakes: Arc::new(tokio::sync::Semaphore::new(cfg.max_handshakes.max(1))),
+            handshakes: Arc::new(tokio::sync::Semaphore::new(cfg.max_handshakes)),
             timeout: cfg.handshake_timeout,
         });
         if let Some(w) = ctls::expiry_warning(me.server.current().not_after, SystemTime::now()) {
@@ -413,4 +431,37 @@ pub(crate) fn incoming(
         }
     });
     ReceiverStream::new(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(cfg: &TlsConfig, want: &str) {
+        match cfg.validate() {
+            Err(StoreError::Tls(m)) => assert!(m.contains(want), "{m}"),
+            other => panic!("not refused: {other:?}"),
+        }
+        // Before any file is read: these paths do not exist.
+        match NodeTls::load(cfg, false) {
+            Err(StoreError::Tls(m)) => assert!(m.contains(want), "{m}"),
+            other => panic!("load not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn zero_timeout_or_cap_is_refused() {
+        let ok = TlsConfig::new("/nonexistent/cert.pem", "/nonexistent/key.pem");
+        assert!(ok.validate().is_ok());
+        let mut c = ok.clone();
+        c.handshake_timeout = Duration::ZERO;
+        refused(&c, "timeout");
+        let mut c = ok.clone();
+        c.max_handshakes = 0;
+        refused(&c, "max_handshakes");
+        let mut c = ok;
+        c.handshake_timeout = Duration::from_millis(1);
+        c.max_handshakes = 1;
+        assert!(c.validate().is_ok());
+    }
 }

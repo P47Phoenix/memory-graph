@@ -22,6 +22,10 @@
 #   rsa-int.crt         an RSA intermediate CA under ca-p256; leaf-under-rsa.crt a
 #                       P-256 leaf it signed, chain-rsa-int.crt the two (leaf
 #                       first): a non-RSA leaf whose chain is refused
+#   p256-int.crt        a P-256 intermediate CA signed by rsa-int; leaf-under-p256-int.crt
+#                       a P-256 leaf it signed (ECDSA signature, so the leaf itself is
+#                       clean), chain-rsa-mid.crt the three (leaf first): only the
+#                       chain check ("certificate 2 of the chain") refuses it (#397)
 set -eu
 OPENSSL=${OPENSSL:-openssl}
 DIR=${1:-"$(dirname "$0")/../testdata/tls"}
@@ -84,4 +88,7 @@ leaf other-client p256 other-ca "memory-graph foreign client" clientAuth -days "
 sub_ca rsa-int rsa ca-p256 "memory-graph RSA intermediate CA"
 leaf leaf-under-rsa p256 rsa-int "memory-graph server under an RSA CA" serverAuth,clientAuth -days "$DAYS"
 cat leaf-under-rsa.crt rsa-int.crt >chain-rsa-int.crt
+sub_ca p256-int p256 rsa-int "memory-graph P-256 intermediate under an RSA CA"
+leaf leaf-under-p256-int p256 p256-int "memory-graph server under a P-256 CA under an RSA CA" serverAuth,clientAuth -days "$DAYS"
+cat leaf-under-p256-int.crt p256-int.crt rsa-int.crt >chain-rsa-mid.crt
 echo "fixtures written to $DIR"
