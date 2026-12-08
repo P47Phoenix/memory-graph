@@ -3,10 +3,11 @@
 //! with how long it took. All are constant messages with the values in
 //! fields, and no progress line comes after the end.
 //!
-//! This is its own test binary, with one test: `tracing` caches whether a
-//! callsite is enabled process-wide, and another test logging the same
-//! lines on other threads at the same time can leave the cache saying
-//! "never" for the subscriber this test installs.
+//! `tracing` caches whether a callsite is enabled process-wide, and another
+//! test logging the same lines on other threads at the same time can leave
+//! the cache saying "never" for the subscriber this test installs. The test
+//! holds `testing::second_dispatcher` against that (#391), and a second test
+//! here compacts with no subscriber to keep it honest.
 mod support;
 
 use graph_server::raft::log_store::RedbLogStore;
@@ -39,16 +40,15 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Lines {
     }
 }
 
-#[test]
-fn a_compaction_logs_its_start_progress_and_end() {
-    let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("raft.redb");
-    drop(RedbLogStore::open(&path).unwrap());
+/// Fills `path` with a raft log that is mostly free pages, for a compaction
+/// to shrink.
+fn sparse_log(path: &std::path::Path) {
+    drop(RedbLogStore::open(path).unwrap());
     {
         // 4 MiB of live log for the compaction to move (it reads no entry,
         // so raw bytes do).
         const LOG: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("raft_log");
-        let db = redb::Database::create(&path).unwrap();
+        let db = redb::Database::create(path).unwrap();
         let wt = db.begin_write().unwrap();
         {
             let mut t = wt.open_table(LOG).unwrap();
@@ -58,7 +58,33 @@ fn a_compaction_logs_its_start_progress_and_end() {
         }
         wt.commit().unwrap();
     }
-    support::pad_raft_log(&path);
+    support::pad_raft_log(path);
+}
+
+/// Compacts logs with no subscriber while the test below runs. It can reach
+/// the compaction callsites first, and without
+/// `graph_server::testing::second_dispatcher` tracing would then cache them
+/// as "never" for the other test's subscriber too (#391). It is the
+/// regression trigger for that guard: keep it, even though it asserts
+/// little itself.
+#[test]
+fn a_compaction_with_no_subscriber_does_not_hide_the_lines_from_another_test() {
+    for _ in 0..3 {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("raft.redb");
+        sparse_log(&path);
+        let log = RedbLogStore::open(&path).unwrap();
+        log.set_compact_progress_every(Duration::from_millis(1));
+        assert!(log.compact_on_start(), "compacted");
+    }
+}
+
+#[test]
+fn a_compaction_logs_its_start_progress_and_end() {
+    let _second = graph_server::testing::second_dispatcher();
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("raft.redb");
+    sparse_log(&path);
     let before = std::fs::metadata(&path).unwrap().len();
     let log = RedbLogStore::open(&path).unwrap();
     log.set_compact_progress_every(Duration::from_millis(1));

@@ -22,6 +22,31 @@ pub use fake_collector::{
 pub use fake_s3::{FakeS3, Faults};
 pub use stub_proxy::StubProxy;
 
+/// Keeps a second, empty `tracing` dispatcher registered while it lives.
+///
+/// Hold one for the whole of a test that installs a thread-local
+/// subscriber (`tracing::subscriber::with_default`,
+/// `tracing::dispatcher::with_default`, `set_default`) and asserts on the
+/// events or spans of callsites that other tests in the same binary can
+/// reach too (#389, #391).
+///
+/// `tracing` caches each callsite's interest process-wide. While only one
+/// dispatcher is registered, tracing-core (0.1.36) takes its
+/// `Rebuilder::JustOne` path and computes a newly registered callsite's
+/// interest from the *registering thread's* default subscriber, not from
+/// the registered list. A parallel test with no subscriber that reaches the
+/// callsite first caches it as "never", and the test's own subscriber then
+/// never sees it. With a second live dispatcher, registration asks every
+/// registered dispatcher, the test's included.
+///
+/// Bind it to a named variable for the whole test (`let _guard =
+/// second_dispatcher();`). `let _ = second_dispatcher();` drops it at once,
+/// and `must_use` does not warn about that.
+#[must_use = "the guard only works while it is held"]
+pub fn second_dispatcher() -> tracing::Dispatch {
+    tracing::Dispatch::new(tracing_subscriber::registry())
+}
+
 /// Set to `1` to let a local Windows test run listen on a wildcard address
 /// (see [`wildcard_listen`]).
 pub const WILDCARD_BIND_ENV: &str = "MEMORY_GRAPH_TEST_WILDCARD_BIND";

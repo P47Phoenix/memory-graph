@@ -1579,16 +1579,12 @@ fn a_write_to_a_follower_is_one_trace_across_three_processes() {
     let subscriber = tracing::Dispatch::new(
         tracing_subscriber::registry().with(telemetry::tracing_layer(&guard).unwrap()),
     );
-    // #389: tracing caches each callsite's interest globally, and while only
-    // one dispatcher is registered (tracing-core's `Rebuilder::JustOne`) it
-    // computes that interest from the *registering thread's* default, not
-    // from the registered list. Other tests in this binary run in parallel
-    // with no subscriber; when one of them reaches graph-client's `client`
-    // span first, the callsite is cached as "never" and the span is never
-    // created here either (the trace went test -> node 2's rpc with no client
-    // span between). A second live dispatcher makes every registration ask
-    // all registered dispatchers, this test's included.
-    let _second_dispatcher = tracing::Dispatch::new(tracing_subscriber::registry());
+    // #389: other tests in this binary run in parallel with no subscriber;
+    // when one of them reached graph-client's `client` span first, tracing
+    // cached the callsite as "never" and the span was never created here
+    // either (the trace went test -> node 2's rpc with no client span
+    // between). See `second_dispatcher` for why holding it fixes that.
+    let _second_dispatcher = graph_server::testing::second_dispatcher();
     // A failed flush (say, a cold first export) is retried by the loops
     // below, not a panic.
     let flush = || {
