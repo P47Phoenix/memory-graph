@@ -275,7 +275,9 @@ pub fn load_identity(cert_pem: &[u8], key_pem: &[u8], now: SystemTime) -> Result
             } else {
                 format!("certificate {} of the chain", i + 1)
             };
-            return Err(format!("{which} uses RSA: {RSA_REFUSED}"));
+            return Err(format!(
+                "{which} uses RSA (an RSA key or an RSA signature): {RSA_REFUSED}"
+            ));
         }
         if i == 0 {
             not_after = f.not_after;
