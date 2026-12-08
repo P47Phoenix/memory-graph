@@ -713,8 +713,10 @@ pub fn spawn_auto_promote(ctx: Arc<Ctx>, id: NodeId) {
 /// fails at the transport (its dial is TLS against plaintext or the
 /// reverse, a terminal `TlsFailure`, exit 10), so this is reached only
 /// when something between them changes the transport (a TLS-terminating
-/// proxy in front of the leader). Unit-tested here; the transport path is
-/// tested end to end in `graph-cli/tests/tls_e2e.rs`.
+/// proxy in front of the leader). Unit-tested here, reached through
+/// `join_guarded` by a raw `Join` in `tests/membership.rs`
+/// (`join_refuses_a_tls_joiner_on_a_plaintext_cluster`); the transport
+/// path is tested end to end in `graph-cli/tests/tls_e2e.rs`.
 pub(crate) fn tls_mismatch(leader_tls: bool, joiner_tls: bool) -> Option<StoreError> {
     match (leader_tls, joiner_tls) {
         (true, false) => Some(StoreError::Tls(

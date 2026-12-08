@@ -1439,6 +1439,34 @@ fn a_removed_auto_promote_learner_stays_removed() {
     }
 }
 
+/// ADR 0016 D4 (#397): a plaintext leader refuses a joiner that says it
+/// runs TLS. Over a direct connection that joiner fails at the transport
+/// first, so the leader's own check is reached here with a raw `Join`
+/// whose `tls` flag disagrees with the leader (what a TLS-terminating
+/// proxy in front of the leader would deliver).
+#[test]
+fn join_refuses_a_tls_joiner_on_a_plaintext_cluster() {
+    let _w = watchdog(
+        "join_refuses_a_tls_joiner_on_a_plaintext_cluster",
+        TEST_LIMIT,
+    );
+    let tb = ClusterTestbed::new(1, exts());
+    let hash = tb.client(1).admin_status().unwrap().extractors_hash;
+    let st = rt().block_on(async {
+        let mut req = graph_server::join::join_request(2, "127.0.0.1:1", &hash, false);
+        req.tls = true;
+        admin_client(&tb.node(1).endpoint())
+            .await
+            .join(req)
+            .await
+            .unwrap_err()
+    });
+    assert!(st.message().contains("cluster is plaintext"), "{st:?}");
+    let (voters, learners) = tb.membership(1);
+    assert_eq!(voters.len(), 1);
+    assert!(learners.is_empty(), "nothing was added");
+}
+
 /// QA 2: a LINEARIZABLE read on a follower that cannot apply the leader's
 /// latest write never answers stale data: it fails (`NoLeader`, after the
 /// read-index wait) until the follower catches up, then sees the write.

@@ -187,6 +187,13 @@ fn bad_identities_are_refused_at_start() {
     refused("expired-p256", "expired-p256", "expired");
     // A P-256 leaf whose chain carries an RSA intermediate.
     refused("chain-rsa-int", "leaf-under-rsa", "RSA");
+    // An ECDSA-signed P-256 leaf (clean on its own) under a P-256
+    // intermediate that an RSA CA signed: only the chain check sees it.
+    refused(
+        "chain-rsa-mid",
+        "leaf-under-p256-int",
+        "certificate 2 of the chain",
+    );
 }
 
 #[test]
