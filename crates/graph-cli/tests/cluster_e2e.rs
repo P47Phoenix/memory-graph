@@ -1287,7 +1287,10 @@ fn measure_replication_at_scale() {
             r.body
                 .lines()
                 .find_map(|l| l.strip_prefix(&format!("{name} ")))
-                .map_or(0.0, |x| x.trim().parse::<f64>().unwrap_or(0.0))
+                .map(|x| x.trim().parse::<f64>().expect("a number"))
+                // A missing family means MG_PROFILE_RAFT did not reach the
+                // node: fail instead of printing zero deltas.
+                .unwrap_or_else(|| panic!("node {} exports no {name}", n.id))
         };
         [
             v("mg_raft_append_encode_seconds_total"),

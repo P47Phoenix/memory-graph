@@ -2,7 +2,7 @@
 //!
 //! With `MG_PROFILE_RAFT=1` in the environment of `serve`, every
 //! [`super::log_store::RedbLogStore`] append adds the time spent encoding and
-//! inserting its entries, and the time spent in the redb commit (the fsync),
+//! inserting its entries, and the time spent in the redb commit (page writes and the fsync),
 //! to two process-wide counters, exported on `/metrics` as
 //! `mg_raft_append_encode_seconds_total` and
 //! `mg_raft_append_commit_seconds_total`. Off (the default) the environment
@@ -76,7 +76,7 @@ pub fn render_into(out: &mut String) {
         ),
         (
             "mg_raft_append_commit_seconds_total",
-            "Seconds spent in the Raft log commit, the fsync (MG_PROFILE_RAFT=1).",
+            "Seconds spent in the Raft log commit, including the fsync (MG_PROFILE_RAFT=1).",
             format!("{commit}"),
         ),
         (
@@ -96,6 +96,8 @@ pub fn render_into(out: &mut String) {
 mod tests {
     use super::*;
 
+    // Flips the process-wide flag: no other lib test may assert on these
+    // families' presence in /metrics (tests/profile_raft.rs is its own binary).
     #[test]
     fn families_are_absent_when_off_and_present_when_on() {
         force(false);

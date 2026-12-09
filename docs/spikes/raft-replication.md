@@ -155,9 +155,9 @@ The result is 72-74% on three nodes and 78% on one, which matches the 71-81% mea
 
 ### Gap profile (#319) [M]
 
-Date 2026-12-09. Commit `9d87c71` (branch `spike/319-gap-profile`), AMD Ryzen 9 7950X, 63 GB RAM, Windows 11 Pro, power plan High performance. All files (source tree, embedded db, three node dirs) on one Crucial T700 4 TB NVMe (`D:`). A Defender exclusion for the scratch dir was added for the runs and removed (and checked gone) afterwards. `--release`, runs back to back, nothing else building.
+Date 2026-12-08. Commit `9d87c71` (branch `spike/319-gap-profile`), AMD Ryzen 9 7950X, 63 GB RAM, Windows 11 Pro, power plan High performance. All files (source tree, embedded db, three node dirs) on one Crucial T700 4 TB NVMe (`D:`). A Defender exclusion for the scratch dir was added for the runs and removed (and checked gone) afterwards. `--release`, runs back to back, nothing else building.
 
-**Method.** `MG_PROFILE_RAFT=1` (new, off by default and absent from `/metrics` when off) makes each node time its Raft log append: encode+insert of the entries, and the redb commit (the fsync), exported as `mg_raft_append_encode_seconds_total` and `mg_raft_append_commit_seconds_total`. Apply time is the existing `mg_apply_duration_seconds` sum. `measure_replication_at_scale` starts every node with `--metrics-listen` when the variable is set, scrapes before and after the 1-node and the 3-node ingest only, and now reads the whole source tree once (discarded) before the embedded phase, so embedded no longer pays the cold cache alone.
+**Method.** `MG_PROFILE_RAFT=1` (new, off by default and absent from `/metrics` when off) makes each node time its Raft log append: encode+insert of the entries, and the redb commit (page writes and the fsync), exported as `mg_raft_append_encode_seconds_total` and `mg_raft_append_commit_seconds_total`. Apply time is the existing `mg_apply_duration_seconds` sum. `measure_replication_at_scale` starts every node with `--metrics-listen` when the variable is set, scrapes before and after the 1-node and the 3-node ingest only, and now reads the whole source tree once (discarded) before the embedded phase, so embedded no longer pays the cold cache alone.
 
 ```sh
 MG_PROFILE_RAFT=1 MG_SCALE_TOKENS=50000000 cargo test --release -p graph-cli --test cluster_e2e measure_replication_at_scale -- --ignored --nocapture
