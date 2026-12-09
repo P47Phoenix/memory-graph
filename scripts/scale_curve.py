@@ -10,9 +10,17 @@ Pure Python, standard library only. Two subcommands:
       llvm/test/ split further), smallest first, so a point is a prefix of
       this list and each point is a superset of the one before.
 
-  report --work DIR [--csv OUT] [--svg-dir DIR]
-      Read DIR/pNN/{scale.log,readbench.log,sample.csv} for every point,
-      write the CSV and one SVG chart per metric (tokens on a log x-axis).
+  report --work DIR [--work DIR2 ...] [--csv OUT] [--svg-dir DIR]
+      Read DIR/pNN/{scale.log,readbench.log,sample.csv} for every point of
+      every work dir, write the CSV and one SVG chart per metric (tokens on
+      a log x-axis).
+
+  grow-units --src DIR --base-units TSV --copies K
+      The 20 B extension's unit list (lines org<TAB>dir<TAB>MiB<TAB>cum
+      MiB, dirs relative to --src): the base corpus's units in the
+      committed order (--base-units, under base/), then the extension
+      repos under ext/ smallest first, then salted copies s01..sK of all of
+      those (scripts/salt-corpus.py), each copy in its own org scale-sKK.
 """
 import argparse
 import csv
@@ -66,6 +74,23 @@ def cmd_units(a):
         print(f"{u}\t{b / 2**20:.1f}\t{cum / 2**20:.1f}")
 
 
+def cmd_grow_units(a):
+    real = []
+    for line in open(a.base_units, encoding="utf-8"):
+        f = line.rstrip("\n").split("\t")
+        if f and f[0]:
+            real.append(("base/" + f[0], float(f[1])))
+    ext = os.path.join(a.src, "ext")
+    group = [("ext/" + u, tree_bytes(os.path.join(ext, u)) / 2**20) for u in subdirs(ext, "")]
+    real += sorted((g for g in group if g[1] > 0), key=lambda g: (g[1], g[0]))
+    cum = 0.0
+    for k in range(a.copies + 1):
+        org, pre = ("scale", "") if k == 0 else (f"scale-s{k:02}", f"s{k:02}/")
+        for u, mib in real:
+            cum += mib
+            print(f"{org}\t{pre}{u}\t{mib:.1f}\t{cum:.1f}")
+
+
 def grab(pat, text, conv=float, default=None):
     m = re.search(pat, text)
     return conv(m.group(1)) if m else default
@@ -80,20 +105,23 @@ def parse_point(d):
     row["files"] = grab(r"tokens, (\d+) files", s, int)
     row["db_bytes"] = grab(r"; db (\d+) B", s, int)
     row["bytes_per_token"] = row["db_bytes"] / row["tokens"]
+    # A grown point (scale-curve-grow.ps1) says so; its times are cumulative.
+    row["grown"] = 1 if "grow: checkpoint" in s else 0
     emb = grab(r"embedded ingest: ([\d.]+) s", s)
     one = grab(r"1-node ingest via --server: ([\d.]+) s", s)
     three = grab(r"3-node ingest via the leader: ([\d.]+) s", s)
     t = row["tokens"]
     row["embedded_tok_s"] = t / emb
-    row["node1_tok_s"] = t / one
+    row["node1_tok_s"] = t / one if one else None
     row["node3_tok_s"] = t / three if three else None
-    row["node1_share"] = emb / one
+    row["node1_share"] = emb / one if one else None
     row["node3_share"] = emb / three if three else None
     row["reopen_s"] = grab(r"reopen: ([\d.]+) s", s)
     row["snapshot_build_s"] = grab(r"snapshot build: ([\d.]+) s", s)
     row["learner_install_s"] = grab(r"applied \d+ after ([\d.]+) s", s)
     row["log_replay_s"] = grab(r"profile 1-node node 1: .*apply ([\d.]+) s", s)
-    row["store_bytes_1node"] = grab(r"after snapshot\+purge: log_bytes=\d+ store_bytes=(\d+)", s, int)
+    row["store_bytes_1node"] = (grab(r"after snapshot\+purge: log_bytes=\d+ store_bytes=(\d+)", s, int)
+                                or grab(r"1-node status: log_bytes=\d+ store_bytes=(\d+)", s, int))
     row["log_bytes_after_purge"] = grab(r"after snapshot\+purge: log_bytes=(\d+)", s, int)
     # Automatic snapshot builds during each ingest (copy mode rebuilds a
     # full store copy every max(1 GiB, 10% of the store) of log).
@@ -105,7 +133,7 @@ def parse_point(d):
         row[f"{name}_auto_snapshots"] = len(took)
         row[f"{name}_auto_snapshot_s"] = sum(took) / 1e3
     row["install_over_replay"] = (row["learner_install_s"] / row["log_replay_s"]
-                                  if row["log_replay_s"] else None)
+                                  if row["log_replay_s"] and row["learner_install_s"] else None)
     rb_path = os.path.join(d, "readbench.log")
     if os.path.exists(rb_path):
         r = open(rb_path, encoding="utf-8", errors="replace").read()
@@ -124,7 +152,7 @@ def parse_point(d):
                 worst, worst_c = float(m.group(3)), c
         row["q_worst_p95"] = worst
         row["q_worst_class"] = worst_c
-    for name in ("sample.csv", "sample-rb.csv"):
+    for name in sorted(n for n in os.listdir(d) if re.fullmatch(r"sample.*\.csv", n)):
         sp = os.path.join(d, name)
         if not os.path.exists(sp):
             continue
@@ -133,7 +161,7 @@ def parse_point(d):
             if rec["kind"] == "mem":
                 k = "readbench" if name == "sample-rb.csv" else rec["name"]
                 row[f"peak_ws_{k}"] = max(row.get(f"peak_ws_{k}") or 0, v)
-            elif rec["kind"] == "disk" and name == "sample.csv":
+            elif rec["kind"] == "disk" and name in ("sample.csv", "sample-one.csv"):
                 row[f"disk_peak_{rec['name'].replace('+', '_')}"] = v
     if row.get("disk_peak_one_learner") and row["store_bytes_1node"]:
         row["transient_over_db"] = row["disk_peak_one_learner"] / row["store_bytes_1node"]
@@ -190,7 +218,8 @@ def svg_chart(rows, col, title, unit, limit, extra=None):
             if x0 <= math.log10(v) <= x1 and (m == 1 or e == math.floor(e)):
                 x = fx(v)
                 o.append(f'<line x1="{x:.1f}" y1="{T}" x2="{x:.1f}" y2="{H-B}" stroke="#eee"/>')
-                o.append(f'<text x="{x:.1f}" y="{H-B+15}" text-anchor="middle">{v/1e6:g}M</text>')
+                lab = f"{v/1e9:g}B" if v >= 1e9 else f"{v/1e6:g}M"
+                o.append(f'<text x="{x:.1f}" y="{H-B+15}" text-anchor="middle">{lab}</text>')
         e += 1
     for i in range(6):
         y = y1 * i / 5
@@ -247,7 +276,7 @@ def analyse(rows):
         hit = next((r for r in rows if r.get(col) is not None and test(r[col])), None)
         vals = [r[col] for r in rows if r.get(col) is not None]
         if hit:
-            out.append(f"LIMIT {desc}: crossed at {hit['tokens']/1e6:.0f} M tokens "
+            out.append(f"LIMIT {desc}: first crossed at {hit['tokens']/1e6:.0f} M tokens "
                        f"({col}={hit[col]:.3g})")
         else:
             out.append(f"LIMIT {desc}: not crossed up to {rows[-1]['tokens']/1e6:.0f} M "
@@ -275,14 +304,15 @@ def analyse(rows):
 
 
 def cmd_report(a):
-    pts = sorted(p for p in os.listdir(a.work) if re.fullmatch(r"p\d+", p)
-                 and os.path.exists(os.path.join(a.work, p, "scale.log")))
     rows = []
-    for p in pts:
-        try:
-            rows.append(parse_point(os.path.join(a.work, p)))
-        except Exception as e:  # an unfinished point
-            print(f"skipping {p}: {e}", file=sys.stderr)
+    for work in a.work:
+        pts = sorted(p for p in os.listdir(work) if re.fullmatch(r"[pg]\d+", p)
+                     and os.path.exists(os.path.join(work, p, "scale.log")))
+        for p in pts:
+            try:
+                rows.append(parse_point(os.path.join(work, p)))
+            except Exception as e:  # an unfinished point
+                print(f"skipping {work}/{p}: {e}", file=sys.stderr)
     rows.sort(key=lambda r: r["tokens"])
     cols = []
     for r in rows:
@@ -315,11 +345,15 @@ def main():
     u = sub.add_parser("units")
     u.add_argument("--corpus", required=True)
     r = sub.add_parser("report")
-    r.add_argument("--work", required=True)
+    r.add_argument("--work", required=True, action="append")
     r.add_argument("--csv", default="docs/spikes/scale-curve.csv")
     r.add_argument("--svg-dir", default="docs/spikes/scale-curve")
+    g = sub.add_parser("grow-units")
+    g.add_argument("--src", required=True)
+    g.add_argument("--base-units", default="docs/spikes/scale-curve-units.tsv")
+    g.add_argument("--copies", type=int, default=9)
     a = ap.parse_args()
-    {"units": cmd_units, "report": cmd_report}[a.cmd](a)
+    {"units": cmd_units, "report": cmd_report, "grow-units": cmd_grow_units}[a.cmd](a)
 
 
 if __name__ == "__main__":

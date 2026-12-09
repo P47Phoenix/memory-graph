@@ -1933,3 +1933,389 @@ fn a_write_to_a_follower_is_one_trace_across_three_processes() {
     drop((n1, n2));
     guard.shutdown_blocking();
 }
+
+/// Index `units` (`(org, dir)`, dirs relative to `root`) through `target`,
+/// one `memory-graph index` process per unit, named by its path with `.`.
+fn index_units(target: &[&str], root: &Path, units: &[(String, String)]) {
+    for (org, unit) in units {
+        let dir = root.join(unit);
+        let repo = unit.trim_matches('/').replace(['/', '\\'], ".");
+        let mut a: Vec<&str> = target.to_vec();
+        a.extend([
+            "index",
+            "--org",
+            org,
+            "--repo",
+            &repo,
+            "--no-progress",
+            dir.to_str().unwrap(),
+        ]);
+        ok(&a);
+    }
+}
+
+/// Poll `probe` every second until it returns `Some`, for at most `limit`.
+fn wait_long<T>(what: &str, limit: Duration, mut probe: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(v) = probe() {
+            return v;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {limit:?} waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+impl Node {
+    /// Start an existing node from its data directory with no init flag,
+    /// on the address it advertised before (`node.json` keeps it).
+    fn resume(id: u64, dir: &Path, addr: &str, extra: &[&str]) -> Node {
+        let mut c = cmd();
+        c.arg("serve")
+            .arg("--data-dir")
+            .arg(dir)
+            .args(["--listen", addr])
+            .args(RAFT_TIMING)
+            .args(["--min-free-disk", "1"])
+            .args(extra);
+        let s = start_serve(c, StartOptions::default());
+        Node {
+            id,
+            dir: dir.to_path_buf(),
+            child: Some(s.child),
+            addr: s.addr,
+            mcp: s.mcp,
+            metrics: s.metrics,
+        }
+    }
+
+    fn apply_secs(&self) -> f64 {
+        let Some(m) = self.metrics else {
+            return 0.0;
+        };
+        let r = http(m, "GET", "/metrics", &[], b"").unwrap();
+        r.body
+            .lines()
+            .find_map(|l| l.strip_prefix("mg_apply_duration_seconds_sum "))
+            .map_or(0.0, |x| x.trim().parse().expect("a number"))
+    }
+}
+
+/// Issue #108's 20 B extension (`docs/spikes/scale-curve.md`): the scale
+/// curve on stores that grow from one checkpoint to the next instead of
+/// being rebuilt per point. Each run indexes the units of `MG_GROW_UNITS`
+/// (lines `org<TAB>dir`, relative to `MG_SCALE_SOURCE`; the whole list up
+/// to this checkpoint) that a target has not indexed yet, into the stores
+/// kept in `MG_GROW_DIR` (`state.json` records units done and the time
+/// spent per target, so times are cumulative: the same work as indexing the
+/// prefix from scratch, less the restarts in between). `MG_GROW_TARGETS`
+/// picks the targets, in this order: `embedded` (`index --db`), `one` (a
+/// one-node `serve --data-dir` with `--log-keep-entries 0`), `three` (a
+/// three-node cluster, ingest through the leader). `MG_GROW_LEARNER=1`
+/// times an explicit snapshot and a `--join --standby` learner installing
+/// it on `one` at this checkpoint (then removes the learner). The lines
+/// printed match `measure_replication_at_scale`'s, for `scale_curve.py`.
+#[test]
+#[ignore = "measurement for docs/spikes/scale-curve.md; run with --release --ignored"]
+fn measure_scale_growing() {
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is required"));
+    let root = PathBuf::from(env("MG_SCALE_SOURCE"));
+    let dir = PathBuf::from(env("MG_GROW_DIR"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let units: Vec<(String, String)> = std::fs::read_to_string(env("MG_GROW_UNITS"))
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let (o, u) = l.split_once('\t').unwrap_or(("scale", l));
+            (o.to_string(), u.to_string())
+        })
+        .collect();
+    let targets = env("MG_GROW_TARGETS");
+    let learner = std::env::var("MG_GROW_LEARNER").is_ok_and(|v| v == "1");
+    let state_path = dir.join("state.json");
+    let mut state: Value = std::fs::read_to_string(&state_path)
+        .map(|s| serde_json::from_str(&s).unwrap())
+        .unwrap_or_else(|_| json!({}));
+    let save = |s: &Value| {
+        let tmp = dir.join("state.json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(s).unwrap()).unwrap();
+        std::fs::rename(&tmp, &state_path).unwrap();
+    };
+    let done = |s: &Value, t: &str| s[t]["units"].as_u64().unwrap_or(0) as usize;
+    let secs_of = |s: &Value, t: &str| s[t]["secs"].as_f64().unwrap_or(0.0);
+    let n = units.len();
+    println!("grow: checkpoint at {n} units, targets {targets}");
+    let profiling = std::env::var("MG_PROFILE_RAFT").is_ok_and(|v| v == "1");
+    let mflags = |extra: &[&'static str]| -> Vec<&'static str> {
+        let mut v = extra.to_vec();
+        if profiling {
+            v.extend(["--metrics-listen", "127.0.0.1:0"]);
+        }
+        v
+    };
+
+    for target in targets.split(',') {
+        let from = done(&state, target);
+        assert!(
+            from <= n,
+            "{target} already has {from} units, more than this checkpoint's {n}"
+        );
+        if target != "embedded" {
+            assert!(
+                state["embedded_secs_at"][n.to_string()].is_number(),
+                "{target}: run embedded to {n} units first (its time is the share's base)"
+            );
+        }
+        let new = &units[from..];
+        // One discarded read of the new units (issue #319's warm-up).
+        let t = Instant::now();
+        let mut warmed = 0u64;
+        for (_, u) in new {
+            for e in walkdir_files(&root.join(u)) {
+                warmed += std::fs::read(&e).map_or(0, |b| b.len() as u64);
+            }
+        }
+        println!(
+            "grow: {target}: {} new units, warm-up read {warmed} bytes in {:.1} s",
+            new.len(),
+            t.elapsed().as_secs_f64()
+        );
+        match target {
+            "embedded" => {
+                let db = dir.join("embedded.redb");
+                let t = Instant::now();
+                index_units(&["--db", db.to_str().unwrap()], &root, new);
+                let secs = secs_of(&state, target) + t.elapsed().as_secs_f64();
+                state[target] = json!({"units": n, "secs": secs});
+                state["embedded_secs_at"][n.to_string()] = json!(secs);
+                save(&state);
+                let (bytes, files) = units.iter().fold((0u64, 0u64), |a, (_, u)| {
+                    let (b, f) = tree_size(&root.join(u));
+                    (a.0 + b, a.1 + f)
+                });
+                println!("source: {bytes} bytes in {files} files, {n} repos");
+                let t = Instant::now();
+                let local = graph_store::open_store(&db, graph_cli::shipped_extractors()).unwrap();
+                println!("reopen: {:.3} s", t.elapsed().as_secs_f64());
+                let infos = local.describe(None, None).unwrap();
+                let tokens: usize = infos
+                    .iter()
+                    .flat_map(|r| r.languages.values())
+                    .map(|l| l.tokens)
+                    .sum();
+                let files: usize = infos.iter().map(|r| r.files).sum();
+                let langs: std::collections::BTreeSet<&String> =
+                    infos.iter().flat_map(|r| r.languages.keys()).collect();
+                println!(
+                    "indexed: {tokens} tokens, {files} files, languages {langs:?}; db {} B",
+                    std::fs::metadata(&db).unwrap().len()
+                );
+                state["tokens_at"][n.to_string()] = json!(tokens);
+                save(&state);
+                println!("embedded ingest: {secs:.3} s (grown, cumulative)");
+            }
+            "one" => {
+                let one = dir.join("one");
+                let flags = mflags(&["--log-keep-entries", "0"]);
+                let mut node = if from == 0 {
+                    let mut f = flags.clone();
+                    f.push("--bootstrap");
+                    let nd = Node::start(1, &one, "127.0.0.1:0", &f);
+                    state["one"]["addr"] = json!(nd.addr);
+                    nd
+                } else {
+                    Node::resume(1, &one, state["one"]["addr"].as_str().unwrap(), &flags)
+                };
+                wait_long("node 1 to lead", Duration::from_secs(600), || {
+                    (node.leader() == Some(1)).then_some(())
+                });
+                let a0 = node.apply_secs();
+                let t = Instant::now();
+                index_units(&node.server(), &root, new);
+                let seg = t.elapsed().as_secs_f64();
+                let apply = state["one"]["apply"].as_f64().unwrap_or(0.0) + node.apply_secs() - a0;
+                let secs = secs_of(&state, target) + seg;
+                state["one"]["units"] = json!(n);
+                state["one"]["secs"] = json!(secs);
+                state["one"]["apply"] = json!(apply);
+                save(&state);
+                let emb = state["embedded_secs_at"][n.to_string()].as_f64().unwrap();
+                println!("1-node segment: {seg:.3} s for {} units", new.len());
+                println!(
+                    "1-node ingest via --server: {secs:.3} s ({:.0}% of embedded speed; ADR trigger < 50%)",
+                    100.0 * emb / secs
+                );
+                println!("profile 1-node node 1: encode 0 s, commit 0 s, apply {apply:.3} s (grown, cumulative)");
+                if learner {
+                    let target_idx = node.applied();
+                    let t = Instant::now();
+                    let mut attempt = 0;
+                    // The explicit snapshot can outlast the server's 600 s
+                    // wait (and #408): keep asking until one covers the
+                    // applied index; time from the first request.
+                    loop {
+                        attempt += 1;
+                        let mut child = cmd()
+                            .args(["--server", &node.addr, "cluster", "snapshot", "--json"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .unwrap();
+                        let covered = loop {
+                            let at = node
+                                .status()
+                                .and_then(|s| s["snapshot_index"].as_u64())
+                                .unwrap_or(0);
+                            if at >= target_idx {
+                                break true;
+                            }
+                            if child.try_wait().unwrap().is_some() {
+                                break false;
+                            }
+                            assert!(
+                                t.elapsed() < Duration::from_secs(12 * 3600),
+                                "no snapshot after 12 h"
+                            );
+                            std::thread::sleep(Duration::from_secs(1));
+                        };
+                        let _ = child.wait();
+                        if covered {
+                            break;
+                        }
+                    }
+                    println!(
+                        "snapshot request attempts: {attempt} (total {:.3} s)",
+                        t.elapsed().as_secs_f64()
+                    );
+                    println!(
+                        "snapshot build: {:.3} s (at or above {target_idx})",
+                        t.elapsed().as_secs_f64()
+                    );
+                    let st = node.status().unwrap();
+                    println!(
+                        "after snapshot+purge: log_bytes={} store_bytes={}",
+                        st["log_bytes"], st["store_bytes"]
+                    );
+                    let target_idx = node.applied();
+                    let id = 100 + state["learners"].as_u64().unwrap_or(0);
+                    state["learners"] = json!(id - 99);
+                    save(&state);
+                    let ldir = dir.join("learner");
+                    let _ = std::fs::remove_dir_all(&ldir);
+                    let t = Instant::now();
+                    let l = Node::start(
+                        id,
+                        &ldir,
+                        "127.0.0.1:0",
+                        &["--join", &node.addr, "--standby"],
+                    );
+                    let joined = t.elapsed().as_secs_f64();
+                    wait_long(
+                        "the learner to install",
+                        Duration::from_secs(12 * 3600),
+                        || (l.applied() >= target_idx).then_some(()),
+                    );
+                    println!(
+                        "snapshot transfer + install on a new learner: joined after {joined:.3} s, applied \
+                         {target_idx} after {:.3} s",
+                        t.elapsed().as_secs_f64()
+                    );
+                    // Remove it while it still answers, so the next point
+                    // does not inherit a dead member.
+                    ok(&["--server", &node.addr, "cluster", "remove", &id.to_string()]);
+                    drop(l);
+                    std::fs::remove_dir_all(&ldir).ok();
+                } else {
+                    let st = node.status().unwrap();
+                    println!(
+                        "1-node status: log_bytes={} store_bytes={}",
+                        st["log_bytes"], st["store_bytes"]
+                    );
+                }
+                node.shutdown();
+            }
+            "three" => {
+                let dirs: Vec<PathBuf> = (1..=3).map(|i| dir.join(format!("c{i}"))).collect();
+                let nodes: Vec<Node> = if from == 0 {
+                    let mut f = mflags(&[]);
+                    f.push("--bootstrap");
+                    let n1 = Node::start(1, &dirs[0], "127.0.0.1:0", &f);
+                    wait_for("node 1 to lead", || (n1.leader() == Some(1)).then_some(()));
+                    let mut j = mflags(&["--auto-promote"]);
+                    j.extend(["--join", n1.addr.as_str()]);
+                    let n2 = Node::start(2, &dirs[1], "127.0.0.1:0", &j);
+                    let n3 = Node::start(3, &dirs[2], "127.0.0.1:0", &j);
+                    wait_for("three voters", || (voters(&n1).len() == 3).then_some(()));
+                    state["three"]["addrs"] = json!([n1.addr, n2.addr, n3.addr]);
+                    vec![n1, n2, n3]
+                } else {
+                    let addrs: Vec<String> = state["three"]["addrs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|a| a.as_str().unwrap().to_string())
+                        .collect();
+                    (0..3)
+                        .map(|i| Node::resume(i as u64 + 1, &dirs[i], &addrs[i], &mflags(&[])))
+                        .collect()
+                };
+                let leader = wait_long("a leader", Duration::from_secs(600), || nodes[0].leader());
+                let ln = &nodes[(leader - 1) as usize];
+                let t = Instant::now();
+                index_units(&ln.server(), &root, new);
+                let seg = t.elapsed().as_secs_f64();
+                let secs = secs_of(&state, target) + seg;
+                state["three"]["units"] = json!(n);
+                state["three"]["secs"] = json!(secs);
+                save(&state);
+                let emb = state["embedded_secs_at"][n.to_string()].as_f64().unwrap();
+                println!("3-node segment: {seg:.3} s for {} units", new.len());
+                println!(
+                    "3-node ingest via the leader: {secs:.3} s ({:.0}% of embedded speed; ADR trigger < 50%)",
+                    100.0 * emb / secs
+                );
+                let c = committed(ln);
+                for nd in &nodes {
+                    wait_long("followers to apply", Duration::from_secs(6 * 3600), || {
+                        (nd.applied() >= c).then_some(())
+                    });
+                }
+                for mut nd in nodes {
+                    nd.shutdown();
+                }
+            }
+            other => panic!("unknown target {other}"),
+        }
+    }
+}
+
+/// Every file under `p`, `.git` skipped.
+fn walkdir_files(p: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    let mut stack = vec![p.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if e.file_name() != ".git" {
+                    stack.push(p);
+                }
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Bytes and files under `p`, `.git` skipped.
+fn tree_size(p: &Path) -> (u64, u64) {
+    walkdir_files(p).iter().fold((0, 0), |a, f| {
+        (a.0 + f.metadata().map_or(0, |m| m.len()), a.1 + 1)
+    })
+}

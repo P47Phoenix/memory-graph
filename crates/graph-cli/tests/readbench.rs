@@ -24,7 +24,14 @@
 //!   (relative to the corpus) to index as repos, in that order, instead of
 //!   every direct subdirectory; a nested unit's repo name joins its path
 //!   with `.` (issue #108, `docs/spikes/scale-curve.md`). It also prints
-//!   the ingest rate, a reopen time and latency per query class.
+//!   the ingest rate, a reopen time and latency per query class. A line
+//!   `org<TAB>dir` names the unit's org (default `corpus`).
+//! - `MG_READBENCH_DB` (issue #108's 20 B extension): measure this existing
+//!   database (for example one `memory-graph index --db` grew) instead of
+//!   indexing. The workload comes from `MG_READBENCH_WORKLOAD` when that
+//!   file exists; otherwise it is sampled from `MG_READBENCH_UNITS`'
+//!   sources the way the indexer samples them (without indexing) and saved
+//!   there, so later points can reuse the same terms.
 //! - `MG_READBENCH_OPS`: `symbols` runs only the `search_symbols` steps,
 //!   `symbolic` those plus the symbol, method and class searches (to time
 //!   one path, e.g. the name-position walk of ADR 0010 D3); unset runs all.
@@ -89,8 +96,17 @@ struct Config {
     reuse: bool,
     max_files: Option<u64>,
     max_bytes: Option<u64>,
-    /// `MG_READBENCH_UNITS`: (directory, repo name) in index order.
-    units: Option<Vec<(PathBuf, String)>>,
+    /// `MG_READBENCH_UNITS`: (directory, repo name, org) in index order.
+    units: Option<Vec<(PathBuf, String, String)>>,
+    /// `MG_READBENCH_DB` and `MG_READBENCH_WORKLOAD`.
+    existing_db: Option<PathBuf>,
+    workload_file: Option<PathBuf>,
+}
+
+/// One `MG_READBENCH_UNITS` line: `dir` or `org<TAB>dir`.
+fn parse_unit(corpus: &Path, line: &str) -> (PathBuf, String, String) {
+    let (org, u) = line.split_once('\t').unwrap_or((ORG, line));
+    (corpus.join(u), unit_repo_name(u), org.to_string())
 }
 
 /// The repo name of a unit path: its components joined with `.`.
@@ -146,9 +162,11 @@ impl Config {
                     .lines()
                     .map(str::trim)
                     .filter(|l| !l.is_empty())
-                    .map(|u| (corpus.join(u), unit_repo_name(u)))
+                    .map(|u| parse_unit(&corpus, u))
                     .collect()
             }),
+            existing_db: std::env::var_os("MG_READBENCH_DB").map(PathBuf::from),
+            workload_file: std::env::var_os("MG_READBENCH_WORKLOAD").map(PathBuf::from),
             corpus,
         }
     }
@@ -158,7 +176,8 @@ impl Config {
 /// process and a `REUSE` run measure the same workload.
 struct Workload {
     terms: Vec<String>,
-    file_reads: Vec<(String, String)>,
+    /// (org, repo, path).
+    file_reads: Vec<(String, String, String)>,
 }
 
 impl Workload {
@@ -184,8 +203,12 @@ impl Workload {
                 .expect("file_reads")
                 .iter()
                 .map(|p| {
-                    let pair = strings(p);
-                    (pair[0].clone(), pair[1].clone())
+                    // Older files hold (repo, path) in the default org.
+                    let v = strings(p);
+                    match v.len() {
+                        2 => (ORG.to_string(), v[0].clone(), v[1].clone()),
+                        _ => (v[0].clone(), v[1].clone(), v[2].clone()),
+                    }
                 })
                 .collect(),
         }
@@ -211,8 +234,9 @@ impl Workload {
             sq.exact_case = std::env::var_os("MG_READBENCH_EXACT_CASE").is_some();
             ops.push(Op::Symbols(sq));
         }
-        for (repo, path) in &self.file_reads {
+        for (org, repo, path) in &self.file_reads {
             ops.push(Op::FileTokens {
+                org: org.clone(),
                 repo: repo.clone(),
                 path: path.clone(),
             });
@@ -235,7 +259,11 @@ impl Workload {
 enum Op {
     Search(Query),
     Symbols(SymbolQuery),
-    FileTokens { repo: String, path: String },
+    FileTokens {
+        org: String,
+        repo: String,
+        path: String,
+    },
     Describe,
 }
 
@@ -244,8 +272,8 @@ impl Op {
         match self {
             Op::Search(q) => store.search(q).expect("search").len(),
             Op::Symbols(q) => store.search_symbols(q).expect("search_symbols").len(),
-            Op::FileTokens { repo, path } => store
-                .file_tokens(ORG, repo, path)
+            Op::FileTokens { org, repo, path } => store
+                .file_tokens(org, repo, path)
                 .expect("file_tokens")
                 .map_or(0, |t| t.len()),
             Op::Describe => store.describe(None, None).expect("describe").len(),
@@ -325,7 +353,7 @@ struct Indexer {
     tokens: usize,
     skipped: u64,
     word_freq: HashMap<String, usize>,
-    sampled_paths: Vec<(String, String)>,
+    sampled_paths: Vec<(String, String, String)>,
 }
 
 impl Indexer {
@@ -333,7 +361,7 @@ impl Indexer {
         cfg.max_files.is_none_or(|m| self.files < m) && cfg.max_bytes.is_none_or(|m| self.bytes < m)
     }
 
-    fn sample(&mut self, repo: &str, file: &Pending) {
+    fn sample(&mut self, org: &str, repo: &str, file: &Pending) {
         let text = String::from_utf8_lossy(&file.bytes);
         for w in text
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -342,13 +370,21 @@ impl Indexer {
             *self.word_freq.entry(w.to_string()).or_default() += 1;
         }
         self.sampled_paths
-            .push((repo.to_string(), file.path.clone()));
+            .push((org.to_string(), repo.to_string(), file.path.clone()));
     }
 
-    fn flush(&mut self, store: &V2Store, repo: &str, batch: &mut Vec<Pending>) {
+    fn flush(&mut self, store: Option<&V2Store>, org: &str, repo: &str, batch: &mut Vec<Pending>) {
         if batch.is_empty() {
             return;
         }
+        let Some(store) = store else {
+            // Sampling only (`MG_READBENCH_DB`): every readable file counts.
+            for file in batch.iter().filter(|f| f.is_sampled) {
+                self.sample(org, repo, file);
+            }
+            batch.clear();
+            return;
+        };
         let files: Vec<BatchFile> = batch
             .iter()
             .map(|f| BatchFile {
@@ -359,14 +395,14 @@ impl Indexer {
             })
             .collect();
         let results = store
-            .index_batch(ORG, repo, &files, IndexOptions::default())
+            .index_batch(org, repo, &files, IndexOptions::default())
             .expect("index_batch");
         for (file, r) in batch.iter().zip(results) {
             match r {
                 Ok(stats) => {
                     self.tokens += stats.tokens;
                     if file.is_sampled {
-                        self.sample(repo, file);
+                        self.sample(org, repo, file);
                     }
                 }
                 Err(_) => self.skipped += 1,
@@ -375,7 +411,14 @@ impl Indexer {
         batch.clear();
     }
 
-    fn index_repo(&mut self, store: &V2Store, cfg: &Config, repo_dir: &Path, repo: String) {
+    fn index_repo(
+        &mut self,
+        store: Option<&V2Store>,
+        cfg: &Config,
+        repo_dir: &Path,
+        repo: String,
+        org: &str,
+    ) {
         let mut batch: Vec<Pending> = vec![];
         let mut batch_bytes = 0u64;
         let mut sampled_bytes = 0u64;
@@ -395,6 +438,9 @@ impl Indexer {
             };
             let len = bytes.len() as u64;
             let is_sampled = sampled_bytes < SAMPLE_BYTES_PER_REPO;
+            if store.is_none() && !is_sampled {
+                break; // sampling only: the rest of the repo feeds nothing
+            }
             if is_sampled {
                 sampled_bytes += len;
             }
@@ -407,11 +453,11 @@ impl Indexer {
                 is_sampled,
             });
             if batch.len() >= BATCH_FILES || batch_bytes >= BATCH_BYTES {
-                self.flush(store, &repo, &mut batch);
+                self.flush(store, org, &repo, &mut batch);
                 batch_bytes = 0;
             }
         }
-        self.flush(store, &repo, &mut batch);
+        self.flush(store, org, &repo, &mut batch);
     }
 
     /// Hot terms are the most frequent sampled words; cold terms occur
@@ -447,8 +493,41 @@ impl Indexer {
 /// Index the corpus into a fresh database (or reuse one; `REUSE` ignores
 /// the caps) and return the database path and the workload.
 fn prepare(cfg: &Config) -> (PathBuf, Workload) {
-    let db = cfg.workdir.join(DB_NAME);
     let workload_path = cfg.workdir.join(WORKLOAD_NAME);
+    if let Some(db) = &cfg.existing_db {
+        std::fs::create_dir_all(&cfg.workdir).expect("create workdir");
+        let workload = match &cfg.workload_file {
+            Some(f) if f.is_file() => {
+                println!("workload from {}", f.display());
+                Workload::load(f)
+            }
+            _ => {
+                let units = cfg
+                    .units
+                    .clone()
+                    .expect("MG_READBENCH_DB needs MG_READBENCH_UNITS");
+                let t = Instant::now();
+                let mut indexer = Indexer::default();
+                for (repo_dir, name, org) in units {
+                    indexer.index_repo(None, cfg, &repo_dir, name, &org);
+                }
+                println!(
+                    "workload sampled from source in {:.1}s",
+                    t.elapsed().as_secs_f64()
+                );
+                let w = indexer.workload();
+                if let Some(f) = &cfg.workload_file {
+                    w.save(f);
+                }
+                w
+            }
+        };
+        // The cold phase's child reads it from the workdir.
+        workload.save(&workload_path);
+        println!("measuring existing database {}", db.display());
+        return (db.clone(), workload);
+    }
+    let db = cfg.workdir.join(DB_NAME);
     if cfg.reuse {
         if db.is_file() && workload_path.is_file() {
             println!("reusing {} (the caps do not apply)", db.display());
@@ -460,7 +539,7 @@ fn prepare(cfg: &Config) -> (PathBuf, Workload) {
             workload_path.display()
         );
     }
-    let repos: Vec<(PathBuf, String)> = cfg.units.clone().unwrap_or_else(|| {
+    let repos: Vec<(PathBuf, String, String)> = cfg.units.clone().unwrap_or_else(|| {
         corpus_repos(&cfg.corpus)
             .into_iter()
             .map(|d| {
@@ -469,7 +548,7 @@ fn prepare(cfg: &Config) -> (PathBuf, Workload) {
                     .expect("repo name")
                     .to_string_lossy()
                     .into_owned();
-                (d, name)
+                (d, name, ORG.to_string())
             })
             .collect()
     });
@@ -479,11 +558,11 @@ fn prepare(cfg: &Config) -> (PathBuf, Workload) {
     let mut indexer = Indexer::default();
     {
         let store = open(&db, None);
-        for (repo_dir, name) in repos {
+        for (repo_dir, name, org) in repos {
             if !indexer.under_caps(cfg) {
                 break;
             }
-            indexer.index_repo(&store, cfg, &repo_dir, name);
+            indexer.index_repo(Some(&store), cfg, &repo_dir, name, &org);
         }
     }
     let ingest = t.elapsed().as_secs_f64();

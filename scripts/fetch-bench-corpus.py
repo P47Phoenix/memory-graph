@@ -30,7 +30,7 @@ REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file
 # exception) because nothing here is redistributed: repos are fetched to the
 # user's own disk, never checked in.
 LICENSES = {"MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause",
-            "BSD-3-Clause", "PostgreSQL"}
+            "BSD-3-Clause", "PostgreSQL", "ISC", "MPL-2.0"}
 BANNED_OWNERS = {"p47phoenix", "michaelconne"}
 MARKER = "mg-bench-ok"  # .git/mg-bench-ok holds the sha once a checkout completed
 FETCH_TRIES, FETCH_TIMEOUT = 3, 3600
@@ -68,6 +68,37 @@ MANIFEST = [
     ("ossile", "OSSILE/OSSILE", "7201a67f7e704d73b7da82abd8c520826dd05741", "MIT", "MIT", 10, "RPG, C"),
     ("noxdb", "sitemule/noxDB", "e1075364f5273d579b7e79112bfa665adbbc6a7f", "MIT", "MIT", 40, "C, RPG, SQL"),
     ("carddemo", "aws-samples/aws-mainframe-modernization-carddemo", "59cc6c2fd7ebd7ef7925cad552a01a4b8b6e4d5e", "Apache-2.0", "Apache-2.0", 30, "COBOL, JCL, assembly"),
+]
+
+# Issue #108's 20 B extension (docs/spikes/scale-curve.md): more real repos,
+# fetched with --set ext into a sibling directory (D:/tmp/bench-corpus-ext)
+# so the base corpus, and the 26 M - 877 M curve built on it, stay as they
+# were. Checked and pinned the same way on 2026-12-09.
+MANIFEST_EXT = [
+    ("roslyn", "dotnet/roslyn", "35d5b700cdc779842247428184bb831879faddbe", "MIT", "MIT", 600, "C#, Visual Basic"),
+    ("tensorflow", "tensorflow/tensorflow", "2cff4cfb796dd4e350fa71785cdae16131eda539", "Apache-2.0", "Apache-2.0", 700, "C++, Python"),
+    ("godot", "godotengine/godot", "a87a55fe557a764fdf1f9f9f4e952e02b9b4342a", "MIT", "MIT", 600, "C++, C, C#, GDScript"),
+    ("aws-sdk-go-v2", "aws/aws-sdk-go-v2", "ad1da9d2c4b8a9bf11bb160295204da8dfef65f0", "Apache-2.0", "Apache-2.0", 1500, "Go"),
+    ("azure-sdk-for-java", "Azure/azure-sdk-for-java", "369bd5cad3f45660defc36dac842cc019afe1315", "MIT", "MIT", 2000, "Java"),
+    ("angular", "angular/angular", "0af5e2a2b8b56d7a63557985bb77873e7f95f3f9", "MIT", "MIT", 250, "TypeScript"),
+    ("duckdb", "duckdb/duckdb", "0b97717606c236c962a70a1566bf4e3ea2191653", "MIT", "MIT", 400, "C++, SQL"),
+    ("deno", "denoland/deno", "cb3de597439915974e871b95285fd6cda32e8b79", "MIT", "MIT", 200, "Rust, TypeScript"),
+    ("home-assistant", "home-assistant/core", "92803602863431bf5f46c3f3088f1dc827fcd717", "Apache-2.0", "Apache-2.0", 400, "Python"),
+    ("terraform-provider-aws", "hashicorp/terraform-provider-aws", "b9a8db459e70ccf2622c9bc28a9af3117b1917db", "MPL-2.0", "MPL-2.0", 600, "Go"),
+    ("hadoop", "apache/hadoop", "cfff89583dab2c870c5de188a04b3d08e7a2fb5c", "Apache-2.0", "Apache-2.0", 400, "Java"),
+    ("efcore", "dotnet/efcore", "5820a9ed684f859ce6c692c002e3b1dfcf7eeb75", "MIT", "MIT", 200, "C#"),
+    ("pandas", "pandas-dev/pandas", "77e015e61a514e0d04480144045bcec7a83d08f6", "BSD-3-Clause", "BSD-3-Clause", 100, "Python"),
+    ("scikit-learn", "scikit-learn/scikit-learn", "90e44bdd1d7ed057fb9d9d760ec395deb44b0aba", "BSD-3-Clause", "BSD-3-Clause", 100, "Python"),
+    ("grpc", "grpc/grpc", "39a150402054023e9466c82f2415a0d03a27a104", "Apache-2.0", "Apache-2.0", 350, "C++, Python"),
+    ("envoy", "envoyproxy/envoy", "fa77158b33efcc8cf1781e5caeb8c088308da0c0", "Apache-2.0", "Apache-2.0", 200, "C++"),
+    ("flink", "apache/flink", "e75229714c672d3c01c6cf878a044542b386e013", "Apache-2.0", "Apache-2.0", 300, "Java, Scala"),
+    ("bazel", "bazelbuild/bazel", "75824f4dfe45f16f4738ff208268345ba3d3411e", "Apache-2.0", "Apache-2.0", 400, "Java"),
+    ("maui", "dotnet/maui", "eae191112c9925b1ae976b26d9a219f0cc768b6b", "MIT", "MIT", 500, "C#"),
+    ("onnxruntime", "microsoft/onnxruntime", "f149721e558285aa2d37f3f1309bb4c7b589e29a", "MIT", "MIT", 400, "C++, Python"),
+    ("trino", "trinodb/trino", "0d46bb47e5caa0ec4a02f6e1edcb87e056d65758", "Apache-2.0", "Apache-2.0", 300, "Java"),
+    ("airflow", "apache/airflow", "68b76af41ecb7255e752aa32a4238c7f8e12c435", "Apache-2.0", "Apache-2.0", 300, "Python"),
+    ("istio", "istio/istio", "0691116f6ae93f1414d9a0d59251234c210b3e8a", "Apache-2.0", "Apache-2.0", 200, "Go"),
+    ("azure-sdk-for-net", "Azure/azure-sdk-for-net", "02ae9586441c41c067b393f32a4f97b15c70474c", "MIT", "MIT", 2000, "C#"),
 ]
 
 # Extension -> language, for the summary only (indexing uses graph-core's detection).
@@ -192,8 +223,11 @@ def main():
     ap.add_argument("--only", help="comma-separated repo names")
     ap.add_argument("--skip-verify", action="store_true",
                     help="skip the `gh api` visibility and licence check (on by default)")
+    ap.add_argument("--set", choices=("base", "ext", "all"), default="base",
+                    help="base: the original corpus (default); ext: issue #108's 20 B extension")
     a = ap.parse_args()
-    repos = [entry(t) for t in MANIFEST]
+    lists = {"base": MANIFEST, "ext": MANIFEST_EXT, "all": MANIFEST + MANIFEST_EXT}[a.set]
+    repos = [entry(t) for t in lists]
     if a.only:
         want = set(a.only.split(","))
         unknown = want - {r["name"] for r in repos}
