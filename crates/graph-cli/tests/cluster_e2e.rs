@@ -1393,7 +1393,37 @@ fn measure_replication_at_scale() {
         100.0 * embedded / single
     );
     let t = Instant::now();
-    let snap = ok(&["--server", &n.addr, "cluster", "snapshot", "--json"]);
+    let snap = if real {
+        // #108 finding: a `cluster snapshot` that lands during an automatic
+        // build can time out (the in-flight build ends below the applied
+        // index and the policy's back-off delays the next one). Retry, and
+        // time the attempt that succeeded.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let ta = Instant::now();
+            let o = cmd()
+                .args(["--server", &n.addr, "cluster", "snapshot", "--json"])
+                .output()
+                .unwrap();
+            if o.status.success() {
+                println!(
+                    "snapshot request attempts: {attempt} (total {:.3} s)",
+                    secs(t)
+                );
+                break (String::from_utf8_lossy(&o.stdout).into_owned(), ta);
+            }
+            println!(
+                "snapshot request failed after {:.3} s: {}",
+                secs(ta),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            assert!(attempt < 3, "cluster snapshot failed three times");
+        }
+    } else {
+        (ok(&["--server", &n.addr, "cluster", "snapshot", "--json"]), t)
+    };
+    let (snap, t) = snap;
     println!("snapshot build: {:.3} s ({})", secs(t), snap.trim());
     let st = n.status().unwrap();
     println!(
