@@ -24,6 +24,23 @@ pub fn exts() -> Vec<Box<dyn Extractor>> {
     ]
 }
 
+/// A TLS fixture under `testdata/tls` (ADR 0016).
+pub fn fx(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/tls")
+        .join(name)
+}
+
+/// The certificate fixture `<name>.crt`.
+pub fn cert(name: &str) -> PathBuf {
+    fx(&format!("{name}.crt"))
+}
+
+/// The private key fixture `<name>.TEST-ONLY.key`.
+pub fn key(name: &str) -> PathBuf {
+    fx(&format!("{name}.TEST-ONLY.key"))
+}
+
 pub fn corpus_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/corpus")
 }

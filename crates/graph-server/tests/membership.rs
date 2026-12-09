@@ -1467,6 +1467,53 @@ fn join_refuses_a_tls_joiner_on_a_plaintext_cluster() {
     assert!(learners.is_empty(), "nothing was added");
 }
 
+/// ADR 0016 D4 (#401): the mirror case. A TLS leader refuses a raw `Join`
+/// over TLS whose `tls` flag says the joiner runs plaintext (what a proxy
+/// that originates TLS in front of a plaintext joiner would deliver).
+#[test]
+fn join_refuses_a_plaintext_joiner_on_a_tls_cluster() {
+    let _w = watchdog(
+        "join_refuses_a_plaintext_joiner_on_a_tls_cluster",
+        TEST_LIMIT,
+    );
+    let tb = ClusterTestbed::with_config(1, exts(), |_, c| {
+        c.tls = Some(graph_server::tls::TlsConfig {
+            peer_ca: Some(cert("ca-p256")),
+            ..graph_server::tls::TlsConfig::new(cert("server-p256"), key("server-p256"))
+        })
+    });
+    // `ensure_leader_idle` runs before the TLS check: wait for a leader.
+    let leader = tb.leader();
+    let endpoint = format!("https://{}", tb.node(leader).endpoint());
+    let tls = graph_client::tls::TlsClient::from_options(&graph_client::tls::TlsOptions {
+        ca: Some(cert("ca-p256")),
+        ..graph_client::tls::TlsOptions::default()
+    })
+    .expect("client TLS options");
+    let mut cfg = ClientConfig::new(endpoint.clone());
+    cfg.tls = Some(tls.clone());
+    let hash = RemoteStore::connect(cfg)
+        .unwrap()
+        .admin_status()
+        .unwrap()
+        .extractors_hash;
+    let st = rt().block_on(async {
+        let req = graph_server::join::join_request(2, "127.0.0.1:1", &hash, false);
+        assert!(!req.tls, "a plaintext joiner");
+        let ch = graph_client::tls::connect(&endpoint, Some(&tls), Duration::from_secs(5))
+            .await
+            .expect("TLS connect");
+        pb::admin_client::AdminClient::with_interceptor(ch, graph_proto::SendVersion)
+            .join(req)
+            .await
+            .unwrap_err()
+    });
+    assert!(st.message().contains("cluster is TLS"), "{st:?}");
+    let (voters, learners) = tb.membership(leader);
+    assert_eq!(voters.len(), 1);
+    assert!(learners.is_empty(), "nothing was added");
+}
+
 /// QA 2: a LINEARIZABLE read on a follower that cannot apply the leader's
 /// latest write never answers stale data: it fails (`NoLeader`, after the
 /// read-index wait) until the follower catches up, then sees the write.

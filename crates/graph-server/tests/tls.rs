@@ -6,23 +6,12 @@ use graph_client::{ClientConfig, RemoteStore};
 use graph_server::testing::TestServer;
 use graph_server::tls::TlsConfig;
 use graph_store::{Store, StoreError, StoreRead};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-fn fx(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../testdata/tls")
-        .join(name)
-}
-
-fn cert(name: &str) -> PathBuf {
-    fx(&format!("{name}.crt"))
-}
-
-fn key(name: &str) -> PathBuf {
-    fx(&format!("{name}.TEST-ONLY.key"))
-}
+mod support;
+use support::{cert, key};
 
 fn tls_server(db: &Path, tls: TlsConfig) -> Result<TestServer, StoreError> {
     TestServer::try_start_with(db, vec![], |cfg| cfg.tls = Some(tls))
