@@ -82,7 +82,14 @@ def cmd_grow_units(a):
             real.append(("base/" + f[0], float(f[1])))
     ext = os.path.join(a.src, "ext")
     group = [("ext/" + u, tree_bytes(os.path.join(ext, u)) / 2**20) for u in subdirs(ext, "")]
-    real += sorted((g for g in group if g[1] > 0), key=lambda g: (g[1], g[0]))
+    group = sorted((g for g in group if g[1] > 0), key=lambda g: (g[1], g[0]))
+    if a.keep:
+        # Repos added later go after the ones a grown store already holds.
+        old = [l.split("\t")[1] for l in open(a.keep, encoding="utf-8")
+               if l.split("\t")[0] == "scale" and l.split("\t")[1].startswith("ext/")]
+        group = ([g for u in old for g in group if g[0] == u]
+                 + [g for g in group if g[0] not in old])
+    real += group
     cum = 0.0
     for k in range(a.copies + 1):
         org, pre = ("scale", "") if k == 0 else (f"scale-s{k:02}", f"s{k:02}/")
@@ -352,6 +359,7 @@ def main():
     g.add_argument("--src", required=True)
     g.add_argument("--base-units", default="docs/spikes/scale-curve-units.tsv")
     g.add_argument("--copies", type=int, default=9)
+    g.add_argument("--keep", help="an earlier list whose ext/ order to keep")
     a = ap.parse_args()
     {"units": cmd_units, "report": cmd_report, "grow-units": cmd_grow_units}[a.cmd](a)
 

@@ -2264,10 +2264,47 @@ fn measure_scale_growing() {
                         .map(|i| Node::resume(i as u64 + 1, &dirs[i], &addrs[i], &mflags(&[])))
                         .collect()
                 };
-                let leader = wait_long("a leader", Duration::from_secs(600), || nodes[0].leader());
-                let ln = &nodes[(leader - 1) as usize];
+                let find_leader = || {
+                    let id = wait_long("a leader", Duration::from_secs(600), || {
+                        nodes.iter().find_map(|n| n.leader())
+                    });
+                    (id - 1) as usize
+                };
+                let mut li = find_leader();
                 let t = Instant::now();
-                index_units(&ln.server(), &root, new);
+                // A leader change mid-ingest fails that unit's `index`
+                // (#108 finding): retry the unit through the new leader.
+                // Files already stored are skipped; the time lost stays in.
+                for (org, unit) in new {
+                    let repo = unit.trim_matches('/').replace(['/', '\\'], ".");
+                    let dir = root.join(unit);
+                    let mut tries = 0;
+                    loop {
+                        tries += 1;
+                        let o = run(&[
+                            "--server",
+                            &nodes[li].addr,
+                            "index",
+                            "--org",
+                            org,
+                            "--repo",
+                            &repo,
+                            "--no-progress",
+                            dir.to_str().unwrap(),
+                        ]);
+                        if o.status.success() {
+                            break;
+                        }
+                        println!(
+                            "3-node index retry: {repo} attempt {tries} failed: {}",
+                            text(&o.stderr).lines().last().unwrap_or("")
+                        );
+                        assert!(tries < 5, "{repo}: index failed {tries} times");
+                        std::thread::sleep(Duration::from_secs(5));
+                        li = find_leader();
+                    }
+                }
+                let ln = &nodes[li];
                 let seg = t.elapsed().as_secs_f64();
                 let secs = secs_of(&state, target) + seg;
                 state["three"]["units"] = json!(n);
