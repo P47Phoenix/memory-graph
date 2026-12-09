@@ -107,23 +107,25 @@ def parse_point(d):
                 row[f"q_{c}_{k}"] = float(v)
             worst = max(worst, float(m.group(3)))
         row["q_worst_p95"] = worst
-    sp = os.path.join(d, "sample.csv")
-    if os.path.exists(sp):
-        mem = {"memory-graph": 0, "cluster_e2e": 0, "readbench": 0}
+    mem = {"memory-graph": 0, "cluster_e2e": 0, "readbench": 0}
+    for name in ("sample.csv", "sample-rb.csv"):
+        sp = os.path.join(d, name)
+        if not os.path.exists(sp):
+            continue
         for rec in csv.DictReader(open(sp, encoding="utf-8-sig")):
             if rec["kind"] == "mem":
                 for k in mem:
                     if rec["name"].startswith(k):
                         mem[k] = max(mem[k], int(rec["value"]))
-            elif rec["kind"] == "disk_total":
+            elif rec["kind"] == "disk_total" and name == "sample.csv":
                 row["disk_peak_bytes"] = int(rec["value"])
-            elif rec["kind"] == "disk_transient":
+            elif rec["kind"] == "disk_transient" and name == "sample.csv":
                 row["transient_disk_bytes"] = int(rec["value"])
-        row["peak_ws_server"] = mem["memory-graph"]
-        row["peak_ws_test"] = mem["cluster_e2e"]
-        row["peak_ws_readbench"] = mem["readbench"]
-        if row.get("transient_disk_bytes") and row["store_bytes_1node"]:
-            row["transient_over_db"] = row["transient_disk_bytes"] / row["store_bytes_1node"]
+    row["peak_ws_server"] = mem["memory-graph"]
+    row["peak_ws_test"] = mem["cluster_e2e"]
+    row["peak_ws_readbench"] = mem["readbench"]
+    if row.get("transient_disk_bytes") and row["store_bytes_1node"]:
+        row["transient_over_db"] = row["transient_disk_bytes"] / row["store_bytes_1node"]
     return row
 
 
