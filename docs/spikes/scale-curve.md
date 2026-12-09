@@ -20,9 +20,9 @@ ADR 0003 defers sharding until one file is not enough. Its example split point i
 - **Snapshot install:** stays at 3-9% of log-replay time.
 - **Transient disk:** above 2x at every size, including 26 M tokens, so it cannot pick a shard size. It is structural: in copy mode a node holds store + snapshot + log, and a learner holds the received snapshot plus the installed store.
 
-**If a size must be named:** the first limit expected to cross is query p95, a little above the measured range. That suggests about **0.8-1 B tokens (about 25 GB) per shard** as the ceiling to watch.
+**If a size must be named:** the worst query class is bounded by its result limit and stays flat (95.7 ms at 568 M, 95.1 ms at 877 M), so it does not predict a crossing. The mixed workload does grow: its p95 slope is about 1.1-1.4 and it reaches 61 ms at 877 M, which puts a 100 ms crossing at roughly **1.3-1.5 B tokens**. That is an extrapolation from one run per point, so treat it as the size to re-measure at, not a measured limit.
 
-**ADR 0003's example:** its 20 GB matches that. Its 200 M tokens is about 4x too conservative for this machine: at 200-250 M tokens the store is only about 8.6 GB.
+**ADR 0003's example:** at 200-250 M tokens the store is only about 8.6 GB, and nothing measured here degrades at that size. Its 20 GB example (about 700-800 M tokens here) is also inside the range where no limit is crossed.
 
 **A real defect found on the way, independent of sharding:** above about 430 M tokens, `cluster snapshot` can time out after 600 s (details below).
 
@@ -168,9 +168,9 @@ From `scale_curve.py report`. Slopes are log-log; 1.0 is linear.
 
 **Mixed p95** is flat to 118 M (about 10 ms), then grows at a slope of about 1.1-1.4. It is driven by the hot token-grain terms, whose p95 goes from 7 ms to 74 ms.
 
-**Snapshot build** is linear to about 250 M, then superlinear (slope 1.4-1.7 between 249 M and 568 M). That is about 0.5 GB/min at 23.7 GB.
+**Snapshot build** is linear to about 250 M, then superlinear (slope 1.4-1.7 between 249 M and 568 M). At 877 M it builds 23.7 GB in 510 s, about 2.8 GB/min.
 
-**Log replay** has a slope of 1.1-1.4 through 568 M. **Learner install** stays at about 0.9.
+**Log replay** has a slope of 1.1-1.4 through 568 M. **Learner install** grows roughly linearly (segment slopes 0.46-1.13).
 
 **Ingest rates** bend down between 249 M and 323 M:
 - embedded slope -0.35;
@@ -194,7 +194,7 @@ At p6 (431 M) and p8 (877 M), the explicit `cluster snapshot` after the 1-node i
 
 The harness now retries on the real-corpus path, and the table times the attempt that succeeded. The total wall time was 820 s at p6 and 1,110 s at p8.
 
-Proposed follow-up issue: an explicit snapshot request should start a new build after an in-flight one finishes below its index, bypassing the back-off. It should not wait for a build that will never start. It is not filed (this spike posts nothing to GitHub).
+Proposed follow-up issue: an explicit snapshot request should start a new build after an in-flight one finishes below its index, bypassing the back-off. It should not wait for a build that will never start. Filed as #408.
 
 ## Caveats
 
