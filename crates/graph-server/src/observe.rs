@@ -504,7 +504,11 @@ fn counter(name: &'static str, help: &'static str, v: SampleValue) -> MetricFami
 
 /// The whole `/metrics` document of this node.
 pub fn render(ctx: &Ctx) -> String {
-    snapshot(ctx).to_prometheus()
+    let mut out = snapshot(ctx).to_prometheus();
+    // Opt-in diagnostics (MG_PROFILE_RAFT=1, issue #319), outside the
+    // contract: absent unless enabled.
+    crate::raft::profile::render_into(&mut out);
+    out
 }
 
 /// Every family this node exports, read now.

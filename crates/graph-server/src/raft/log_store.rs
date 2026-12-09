@@ -1073,6 +1073,8 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
                         // ENOSPC (which would poison the database).
                         stall.precheck("raft log append").map_err(write_err)?;
                     }
+                    let profile = super::profile::enabled();
+                    let started = profile.then(std::time::Instant::now);
                     let wt = s.write_txn().map_err(write_err)?;
                     let mut last = 0u64;
                     {
@@ -1092,7 +1094,12 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
                     // `Immediate` durability: the commit returns once the
                     // entries are fsynced, and only then is the flush
                     // reported (D7).
+                    let encoded = started.map(|t| t.elapsed());
                     wt.commit().map_err(write_err)?;
+                    if let (Some(t), Some(encode)) = (started, encoded) {
+                        // Issue #319: encode+insert vs the commit (fsync).
+                        super::profile::record_append(encode, t.elapsed() - encode);
+                    }
                     if let Some(o) = &s.observer {
                         o(AppendEvent::Committed { last_index: last });
                     }
