@@ -1091,8 +1091,10 @@ fn measure_replication() {
 /// Index every repo (sub-directory) of `root` through `target`, one
 /// `memory-graph index` process per repo.
 fn index_tree(target: &[&str], root: &Path, repos: &[String]) {
-    for repo in repos {
-        let dir = root.join(repo);
+    for unit in repos {
+        let dir = root.join(unit);
+        // A nested unit (`MG_SCALE_UNITS`) is a repo named by its path.
+        let repo = &unit.trim_matches('/').replace(['/', '\\'], ".");
         let mut a: Vec<&str> = target.to_vec();
         a.extend([
             "index",
@@ -1198,6 +1200,13 @@ fn pct_ms(v: &mut [Duration], p: usize) -> f64 {
 /// generated tree of about that many tokens ([`generate_tree`]).
 /// `MG_SCALE_DIR` puts the temporary files somewhere other than the
 /// system temp directory.
+///
+/// Issue #108 (`docs/spikes/scale-curve.md`): `MG_SCALE_SOURCE` with
+/// `MG_SCALE_UNITS` (a file of directories relative to it, one per line,
+/// each indexed as one repo, in order) measures that real-source subset;
+/// `MG_SCALE_SKIP_3NODE=1` skips the three-node part. Run with
+/// `MG_PROFILE_RAFT=1` so the one-node apply time (the log replay the
+/// snapshot install is compared with) is printed.
 #[test]
 #[ignore = "measurement for docs/spikes/raft-replication.md; run with --release --ignored"]
 fn measure_replication_at_scale() {
@@ -1213,15 +1222,28 @@ fn measure_replication_at_scale() {
     let generated = std::env::var("MG_SCALE_TOKENS")
         .ok()
         .map(|v| v.parse::<u64>().expect("MG_SCALE_TOKENS: a number"));
-    let (root, repos) = match generated {
-        Some(tokens) => {
+    let units = std::env::var_os("MG_SCALE_UNITS").map(|f| {
+        std::fs::read_to_string(f)
+            .expect("read MG_SCALE_UNITS")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect::<Vec<_>>()
+    });
+    let source = std::env::var_os("MG_SCALE_SOURCE").map(PathBuf::from);
+    let real = units.is_some();
+    let (root, repos) = match (generated, source, units) {
+        (_, Some(src), Some(units)) => (src, units),
+        (_, None, Some(_)) => panic!("MG_SCALE_UNITS needs MG_SCALE_SOURCE"),
+        (Some(tokens), _, None) => {
             let root = d.path().join("src");
             let t = Instant::now();
             let repos = generate_tree(&root, tokens);
             println!("generated ~{tokens} tokens in {:.1} s", secs(t));
             (root, repos)
         }
-        None => (corpus(), corpus_repos()),
+        (None, _, None) => (corpus(), corpus_repos()),
     };
     {
         fn walk(p: &Path) -> (u64, u64) {
@@ -1239,7 +1261,10 @@ fn measure_replication_at_scale() {
             }
             acc
         }
-        let (bytes, files) = walk(&root);
+        let (bytes, files) = repos.iter().fold((0, 0), |a, r| {
+            let (b, f) = walk(&root.join(r));
+            (a.0 + b, a.1 + f)
+        });
         println!(
             "source: {bytes} bytes in {files} files, {} repos",
             repos.len()
@@ -1261,7 +1286,7 @@ fn measure_replication_at_scale() {
             n
         }
         let t = Instant::now();
-        let warmed = warm(&root);
+        let warmed: u64 = repos.iter().map(|r| warm(&root.join(r))).sum();
         println!(
             "warm-up read: {warmed} bytes in {:.1} s (discarded)",
             secs(t)
@@ -1315,7 +1340,7 @@ fn measure_replication_at_scale() {
     };
 
     // Embedded ingest: best of 3 on the corpus, once at scale.
-    let runs = if generated.is_some() { 1 } else { 3 };
+    let runs = if generated.is_some() || real { 1 } else { 3 };
     let mut embedded = f64::MAX;
     let mut embedded_db = PathBuf::new();
     for i in 0..runs {
@@ -1325,7 +1350,9 @@ fn measure_replication_at_scale() {
         embedded = embedded.min(secs(t));
         embedded_db = db;
     }
+    let t = Instant::now();
     let local = graph_store::open_store(&embedded_db, graph_cli::shipped_extractors()).unwrap();
+    println!("reopen: {:.3} s", secs(t));
     let infos = local.describe(Some("scale"), None).unwrap();
     let tokens: usize = infos
         .iter()
@@ -1386,6 +1413,10 @@ fn measure_replication_at_scale() {
     n.shutdown();
     std::fs::remove_dir_all(&one).ok();
     std::fs::remove_dir_all(d.path().join("learner")).ok();
+    if std::env::var("MG_SCALE_SKIP_3NODE").is_ok_and(|v| v == "1") {
+        println!("3-node: skipped (MG_SCALE_SKIP_3NODE=1)");
+        return;
+    }
 
     // Three nodes: ingest through the leader.
     let dirs: Vec<PathBuf> = (1..=3).map(|i| d.path().join(format!("c{i}"))).collect();
@@ -1424,7 +1455,7 @@ fn measure_replication_at_scale() {
             q
         })
         .collect();
-    let queries = if generated.is_some() {
+    let queries = if generated.is_some() || real {
         queries
     } else {
         // The corpus is not in org `scale`.

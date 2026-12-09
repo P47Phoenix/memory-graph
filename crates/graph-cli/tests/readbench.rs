@@ -20,6 +20,11 @@
 //!   files are missing it warns and indexes afresh.
 //! - `MG_READBENCH_MAX_FILES` / `MG_READBENCH_MAX_BYTES`: stop indexing
 //!   after this many files / source bytes.
+//! - `MG_READBENCH_UNITS`: a file listing, one per line, the directories
+//!   (relative to the corpus) to index as repos, in that order, instead of
+//!   every direct subdirectory; a nested unit's repo name joins its path
+//!   with `.` (issue #108, `docs/spikes/scale-curve.md`). It also prints
+//!   the ingest rate, a reopen time and latency per query class.
 //! - `MG_READBENCH_OPS`: `symbols` runs only the `search_symbols` steps,
 //!   `symbolic` those plus the symbol, method and class searches (to time
 //!   one path, e.g. the name-position walk of ADR 0010 D3); unset runs all.
@@ -84,6 +89,13 @@ struct Config {
     reuse: bool,
     max_files: Option<u64>,
     max_bytes: Option<u64>,
+    /// `MG_READBENCH_UNITS`: (directory, repo name) in index order.
+    units: Option<Vec<(PathBuf, String)>>,
+}
+
+/// The repo name of a unit path: its components joined with `.`.
+fn unit_repo_name(unit: &str) -> String {
+    unit.trim_matches('/').replace(['/', '\\'], ".")
 }
 
 fn env_num<T: std::str::FromStr>(name: &str) -> Option<T> {
@@ -121,7 +133,6 @@ impl Config {
             PathBuf::from,
         );
         Self {
-            corpus,
             workdir: std::env::var_os("MG_READBENCH_WORKDIR")
                 .map_or_else(|| default_workdir.to_path_buf(), PathBuf::from),
             reps: reps_from_env(),
@@ -129,6 +140,16 @@ impl Config {
             reuse: reuse_from_env(),
             max_files: env_num("MG_READBENCH_MAX_FILES"),
             max_bytes: env_num("MG_READBENCH_MAX_BYTES"),
+            units: std::env::var_os("MG_READBENCH_UNITS").map(|f| {
+                std::fs::read_to_string(&f)
+                    .expect("read MG_READBENCH_UNITS")
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|u| (corpus.join(u), unit_repo_name(u)))
+                    .collect()
+            }),
+            corpus,
         }
     }
 }
@@ -354,12 +375,7 @@ impl Indexer {
         batch.clear();
     }
 
-    fn index_repo(&mut self, store: &V2Store, cfg: &Config, repo_dir: &Path) {
-        let repo = repo_dir
-            .file_name()
-            .expect("repo name")
-            .to_string_lossy()
-            .into_owned();
+    fn index_repo(&mut self, store: &V2Store, cfg: &Config, repo_dir: &Path, repo: String) {
         let mut batch: Vec<Pending> = vec![];
         let mut batch_bytes = 0u64;
         let mut sampled_bytes = 0u64;
@@ -444,29 +460,51 @@ fn prepare(cfg: &Config) -> (PathBuf, Workload) {
             workload_path.display()
         );
     }
-    let repos = corpus_repos(&cfg.corpus);
+    let repos: Vec<(PathBuf, String)> = cfg.units.clone().unwrap_or_else(|| {
+        corpus_repos(&cfg.corpus)
+            .into_iter()
+            .map(|d| {
+                let name = d
+                    .file_name()
+                    .expect("repo name")
+                    .to_string_lossy()
+                    .into_owned();
+                (d, name)
+            })
+            .collect()
+    });
     std::fs::create_dir_all(&cfg.workdir).expect("create workdir");
     let _ = std::fs::remove_file(&db);
     let t = Instant::now();
     let mut indexer = Indexer::default();
     {
         let store = open(&db, None);
-        for repo_dir in repos {
+        for (repo_dir, name) in repos {
             if !indexer.under_caps(cfg) {
                 break;
             }
-            indexer.index_repo(&store, cfg, &repo_dir);
+            indexer.index_repo(&store, cfg, &repo_dir, name);
         }
     }
+    let ingest = t.elapsed().as_secs_f64();
     println!(
         "indexed {} files ({:.1} MiB, {} skipped), {} tokens in {:.1}s; db {:.1} MiB",
         indexer.files,
         indexer.bytes as f64 / 1048576.0,
         indexer.skipped,
         indexer.tokens,
-        t.elapsed().as_secs_f64(),
+        ingest,
         std::fs::metadata(&db).expect("db").len() as f64 / 1048576.0
     );
+    if cfg.units.is_some() {
+        let db_bytes = std::fs::metadata(&db).expect("db").len();
+        println!(
+            "scale: ingest_tokens={} ingest_secs={ingest:.3} ingest_tokens_per_sec={:.0} db_bytes={db_bytes} bytes_per_token={:.2}",
+            indexer.tokens,
+            indexer.tokens as f64 / ingest,
+            db_bytes as f64 / indexer.tokens.max(1) as f64
+        );
+    }
     let workload = indexer.workload();
     workload.save(&workload_path);
     (db, workload)
@@ -733,6 +771,14 @@ fn measure_reads() {
     let ops = workload.ops();
     println!("workload: {} queries per pass", ops.len());
 
+    if cfg.units.is_some() {
+        let t = Instant::now();
+        let store = open(&db, None);
+        println!("scale: reopen_secs={:.3}", t.elapsed().as_secs_f64());
+        if std::env::var_os("MG_READBENCH_OPS").is_none() {
+            breakdown(&store, &workload, cfg.reps);
+        }
+    }
     header();
     cold_in_fresh_process(&db, &cfg);
     read_stats::set_timing(true);
@@ -747,6 +793,62 @@ fn measure_reads() {
     println!(
         "\ntiming overhead (warm, on vs off, {OVERHEAD_TRIALS} trials): {min:+.1}% to {max:+.1}%, median {mid:+.1}%; one relaxed counter bump: {bump:.2} ns"
     );
+}
+
+/// Issue #108: latency per query class (hot or rare term at each grain,
+/// `search_symbols`, `file_tokens`, `describe`), warm, `reps` passes.
+/// Classes follow the order [`Workload::ops`] builds them in.
+fn breakdown(store: &V2Store, workload: &Workload, reps: usize) {
+    read_stats::set_timing(false);
+    let mut classes: Vec<(String, Op)> = vec![];
+    let ops = workload.ops();
+    let per_term = 6;
+    for (i, op) in ops.into_iter().enumerate() {
+        let label = match &op {
+            Op::Search(q) => format!(
+                "{} {:?}",
+                if i / per_term < HOT_TERMS {
+                    "hot"
+                } else {
+                    "rare"
+                },
+                q.grain
+            ),
+            Op::Symbols(_) => format!(
+                "{} symbols",
+                if i / per_term < HOT_TERMS {
+                    "hot"
+                } else {
+                    "rare"
+                }
+            ),
+            Op::FileTokens { .. } => "file_tokens".into(),
+            Op::Describe => "describe".into(),
+        };
+        classes.push((label, op));
+    }
+    let mut lat: std::collections::BTreeMap<String, Vec<Duration>> = Default::default();
+    for (_, op) in &classes {
+        std::hint::black_box(op.run(store));
+    }
+    for _ in 0..reps {
+        for (label, op) in &classes {
+            let t = Instant::now();
+            std::hint::black_box(op.run(store));
+            lat.entry(label.clone()).or_default().push(t.elapsed());
+        }
+    }
+    for (label, mut v) in lat {
+        v.sort();
+        println!(
+            "scale query: class={} n={} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3}",
+            label.replace(' ', "_"),
+            v.len(),
+            percentile(&v, 0.5),
+            percentile(&v, 0.95),
+            percentile(&v, 0.99)
+        );
+    }
 }
 
 /// The cold phase, run by [`measure_reads`] in a child process: a fresh
