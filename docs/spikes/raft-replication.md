@@ -151,7 +151,60 @@ Date 2026-10-12. Same machine, `origin/main` at `0e66092`, `MG_SCALE_TOKENS=1000
 
 The share is computed by the harness against the same run's embedded ingest. For runs 1 and 2, only the summary line was kept. Run 3 also measured: snapshot build 4.6 s, learner install 1.1 s, and a worst RPC overhead p50 of 0.36 ms.
 
-The result is 72-74% on three nodes and 78% on one, which matches the 71-81% measured on an idle machine on 2026-09-28. The 43% run did not reproduce. D5 is not tripped. The trigger is judged on an idle, dedicated machine, which is the spike's method. A run that shares its one disk with a concurrent build measures that contention, not replication. No code change was made. Measuring on separate disks or machines, and profiling where the three-node gap grows with size, are tracked in issue #319. They are still worth doing when that hardware is available. It would remove the shared-disk worst case, but it is not needed to clear the trigger.
+The result is 72-74% on three nodes and 78% on one, which matches the 71-81% measured on an idle machine on 2026-09-28. The 43% run did not reproduce. D5 is not tripped. The trigger is judged on an idle, dedicated machine, which is the spike's method. A run that shares its one disk with a concurrent build measures that contention, not replication. No code change was made. Measuring on separate disks or machines, and profiling where the three-node gap grows with size, are tracked in issue #319 (the profile is below, "Gap profile (#319)"). They are still worth doing when that hardware is available. It would remove the shared-disk worst case, but it is not needed to clear the trigger.
+
+### Gap profile (#319) [M]
+
+Date 2026-12-08. Commit `9d87c71` (branch `spike/319-gap-profile`), AMD Ryzen 9 7950X, 63 GB RAM, Windows 11 Pro, power plan High performance. All files (source tree, embedded db, three node dirs) on one Crucial T700 4 TB NVMe (`D:`). A Defender exclusion for the scratch dir was added for the runs and removed (and checked gone) afterwards. `--release`, runs back to back, nothing else building.
+
+**Method.** `MG_PROFILE_RAFT=1` (new, off by default and absent from `/metrics` when off) makes each node time its Raft log append: encode+insert of the entries, and the redb commit (page writes and the fsync), exported as `mg_raft_append_encode_seconds_total` and `mg_raft_append_commit_seconds_total`. Apply time is the existing `mg_apply_duration_seconds` sum. `measure_replication_at_scale` starts every node with `--metrics-listen` when the variable is set, scrapes before and after the 1-node and the 3-node ingest only, and now reads the whole source tree once (discarded) before the embedded phase, so embedded no longer pays the cold cache alone.
+
+```sh
+MG_PROFILE_RAFT=1 MG_SCALE_TOKENS=50000000 cargo test --release -p graph-cli --test cluster_e2e measure_replication_at_scale -- --ignored --nocapture
+```
+
+| size | run | embedded | 1-node (share) | 3-node (share; trigger < 50%) |
+|---|---|---:|---:|---:|
+| corpus (2,429,131 B, 795 files, 334,527 tokens, 31 repos) | 1 | 4.490 s | 4.416 s (102%) | 4.411 s (102%) |
+| | 2 | 4.497 s | 4.421 s (102%) | 4.425 s (102%) |
+| | 3 | 4.495 s | 4.408 s (102%) | 4.407 s (102%) |
+| 10 M (41,728,360 B, 10,811 files, 9,877,116 tokens) | 1 | 10.133 s | 12.782 s (79%) | 13.790 s (73%) |
+| | 2 | 10.800 s | 13.033 s (83%) | 13.661 s (79%) |
+| | 3 | 10.210 s | 13.160 s (78%) | 14.161 s (72%) |
+| 50 M (209,550,275 B, 54,055 files, 49,384,648 tokens, 2.16 GB store) | 1 | 50.510 s | 65.669 s (77%) | 72.553 s (70%) |
+| | 2 | 50.389 s | 66.155 s (76%) | 72.812 s (69%) |
+| | 3 | 50.069 s | 65.274 s (77%) | 72.795 s (69%) |
+
+The corpus has grown since September (31 repos, one `index` process each), so its times are dominated by process start-up and are not comparable with the 1.3 s above. 10 M lands at 72-79%, inside the 71-81% recorded before: the sanity check holds.
+
+**Deltas (means of three runs).**
+
+| size | 1-node minus embedded (client + log path) | 3-node minus 1-node (replication) | margin to the D5 trigger (3-node share minus 50%) |
+|---|---:|---:|---:|
+| corpus | -0.08 s | 0.00 s | 52 points |
+| 10 M | +2.61 s | +0.88 s | 25 points (worst run 22) |
+| 50 M | +15.38 s | +7.02 s | 19 points (worst run 19) |
+
+**Where the time goes (seconds during the ingest, means of three runs; node 1 is the leader).**
+
+| size | phase | node | encode | commit (fsync) | apply |
+|---|---|---|---:|---:|---:|
+| 10 M | 1-node | 1 | 0.032 | 0.049 | 11.85 |
+| 10 M | 3-node | 1 | 0.031 | 0.068 | 12.61 |
+| 10 M | 3-node | 2 / 3 | 0.036 | 0.063 | 12.65 / 12.71 |
+| 50 M | 1-node | 1 | 0.183 | 0.222 | 63.76 |
+| 50 M | 3-node | 1 | 0.174 | 0.256 | 69.86 |
+| 50 M | 3-node | 2 / 3 | 0.187 | 0.293 / 0.322 | 68.99 / 69.20 |
+
+**Reading it.**
+- The Raft log append is not the gap. Encode plus commit is under 0.1 s at 10 M and under 0.6 s at 50 M on every node, below 1% of the ingest. The follower fsync is the same order (0.06-0.32 s).
+- The state-machine apply is. On one node the apply sum (11.8 s at 10 M, 63.8 s at 50 M) is already longer than the whole embedded ingest (10.4 s, 50.3 s), which parses and writes in the client: the server's serial apply of each batch, not the client or the log, sets the clustered ingest time, and it accounts for most of the 1-node delta.
+- On three nodes the leader's apply grows by 0.76 s at 10 M and 6.1 s at 50 M, which is most of the 3-node minus 1-node delta (0.88 s, 7.0 s). The followers apply the same entries at the same time on the same disk and CPU, so the growth is apply under contention from the other two appliers, not replication traffic or fsync.
+- The gap grows faster than the corpus: the 3-node share falls from 75% (10 M mean) to 69% (50 M), and the margin to D5 from 25 to 19 points. Not tripped.
+
+**Caveats.** `generate_tree` draws from about 24 words, so the dictionary stays tiny and real source would intern more strings. All three nodes share one NVMe and one CPU: this is the worst case for the "apply under contention" effect, and separate disks or machines (issue #319 item 1) would likely shrink the 3-node minus 1-node delta. The Defender exclusion covered the scratch dir only for these runs; earlier sections ran with Defender on. `mg_apply_duration_seconds` times the apply call; time an entry waits for apply is not in it.
+
+**Conclusion.** The three-node gap grows in the state-machine apply, not in the Raft log append or the follower fsync. The apply already exceeds embedded ingest on a single node, and sharing one disk and CPU with two more appliers adds roughly 10% to it at 50 M. Faster apply is the lever, if the margin ever matters; the log path is not.
 
 ### Soak (60 minutes) [M]
 

@@ -1244,7 +1244,75 @@ fn measure_replication_at_scale() {
             "source: {bytes} bytes in {files} files, {} repos",
             repos.len()
         );
+        // Issue #319: one discarded read of the whole tree, so the first
+        // (embedded) ingest does not pay the cold page cache alone.
+        fn warm(p: &Path) -> u64 {
+            let mut n = 0;
+            for e in std::fs::read_dir(p).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if e.file_name() != ".git" {
+                        n += warm(&p);
+                    }
+                } else {
+                    n += std::fs::read(&p).map_or(0, |b| b.len() as u64);
+                }
+            }
+            n
+        }
+        let t = Instant::now();
+        let warmed = warm(&root);
+        println!(
+            "warm-up read: {warmed} bytes in {:.1} s (discarded)",
+            secs(t)
+        );
     }
+    // Issue #319: with MG_PROFILE_RAFT=1 (inherited by the nodes) every node
+    // exports its append encode/commit timers; they are scraped around each
+    // clustered ingest.
+    let profiling = std::env::var("MG_PROFILE_RAFT").is_ok_and(|v| v == "1");
+    fn metrics_flags<'a>(profiling: bool, extra: &[&'a str]) -> Vec<&'a str> {
+        let mut v = extra.to_vec();
+        if profiling {
+            v.extend(["--metrics-listen", "127.0.0.1:0"]);
+        }
+        v
+    }
+    let scrape = |n: &Node| -> [f64; 3] {
+        let Some(m) = n.metrics else {
+            return [0.0; 3];
+        };
+        let r = http(m, "GET", "/metrics", &[], b"").unwrap();
+        let v = |name: &str| {
+            r.body
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{name} ")))
+                .map(|x| x.trim().parse::<f64>().expect("a number"))
+                // A missing family means MG_PROFILE_RAFT did not reach the
+                // node: fail instead of printing zero deltas.
+                .unwrap_or_else(|| panic!("node {} exports no {name}", n.id))
+        };
+        [
+            v("mg_raft_append_encode_seconds_total"),
+            v("mg_raft_append_commit_seconds_total"),
+            v("mg_apply_duration_seconds_sum"),
+        ]
+    };
+    let report = |phase: &str, nodes: &[&Node], before: &[[f64; 3]]| {
+        if !profiling {
+            return;
+        }
+        for (n, b) in nodes.iter().zip(before) {
+            let a = scrape(n);
+            println!(
+                "profile {phase} node {}: encode {:.3} s, commit {:.3} s, apply {:.3} s",
+                n.id,
+                a[0] - b[0],
+                a[1] - b[1],
+                a[2] - b[2]
+            );
+        }
+    };
 
     // Embedded ingest: best of 3 on the corpus, once at scale.
     let runs = if generated.is_some() { 1 } else { 3 };
@@ -1279,12 +1347,14 @@ fn measure_replication_at_scale() {
         1,
         &one,
         "127.0.0.1:0",
-        &["--bootstrap", "--log-keep-entries", "0"],
+        &metrics_flags(profiling, &["--bootstrap", "--log-keep-entries", "0"]),
     );
     wait_for("node 1 to lead", || (n.leader() == Some(1)).then_some(()));
+    let before = [scrape(&n)];
     let t = Instant::now();
     index_tree(&n.server(), &root, &repos);
     let single = secs(t);
+    report("1-node", &[&n], &before);
     println!(
         "1-node ingest via --server: {single:.3} s ({:.0}% of embedded speed; ADR trigger < 50%)",
         100.0 * embedded / single
@@ -1319,13 +1389,18 @@ fn measure_replication_at_scale() {
 
     // Three nodes: ingest through the leader.
     let dirs: Vec<PathBuf> = (1..=3).map(|i| d.path().join(format!("c{i}"))).collect();
-    let n1 = Node::start(1, &dirs[0], "127.0.0.1:0", &["--bootstrap"]);
+    let n1 = Node::start(
+        1,
+        &dirs[0],
+        "127.0.0.1:0",
+        &metrics_flags(profiling, &["--bootstrap"]),
+    );
     wait_for("node 1 to lead", || (n1.leader() == Some(1)).then_some(()));
-    let join = ["--join", n1.addr.as_str(), "--auto-promote"];
+    let join = metrics_flags(profiling, &["--join", n1.addr.as_str(), "--auto-promote"]);
     let n2 = Node::start(2, &dirs[1], "127.0.0.1:0", &join);
     let n3 = Node::start(3, &dirs[2], "127.0.0.1:0", &join);
     wait_for("three voters", || (voters(&n1).len() == 3).then_some(()));
-    let _ = &n3;
+    let before: Vec<[f64; 3]> = [&n1, &n2, &n3].iter().map(|n| scrape(n)).collect();
     let t = Instant::now();
     index_tree(&n1.server(), &root, &repos);
     let triple = secs(t);
@@ -1334,6 +1409,8 @@ fn measure_replication_at_scale() {
         100.0 * embedded / triple
     );
     wait_applied(&n2, committed(&n1));
+    wait_applied(&n3, committed(&n1));
+    report("3-node", &[&n1, &n2, &n3], &before);
 
     // Reads: the same queries embedded (in process), on the leader and on
     // a follower, local and linearizable.
