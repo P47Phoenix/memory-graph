@@ -1421,7 +1421,10 @@ fn measure_replication_at_scale() {
             assert!(attempt < 3, "cluster snapshot failed three times");
         }
     } else {
-        (ok(&["--server", &n.addr, "cluster", "snapshot", "--json"]), t)
+        (
+            ok(&["--server", &n.addr, "cluster", "snapshot", "--json"]),
+            t,
+        )
     };
     let (snap, t) = snap;
     println!("snapshot build: {:.3} s ({})", secs(t), snap.trim());
