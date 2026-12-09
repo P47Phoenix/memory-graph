@@ -1,45 +1,61 @@
 # Issue #108 (docs/spikes/scale-curve.md): samples, until -StopFile exists,
-# the peak working set of every memory-graph / test process and the bytes
-# on disk under -Dir, per immediate child of each directory under it (the
-# harness's temp dir: embedded0.redb, one, learner, c1..c3). Writes
-# -Out as CSV: kind,name,value (kind = mem | disk_total | disk_transient).
-# Run it in the background around one scale-curve point.
+# the peak working set of every memory-graph / test process (tagged by its
+# command line: server leader / follower / learner, index --db, index
+# --server, the test binary) and the peak bytes on disk under -Dir, in
+# total and per node dir of the harness's temp dir (one, learner, c1..c3,
+# and one+learner together). Writes -Out as CSV: kind,name,value.
 param(
     [Parameter(Mandatory)] [string] $Dir,
     [Parameter(Mandatory)] [string] $Out,
     [Parameter(Mandatory)] [string] $StopFile,
-    [int] $IntervalMs = 2000
+    [int] $IntervalMs = 400
 )
 $peak = @{}
-$diskTotal = 0L
-$diskTransient = 0L
+$role = @{}
+$disk = @{}
 function Get-TreeBytes([string] $p) {
     if (-not (Test-Path -LiteralPath $p)) { return 0L }
     $s = (Get-ChildItem -LiteralPath $p -Recurse -File -Force -ErrorAction SilentlyContinue |
         Measure-Object Length -Sum).Sum
     if ($null -eq $s) { 0L } else { [int64] $s }
 }
+function Get-Role($proc) {
+    $cl = (Get-CimInstance Win32_Process -Filter "ProcessId=$($proc.Id)" -ErrorAction SilentlyContinue).CommandLine
+    if ($proc.Name -notlike 'memory-graph*') { return 'test' }
+    if ($null -eq $cl) { return 'unknown' }
+    if ($cl -match ' serve ') {
+        if ($cl -match '--standby') { return 'server_learner' }
+        if ($cl -match '--join') { return 'server_follower' }
+        return 'server_leader'
+    }
+    if ($cl -match ' index ' -and $cl -match '--db') { return 'index_db' }
+    if ($cl -match ' index ') { return 'index_server' }
+    return 'cli_other'
+}
+function Set-Peak([string] $k, [int64] $v) {
+    if (-not $disk.ContainsKey($k) -or $disk[$k] -lt $v) { $disk[$k] = $v }
+}
 while (-not (Test-Path -LiteralPath $StopFile)) {
     Get-Process -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -like 'memory-graph*' -or $_.Name -like 'cluster_e2e*' -or $_.Name -like 'readbench*' } |
         ForEach-Object {
             $key = "$($_.Name)#$($_.Id)"
+            if (-not $role.ContainsKey($key)) { $role[$key] = Get-Role $_ }
             $v = [int64] $_.PeakWorkingSet64
             if (-not $peak.ContainsKey($key) -or $peak[$key] -lt $v) { $peak[$key] = $v }
         }
-    $total = Get-TreeBytes $Dir
-    if ($total -gt $diskTotal) { $diskTotal = $total }
-    # The one-node phase's transient disk: store + log + snapshot (one)
-    # plus the learner's copy (learner).
-    $tr = 0L
+    Set-Peak 'all' (Get-TreeBytes $Dir)
     Get-ChildItem -LiteralPath $Dir -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
-        $tr += (Get-TreeBytes (Join-Path $_.FullName 'one')) + (Get-TreeBytes (Join-Path $_.FullName 'learner'))
+        $sizes = @{}
+        foreach ($n in 'one', 'learner', 'c1', 'c2', 'c3') {
+            $sizes[$n] = Get-TreeBytes (Join-Path $_.FullName $n)
+            Set-Peak $n $sizes[$n]
+        }
+        Set-Peak 'one+learner' ($sizes['one'] + $sizes['learner'])
     }
-    if ($tr -gt $diskTransient) { $diskTransient = $tr }
     Start-Sleep -Milliseconds $IntervalMs
 }
 $lines = @('kind,name,value')
-foreach ($k in $peak.Keys) { $lines += "mem,$k,$($peak[$k])" }
-$lines += "disk_total,all,$diskTotal"
-$lines += "disk_transient,one+learner,$diskTransient"
+foreach ($k in $peak.Keys) { $lines += "mem,$($role[$k]),$($peak[$k])" }
+foreach ($k in $disk.Keys) { $lines += "disk,$k,$($disk[$k])" }
 Set-Content -LiteralPath $Out -Value $lines -Encoding utf8

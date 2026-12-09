@@ -1366,6 +1366,12 @@ fn measure_replication_at_scale() {
         "indexed: {tokens} tokens, {files} files, languages {langs:?}; db {} B",
         std::fs::metadata(&embedded_db).unwrap().len()
     );
+    if real {
+        for r in &infos {
+            let t: usize = r.languages.values().map(|l| l.tokens).sum();
+            println!("repo tokens: {} {t}", r.repo);
+        }
+    }
     println!("embedded ingest: {embedded:.3} s (best of {runs})");
 
     // One node: ingest, snapshot build, snapshot install on a new learner.

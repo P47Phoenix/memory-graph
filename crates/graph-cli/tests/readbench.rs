@@ -785,6 +785,10 @@ fn measure_reads() {
     let store = open(&db, None);
     warm(&store, &ops, cfg.reps, false, true);
     warm(&store, &ops, cfg.reps, true, true);
+    if cfg.units.is_some() {
+        // The scale curve (#108) needs only the warm rows and the breakdown.
+        return;
+    }
     for threads in THREAD_COUNTS {
         concurrent(&store, &ops, cfg.reps, threads);
     }

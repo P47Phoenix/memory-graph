@@ -53,6 +53,8 @@ Invoke-Sampled $env:MG_READBENCH_WORKDIR (Join-Path $dir 'sample-rb.csv') {
         Tee-Object (Join-Path $dir 'readbench.log') | Out-Null
 }
 if ($LASTEXITCODE -ne 0) { throw "readbench failed for $Point" }
+# The hot and rare terms change with the subset: keep each point's.
+Copy-Item (Join-Path $env:MG_READBENCH_WORKDIR 'readbench-workload.json') (Join-Path $dir 'workload.json')
 Remove-Item -Recurse -Force $env:MG_READBENCH_WORKDIR, $env:MG_SCALE_DIR -ErrorAction SilentlyContinue
 
 $log = Get-Content (Join-Path $dir 'scale.log') -Raw

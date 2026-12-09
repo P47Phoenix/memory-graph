@@ -94,38 +94,50 @@ def parse_point(d):
     row["learner_install_s"] = grab(r"applied \d+ after ([\d.]+) s", s)
     row["log_replay_s"] = grab(r"profile 1-node node 1: .*apply ([\d.]+) s", s)
     row["store_bytes_1node"] = grab(r"store_bytes=(\d+)", s, int)
+    row["log_bytes_after_purge"] = grab(r"log_bytes=(\d+)", s, int)
+    # Automatic snapshot builds during each ingest (copy mode rebuilds a
+    # full store copy every max(1 GiB, 10% of the store) of log).
+    i1 = s.find("1-node ingest via --server")
+    i2 = s.find("snapshot transfer + install")
+    i3 = s.find("3-node ingest via the leader")
+    for name, seg in (("node1", s[:i1]), ("node3", s[i2:i3] if i3 > 0 else "")):
+        took = [int(x) for x in re.findall(r"snapshot built index=\d+ took_ms=(\d+)", seg)]
+        row[f"{name}_auto_snapshots"] = len(took)
+        row[f"{name}_auto_snapshot_s"] = sum(took) / 1e3
+    row["install_over_replay"] = (row["learner_install_s"] / row["log_replay_s"]
+                                  if row["log_replay_s"] else None)
     rb_path = os.path.join(d, "readbench.log")
     if os.path.exists(rb_path):
         r = open(rb_path, encoding="utf-8", errors="replace").read()
         row["readbench_tok_s"] = grab(r"ingest_tokens_per_sec=(\d+)", r, float)
         row["readbench_reopen_s"] = grab(r"reopen_secs=([\d.]+)", r)
-        worst = 0.0
+        m = re.search(r"\| warm x\d+, timing off \| \d+ \| ([\d.]+) \| ([\d.]+) \|", r)
+        if m:
+            row["q_mixed_p50"], row["q_mixed_p95"] = float(m.group(1)), float(m.group(2))
+        worst, worst_c = 0.0, None
         for m in re.finditer(r"scale query: class=(\S+) n=\d+ p50_ms=([\d.]+) "
                              r"p95_ms=([\d.]+) p99_ms=([\d.]+)", r):
             c = m.group(1).lower()
             for k, v in zip(("p50", "p95", "p99"), m.groups()[1:]):
                 row[f"q_{c}_{k}"] = float(v)
-            worst = max(worst, float(m.group(3)))
+            if float(m.group(3)) > worst:
+                worst, worst_c = float(m.group(3)), c
         row["q_worst_p95"] = worst
-    mem = {"memory-graph": 0, "cluster_e2e": 0, "readbench": 0}
+        row["q_worst_class"] = worst_c
     for name in ("sample.csv", "sample-rb.csv"):
         sp = os.path.join(d, name)
         if not os.path.exists(sp):
             continue
         for rec in csv.DictReader(open(sp, encoding="utf-8-sig")):
+            v = int(rec["value"])
             if rec["kind"] == "mem":
-                for k in mem:
-                    if rec["name"].startswith(k):
-                        mem[k] = max(mem[k], int(rec["value"]))
-            elif rec["kind"] == "disk_total" and name == "sample.csv":
-                row["disk_peak_bytes"] = int(rec["value"])
-            elif rec["kind"] == "disk_transient" and name == "sample.csv":
-                row["transient_disk_bytes"] = int(rec["value"])
-    row["peak_ws_server"] = mem["memory-graph"]
-    row["peak_ws_test"] = mem["cluster_e2e"]
-    row["peak_ws_readbench"] = mem["readbench"]
-    if row.get("transient_disk_bytes") and row["store_bytes_1node"]:
-        row["transient_over_db"] = row["transient_disk_bytes"] / row["store_bytes_1node"]
+                k = "readbench" if name == "sample-rb.csv" else rec["name"]
+                row[f"peak_ws_{k}"] = max(row.get(f"peak_ws_{k}") or 0, v)
+            elif rec["kind"] == "disk" and name == "sample.csv":
+                row[f"disk_peak_{rec['name'].replace('+', '_')}"] = v
+    if row.get("disk_peak_one_learner") and row["store_bytes_1node"]:
+        row["transient_over_db"] = row["disk_peak_one_learner"] / row["store_bytes_1node"]
+        row["leader_dir_over_db"] = row["disk_peak_one"] / row["store_bytes_1node"]
     return row
 
 
@@ -140,9 +152,11 @@ CHARTS = [
     ("q_worst_p95", "Worst query class p95", "ms", 100.0),
     ("snapshot_build_s", "Snapshot build", "s", None),
     ("learner_install_s", "Learner install vs log replay", "s", None),
-    ("peak_ws_server", "Peak working set, server", "bytes", None),
+    ("peak_ws_server_leader", "Peak working set, server leader", "bytes", None),
+    ("peak_ws_readbench", "Peak working set, embedded readbench", "bytes", None),
     ("reopen_s", "Reopen", "s", None),
-    ("transient_over_db", "Transient disk over DB", "ratio", 2.0),
+    ("transient_over_db", "Transient disk (leader + learner dirs) over DB", "ratio", 2.0),
+    ("q_mixed_p95", "Mixed-workload warm p95", "ms", 100.0),
 ]
 
 
