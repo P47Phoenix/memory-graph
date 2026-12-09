@@ -93,8 +93,8 @@ def parse_point(d):
     row["snapshot_build_s"] = grab(r"snapshot build: ([\d.]+) s", s)
     row["learner_install_s"] = grab(r"applied \d+ after ([\d.]+) s", s)
     row["log_replay_s"] = grab(r"profile 1-node node 1: .*apply ([\d.]+) s", s)
-    row["store_bytes_1node"] = grab(r"store_bytes=(\d+)", s, int)
-    row["log_bytes_after_purge"] = grab(r"log_bytes=(\d+)", s, int)
+    row["store_bytes_1node"] = grab(r"after snapshot\+purge: log_bytes=\d+ store_bytes=(\d+)", s, int)
+    row["log_bytes_after_purge"] = grab(r"after snapshot\+purge: log_bytes=(\d+)", s, int)
     # Automatic snapshot builds during each ingest (copy mode rebuilds a
     # full store copy every max(1 GiB, 10% of the store) of log).
     i1 = s.find("1-node ingest via --server")
@@ -220,6 +220,60 @@ def fmt(v):
     return f"{v:.3g}"
 
 
+# (column, test, description): the #108 limits.
+LIMITS = [
+    ("q_worst_p95", lambda v: v > 100, "worst query class p95 > 100 ms"),
+    ("q_mixed_p95", lambda v: v > 100, "mixed-workload warm p95 > 100 ms"),
+    ("node3_share", lambda v: v < 0.5, "3-node ingest < 50% of embedded"),
+    ("install_over_replay", lambda v: v > 1, "snapshot install slower than log replay"),
+    ("transient_over_db", lambda v: v > 2, "transient disk (leader + learner) > 2x DB"),
+]
+BEND_COLS = ["db_bytes", "bytes_per_token", "embedded_tok_s", "node1_tok_s", "node3_tok_s",
+             "node3_share", "q_worst_p95", "q_mixed_p95", "snapshot_build_s",
+             "learner_install_s", "log_replay_s", "peak_ws_server_leader",
+             "peak_ws_readbench", "reopen_s", "transient_over_db"]
+# A segment bends when its log-log slope departs from the slope fitted
+# over the first three points by more than this (an exponent difference).
+BEND_SLOPE = 0.25
+
+
+def slope(p, q):
+    return (math.log(q[1]) - math.log(p[1])) / (math.log(q[0]) - math.log(p[0]))
+
+
+def analyse(rows):
+    out = []
+    for col, test, desc in LIMITS:
+        hit = next((r for r in rows if r.get(col) is not None and test(r[col])), None)
+        vals = [r[col] for r in rows if r.get(col) is not None]
+        if hit:
+            out.append(f"LIMIT {desc}: crossed at {hit['tokens']/1e6:.0f} M tokens "
+                       f"({col}={hit[col]:.3g})")
+        else:
+            out.append(f"LIMIT {desc}: not crossed up to {rows[-1]['tokens']/1e6:.0f} M "
+                       f"(range {min(vals):.3g}..{max(vals):.3g})" if vals else
+                       f"LIMIT {desc}: no data")
+    for col in BEND_COLS:
+        p = [(r["tokens"], r[col]) for r in rows if r.get(col)]
+        if len(p) < 4:
+            continue
+        base = (slope(p[0], p[1]) + slope(p[1], p[2])) / 2
+        bend = None
+        for i in range(2, len(p) - 1):
+            s = slope(p[i], p[i + 1])
+            if abs(s - base) > BEND_SLOPE:
+                bend = (p[i][0], p[i + 1][0], s)
+                break
+        segs = ", ".join(f"{slope(p[i], p[i+1]):+.2f}" for i in range(len(p) - 1))
+        if bend:
+            out.append(f"BEND {col}: base slope {base:+.2f}; bends between "
+                       f"{bend[0]/1e6:.0f} M and {bend[1]/1e6:.0f} M (slope {bend[2]:+.2f}); "
+                       f"segments {segs}")
+        else:
+            out.append(f"BEND {col}: none (base slope {base:+.2f}); segments {segs}")
+    return out
+
+
 def cmd_report(a):
     pts = sorted(p for p in os.listdir(a.work) if re.fullmatch(r"p\d+", p)
                  and os.path.exists(os.path.join(a.work, p, "scale.log")))
@@ -249,6 +303,9 @@ def cmd_report(a):
                       encoding="utf-8", newline="\n") as f:
                 f.write(svg)
     print(f"{len(rows)} points -> {a.csv}")
+    if rows:
+        for line in analyse(rows):
+            print(line)
 
 
 def main():
