@@ -8,20 +8,21 @@
 <line x1="80" y1="310.0" x2="620" y2="310.0" stroke="#eee"/>
 <text x="75" y="314.0" text-anchor="end">0</text>
 <line x1="80" y1="256.0" x2="620" y2="256.0" stroke="#eee"/>
-<text x="75" y="260.0" text-anchor="end">18.4G</text>
+<text x="75" y="260.0" text-anchor="end">30.2G</text>
 <line x1="80" y1="202.0" x2="620" y2="202.0" stroke="#eee"/>
-<text x="75" y="206.0" text-anchor="end">36.9G</text>
+<text x="75" y="206.0" text-anchor="end">60.5G</text>
 <line x1="80" y1="148.0" x2="620" y2="148.0" stroke="#eee"/>
-<text x="75" y="152.0" text-anchor="end">55.3G</text>
+<text x="75" y="152.0" text-anchor="end">90.7G</text>
 <line x1="80" y1="94.0" x2="620" y2="94.0" stroke="#eee"/>
-<text x="75" y="98.0" text-anchor="end">73.7G</text>
+<text x="75" y="98.0" text-anchor="end">121G</text>
 <line x1="80" y1="40.0" x2="620" y2="40.0" stroke="#eee"/>
-<text x="75" y="44.0" text-anchor="end">92.2G</text>
+<text x="75" y="44.0" text-anchor="end">151G</text>
 <text x="320.0" y="348" text-anchor="middle">tokens (log scale)</text>
 <text x="15" y="180.0" text-anchor="middle" transform="rotate(-90 15 180.0)">bytes</text>
-<polyline points="239.5,240.7 299.1,202.9 352.0,165.2 440.8,64.5" fill="none" stroke="#2a6fdb" stroke-width="2"/>
-<circle cx="239.5" cy="240.7" r="3" fill="#2a6fdb"/>
-<circle cx="299.1" cy="202.9" r="3" fill="#2a6fdb"/>
-<circle cx="352.0" cy="165.2" r="3" fill="#2a6fdb"/>
-<circle cx="440.8" cy="64.5" r="3" fill="#2a6fdb"/>
+<polyline points="239.5,267.7 299.1,244.7 352.0,221.8 440.8,160.4 518.2,64.5" fill="none" stroke="#2a6fdb" stroke-width="2"/>
+<circle cx="239.5" cy="267.7" r="3" fill="#2a6fdb"/>
+<circle cx="299.1" cy="244.7" r="3" fill="#2a6fdb"/>
+<circle cx="352.0" cy="221.8" r="3" fill="#2a6fdb"/>
+<circle cx="440.8" cy="160.4" r="3" fill="#2a6fdb"/>
+<circle cx="518.2" cy="64.5" r="3" fill="#2a6fdb"/>
 </svg>

@@ -21,9 +21,10 @@
 <text x="15" y="180.0" text-anchor="middle" transform="rotate(-90 15 180.0)">ratio</text>
 <line x1="80" y1="193.5" x2="620" y2="193.5" stroke="#c00" stroke-dasharray="5,4"/>
 <text x="616" y="189.5" text-anchor="end" fill="#c00">limit 2</text>
-<polyline points="239.5,85.5 299.1,64.5 352.0,69.5 440.8,99.2" fill="none" stroke="#2a6fdb" stroke-width="2"/>
+<polyline points="239.5,85.5 299.1,64.5 352.0,69.5 440.8,99.2 518.2,104.6" fill="none" stroke="#2a6fdb" stroke-width="2"/>
 <circle cx="239.5" cy="85.5" r="3" fill="#2a6fdb"/>
 <circle cx="299.1" cy="64.5" r="3" fill="#2a6fdb"/>
 <circle cx="352.0" cy="69.5" r="3" fill="#2a6fdb"/>
 <circle cx="440.8" cy="99.2" r="3" fill="#2a6fdb"/>
+<circle cx="518.2" cy="104.6" r="3" fill="#2a6fdb"/>
 </svg>

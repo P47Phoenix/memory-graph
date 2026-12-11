@@ -8,27 +8,29 @@
 <line x1="80" y1="310.0" x2="620" y2="310.0" stroke="#eee"/>
 <text x="75" y="314.0" text-anchor="end">0</text>
 <line x1="80" y1="256.0" x2="620" y2="256.0" stroke="#eee"/>
-<text x="75" y="260.0" text-anchor="end">1.29k</text>
+<text x="75" y="260.0" text-anchor="end">2.42k</text>
 <line x1="80" y1="202.0" x2="620" y2="202.0" stroke="#eee"/>
-<text x="75" y="206.0" text-anchor="end">2.59k</text>
+<text x="75" y="206.0" text-anchor="end">4.84k</text>
 <line x1="80" y1="148.0" x2="620" y2="148.0" stroke="#eee"/>
-<text x="75" y="152.0" text-anchor="end">3.88k</text>
+<text x="75" y="152.0" text-anchor="end">7.26k</text>
 <line x1="80" y1="94.0" x2="620" y2="94.0" stroke="#eee"/>
-<text x="75" y="98.0" text-anchor="end">5.18k</text>
+<text x="75" y="98.0" text-anchor="end">9.68k</text>
 <line x1="80" y1="40.0" x2="620" y2="40.0" stroke="#eee"/>
-<text x="75" y="44.0" text-anchor="end">6.47k</text>
+<text x="75" y="44.0" text-anchor="end">12.1k</text>
 <text x="320.0" y="348" text-anchor="middle">tokens (log scale)</text>
 <text x="15" y="180.0" text-anchor="middle" transform="rotate(-90 15 180.0)">s</text>
-<polyline points="239.5,308.2 299.1,307.2 352.0,305.3 440.8,300.4" fill="none" stroke="#2a6fdb" stroke-width="2"/>
-<circle cx="239.5" cy="308.2" r="3" fill="#2a6fdb"/>
-<circle cx="299.1" cy="307.2" r="3" fill="#2a6fdb"/>
-<circle cx="352.0" cy="305.3" r="3" fill="#2a6fdb"/>
-<circle cx="440.8" cy="300.4" r="3" fill="#2a6fdb"/>
+<polyline points="239.5,309.0 299.1,308.5 352.0,307.5 440.8,304.9 518.2,302.7" fill="none" stroke="#2a6fdb" stroke-width="2"/>
+<circle cx="239.5" cy="309.0" r="3" fill="#2a6fdb"/>
+<circle cx="299.1" cy="308.5" r="3" fill="#2a6fdb"/>
+<circle cx="352.0" cy="307.5" r="3" fill="#2a6fdb"/>
+<circle cx="440.8" cy="304.9" r="3" fill="#2a6fdb"/>
+<circle cx="518.2" cy="302.7" r="3" fill="#2a6fdb"/>
 <text x="90" y="54" fill="#2a6fdb">learner_install_s</text>
-<polyline points="239.5,265.3 299.1,233.0 352.0,191.7 440.8,64.5" fill="none" stroke="#d9822b" stroke-width="2"/>
-<circle cx="239.5" cy="265.3" r="3" fill="#d9822b"/>
-<circle cx="299.1" cy="233.0" r="3" fill="#d9822b"/>
-<circle cx="352.0" cy="191.7" r="3" fill="#d9822b"/>
-<circle cx="440.8" cy="64.5" r="3" fill="#d9822b"/>
+<polyline points="239.5,286.1 299.1,268.8 352.0,246.7 440.8,178.7 518.2,64.5" fill="none" stroke="#d9822b" stroke-width="2"/>
+<circle cx="239.5" cy="286.1" r="3" fill="#d9822b"/>
+<circle cx="299.1" cy="268.8" r="3" fill="#d9822b"/>
+<circle cx="352.0" cy="246.7" r="3" fill="#d9822b"/>
+<circle cx="440.8" cy="178.7" r="3" fill="#d9822b"/>
+<circle cx="518.2" cy="64.5" r="3" fill="#d9822b"/>
 <text x="90" y="68" fill="#d9822b">log_replay_s</text>
 </svg>

@@ -19,9 +19,10 @@
 <text x="75" y="44.0" text-anchor="end">1.04M</text>
 <text x="320.0" y="348" text-anchor="middle">tokens (log scale)</text>
 <text x="15" y="180.0" text-anchor="middle" transform="rotate(-90 15 180.0)">tokens/s</text>
-<polyline points="239.5,64.5 299.1,106.6 352.0,151.4 440.8,154.3" fill="none" stroke="#2a6fdb" stroke-width="2"/>
+<polyline points="239.5,64.5 299.1,106.6 352.0,151.4 440.8,154.3 518.2,185.0" fill="none" stroke="#2a6fdb" stroke-width="2"/>
 <circle cx="239.5" cy="64.5" r="3" fill="#2a6fdb"/>
 <circle cx="299.1" cy="106.6" r="3" fill="#2a6fdb"/>
 <circle cx="352.0" cy="151.4" r="3" fill="#2a6fdb"/>
 <circle cx="440.8" cy="154.3" r="3" fill="#2a6fdb"/>
+<circle cx="518.2" cy="185.0" r="3" fill="#2a6fdb"/>
 </svg>
