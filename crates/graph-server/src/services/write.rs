@@ -322,7 +322,9 @@ impl WriteService {
 /// write deadline and resend (the committed entries are skipped by
 /// fingerprint). A stream refused before any entry committed (a minority
 /// leader after its quorum-loss window) keeps its `NoLeader`, so its
-/// client still fails on its deadline.
+/// client still fails on its deadline. A stream that committed entries
+/// before its leader lost quorum is mapped, so that write gets at most one
+/// extra deadline: the resend commits nothing and keeps `NoLeader`.
 fn after_progress(st: Status, committed: usize) -> Status {
     if committed > 0
         && matches!(

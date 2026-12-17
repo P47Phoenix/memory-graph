@@ -34,7 +34,8 @@
 //!   leader change (a `NotLeader` answer, which a server also sends for an
 //!   `Index` stream refused after some of its entries committed, or a lost
 //!   connection; never `NoLeader`, so a minority leader's write still fails
-//!   on time) starts a full write deadline again, at most 16 times per call (issue #410). A write
+//!   on time, except that a stream which committed entries before its leader
+//!   lost quorum may get one extra deadline) starts a full write deadline again, at most 16 times per call (issue #410). A write
 //!   that runs out of deadline fails with `NoLeader`, also when its last
 //!   answer was a `NotLeader` redirect (a
 //!   leader that lost its quorum answers a pending write `NoLeader` too,
