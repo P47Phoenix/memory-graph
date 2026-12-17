@@ -1393,10 +1393,39 @@ fn measure_replication_at_scale() {
         100.0 * embedded / single
     );
     let t = Instant::now();
-    let snap = (
-        ok(&["--server", &n.addr, "cluster", "snapshot", "--json"]),
-        t,
-    );
+    let snap = if real {
+        // A `cluster snapshot` that lands during an automatic build waits
+        // for it and then builds again (#408), so at 877 M tokens (510 s a
+        // build) the two can outlast the server's 600 s wait. Retry, and
+        // time the attempt that succeeded.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let ta = Instant::now();
+            let o = cmd()
+                .args(["--server", &n.addr, "cluster", "snapshot", "--json"])
+                .output()
+                .unwrap();
+            if o.status.success() {
+                println!(
+                    "snapshot request attempts: {attempt} (total {:.3} s)",
+                    secs(t)
+                );
+                break (String::from_utf8_lossy(&o.stdout).into_owned(), ta);
+            }
+            println!(
+                "snapshot request failed after {:.3} s: {}",
+                secs(ta),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            assert!(attempt < 3, "cluster snapshot failed three times");
+        }
+    } else {
+        (
+            ok(&["--server", &n.addr, "cluster", "snapshot", "--json"]),
+            t,
+        )
+    };
     let (snap, t) = snap;
     println!("snapshot build: {:.3} s ({})", secs(t), snap.trim());
     let st = n.status().unwrap();
@@ -2127,8 +2156,9 @@ fn measure_scale_growing() {
                     let t = Instant::now();
                     let mut attempt = 0;
                     // The explicit snapshot can outlast the server's 600 s
-                    // wait (and #408): keep asking until one covers the
-                    // applied index; time from the first request.
+                    // wait at this scale (one build alone can take that long):
+                    // keep asking until one covers the applied index; time
+                    // from the first request.
                     loop {
                         attempt += 1;
                         let mut child = cmd()

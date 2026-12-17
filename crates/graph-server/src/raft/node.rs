@@ -1335,6 +1335,9 @@ impl RaftNode {
         self.trigger_explicit_build().await?;
         // The build counters when this last triggered one.
         let mut triggered = before.clone();
+        let mut triggered_at = tokio::time::Instant::now();
+        // When this first saw a build end since that trigger.
+        let mut ended_at: Option<tokio::time::Instant> = None;
         let deadline = tokio::time::Instant::now() + timeout;
         let mut rx = self.raft.metrics();
         loop {
@@ -1362,25 +1365,30 @@ impl RaftNode {
                      shutdown); try again",
                 ));
             }
-            // A build ended (one that was running when asked, or ours) and
-            // none runs now, yet no snapshot covers `applied`: give openraft
-            // a moment to publish what it built, then build again.
-            if !now.running() && now.finished > triggered.finished {
-                let published = rx.borrow().snapshot.is_some_and(|s| s.index >= applied);
-                if !published {
-                    tokio::time::sleep(EXPLICIT_REBUILD_GRACE).await;
-                    let covered = rx.borrow().snapshot.is_some_and(|s| s.index >= applied);
-                    if !covered && !self.snapshots.build_state().running() {
-                        tracing::info!(
-                            applied,
-                            "cluster snapshot: the build that ran ended below the requested \
-                             index; building again"
-                        );
-                        triggered = self.snapshots.build_state();
-                        self.trigger_explicit_build().await?;
-                    }
+            // No build runs and no snapshot covers `applied`, yet a build
+            // ended since the last trigger (one that was running when
+            // asked, below `applied`) or none started after it (openraft
+            // ignored it: it came while openraft was still finishing a
+            // build). After a grace for openraft to publish or start, build
+            // again: the policy's back-off does not apply here.
+            if !now.running() {
+                let since = if now.finished > triggered.finished {
+                    Some(*ended_at.get_or_insert_with(tokio::time::Instant::now))
+                } else if now.started == triggered.started {
+                    Some(triggered_at)
+                } else {
+                    None
+                };
+                if since.is_some_and(|t| t.elapsed() >= EXPLICIT_REBUILD_GRACE) {
+                    tracing::info!(
+                        applied,
+                        "cluster snapshot: no build covers the requested index; building again"
+                    );
+                    triggered = now.clone();
+                    triggered_at = tokio::time::Instant::now();
+                    ended_at = None;
+                    self.trigger_explicit_build().await?;
                 }
-                continue;
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(fatal(format!(

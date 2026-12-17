@@ -3107,14 +3107,15 @@ fn snapshot_now_builds_again_after_an_automatic_build_below_its_index() {
     let node = tb.node(1).raft().unwrap().clone();
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
     let entered_tx = Mutex::new(Some(entered_tx));
-    node.snapshots.set_build_hook(Some(Arc::new(move |_: &Path| {
-        // Only the first (automatic) build is slow.
-        if let Some(tx) = entered_tx.lock().unwrap().take() {
-            let _ = tx.send(());
-            std::thread::sleep(PARK);
-        }
-        Ok(())
-    })));
+    node.snapshots
+        .set_build_hook(Some(Arc::new(move |_: &Path| {
+            // Only the first (automatic) build is slow.
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                std::thread::sleep(PARK);
+            }
+            Ok(())
+        })));
     let c = tb.client(1);
     let mut files = 0;
     let mut write = |n: usize| {
@@ -3148,6 +3149,71 @@ fn snapshot_now_builds_again_after_an_automatic_build_below_its_index() {
     assert!(took < PARK * 2, "{took:?}");
     let st = node.snapshots.build_state();
     assert!(st.finished >= 2 && st.failed == 0, "{st:?}");
+    node.snapshots.set_build_hook(None);
+}
+
+/// Issue #408: when the build `cluster snapshot` waited on ends below its
+/// index and the disk guard now refuses another, it answers that refusal
+/// at once, not after its timeout.
+#[test]
+fn snapshot_now_answers_a_refused_rebuild_at_once() {
+    let _w = watchdog("snapshot_now_answers_a_refused_rebuild_at_once", TEST_LIMIT);
+    const PARK: Duration = Duration::from_secs(2);
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let f2 = Arc::clone(&free);
+    let tb = ClusterTestbed::with_config(1, exts(), move |_, c| {
+        c.raft = Some(recovery_raft());
+        let f = Arc::clone(&f2);
+        c.min_free_disk = 0;
+        c.free_space_probe = Some(Arc::new(move |_| Some(f.load(Ordering::SeqCst))));
+    });
+    let node = tb.node(1).raft().unwrap().clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    node.snapshots
+        .set_build_hook(Some(Arc::new(move |_: &Path| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                std::thread::sleep(PARK);
+            }
+            Ok(())
+        })));
+    let c = tb.client(1);
+    for i in 0..9 {
+        let f = small_file(i);
+        c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+        if i == 5 {
+            entered_rx
+                .recv_timeout(CLUSTER_WAIT)
+                .expect("the automatic build started");
+        }
+    }
+    assert!(node.snapshots.build_state().running());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let t = Instant::now();
+    let e = rt
+        .block_on(async {
+            let ask = node.snapshot_now(CLUSTER_WAIT);
+            // The request passed the guard; the volume fills up before the
+            // parked build ends.
+            let fill = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                free.store(1, Ordering::SeqCst);
+                std::future::pending::<()>().await
+            };
+            tokio::select! { r = ask => r, _ = fill => unreachable!() }
+        })
+        .expect_err("the rebuild was refused");
+    assert!(
+        t.elapsed() < PARK + Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
+    let msg = e.to_string();
+    assert!(graph_proto::error::is_disk_full(&msg), "{msg}");
     node.snapshots.set_build_hook(None);
 }
 
