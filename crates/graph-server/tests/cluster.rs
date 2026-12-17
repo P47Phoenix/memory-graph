@@ -3088,6 +3088,69 @@ fn snapshot_now_answers_a_failed_build_at_once() {
     assert!(index > 0);
 }
 
+/// Issue #408: `cluster snapshot` asked while an automatic build runs is
+/// not answered by that build alone. It ends below the requested index and
+/// (having taken longer than `DUTY_FLOOR_MIN`) makes the policy wait as
+/// long again; the explicit request builds again as soon as it ends,
+/// without that wait, and answers a snapshot at or above its index.
+#[test]
+fn snapshot_now_builds_again_after_an_automatic_build_below_its_index() {
+    let _w = watchdog(
+        "snapshot_now_builds_again_after_an_automatic_build_below_its_index",
+        TEST_LIMIT,
+    );
+    // Longer than DUTY_FLOOR_MIN (5 s), so the policy backs off as long.
+    const PARK: Duration = Duration::from_secs(8);
+    let tb = ClusterTestbed::with_config(1, exts(), |_, c| {
+        c.raft = Some(recovery_raft());
+    });
+    let node = tb.node(1).raft().unwrap().clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    node.snapshots.set_build_hook(Some(Arc::new(move |_: &Path| {
+        // Only the first (automatic) build is slow.
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+            std::thread::sleep(PARK);
+        }
+        Ok(())
+    })));
+    let c = tb.client(1);
+    let mut files = 0;
+    let mut write = |n: usize| {
+        for _ in 0..n {
+            let f = small_file(files);
+            c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+            files += 1;
+        }
+    };
+    write(6);
+    entered_rx
+        .recv_timeout(CLUSTER_WAIT)
+        .expect("the automatic build started");
+    let entered = Instant::now();
+    let parked_at = node.metrics().last_applied.unwrap().index;
+    write(3);
+    let applied = node.metrics().last_applied.unwrap().index;
+    assert!(applied > parked_at, "{applied} > {parked_at}");
+    assert!(node.snapshots.build_state().running());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // Before the fix the next build started only after the policy's wait,
+    // at the earliest 2 x PARK after the automatic build began.
+    let (index, _) = rt
+        .block_on(node.snapshot_now(PARK + Duration::from_secs(4)))
+        .expect("a snapshot at or above the requested index");
+    let took = entered.elapsed();
+    assert!(index >= applied, "{index} >= {applied}");
+    assert!(took < PARK * 2, "{took:?}");
+    let st = node.snapshots.build_state();
+    assert!(st.finished >= 2 && st.failed == 0, "{st:?}");
+    node.snapshots.set_build_hook(None);
+}
+
 /// Issue #341: [`recovery_raft`], except that the leader (node 1) keeps 20
 /// entries below its snapshot, so a follower that is merely slow (a loaded
 /// CI host) is caught up from the log, not by a snapshot: the test decides
