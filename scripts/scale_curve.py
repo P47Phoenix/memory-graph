@@ -124,6 +124,8 @@ def parse_point(d):
     row["node1_share"] = emb / one if one else None
     row["node3_share"] = emb / three if three else None
     row["reopen_s"] = grab(r"reopen: ([\d.]+) s", s)
+    # The one-node server refused the write (its --min-free-disk guard).
+    row["node1_refused"] = 1 if "disk full: write refused" in s and one is None else 0
     row["snapshot_build_s"] = grab(r"snapshot build: ([\d.]+) s", s)
     row["learner_install_s"] = grab(r"applied \d+ after ([\d.]+) s", s)
     row["log_replay_s"] = grab(r"profile 1-node node 1: .*apply ([\d.]+) s", s)

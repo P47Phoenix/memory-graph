@@ -10,22 +10,23 @@
 <line x1="80" y1="310.0" x2="620" y2="310.0" stroke="#eee"/>
 <text x="75" y="314.0" text-anchor="end">0</text>
 <line x1="80" y1="256.0" x2="620" y2="256.0" stroke="#eee"/>
-<text x="75" y="260.0" text-anchor="end">58.6G</text>
+<text x="75" y="260.0" text-anchor="end">114G</text>
 <line x1="80" y1="202.0" x2="620" y2="202.0" stroke="#eee"/>
-<text x="75" y="206.0" text-anchor="end">117G</text>
+<text x="75" y="206.0" text-anchor="end">228G</text>
 <line x1="80" y1="148.0" x2="620" y2="148.0" stroke="#eee"/>
-<text x="75" y="152.0" text-anchor="end">176G</text>
+<text x="75" y="152.0" text-anchor="end">342G</text>
 <line x1="80" y1="94.0" x2="620" y2="94.0" stroke="#eee"/>
-<text x="75" y="98.0" text-anchor="end">234G</text>
+<text x="75" y="98.0" text-anchor="end">456G</text>
 <line x1="80" y1="40.0" x2="620" y2="40.0" stroke="#eee"/>
-<text x="75" y="44.0" text-anchor="end">293G</text>
+<text x="75" y="44.0" text-anchor="end">569G</text>
 <text x="320.0" y="348" text-anchor="middle">tokens (log scale)</text>
 <text x="15" y="180.0" text-anchor="middle" transform="rotate(-90 15 180.0)">bytes</text>
-<polyline points="199.6,288.2 244.3,276.3 284.0,264.5 350.6,232.8 408.6,183.3 487.2,64.5" fill="none" stroke="#2a6fdb" stroke-width="2"/>
-<circle cx="199.6" cy="288.2" r="3" fill="#2a6fdb"/>
-<circle cx="244.3" cy="276.3" r="3" fill="#2a6fdb"/>
-<circle cx="284.0" cy="264.5" r="3" fill="#2a6fdb"/>
-<circle cx="350.6" cy="232.8" r="3" fill="#2a6fdb"/>
-<circle cx="408.6" cy="183.3" r="3" fill="#2a6fdb"/>
-<circle cx="487.2" cy="64.5" r="3" fill="#2a6fdb"/>
+<polyline points="199.6,298.8 244.3,292.7 284.0,286.6 350.6,270.3 408.6,244.8 487.2,183.7 565.2,64.5" fill="none" stroke="#2a6fdb" stroke-width="2"/>
+<circle cx="199.6" cy="298.8" r="3" fill="#2a6fdb"/>
+<circle cx="244.3" cy="292.7" r="3" fill="#2a6fdb"/>
+<circle cx="284.0" cy="286.6" r="3" fill="#2a6fdb"/>
+<circle cx="350.6" cy="270.3" r="3" fill="#2a6fdb"/>
+<circle cx="408.6" cy="244.8" r="3" fill="#2a6fdb"/>
+<circle cx="487.2" cy="183.7" r="3" fill="#2a6fdb"/>
+<circle cx="565.2" cy="64.5" r="3" fill="#2a6fdb"/>
 </svg>

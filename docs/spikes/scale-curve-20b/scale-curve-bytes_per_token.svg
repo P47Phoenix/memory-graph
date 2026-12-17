@@ -21,11 +21,12 @@
 <text x="75" y="44.0" text-anchor="end">31.3</text>
 <text x="320.0" y="348" text-anchor="middle">tokens (log scale)</text>
 <text x="15" y="180.0" text-anchor="middle" transform="rotate(-90 15 180.0)">B/token</text>
-<polyline points="199.6,77.5 244.3,64.5 284.0,73.5 350.6,82.8 408.6,82.7 487.2,84.6" fill="none" stroke="#2a6fdb" stroke-width="2"/>
+<polyline points="199.6,77.5 244.3,64.5 284.0,73.5 350.6,82.8 408.6,82.7 487.2,84.6 565.2,84.8" fill="none" stroke="#2a6fdb" stroke-width="2"/>
 <circle cx="199.6" cy="77.5" r="3" fill="#2a6fdb"/>
 <circle cx="244.3" cy="64.5" r="3" fill="#2a6fdb"/>
 <circle cx="284.0" cy="73.5" r="3" fill="#2a6fdb"/>
 <circle cx="350.6" cy="82.8" r="3" fill="#2a6fdb"/>
 <circle cx="408.6" cy="82.7" r="3" fill="#2a6fdb"/>
 <circle cx="487.2" cy="84.6" r="3" fill="#2a6fdb"/>
+<circle cx="565.2" cy="84.8" r="3" fill="#2a6fdb"/>
 </svg>

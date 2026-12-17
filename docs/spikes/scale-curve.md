@@ -1,6 +1,6 @@
 # Scale curve: tokens vs performance (issue #108)
 
-Status: measured 2026-12-09. Proposes a verdict only; ADR 0003 and issue #108 are unchanged.
+Status: measured 2026-12-09 (26 M - 877 M) and 2026-12-09..14 (877 M - 20 B, [below](#extension-877-m-to-20-b-tokens)). Proposes a verdict only; ADR 0003 and issue #108 are unchanged.
 
 ## Question
 
@@ -210,4 +210,85 @@ Proposed follow-up issue: an explicit snapshot request should start a new build 
 python scripts/scale_curve.py units --corpus D:/tmp/bench-corpus > D:/tmp/108-curve-work/units-all.tsv
 ./scripts/scale-curve-run.ps1 -Units 16 -Point p1   # ... p2..p8 with N from the table above
 python scripts/scale_curve.py report --work D:/tmp/108-curve-work
+```
+
+## Extension: 877 M to 20 B tokens
+
+Measured 2026-12-09 to 2026-12-14 on the same machine. The 26 M - 877 M section above is unchanged. Full data: [scale-curve-20b.csv](scale-curve-20b.csv), charts in [scale-curve-20b/](scale-curve-20b/).
+
+### Verdict above 877 M (proposed)
+
+**The query limit is the first one crossed, and it is crossed well before any other limit: the worst query class goes over 100 ms p95 at 1.28 B tokens (about a 37 GB store), the mixed workload at 1.80 B (about 49 GB).** If a shard size must be named from these limits, it is **about 1 B tokens (roughly 25-30 GB of store) per shard**, below both crossings. ADR 0003's 200 M / 20 GB example sits safely inside that.
+
+- **Query p95:** both curves keep growing at a log-log slope of about 1.1-1.8. Hot-term searches return at most 50 results, yet take 0.45 s p95 at 3.2 B, 2.7 s at 10 B and 6.7 s at 20 B. Rare-term queries stay under 80 ms even at 20 B. The cost is the posting list of a frequent term, not the store size as such.
+- **3-node ingest:** stays at 62-70% of embedded up to the 5 B cap. Not crossed.
+- **Snapshot install vs log replay:** install is 3-4% of replay up to 5 B. Not crossed.
+- **Transient disk:** above 2x at every size, as before (structural).
+- **A single server stops at about 0.9 TB of store on this 4 TB disk** (finding below): the disk guard refuses writes once free space is under one snapshot copy of the store. Up to 10 B the server's store was 1.2-1.9x the embedded DB.
+
+### Method
+
+**Real corpus (points up to 1.80 B):** the base corpus plus 24 more pinned, permissively licensed repos (`fetch-bench-corpus.py --set ext`, fetched to `D:/tmp/bench-corpus-ext`): roslyn, tensorflow, godot, aws-sdk-go-v2, azure-sdk-for-java, angular, duckdb, deno, home-assistant, terraform-provider-aws (MPL-2.0), hadoop, efcore, pandas, scikit-learn, grpc, envoy, flink, bazel, onnxruntime, trino, maui, airflow, istio, azure-sdk-for-net. Licences: MIT, Apache-2.0, BSD-3-Clause, MPL-2.0, each checked with `gh api` like the base list. They are 9.1 GiB on disk but yield only about 0.11 M tokens/MiB (the base corpus: 0.164), so the whole real corpus is **1.80 B tokens, not the ~2 B aimed for**.
+
+**Salted copies (points above 1.80 B):** `scripts/salt-corpus.py` writes copy K of every real unit with the suffix `_sK` on identifiers (mixed-case or snake_case words; keywords, all-caps words, escapes, hex-only words, `_t` types, a few mixed-case keywords and the files of case-insensitive languages are left alone), each copy in its own org `scale-sKK`. On 17 checked repos a copy indexed to exactly the same token count, files and symbol kinds (one symbol of 5,705 differed; about 0.03% of C/C++ tokens moved from keyword to identifier class). The store has no cross-path dedup (fingerprints are keyed by org/repo/path), so salting is what keeps the dictionary from being shared. 3.18 B = real + part of copy 1; 5.21 B = + copy 2 part; 10.19 B = + copies up to 5; 19.82 B = real + 10 copies.
+
+**Grown stores, not rebuilt per point:** `measure_scale_growing` (`crates/graph-cli/tests/cluster_e2e.rs`), run per checkpoint by `scripts/scale-curve-grow.ps1`, keeps one embedded DB, one 1-node server and (up to 5 B) one 3-node cluster and indexes only the new units at each checkpoint, in the same order, so the cumulative ingest time is the from-scratch time less the restarts between checkpoints. The 877 M checkpoint repeats #409's p8 as a continuity check and matches it: worst class 95.4 against 95.1 ms, mixed 61.5 against 61.4 ms, 3-node 66% against 64%, install/replay 0.040 against 0.043.
+
+**Queries:** `readbench` on the grown embedded DB (`MG_READBENCH_DB`). The workload is the 877 M point's own (p8's terms) at 877 M, sampled per point at 1.28 B and 1.80 B, then **frozen at the 1.80 B workload** for 3.2-20 B, so later points measure size, not new terms.
+
+**Caps:** 3-node and snapshot install only up to 5 B (owner decision). From 10 B the 1-node run takes no explicit snapshot and no learner.
+
+### Results
+
+| tokens | DB GB | B/token | embedded M tok/s | 1-node M tok/s (share) | 3-node M tok/s (share) | worst p95 ms | mixed p95 ms | snapshot build s | learner install s | log replay s | 1-node store GB | leader peak WS GB | readbench WS GB |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0.88 B | 23.7 | 27.0 | 0.95 | 0.78 (82%) | 0.63 (66%) | 95.4 | 61.5 | 1109 | 43 | 1073 | 25.8 | 9.7 | 0.4 |
+| 1.28 B | 36.6 | 28.5 | 0.79 | 0.67 (85%) | 0.49 (62%) | 157.5 | 93.6 | 795 | 68 | 1847 | 34.4 | 8.6 | 0.4 |
+| 1.80 B (all real) | 49.4 | 27.4 | 0.61 | 0.62 (100%) | 0.43 (70%) | 283.4 | 103.4 | 1228 | 112 | 2836 | 49.4 | 9.6 | 0.6 |
+| 3.18 B (salted) | 83.8 | 26.4 | 0.60 | 0.53 (87%) | 0.38 (63%) | 450.5 | 181.8 | 4712 | 230 | 5886 | 100.9 | 10.1 | 1.0 |
+| 5.21 B (salted) | 137.5 | 26.4 | 0.48 | 0.46 (96%) | 0.31 (65%) | 776.8 | 323.2 | 6837 | 329 | 11002 | 171.8 | 10.3 | 1.7 |
+| 10.19 B (salted) | 266.3 | 26.1 | 0.39 | 0.36 (92%) | capped | 2654.7 | 885.2 | - | - | 27584 | 504.8 | 7.9 | 2.2 |
+| 19.82 B (salted) | 517.6 | 26.1 | 0.28 | refused (disk guard) | capped | 6676.6 | 3785.3 | - | - | - | - | 8.9 | 2.9 |
+
+The worst class is the hot-term class-grain search at every point. Snapshot build is timed from the first explicit request until a snapshot covers the applied index (an automatic build may be in flight, which is why 1.28 B is quicker than 877 M).
+
+### Limits
+
+| limit | crossed? | where |
+|---|---|---|
+| query p95 > 100 ms (worst class) | **yes** | first at 1.28 B (158 ms); 6.7 s at 19.8 B |
+| query p95 > 100 ms (mixed workload) | **yes** | first at 1.80 B (103 ms); 3.8 s at 19.8 B |
+| 3-node ingest < 50% of embedded | no, up to the 5 B cap | 62-70% |
+| snapshot install slower than log replay | no, up to the 5 B cap | install is 3.0-4.0% of replay |
+| transient disk > 2x DB | yes at every size | structural, as in the section above |
+
+**Other trends:** B/token stays at 26-28 (the dictionary keeps amortising even with salted copies). Embedded ingest falls from 0.95 to 0.28 M tokens/s (slope about -0.5); 1-node and 3-node fall about as fast. Log replay grows at a slope of 1.3. Leader working set stays at 8-10 GB; readbench's grows to 2.9 GB. Reopen stays under 40 ms.
+
+### Why the 1-node share reaches 92-100%
+
+In #409 the 1-node server ran at about 80% of embedded. Here it reaches 100% at 1.80 B and 92-96% from 5 B. The grown method is not the cause (the 877 M point repeats #409's 82%). The per-checkpoint segments show the embedded side slowing faster: from 1.28 B to 1.80 B the embedded segment took 1,304 s against the server's 1,015 s, and from 3.2 B to 5.2 B 5,504 s against 5,230 s. The embedded path runs one `memory-graph index --db` process per unit, which opens the large file and starts with an empty redb cache every time, while the server keeps one process and a warm cache across all units. Once the store is several times the 63 GB of RAM, those cold starts cost more than the server's log overhead. So above about 1.5 B the share overstates the cluster's efficiency against a long-lived embedded writer. Read it as "server vs a cold CLI per repo", not as a fix. A follow-up could time an in-process embedded writer.
+
+### Findings
+
+- **A single server needs about 2x its store in free disk plus the log.** At 19.8 B the 1-node server's write was refused with `disk full: write refused: 874205982720 bytes free ..., need 878587817985 (--min-free-disk 1 + one snapshot copy of the 878587817984-byte store; the Raft log is 121574764544 bytes)`. The guard works as designed: a copy-mode node must keep room for one snapshot copy. But with a store of 0.88 TB and a 0.12 TB log, a 4 TB disk that also held the embedded DB and source could not take the next write. On top of that, the server's store grew to 1.2-1.9x the embedded DB (505 GB against 266 GB at 10 B), so a single node at about 10-20 B needs 2-3 TB of disk. This is a capacity limit for one node that comes from disk, independent of the query limit, and it is the other reason to shard well below 10 B. Not retried, per the owner.
+- **A leader change makes `index --server` fail ([#410](https://github.com/P47Phoenix/memory-graph/issues/410)).** At about 1.3 B the 3-node ingest saw an election mid-ingest, and the CLI failed the unit with "not the leader" instead of re-routing. The harness now retries the unit through the new leader, with the lost time kept in the total.
+- **Lost `cluster snapshot` requests ([#408](https://github.com/P47Phoenix/memory-graph/issues/408))** recur at scale. The harness avoids them by timing until a snapshot covers the applied index instead of trusting the server's 600 s wait.
+
+### Caveats
+
+- **Salted copies repeat structure.** The frozen hot terms (`NEXT`, `CHECK`, `const`, `return`, `llvm`, `name`) are all-caps or all-lower, so they are not salted, and their postings grow with every copy. That makes the hot classes pessimistic compared with new real code, whose frequent terms would be spread over more words. The rare terms are mixed-case identifiers that are salted, so their postings stay flat per copy, which makes the rare classes optimistic. The crossings at 1.28 B and 1.80 B are on real code and do not depend on salting.
+- The real corpus is 1.80 B, not 2 B. The extension repos yield fewer tokens per byte than the base ones.
+- One run per point, one NVMe for every node, Defender on.
+- At 3.2 B the first attempt was killed when the session ended, partway into copy 1. That copy's org was deleted from the embedded DB before the rerun, so redb reused its freed pages.
+- At 1.28 B the 3-node cluster was rebuilt from scratch after the leader-change failure.
+
+### Reproducing
+
+```powershell
+python scripts/fetch-bench-corpus.py --set ext --dest D:/tmp/bench-corpus-ext
+# D:/tmp/108-20b-src: junctions base -> D:/tmp/bench-corpus, ext -> D:/tmp/bench-corpus-ext
+python scripts/scale_curve.py grow-units --src D:/tmp/108-20b-src --copies 10 > D:/tmp/108-20b-work/units-grow.tsv
+$env:CARGO_TARGET_DIR = 'D:/tmp/108-20b-target'
+./scripts/scale-curve-grow.ps1 -Units 134 -Point g01 -Learner   # then 151, 158, 310, 470 (-DropThree), 939 and 1738 (-Targets embedded,one)
+python scripts/scale_curve.py report --work D:/tmp/108-20b-work --csv docs/spikes/scale-curve-20b.csv --svg-dir docs/spikes/scale-curve-20b
 ```
