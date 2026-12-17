@@ -162,7 +162,8 @@ impl WriteService {
                         std::mem::take(&mut pending),
                         None,
                     )
-                    .await?;
+                    .await
+                    .map_err(|st| after_progress(st, entries))?;
                 results.extend(r);
                 entries += 1;
                 pending_bytes = 0;
@@ -174,7 +175,8 @@ impl WriteService {
         // still proposes an empty one, so the run is recorded.
         let (r, idx) = self
             .index_chunk(&header.org, &header.repo, reindex, pending, Some(revision))
-            .await?;
+            .await
+            .map_err(|st| after_progress(st, entries))?;
         results.extend(r);
         let applied_index = idx;
         entries += 1;
@@ -310,6 +312,57 @@ impl WriteService {
             )),
             other => Err(Status::internal(format!("IndexChunk applied as {other:?}"))),
         }
+    }
+}
+
+/// Issue #410: an `Index` stream refused `NoLeader` after `committed` of
+/// its entries were committed (a leadership transfer refuses the next
+/// entry while it runs) was cut short by a leader change after progress:
+/// answer `NotLeader` (no leader named yet), so the client may restart its
+/// write deadline and resend (the committed entries are skipped by
+/// fingerprint). A stream refused before any entry committed (a minority
+/// leader after its quorum-loss window) keeps its `NoLeader`, so its
+/// client still fails on its deadline.
+fn after_progress(st: Status, committed: usize) -> Status {
+    if committed > 0
+        && matches!(
+            graph_proto::WireError::from(&st),
+            graph_proto::WireError::NoLeader { .. }
+        )
+    {
+        return graph_proto::WireError::Store(StoreError::NotLeader {
+            leader_id: None,
+            leader_addr: None,
+        })
+        .into();
+    }
+    st
+}
+
+#[cfg(test)]
+mod after_progress_tests {
+    use super::*;
+    use graph_proto::WireError;
+
+    #[test]
+    fn no_leader_after_a_committed_entry_is_a_redirect() {
+        let no_leader = || -> Status { WireError::NoLeader { retry_after_ms: 50 }.into() };
+        assert!(matches!(
+            WireError::from(&after_progress(no_leader(), 1)),
+            WireError::NotLeader {
+                leader_id: None,
+                leader_addr: None
+            }
+        ));
+        assert!(matches!(
+            WireError::from(&after_progress(no_leader(), 0)),
+            WireError::NoLeader { .. }
+        ));
+        let rejected: Status = WireError::Store(StoreError::Rejected("x".into())).into();
+        assert!(matches!(
+            WireError::from(&after_progress(rejected, 3)),
+            WireError::Store(StoreError::Rejected(_))
+        ));
     }
 }
 

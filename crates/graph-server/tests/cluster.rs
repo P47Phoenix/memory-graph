@@ -3829,16 +3829,16 @@ fn a_run_killed_mid_stream_is_not_recorded() {
 fn a_leader_change_mid_index_is_retried_through_the_new_leader() {
     let _w = watchdog(
         "a_leader_change_mid_index_is_retried_through_the_new_leader",
-        // Two multi-entry streams plus an embedded oracle, in a debug build.
-        TEST_LIMIT * 2,
+        TEST_LIMIT,
     );
     let mut tb = ClusterTestbed::new(3, exts());
     tb.form();
     let old = tb.leader();
     let to = tb.ids().into_iter().find(|&i| i != old).unwrap();
-    // 20 distinct files of just over 1 MiB: several Raft entries of
-    // `RAFT_ENTRY_MAX_BYTES` each, so one stream takes seconds.
-    let files: Vec<(String, Vec<u8>)> = (0..20)
+    // 21 distinct files of just over 1 MiB: three Raft entries of 7 files
+    // (`RAFT_ENTRY_MAX_BYTES`). When the first is applied the second is in
+    // flight, and the leader change cuts the stream short before the end.
+    let files: Vec<(String, Vec<u8>)> = (0..21)
         .map(|n| {
             let mut s = String::new();
             let mut i = 0;
@@ -3852,14 +3852,18 @@ fn a_leader_change_mid_index_is_retried_through_the_new_leader() {
     let total: usize = files.iter().map(|(_, b)| b.len()).sum();
     assert!(
         total > 2 * graph_proto::RAFT_ENTRY_MAX_BYTES,
-        "several entries"
+        "three entries"
     );
     // A client of the leader only, with a write deadline far shorter than
     // the stream: without #410's fix the redirect after the change arrives
     // past the deadline and the call fails.
-    let deadline = Duration::from_millis(1500);
+    let deadline = Duration::from_millis(300);
     let mut cfg = graph_client::ClientConfig::new(tb.node(old).endpoint());
     cfg.write_deadline = deadline;
+    // Back-offs well inside that deadline, so a new leader settling for a
+    // moment is waited out rather than failing the restarted deadline.
+    cfg.retry.base = Duration::from_millis(10);
+    cfg.retry.cap = Duration::from_millis(50);
     let c = RemoteStore::connect(cfg).unwrap();
     let before = tb.node(old).applied_index();
     let started = Instant::now();
@@ -3874,12 +3878,11 @@ fn a_leader_change_mid_index_is_retried_through_the_new_leader() {
         let done = Arc::clone(&done);
         let transferred = Arc::clone(&transferred);
         std::thread::spawn(move || {
-            // Once the stream has committed an entry and outlived the
-            // deadline, move leadership (asked through the target node).
+            // Once the stream has committed its first entry (it has then
+            // outlived the 300 ms deadline: an 8 MiB entry takes seconds to
+            // extract and replicate), move leadership while it still runs.
             while !done.load(Ordering::SeqCst) {
-                if started.elapsed() > deadline + Duration::from_millis(200)
-                    && applied_on() > before
-                {
+                if applied_on() > before {
                     admin.admin_transfer_leader(to).unwrap();
                     transferred.store(true, Ordering::SeqCst);
                     return;
@@ -3936,4 +3939,41 @@ fn a_leader_change_mid_index_is_retried_through_the_new_leader() {
             "node {id} answers differently from a fresh embedded index"
         );
     }
+}
+
+/// Issue #410 review: a minority leader's write, a long attempt that ends
+/// on `NoLeader` once its quorum-loss window passes, never restarts the
+/// write deadline. With a deadline shorter than twice the window (so each
+/// attempt runs at least half the deadline), the write still fails
+/// `NoLeader` within the deadline plus 1.5 windows (plus slack), as
+/// `serve --help`, docs/guide/cluster.md and ADR 0004 D8 promise.
+#[test]
+fn a_minority_leader_write_is_not_extended_past_its_deadline() {
+    let _w = watchdog(
+        "a_minority_leader_write_is_not_extended_past_its_deadline",
+        TEST_LIMIT,
+    );
+    let mut tb = ClusterTestbed::new(3, exts());
+    tb.form();
+    let old = tb.leader();
+    let others: Vec<u64> = tb.ids().into_iter().filter(|i| *i != old).collect();
+    // Both followers killed, as in the review's black-box run.
+    for id in &others {
+        tb.node_mut(*id).kill();
+    }
+    let window = Duration::from_millis(TEST_RAFT.election_max_ms);
+    let deadline = Duration::from_secs(1);
+    assert!(deadline <= window * 2 && window >= deadline / 2);
+    let mut cfg = graph_client::ClientConfig::new(tb.node(old).endpoint());
+    cfg.write_deadline = deadline;
+    let lonely = RemoteStore::connect(cfg).unwrap();
+    let t0 = Instant::now();
+    let r = lonely.index_bytes("o", "r", "lost.rs", b"fn lost() {}", None);
+    let took = t0.elapsed();
+    assert!(
+        matches!(r, Err(StoreError::NoLeader { .. })),
+        "a minority write must fail NoLeader: {r:?}"
+    );
+    let bound = deadline + window.mul_f64(1.5) + Duration::from_millis(1500);
+    assert!(took < bound, "took {took:?}, bound {bound:?}");
 }

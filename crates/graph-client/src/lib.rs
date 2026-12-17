@@ -29,9 +29,12 @@
 //!   a write also retries a connection lost mid-call, since every write is
 //!   idempotent on a retry); a `NotLeader` that names the leader switches
 //!   the connection there (with back-off from the second switch in a
-//!   row). An attempt that ran at least half the write deadline and then
-//!   failed retryably (a leader change in the middle of an `Index` stream)
-//!   starts a full write deadline again, at most 16 times per call (issue #410). A write
+//!   row). The write deadline runs from the start of the call, except that an
+//!   attempt that ran at least half of it and was then cut short by a
+//!   leader change (a `NotLeader` answer, which a server also sends for an
+//!   `Index` stream refused after some of its entries committed, or a lost
+//!   connection; never `NoLeader`, so a minority leader's write still fails
+//!   on time) starts a full write deadline again, at most 16 times per call (issue #410). A write
 //!   that runs out of deadline fails with `NoLeader`, also when its last
 //!   answer was a `NotLeader` redirect (a
 //!   leader that lost its quorum answers a pending write `NoLeader` too,
