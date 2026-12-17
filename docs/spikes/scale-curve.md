@@ -1,6 +1,6 @@
 # Scale curve: tokens vs performance (issue #108)
 
-Status: measured 2026-12-09 (26 M - 877 M) and 2026-12-09..14 (877 M - 20 B, [below](#extension-877-m-to-20-b-tokens)). Proposes a verdict only; ADR 0003 and issue #108 are unchanged.
+Status: measured 2026-12-09 (26 M - 877 M) and 2026-12-09..14 (877 M - 20 B, [below](#extension-877-m-to-20-b-tokens)). The owner closed #108 on 2026-12-17 with the [ADR 0003](../adr/0003-data-model.md) Q4 amendment (sharding not built until about 1 B tokens per store).
 
 ## Question
 

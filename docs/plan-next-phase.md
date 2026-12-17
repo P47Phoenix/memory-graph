@@ -39,7 +39,7 @@ Inputs: 21 open issues, `origin/main` epic (stories 1-57) and ADRs 0001-0010, th
 | D. Ingest resource safety | #254 | Rust parse stack not counted in the memory budget (1.69 GB peak on adversarial input). |
 | E. Raft / cluster robustness | #260, #115, #123, #226 | #260 follows the #232 fix pattern (in-flight tracking). #115: leader disk-full stops the node. #123: one bench run at 43% of embedded under load. #226: waiting on an upstream openraft release. |
 | F. Observability (ADR 0009) | #249, #250 | Both depend on ADR 0009 being accepted. #250 also depends on an opentelemetry_sdk feature. |
-| G. Security / scale (deferred by design) | #104 (TLS), #105 (auth), #108 (sharding) | Blocked on an external trigger (#104), or on owner scope (#105, #108). |
+| G. Security / scale (deferred by design) | #104 (TLS), #105 (auth), #108 (sharding) | Blocked on an external trigger (#104), or on owner scope (#105, #108). *(2026-12-17: #108 closed; sharding not built until about 1 B tokens per store, [ADR 0003](adr/0003-data-model.md) Q4 amendment.)* |
 
 ### Flags (recommendations only)
 
@@ -48,7 +48,7 @@ Inputs: 21 open issues, `origin/main` epic (stories 1-57) and ADRs 0001-0010, th
 | #123 | **Stale / closable** | Not updated since 2026-09-29. A single run under concurrent build load; the soak and the at-scale benchmark were accepted in PR #124. Recommend closing it as "not reproduced", or re-running `measure_replication_at_scale` once on an idle host and closing it if the run is >= 50%. |
 | #226 | **Parked (external)** | Cannot move until openraft ships a parking tick. Keep it open, maybe with a `blocked-upstream` label. |
 | #278 | **Answerable now** | A question, not a defect. Answer it (infix: not supported; prefix `Gad*`; case-insensitive by default since #275). Then close it, or turn it into a feature story if the owner wants infix search. |
-| #104, #108 | **Parked by design** | These are the revisit triggers of ADRs 0004/0006. Keep them open. |
+| #104, #108 | **Parked by design** | These are the revisit triggers of ADRs 0004/0006. Keep them open. *(2026-12-17: #108 closed; sharding not built until about 1 B tokens per store, [ADR 0003](adr/0003-data-model.md) Q4 amendment.)* |
 | #249, #250 | **Blocked on ADR 0009** | No work until the ADR is accepted. |
 | Duplicates | None found | #260 continues the closed #232. #262 continues the closed #246. #276 is new (found in the #275 QA review). None duplicates an open issue. |
 | Already fixed | None of the open issues | Checked against #251, #258, #259, #261, #265, #267 and #275. Each fixed the parent issue; these are the explicit leftovers. |
@@ -158,7 +158,7 @@ S11 (epic story 68) is gated on ADR 0011. Open question for the ADR: symbol name
 - **S4 over GPU.** The CPU fix attacks the measured 12 ms/q directly and keeps the pure-Rust gate. GPU stays no-go: trigger 2 is not met (93 ms < 100 ms at 877M), and trigger 1 (embeddings) is not in scope. If S4 lands and a >= 1B-token index still shows p95 > 100 ms, revisit the spike.
 - **OTel (stories 51-54, #249, #250) is deferred.** It is blocked on accepting ADR 0009. It is worth doing, but it is not on the phase goal.
 - **Read cache phase 2/3 (47-49) is deferred.** Its gates were not met, and the spike showed that decode is not the cost.
-- **TLS/auth/sharding (#104, #105, #108) and the openraft tick (#226) are deferred.** They wait on external triggers or owner scope. #105 also blocks story 33 (MCP write tools).
+- **TLS/auth/sharding (#104, #105, #108) and the openraft tick (#226) are deferred.** They wait on external triggers or owner scope. #105 also blocks story 33 (MCP write tools). *(2026-12-17: #108 closed; sharding not built until about 1 B tokens per store, [ADR 0003](adr/0003-data-model.md) Q4 amendment.)*
 
 ## 7. Decisions for the owner
 

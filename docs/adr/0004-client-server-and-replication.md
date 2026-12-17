@@ -260,7 +260,7 @@ Layers, as in `docs/testing.md`: **unit** = openraft's shipped `openraft::testin
 
 ## Follow-ups (filed as issues, 2026-09-28)
 
-TLS once a pure-Rust provider passes the gate (#104); authentication (#105); a TOML configuration file for `serve` (#106); `--update-advertise` (#107); per-(org, repo) sharding across the cluster, one Raft group per shard (#108); the MCP host inside `serve` (#109); snapshots to object storage (#110); lease-based linearizable reads (#111).
+TLS once a pure-Rust provider passes the gate (#104); authentication (#105); a TOML configuration file for `serve` (#106); `--update-advertise` (#107); per-(org, repo) sharding across the cluster, one Raft group per shard (#108 *(2026-12-17: decided not to build until about 1 B tokens per store, [ADR 0003](0003-data-model.md) Q4 amendment.)*); the MCP host inside `serve` (#109); snapshots to object storage (#110); lease-based linearizable reads (#111).
 
 ## Delivered (stages A-F, 2026-09-28)
 
@@ -278,7 +278,7 @@ What shipped against the decisions:
 - **D10:** `tracing` text and JSON logs, `/metrics` and `Admin.Metrics`, the health and `memory-graph.ready` services, `cluster status --json`, and the Compose and Kubernetes deployments (stage E).
 - **Q2:** `serve --config <file.toml>` (stage F, #106).
 - **Q3:** `--update-advertise` (stage F, #107).
-- **Still open:** Q1 authentication (#105), Q4 object storage (#110), Q5 lease reads (#111), TLS (#104), sharding (#108), and the MCP host (#109).
+- **Still open:** Q1 authentication (#105), Q4 object storage (#110), Q5 lease reads (#111), TLS (#104), sharding (#108 *(2026-12-17: decided not to build until about 1 B tokens per store, [ADR 0003](0003-data-model.md) Q4 amendment.)*), and the MCP host (#109).
 
 Stages by PR: A #113, B #114, C #118, D #119, E #121, F #124.
 
