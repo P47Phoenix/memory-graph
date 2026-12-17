@@ -39,7 +39,7 @@ Read this section first. It uses no special vocabulary. Words with a link are ex
 | D1 gRPC | The measured RPC overhead exceeds 5 ms at p50 at 10 M tokens (the spike measured 0.003 ms per empty request and about 4 µs per KB of answer over a Unix socket; TCP and HTTP/2 framing must not change the order of magnitude). |
 | D1 no TLS | A pure-Rust TLS provider (`rustls` with a pure-Rust crypto backend) passes `scripts/check-no-c-deps.py`; then TLS becomes a `serve` flag. |
 | D5 openraft | Replicated ingest throughput falls below 50% of embedded ingest on the same hardware (stage B measures it), or openraft's API churn costs more than one story point per release. |
-| D5 one Raft group | Sharding (ADR 0003 Q4, stories 14-17) is built; each shard then needs its own Raft group or a routing layer. |
+| D5 one Raft group | Sharding (ADR 0003 Q4, stories 14-17) is built; each shard then needs its own Raft group or a routing layer. *2026-12-17: sharding stays unbuilt until about 1 B tokens per store ([ADR 0003](0003-data-model.md) Q4 amendment, #108).* |
 | D7 whole-file snapshot | Snapshot install time on a follower exceeds the time to replay the retained log; then keep more log or add incremental snapshots. |
 
 **Measured against the triggers (stage F, [spikes/raft-replication.md](../spikes/raft-replication.md) "Stage F at scale", 2026-09-28, [M]):** D1: RPC overhead p50 at 10 M tokens 0.4-1.6 ms (trigger 5 ms), not tripped. D5: replicated ingest at 10 M tokens 80% of embedded on one node and 71-74% on three on an idle machine (the corpus: 93-103%), not tripped; one run under concurrent build load measured 43% (issue #123). D7: the 540 MB store installs on a new learner in 1.2 s against 11 s to apply its log, not tripped. A 62-minute soak with 12 restarts lost no acknowledged write and kept `raft.redb` under 4 MB.
@@ -260,7 +260,7 @@ Layers, as in `docs/testing.md`: **unit** = openraft's shipped `openraft::testin
 
 ## Follow-ups (filed as issues, 2026-09-28)
 
-TLS once a pure-Rust provider passes the gate (#104); authentication (#105); a TOML configuration file for `serve` (#106); `--update-advertise` (#107); per-(org, repo) sharding across the cluster, one Raft group per shard (#108); the MCP host inside `serve` (#109); snapshots to object storage (#110); lease-based linearizable reads (#111).
+TLS once a pure-Rust provider passes the gate (#104); authentication (#105); a TOML configuration file for `serve` (#106); `--update-advertise` (#107); per-(org, repo) sharding across the cluster, one Raft group per shard (#108 *(2026-12-17: decided not to build until about 1 B tokens per store, [ADR 0003](0003-data-model.md) Q4 amendment.)*); the MCP host inside `serve` (#109); snapshots to object storage (#110); lease-based linearizable reads (#111).
 
 ## Delivered (stages A-F, 2026-09-28)
 
@@ -278,7 +278,7 @@ What shipped against the decisions:
 - **D10:** `tracing` text and JSON logs, `/metrics` and `Admin.Metrics`, the health and `memory-graph.ready` services, `cluster status --json`, and the Compose and Kubernetes deployments (stage E).
 - **Q2:** `serve --config <file.toml>` (stage F, #106).
 - **Q3:** `--update-advertise` (stage F, #107).
-- **Still open:** Q1 authentication (#105), Q4 object storage (#110), Q5 lease reads (#111), TLS (#104), sharding (#108), and the MCP host (#109).
+- **Still open:** Q1 authentication (#105), Q4 object storage (#110), Q5 lease reads (#111), TLS (#104), sharding (#108 *(2026-12-17: decided not to build until about 1 B tokens per store, [ADR 0003](0003-data-model.md) Q4 amendment.)*), and the MCP host (#109).
 
 Stages by PR: A #113, B #114, C #118, D #119, E #121, F #124.
 

@@ -437,7 +437,7 @@ sequenceDiagram
 
 ## 14. Sharding layout and search fan-out (key decided, build deferred)
 
-**Specified; key decided, build deferred (ADR 0003, Q4 decided 2026-09-20; stories 13-17).** The partition key and id layout are fixed now; stories 14-17 are built only after the measured 100 M run (story 6) and the story 13 spike show the single-file ceiling. A shard is one redb file holding whole repos (partition key `(org, repo)`: an org may span shards, a repo never does). Each shard has its own dictionary, streams, postings and rows. A search asks every shard in parallel and merges the answers.
+**Specified; key decided, build deferred (ADR 0003, Q4 decided 2026-09-20; stories 13-17).** The partition key and id layout are fixed now; stories 14-17 are built only after the measured 100 M run (story 6) and the story 13 spike show the single-file ceiling. *(2026-12-17: superseded, sharding stays unbuilt until about 1 B tokens per store; see the [ADR 0003](adr/0003-data-model.md) Q4 amendment, #108.)* A shard is one redb file holding whole repos (partition key `(org, repo)`: an org may span shards, a repo never does). Each shard has its own dictionary, streams, postings and rows. A search asks every shard in parallel and merges the answers.
 
 **How to read it:** nothing here is built, so all lines are solid: the top arrows are routing from the manifest, the lower arrows are the search fan-out and merge. The k-way merge uses the same deterministic key as a single shard, so results are identical.
 
@@ -465,7 +465,7 @@ flowchart TD
     MERGE --> LIM["limit applied after the merge, each shard yields at most limit rows"]
 ```
 
-Ids (ADR): entities `tag(1) | shard(10) | local(53)`; tokens `1 | shard(10) | file_local(28) | ordinal(25)`, emitted as JSON strings. Fan-out routes strictly by the manifest routing table, never by presence. Split threshold example: 200 M tokens or 20 GB (Q4 decided: key `(org, repo)`, one file per shard; the threshold stays tunable). An unavailable shard fails the query unless a partial result is explicitly requested.
+Ids (ADR): entities `tag(1) | shard(10) | local(53)`; tokens `1 | shard(10) | file_local(28) | ordinal(25)`, emitted as JSON strings. Fan-out routes strictly by the manifest routing table, never by presence. Split threshold example: 200 M tokens or 20 GB (*2026-12-17: superseded by the measured ~1 B tokens per store, ADR 0003 Q4 amendment, #108*; Q4 decided: key `(org, repo)`, one file per shard; the threshold stays tunable). An unavailable shard fails the query unless a partial result is explicitly requested.
 
 ---
 
