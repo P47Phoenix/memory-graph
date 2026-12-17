@@ -3818,3 +3818,121 @@ fn a_run_killed_mid_stream_is_not_recorded() {
         assert!(hash.is_some() && !open, "node {id}");
     }
 }
+
+/// Issue #410: a leader change in the middle of one long `Index` stream
+/// (a multi-entry batch that runs past the client's write deadline) is
+/// retried through the new leader, not reported as `NotLeader`: the call
+/// completes and the cluster then answers exactly like a fresh embedded
+/// index of the same files (entries committed before the change are
+/// skipped on the resend, by fingerprint).
+#[test]
+fn a_leader_change_mid_index_is_retried_through_the_new_leader() {
+    let _w = watchdog(
+        "a_leader_change_mid_index_is_retried_through_the_new_leader",
+        TEST_LIMIT,
+    );
+    let mut tb = ClusterTestbed::new(3, exts());
+    tb.form();
+    let old = tb.leader();
+    let to = tb.ids().into_iter().find(|&i| i != old).unwrap();
+    // 20 distinct files of just over 1 MiB: several Raft entries of
+    // `RAFT_ENTRY_MAX_BYTES` each, so one stream takes seconds.
+    let files: Vec<(String, Vec<u8>)> = (0..20)
+        .map(|n| {
+            let mut s = String::new();
+            let mut i = 0;
+            while s.len() < (1 << 20) + 4096 {
+                s.push_str(&format!("function g{n}_{i}(a) {{ return a + {i}; }}\n"));
+                i += 1;
+            }
+            (format!("src/big{n}.js"), s.into_bytes())
+        })
+        .collect();
+    let total: usize = files.iter().map(|(_, b)| b.len()).sum();
+    assert!(
+        total > 2 * graph_proto::RAFT_ENTRY_MAX_BYTES,
+        "several entries"
+    );
+    // A client of the leader only, with a write deadline far shorter than
+    // the stream: without #410's fix the redirect after the change arrives
+    // past the deadline and the call fails.
+    let deadline = Duration::from_millis(1500);
+    let mut cfg = graph_client::ClientConfig::new(tb.node(old).endpoint());
+    cfg.write_deadline = deadline;
+    let c = RemoteStore::connect(cfg).unwrap();
+    let before = tb.node(old).applied_index();
+    let started = Instant::now();
+    let done = Arc::new(AtomicBool::new(false));
+    let transferred = Arc::new(AtomicBool::new(false));
+    let admin = tb.client(to);
+    let applied_on = {
+        let n = tb.client(old);
+        move || n.admin_status().map(|s| s.applied_index).unwrap_or(0)
+    };
+    let mover = {
+        let done = Arc::clone(&done);
+        let transferred = Arc::clone(&transferred);
+        std::thread::spawn(move || {
+            // Once the stream has committed an entry and outlived the
+            // deadline, move leadership (asked through the target node).
+            while !done.load(Ordering::SeqCst) {
+                if started.elapsed() > deadline + Duration::from_millis(200)
+                    && applied_on() > before
+                {
+                    admin.admin_transfer_leader(to).unwrap();
+                    transferred.store(true, Ordering::SeqCst);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+    let batch: Vec<BatchFile<'_>> = files
+        .iter()
+        .map(|(p, b)| BatchFile {
+            path: p,
+            bytes: b,
+            language: None,
+            origin: Some(ORIGIN_DIRECTORY),
+            ..Default::default()
+        })
+        .collect();
+    let r = c.index_batch("o", "r", &batch, IndexOptions::default());
+    done.store(true, Ordering::SeqCst);
+    mover.join().unwrap();
+    let results = r.unwrap_or_else(|e| panic!("index across a leader change: {e:?}"));
+    assert!(
+        transferred.load(Ordering::SeqCst),
+        "leadership must move during the call ({:?})",
+        started.elapsed()
+    );
+    assert_eq!(results.len(), files.len());
+    for (f, r) in files.iter().zip(&results) {
+        assert!(r.is_ok(), "{}: {r:?}", f.0);
+    }
+    assert_eq!(tb.wait_leader(CLUSTER_WAIT), to, "the new leader");
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    let d = tempfile::tempdir().unwrap();
+    let embedded = oracle(d.path());
+    index_files(embedded.as_ref(), "o", "r", &files);
+    let answers = |s: &dyn StoreRead| {
+        let toks: Vec<_> = files
+            .iter()
+            .map(|(p, _)| {
+                s.file_tokens("o", "r", p).unwrap().map(|v| {
+                    v.into_iter()
+                        .map(|n| (n.name, n.span, n.token_class))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        (summary(s), toks)
+    };
+    let want = answers(embedded.as_ref());
+    for id in tb.ids() {
+        assert!(
+            answers(&tb.client(id)) == want,
+            "node {id} answers differently from a fresh embedded index"
+        );
+    }
+}

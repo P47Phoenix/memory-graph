@@ -29,7 +29,11 @@
 //!   a write also retries a connection lost mid-call, since every write is
 //!   idempotent on a retry); a `NotLeader` that names the leader switches
 //!   the connection there (with back-off from the second switch in a
-//!   row). A write that runs out of deadline fails with `NoLeader` (a
+//!   row). An attempt that ran long and then failed retryably (a leader
+//!   change in the middle of an `Index` stream) gives its own time back to
+//!   the write deadline, at most 16 times per call (issue #410). A write
+//!   that runs out of deadline fails with `NoLeader`, also when its last
+//!   answer was a `NotLeader` redirect (a
 //!   leader that lost its quorum answers a pending write `NoLeader` too,
 //!   after its `--quorum-loss-timeout`, so the deadline also bounds a
 //!   write sent to a minority leader). `NoLeader` does not mean the write

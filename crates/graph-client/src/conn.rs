@@ -310,6 +310,11 @@ const TRANSIENT_RETRY_MAX: Duration = Duration::from_millis(250);
 /// election would otherwise ping-pong with no delay).
 const SWITCHES_BEFORE_BACKOFF: u32 = 2;
 
+/// How many times one write's deadline is extended by the length of an
+/// attempt that ended on a retryable error (issue #410): enough for a long
+/// `Index` stream to ride out several leader changes, not unbounded.
+const MAX_WRITE_EXTENSIONS: u32 = 16;
+
 /// The delay before following a `NotLeader` redirect: none for the first
 /// switch in a row, jittered from the second on.
 fn switch_delay(retry: &RetryConfig, consecutive_switches: u32, attempt: u32) -> Duration {
@@ -743,6 +748,11 @@ impl Conn {
     /// resending a write refused transiently (issue #225) to the same
     /// endpoint.
     ///
+    /// The write deadline counts time spent between attempts and in
+    /// attempts that fail fast: an attempt that ran long and then failed
+    /// retryably (a leader change mid-`Index`) adds its own length back,
+    /// up to `MAX_WRITE_EXTENSIONS` times (issue #410).
+    ///
     /// A write that exhausts its deadline on a retryable error answers
     /// `NoLeader` (exit code 4 in the CLI): no leader accepted it in time,
     /// whether the server was unreachable, lost mid-call or electing. One
@@ -815,10 +825,12 @@ impl Conn {
             Kind::Read => self.cfg.retry.budget,
             Kind::Write => self.cfg.write_deadline,
         };
-        let deadline = Instant::now() + budget;
+        let mut deadline = Instant::now() + budget;
         let mut attempt = 0u32;
         let mut switches = 0u32;
+        let mut extended = 0u32;
         loop {
+            let started = Instant::now();
             let t = pin.clone().unwrap_or_else(|| self.target());
             let endpoint = t.endpoint.clone();
             let epoch = t.epoch;
@@ -866,6 +878,17 @@ impl Conn {
                 }
             };
             let wire = WireError::from(&st);
+            // Issue #410: the write deadline bounds the time spent waiting
+            // for a leader, not the time a leader spent serving an attempt.
+            // A long `Index` stream that a leader change cut short (its
+            // committed entries are skipped on the resend, by fingerprint)
+            // gets that attempt's time back, so it is resent through the
+            // new leader instead of failing on a deadline it used up while
+            // being served. Bounded: at most `MAX_WRITE_EXTENSIONS` times.
+            if kind == Kind::Write && retryable(kind, &st) && extended < MAX_WRITE_EXTENSIONS {
+                deadline += started.elapsed();
+                extended += 1;
+            }
             if pin.is_some() {
                 if !retryable(kind, &st) || matches!(wire, WireError::NoLeader { .. }) {
                     return Err(map_status(&endpoint, &st));
@@ -884,7 +907,7 @@ impl Conn {
                     ..
                 } => {
                     if Instant::now() >= deadline {
-                        return Err(wire.into());
+                        return Err(deadline_error(kind, &endpoint, &st, &self.cfg.retry));
                     }
                     self.switch_to(addr)?;
                     switches += 1;
@@ -921,13 +944,13 @@ impl Conn {
 }
 
 /// The error for a call whose budget ran out on a retryable status: for a
-/// write, `NoLeader` (unless the server itself named a leader: then the
-/// `NotLeader` it sent; or refused transiently: then that refusal); for a
-/// read, the mapped status.
+/// write, `NoLeader` (exit 4 in the CLI), also when the last answer was a
+/// `NotLeader` redirect (issue #410: no leader accepted the write in time,
+/// whichever node answered last), unless it was refused transiently: then
+/// that refusal; for a read, the mapped status.
 fn deadline_error(kind: Kind, endpoint: &str, st: &Status, retry: &RetryConfig) -> StoreError {
     let mapped = map_status(endpoint, st);
     match (kind, mapped) {
-        (Kind::Write, e @ StoreError::NotLeader { .. }) => e,
         (Kind::Write, e) if transient_refusal(kind, st) => e,
         (Kind::Write, e) => {
             tracing::warn!(endpoint, error = %e, "write deadline exhausted");
@@ -1059,6 +1082,17 @@ mod tests {
         assert!(matches!(
             deadline_error(Kind::Read, "h:1", &st, &r),
             StoreError::Storage(ref m) if m.contains("server h:1 unavailable")
+        ));
+        // Issue #410: a redirect still pending when the deadline runs out
+        // is the write deadline too (exit 4), not a bare `NotLeader`.
+        let redirect: Status = graph_proto::WireError::Store(StoreError::NotLeader {
+            leader_id: Some(2),
+            leader_addr: Some("h:2".into()),
+        })
+        .into();
+        assert!(matches!(
+            deadline_error(Kind::Write, "h:1", &redirect, &r),
+            StoreError::NoLeader { .. }
         ));
     }
 
