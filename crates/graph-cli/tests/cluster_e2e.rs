@@ -2272,9 +2272,11 @@ fn measure_scale_growing() {
                 };
                 let mut li = find_leader();
                 let t = Instant::now();
-                // A leader change mid-ingest fails that unit's `index`
-                // (#108 finding): retry the unit through the new leader.
-                // Files already stored are skipped; the time lost stays in.
+                // The client rides out a leader change mid-ingest itself
+                // (#410); only a write deadline (exit 4: no leader for that
+                // long) is retried here, through the new leader. Files
+                // already stored are skipped; the time lost stays in. Any
+                // other failure fails the run.
                 for (org, unit) in new {
                     let repo = unit.trim_matches('/').replace(['/', '\\'], ".");
                     let dir = root.join(unit);
@@ -2295,6 +2297,12 @@ fn measure_scale_growing() {
                         if o.status.success() {
                             break;
                         }
+                        assert_eq!(
+                            o.status.code(),
+                            Some(4),
+                            "{repo}: index failed: {}",
+                            text(&o.stderr)
+                        );
                         println!(
                             "3-node index retry: {repo} attempt {tries} failed: {}",
                             text(&o.stderr).lines().last().unwrap_or("")

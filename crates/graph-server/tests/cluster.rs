@@ -3818,3 +3818,203 @@ fn a_run_killed_mid_stream_is_not_recorded() {
         assert!(hash.is_some() && !open, "node {id}");
     }
 }
+
+/// Issue #410: a leader change in the middle of one long `Index` stream
+/// (a multi-entry batch that runs past the client's write deadline) is
+/// retried through the new leader, not failed: the call completes and the
+/// cluster then answers exactly like a fresh embedded index of the same
+/// files (entries committed before the change are skipped on the resend,
+/// by fingerprint).
+///
+/// Deterministic, without depending on machine speed: the leader's apply
+/// of the stream's second entry is held (`testing_apply_gate`) until a
+/// transfer has begun, so the stream is always mid-way when leadership
+/// moves, and the transfer starts only once the call has outlived its
+/// write deadline. The transfer drains the held entry and refuses the
+/// third (`NoLeader`, answered `NotLeader` after progress).
+#[test]
+fn a_leader_change_mid_index_is_retried_through_the_new_leader() {
+    let _w = watchdog(
+        "a_leader_change_mid_index_is_retried_through_the_new_leader",
+        TEST_LIMIT,
+    );
+    // The node whose apply is held (0: none yet), the index above which it
+    // is held, and the old leader's `transferring` flag that releases it.
+    let held_node = Arc::new(AtomicU64::new(0));
+    let held_above = Arc::new(AtomicU64::new(u64::MAX));
+    let release: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
+    let mut tb = {
+        let (held_node, held_above, release) = (
+            Arc::clone(&held_node),
+            Arc::clone(&held_above),
+            Arc::clone(&release),
+        );
+        ClusterTestbed::with_config(3, exts(), move |id, c| {
+            let (held_node, held_above, release) = (
+                Arc::clone(&held_node),
+                Arc::clone(&held_above),
+                Arc::clone(&release),
+            );
+            c.testing_apply_gate = Some(Arc::new(move |index| {
+                if held_node.load(Ordering::SeqCst) != id
+                    || index <= held_above.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                // Never hang a run: give up after a minute.
+                let limit = Instant::now() + Duration::from_secs(60);
+                while Instant::now() < limit {
+                    let flag = release.lock().unwrap().clone();
+                    // Released by the transfer, or by the test disarming it.
+                    if flag.is_some_and(|f| f.load(Ordering::SeqCst))
+                        || held_node.load(Ordering::SeqCst) != id
+                    {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }));
+        })
+    };
+    tb.form();
+    let old = tb.leader();
+    let to = tb.ids().into_iter().find(|&i| i != old).unwrap();
+    // Three files of just over 4 MiB, mostly blank (one function each, so
+    // extraction stays cheap): each is a Raft entry of its own.
+    let files: Vec<(String, Vec<u8>)> = (0..3)
+        .map(|n| {
+            let mut s = format!("function g{n}(a) {{ return a + {n}; }}\n");
+            s.push_str(&" ".repeat((4 << 20) + 65536));
+            s.push('\n');
+            (format!("src/big{n}.js"), s.into_bytes())
+        })
+        .collect();
+    assert!(
+        2 * files[0].1.len() > graph_proto::RAFT_ENTRY_MAX_BYTES,
+        "one entry per file"
+    );
+    // A client of the leader only. Back-offs stay well inside the deadline,
+    // which itself outlasts the transfer's leader lease, so only the
+    // restart of the deadline (#410) decides the outcome.
+    let deadline = Duration::from_millis(2500);
+    let mut cfg = graph_client::ClientConfig::new(tb.node(old).endpoint());
+    cfg.write_deadline = deadline;
+    cfg.retry.base = Duration::from_millis(10);
+    cfg.retry.cap = Duration::from_millis(50);
+    let c = RemoteStore::connect(cfg).unwrap();
+    let before = tb.node(old).applied_index();
+    *release.lock().unwrap() = Some(Arc::clone(&tb.node(old).raft().unwrap().transferring));
+    // The stream's first entry is `before + 1`: hold the second and on.
+    held_above.store(before + 1, Ordering::SeqCst);
+    held_node.store(old, Ordering::SeqCst);
+    let started = Instant::now();
+    let done = Arc::new(AtomicBool::new(false));
+    let transferred = Arc::new(AtomicBool::new(false));
+    let admin = tb.client(to);
+    let applied_on = {
+        let n = tb.client(old);
+        move || n.admin_status().map(|s| s.applied_index).unwrap_or(0)
+    };
+    let mover = {
+        let done = Arc::clone(&done);
+        let transferred = Arc::clone(&transferred);
+        std::thread::spawn(move || {
+            // The first entry applied (the second is held) and the call
+            // past its deadline: move leadership (through the target).
+            while !done.load(Ordering::SeqCst) {
+                if applied_on() > before && started.elapsed() > deadline {
+                    transferred.store(true, Ordering::SeqCst);
+                    admin.admin_transfer_leader(to).unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+    let batch: Vec<BatchFile<'_>> = files
+        .iter()
+        .map(|(p, b)| BatchFile {
+            path: p,
+            bytes: b,
+            language: None,
+            origin: Some(ORIGIN_DIRECTORY),
+            ..Default::default()
+        })
+        .collect();
+    let r = c.index_batch("o", "r", &batch, IndexOptions::default());
+    done.store(true, Ordering::SeqCst);
+    mover.join().unwrap();
+    held_node.store(0, Ordering::SeqCst);
+    let results = r.unwrap_or_else(|e| panic!("index across a leader change: {e:?}"));
+    assert!(
+        transferred.load(Ordering::SeqCst),
+        "leadership must move during the call ({:?})",
+        started.elapsed()
+    );
+    assert_eq!(results.len(), files.len());
+    for (f, r) in files.iter().zip(&results) {
+        assert!(r.is_ok(), "{}: {r:?}", f.0);
+    }
+    assert_eq!(tb.wait_leader(CLUSTER_WAIT), to, "the new leader");
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    let d = tempfile::tempdir().unwrap();
+    let embedded = oracle(d.path());
+    index_files(embedded.as_ref(), "o", "r", &files);
+    let answers = |s: &dyn StoreRead| {
+        let toks: Vec<_> = files
+            .iter()
+            .map(|(p, _)| {
+                s.file_tokens("o", "r", p).unwrap().map(|v| {
+                    v.into_iter()
+                        .map(|n| (n.name, n.span, n.token_class))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        (summary(s), toks)
+    };
+    let want = answers(embedded.as_ref());
+    for id in tb.ids() {
+        assert!(
+            answers(&tb.client(id)) == want,
+            "node {id} answers differently from a fresh embedded index"
+        );
+    }
+    drop(tb);
+}
+/// Issue #410 review: a minority leader's write, a long attempt that ends
+/// on `NoLeader` once its quorum-loss window passes, never restarts the
+/// write deadline. With a deadline shorter than twice the window (so each
+/// attempt runs at least half the deadline), the write still fails
+/// `NoLeader` within the deadline plus 1.5 windows (plus slack), as
+/// `serve --help`, docs/guide/cluster.md and ADR 0004 D8 promise.
+#[test]
+fn a_minority_leader_write_is_not_extended_past_its_deadline() {
+    let _w = watchdog(
+        "a_minority_leader_write_is_not_extended_past_its_deadline",
+        TEST_LIMIT,
+    );
+    let mut tb = ClusterTestbed::new(3, exts());
+    tb.form();
+    let old = tb.leader();
+    let others: Vec<u64> = tb.ids().into_iter().filter(|i| *i != old).collect();
+    // Both followers killed, as in the review's black-box run.
+    for id in &others {
+        tb.node_mut(*id).kill();
+    }
+    let window = Duration::from_millis(TEST_RAFT.election_max_ms);
+    let deadline = Duration::from_secs(1);
+    assert!(deadline <= window * 2 && window >= deadline / 2);
+    let mut cfg = graph_client::ClientConfig::new(tb.node(old).endpoint());
+    cfg.write_deadline = deadline;
+    let lonely = RemoteStore::connect(cfg).unwrap();
+    let t0 = Instant::now();
+    let r = lonely.index_bytes("o", "r", "lost.rs", b"fn lost() {}", None);
+    let took = t0.elapsed();
+    assert!(
+        matches!(r, Err(StoreError::NoLeader { .. })),
+        "a minority write must fail NoLeader: {r:?}"
+    );
+    let bound = deadline + window.mul_f64(1.5) + Duration::from_millis(1500);
+    assert!(took < bound, "took {took:?}, bound {bound:?}");
+}

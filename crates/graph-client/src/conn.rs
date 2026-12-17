@@ -310,6 +310,32 @@ const TRANSIENT_RETRY_MAX: Duration = Duration::from_millis(250);
 /// election would otherwise ping-pong with no delay).
 const SWITCHES_BEFORE_BACKOFF: u32 = 2;
 
+/// How many times one write's deadline is restarted after a long attempt
+/// that a leader change cut short (issue #410): enough for a long `Index`
+/// stream to ride out several leader changes, not unbounded.
+const MAX_WRITE_EXTENSIONS: u32 = 16;
+
+/// Whether a failed write attempt restarts the write deadline (issue
+/// #410): it ran at least half the deadline and ended on a `NotLeader`
+/// redirect or a detail-less lost connection (the leader stepped down or
+/// died while serving it). Never on `NoLeader` or any other answer.
+fn extends_deadline(
+    kind: Kind,
+    st: &Status,
+    wire: &WireError,
+    took: Duration,
+    budget: Duration,
+) -> bool {
+    if kind != Kind::Write || took < budget / 2 || crate::tls::tls_failure(st).is_some() {
+        return false;
+    }
+    match wire {
+        WireError::NotLeader { .. } => true,
+        WireError::NoLeader { .. } => false,
+        _ => st.details().is_empty() && is_transport_loss(st.code(), st.message()),
+    }
+}
+
 /// The delay before following a `NotLeader` redirect: none for the first
 /// switch in a row, jittered from the second on.
 fn switch_delay(retry: &RetryConfig, consecutive_switches: u32, attempt: u32) -> Duration {
@@ -743,6 +769,11 @@ impl Conn {
     /// resending a write refused transiently (issue #225) to the same
     /// endpoint.
     ///
+    /// A write attempt that ran at least half the write deadline and was
+    /// then cut short by a leader change (a `NotLeader` redirect or a lost
+    /// connection; never `NoLeader`) starts a full deadline again, up to
+    /// `MAX_WRITE_EXTENSIONS` times (issue #410).
+    ///
     /// A write that exhausts its deadline on a retryable error answers
     /// `NoLeader` (exit code 4 in the CLI): no leader accepted it in time,
     /// whether the server was unreachable, lost mid-call or electing. One
@@ -815,10 +846,12 @@ impl Conn {
             Kind::Read => self.cfg.retry.budget,
             Kind::Write => self.cfg.write_deadline,
         };
-        let deadline = Instant::now() + budget;
+        let mut deadline = Instant::now() + budget;
         let mut attempt = 0u32;
         let mut switches = 0u32;
+        let mut extended = 0u32;
         loop {
+            let started = Instant::now();
             let t = pin.clone().unwrap_or_else(|| self.target());
             let endpoint = t.endpoint.clone();
             let epoch = t.epoch;
@@ -878,13 +911,29 @@ impl Conn {
                 attempt += 1;
                 continue;
             }
+            // Issue #410: a long write attempt (at least half the deadline)
+            // that a leader change cut short starts a full deadline again,
+            // so it is resent through the new leader instead of failing on
+            // a deadline it used up while being served (an `Index` stream's
+            // committed entries are skipped on the resend, by fingerprint).
+            // Only after progress was possible: the attempt ended on a
+            // `NotLeader` redirect or a lost connection, never on `NoLeader`
+            // (a minority leader after its quorum-loss window, a failed
+            // forward), so a leaderless cluster still fails on time. At most
+            // `MAX_WRITE_EXTENSIONS` times.
+            if extends_deadline(kind, &st, &wire, started.elapsed(), budget)
+                && extended < MAX_WRITE_EXTENSIONS
+            {
+                deadline = deadline.max(Instant::now() + budget);
+                extended += 1;
+            }
             let delay = match &wire {
                 WireError::NotLeader {
                     leader_addr: Some(addr),
                     ..
                 } => {
                     if Instant::now() >= deadline {
-                        return Err(wire.into());
+                        return Err(deadline_error(kind, &endpoint, &st, &self.cfg.retry));
                     }
                     self.switch_to(addr)?;
                     switches += 1;
@@ -921,13 +970,13 @@ impl Conn {
 }
 
 /// The error for a call whose budget ran out on a retryable status: for a
-/// write, `NoLeader` (unless the server itself named a leader: then the
-/// `NotLeader` it sent; or refused transiently: then that refusal); for a
-/// read, the mapped status.
+/// write, `NoLeader` (exit 4 in the CLI), also when the last answer was a
+/// `NotLeader` redirect (issue #410: no leader accepted the write in time,
+/// whichever node answered last), unless it was refused transiently: then
+/// that refusal; for a read, the mapped status.
 fn deadline_error(kind: Kind, endpoint: &str, st: &Status, retry: &RetryConfig) -> StoreError {
     let mapped = map_status(endpoint, st);
     match (kind, mapped) {
-        (Kind::Write, e @ StoreError::NotLeader { .. }) => e,
         (Kind::Write, e) if transient_refusal(kind, st) => e,
         (Kind::Write, e) => {
             tracing::warn!(endpoint, error = %e, "write deadline exhausted");
@@ -1060,6 +1109,52 @@ mod tests {
             deadline_error(Kind::Read, "h:1", &st, &r),
             StoreError::Storage(ref m) if m.contains("server h:1 unavailable")
         ));
+        // Issue #410: a redirect still pending when the deadline runs out
+        // is the write deadline too (exit 4), not a bare `NotLeader`.
+        let redirect: Status = graph_proto::WireError::Store(StoreError::NotLeader {
+            leader_id: Some(2),
+            leader_addr: Some("h:2".into()),
+        })
+        .into();
+        assert!(matches!(
+            deadline_error(Kind::Write, "h:1", &redirect, &r),
+            StoreError::NoLeader { .. }
+        ));
+    }
+
+    /// Issue #410: only a long write attempt cut short by a leader change
+    /// (a redirect or a lost connection) restarts the deadline; `NoLeader`
+    /// (a minority leader, a failed forward), a fast failure, a read or a
+    /// final error never do.
+    #[test]
+    fn only_a_long_write_cut_short_by_a_leader_change_extends_the_deadline() {
+        let b = Duration::from_secs(2);
+        let long = Duration::from_secs(1);
+        let short = Duration::from_millis(999);
+        let ext =
+            |kind, st: Status, took| extends_deadline(kind, &st, &WireError::from(&st), took, b);
+        let redirect = || -> Status {
+            graph_proto::WireError::Store(StoreError::NotLeader {
+                leader_id: Some(2),
+                leader_addr: Some("h:2".into()),
+            })
+            .into()
+        };
+        let no_leader = || -> Status {
+            graph_proto::WireError::NoLeader {
+                retry_after_ms: 100,
+            }
+            .into()
+        };
+        let lost = || Status::unknown("transport error");
+        assert!(ext(Kind::Write, redirect(), long));
+        assert!(ext(Kind::Write, lost(), long));
+        assert!(!ext(Kind::Write, no_leader(), long), "a minority leader");
+        assert!(!ext(Kind::Write, redirect(), short), "a fast failure");
+        assert!(!ext(Kind::Write, lost(), short), "a fast failure");
+        assert!(!ext(Kind::Read, redirect(), long), "a read");
+        let final_: Status = graph_proto::WireError::Store(StoreError::Rejected("x".into())).into();
+        assert!(!ext(Kind::Write, final_, long));
     }
 
     /// Issue #225: a transient refusal is retried for writes only, and a
