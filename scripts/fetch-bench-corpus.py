@@ -30,7 +30,7 @@ REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file
 # exception) because nothing here is redistributed: repos are fetched to the
 # user's own disk, never checked in.
 LICENSES = {"MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause",
-            "BSD-3-Clause", "PostgreSQL", "ISC", "MPL-2.0"}
+            "BSD-3-Clause", "PostgreSQL", "MPL-2.0"}
 BANNED_OWNERS = {"p47phoenix", "michaelconne"}
 MARKER = "mg-bench-ok"  # .git/mg-bench-ok holds the sha once a checkout completed
 FETCH_TRIES, FETCH_TIMEOUT = 3, 3600

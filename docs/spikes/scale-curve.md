@@ -224,7 +224,7 @@ Measured 2026-12-09 to 2026-12-14 on the same machine. The 26 M - 877 M section 
 - **3-node ingest:** stays at 62-70% of embedded up to the 5 B cap. Not crossed.
 - **Snapshot install vs log replay:** install is 3-4% of replay up to 5 B. Not crossed.
 - **Transient disk:** above 2x at every size, as before (structural).
-- **A single server stops at about 0.9 TB of store on this 4 TB disk** (finding below): the disk guard refuses writes once free space is under one snapshot copy of the store. Up to 10 B the server's store was 1.2-1.9x the embedded DB.
+- **A single server stops at about 0.9 TB of store on this 4 TB disk** (finding below): the disk guard refuses writes once free space is under one snapshot copy of the store. Up to 10 B the server's store was 0.94-1.09x the embedded DB at 0.88-1.80 B, 1.20-1.25x at 3.2-5.2 B and 1.90x at 10 B (the 0.88-5.2 B values are after an explicit snapshot and log purge; the 10 B value is the 1-node status with no snapshot taken, per the caps below).
 
 ### Method
 
@@ -262,7 +262,7 @@ The worst class is the hot-term class-grain search at every point. Snapshot buil
 | snapshot install slower than log replay | no, up to the 5 B cap | install is 3.0-4.0% of replay |
 | transient disk > 2x DB | yes at every size | structural, as in the section above |
 
-**Other trends:** B/token stays at 26-28 (the dictionary keeps amortising even with salted copies). Embedded ingest falls from 0.95 to 0.28 M tokens/s (slope about -0.5); 1-node and 3-node fall about as fast. Log replay grows at a slope of 1.3. Leader working set stays at 8-10 GB; readbench's grows to 2.9 GB. Reopen stays under 40 ms.
+**Other trends:** B/token stays at 26-28 (the dictionary keeps amortising even with salted copies). Embedded ingest falls from 0.95 to 0.28 M tokens/s (slope about -0.4 over the full range, segments -0.03 to -0.74); 1-node and 3-node fall about as fast. Log replay grows at a slope of 1.3. Leader working set stays at 8-10 GB; readbench's grows to 2.9 GB. Reopen stays under 40 ms.
 
 ### Why the 1-node share reaches 92-100%
 
@@ -270,8 +270,8 @@ In #409 the 1-node server ran at about 80% of embedded. Here it reaches 100% at 
 
 ### Findings
 
-- **A single server needs about 2x its store in free disk plus the log.** At 19.8 B the 1-node server's write was refused with `disk full: write refused: 874205982720 bytes free ..., need 878587817985 (--min-free-disk 1 + one snapshot copy of the 878587817984-byte store; the Raft log is 121574764544 bytes)`. The guard works as designed: a copy-mode node must keep room for one snapshot copy. But with a store of 0.88 TB and a 0.12 TB log, a 4 TB disk that also held the embedded DB and source could not take the next write. On top of that, the server's store grew to 1.2-1.9x the embedded DB (505 GB against 266 GB at 10 B), so a single node at about 10-20 B needs 2-3 TB of disk. This is a capacity limit for one node that comes from disk, independent of the query limit, and it is the other reason to shard well below 10 B. Not retried, per the owner.
-- **A leader change makes `index --server` fail ([#410](https://github.com/P47Phoenix/memory-graph/issues/410)).** At about 1.3 B the 3-node ingest saw an election mid-ingest, and the CLI failed the unit with "not the leader" instead of re-routing. The harness now retries the unit through the new leader, with the lost time kept in the total.
+- **A single server needs about 2x its store in free disk plus the log.** At 19.8 B the 1-node server's write was refused with `disk full: write refused: 874205982720 bytes free ..., need 878587817985 (--min-free-disk 1 + one snapshot copy of the 878587817984-byte store; the Raft log is 121574764544 bytes)`. The guard works as designed: a copy-mode node must keep room for one snapshot copy. But with a store of 0.88 TB and a 0.12 TB log, a 4 TB disk that also held the embedded DB and source could not take the next write. On top of that, the server's store was 0.94-1.09x the embedded DB at 0.88-1.80 B, 1.20-1.25x at 3.2-5.2 B and 1.90x at 10 B (the 0.88-5.2 B values are after an explicit snapshot and log purge; the 10 B value is the 1-node status with no snapshot taken, per the caps below), up to 505 GB against 266 GB at 10 B, so a single node at about 10-20 B needs 2-3 TB of disk. This is a capacity limit for one node that comes from disk, independent of the query limit, and it is the other reason to shard well below 10 B. Not retried, per the owner.
+- **A leader change makes `index --server` fail ([#410](https://github.com/P47Phoenix/memory-graph/issues/410)).** At about 1.3 B the 3-node ingest saw an election mid-ingest, and the CLI failed the unit with "not the leader" instead of re-routing. The harness now retries any failed unit up to 5 times, looking up the leader afresh before each attempt, with the lost time kept in the total.
 - **Lost `cluster snapshot` requests ([#408](https://github.com/P47Phoenix/memory-graph/issues/408))** recur at scale. The harness avoids them by timing until a snapshot covers the applied index instead of trusting the server's 600 s wait.
 
 ### Caveats
