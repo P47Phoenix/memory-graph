@@ -310,8 +310,8 @@ const TRANSIENT_RETRY_MAX: Duration = Duration::from_millis(250);
 /// election would otherwise ping-pong with no delay).
 const SWITCHES_BEFORE_BACKOFF: u32 = 2;
 
-/// How many times one write's deadline is extended by the length of an
-/// attempt that ended on a retryable error (issue #410): enough for a long
+/// How many times one write's deadline is restarted after a long attempt
+/// (at least half the deadline) that ended on a retryable error (issue #410): enough for a long
 /// `Index` stream to ride out several leader changes, not unbounded.
 const MAX_WRITE_EXTENSIONS: u32 = 16;
 
@@ -749,9 +749,9 @@ impl Conn {
     /// endpoint.
     ///
     /// The write deadline counts time spent between attempts and in
-    /// attempts that fail fast: an attempt that ran long and then failed
-    /// retryably (a leader change mid-`Index`) adds its own length back,
-    /// up to `MAX_WRITE_EXTENSIONS` times (issue #410).
+    /// attempts that fail fast: an attempt that ran at least half of it
+    /// and then failed retryably (a leader change mid-`Index`) starts a
+    /// full deadline again, up to `MAX_WRITE_EXTENSIONS` times (issue #410).
     ///
     /// A write that exhausts its deadline on a retryable error answers
     /// `NoLeader` (exit code 4 in the CLI): no leader accepted it in time,
@@ -882,11 +882,18 @@ impl Conn {
             // for a leader, not the time a leader spent serving an attempt.
             // A long `Index` stream that a leader change cut short (its
             // committed entries are skipped on the resend, by fingerprint)
-            // gets that attempt's time back, so it is resent through the
-            // new leader instead of failing on a deadline it used up while
-            // being served. Bounded: at most `MAX_WRITE_EXTENSIONS` times.
-            if kind == Kind::Write && retryable(kind, &st) && extended < MAX_WRITE_EXTENSIONS {
-                deadline += started.elapsed();
+            // (an attempt that ran at least half the deadline) starts a full
+            // deadline again, so it is resent through the new leader instead
+            // of failing on a deadline it used up while being served. An
+            // attempt that fails fast never restarts it, so a leaderless
+            // cluster still fails at the deadline. Bounded: at most
+            // `MAX_WRITE_EXTENSIONS` times.
+            if kind == Kind::Write
+                && retryable(kind, &st)
+                && started.elapsed() >= budget / 2
+                && extended < MAX_WRITE_EXTENSIONS
+            {
+                deadline = deadline.max(Instant::now() + budget);
                 extended += 1;
             }
             if pin.is_some() {

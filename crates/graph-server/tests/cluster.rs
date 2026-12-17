@@ -3829,7 +3829,8 @@ fn a_run_killed_mid_stream_is_not_recorded() {
 fn a_leader_change_mid_index_is_retried_through_the_new_leader() {
     let _w = watchdog(
         "a_leader_change_mid_index_is_retried_through_the_new_leader",
-        TEST_LIMIT,
+        // Two multi-entry streams plus an embedded oracle, in a debug build.
+        TEST_LIMIT * 2,
     );
     let mut tb = ClusterTestbed::new(3, exts());
     tb.form();
