@@ -36,9 +36,13 @@ use tokio_stream::wrappers::ReceiverStream;
 /// How long a TLS handshake may take before the connection is dropped.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Handshakes in flight at once, over every TLS listener of a node; a
-/// connection over the cap is closed at once (`reason="overload"`), so
-/// idle sockets cannot pile up tasks without bound.
+/// Handshakes in flight at once on each TLS listener of a node (#403):
+/// the gRPC port (`--listen`, which carries Raft and, before the gRPC
+/// server starts, the start-up health server) and `--mcp-listen` have a
+/// cap each, so idle sockets on one cannot refuse handshakes on the
+/// other. A connection over its listener's cap is closed at once
+/// (`reason="overload"`), so idle sockets cannot pile up tasks without
+/// bound.
 pub const MAX_HANDSHAKES: usize = 1024;
 
 /// Finished handshakes waiting for tonic.
@@ -58,7 +62,7 @@ pub struct TlsConfig {
     pub peer_ca: Option<PathBuf>,
     /// [`HANDSHAKE_TIMEOUT`]; shorter in tests.
     pub handshake_timeout: Duration,
-    /// [`MAX_HANDSHAKES`]; smaller in tests.
+    /// [`MAX_HANDSHAKES`], per listener; smaller in tests.
     pub max_handshakes: usize,
 }
 
@@ -118,7 +122,10 @@ pub struct NodeTls {
     /// peers, and does not reload a trust it never uses).
     peer: Option<Source<Arc<rustls::ClientConfig>>>,
     failures: [AtomicU64; FAILURE_REASONS.len()],
-    handshakes: Arc<tokio::sync::Semaphore>,
+    /// The handshake cap of the gRPC port (ALPN h2) and of the MCP
+    /// listener (ALPN http/1.1): one each, [`MAX_HANDSHAKES`].
+    grpc_handshakes: Arc<tokio::sync::Semaphore>,
+    http1_handshakes: Arc<tokio::sync::Semaphore>,
     timeout: Duration,
 }
 
@@ -251,7 +258,8 @@ impl NodeTls {
             server,
             peer,
             failures: Default::default(),
-            handshakes: Arc::new(tokio::sync::Semaphore::new(cfg.max_handshakes)),
+            grpc_handshakes: Arc::new(tokio::sync::Semaphore::new(cfg.max_handshakes)),
+            http1_handshakes: Arc::new(tokio::sync::Semaphore::new(cfg.max_handshakes)),
             timeout: cfg.handshake_timeout,
         });
         if let Some(w) = ctls::expiry_warning(me.server.current().not_after, SystemTime::now()) {
@@ -329,7 +337,11 @@ pub(crate) async fn handshake(
     tcp: TcpStream,
 ) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
     let peer = tcp.peer_addr().ok();
-    let Ok(_permit) = Arc::clone(&tls.handshakes).try_acquire_owned() else {
+    let cap = match alpn {
+        Alpn::H2 => &tls.grpc_handshakes,
+        Alpn::Http1 => &tls.http1_handshakes,
+    };
+    let Ok(_permit) = Arc::clone(cap).try_acquire_owned() else {
         tracing::debug!(?peer, "too many TLS handshakes in flight; closing");
         tls.note_failure("overload");
         return None;

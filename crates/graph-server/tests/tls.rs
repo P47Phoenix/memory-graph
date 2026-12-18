@@ -309,3 +309,43 @@ fn mcp_is_served_over_https_with_the_same_certificate() {
         String::from_utf8_lossy(&buf)
     );
 }
+
+/// Each TLS listener has its own handshake cap (#403): idle sockets that
+/// fill the MCP listener's cap do not refuse a handshake on the gRPC port
+/// (which also carries Raft).
+#[test]
+fn a_full_mcp_handshake_cap_does_not_block_grpc() {
+    let d = tempfile::tempdir().unwrap();
+    let ts = TestServer::try_start_with(&d.path().join("g.redb"), vec![], |cfg| {
+        let mut tls = TlsConfig::new(cert("server-p256"), key("server-p256"));
+        tls.max_handshakes = 2;
+        tls.handshake_timeout = Duration::from_secs(60);
+        cfg.tls = Some(tls);
+        cfg.mcp = Some(graph_server::mcp::McpConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+        ));
+    })
+    .unwrap();
+    let mcp = ts.running().unwrap().mcp_addr.expect("mcp bound");
+    let count = |r: &str| {
+        let f = ts.running().unwrap().auth().tls_failure_counts();
+        f.iter().find(|(k, _)| *k == r).unwrap().1
+    };
+    // Silent sockets: they hold the MCP cap (for the 60 s timeout).
+    let silent: Vec<std::net::TcpStream> = (0..6)
+        .map(|_| std::net::TcpStream::connect(mcp).unwrap())
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while count("overload") < 4 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // 6 sockets, a cap of 2: 4 refused, 2 hold the cap.
+    assert_eq!(count("overload"), 4, "the MCP cap is full");
+    let before = count("overload");
+    client(&ts, trusting("ca-p256"))
+        .expect("a gRPC handshake while the MCP cap is full")
+        .describe(None, None)
+        .unwrap();
+    assert_eq!(count("overload"), before, "no gRPC connection was refused");
+    drop(silent);
+}
