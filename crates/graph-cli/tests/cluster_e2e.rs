@@ -1394,9 +1394,9 @@ fn measure_replication_at_scale() {
     );
     let t = Instant::now();
     let snap = if real {
-        // #108 finding: a `cluster snapshot` that lands during an automatic
-        // build can time out (the in-flight build ends below the applied
-        // index and the policy's back-off delays the next one). Retry, and
+        // A `cluster snapshot` that lands during an automatic build waits
+        // for it and then builds again (#408), so at 877 M tokens (510 s a
+        // build) the two can outlast the server's 600 s wait. Retry, and
         // time the attempt that succeeded.
         let mut attempt = 0;
         loop {
@@ -2156,8 +2156,9 @@ fn measure_scale_growing() {
                     let t = Instant::now();
                     let mut attempt = 0;
                     // The explicit snapshot can outlast the server's 600 s
-                    // wait (and #408): keep asking until one covers the
-                    // applied index; time from the first request.
+                    // wait at this scale (one build alone can take that long):
+                    // keep asking until one covers the applied index; time
+                    // from the first request.
                     loop {
                         attempt += 1;
                         let mut child = cmd()

@@ -1321,14 +1321,28 @@ impl RaftNode {
     /// A build that fails while this waits answers its error at once (a
     /// full disk as `disk full ...`, `RESOURCE_EXHAUSTED` on the wire), not a
     /// timeout (issues #330, #331).
+    ///
+    /// openraft ignores a trigger while a build runs, so a request that
+    /// lands during an automatic build would be answered by that build,
+    /// which may end below `applied`. Then this triggers a fresh build itself
+    /// as soon as no build runs (single flight), after the disk guard again
+    /// (a refusal answers at once), and not after the policy's back-off or
+    /// duty floor: an explicit request is not throttled by the automatic
+    /// policy (issue #408).
+    ///
+    /// The grace before building again (`EXPLICIT_REBUILD_GRACE`, 200 ms) is
+    /// a heuristic for openraft publishing a just-finished snapshot into its
+    /// metrics: on a busy node that takes longer, this can start a redundant
+    /// build, correct but costly (a full copy in copy mode).
     pub async fn snapshot_now(&self, timeout: Duration) -> Result<(u64, u64), StoreError> {
-        // A reference build writes no copy (ADR 0014): no guard.
-        if self.snapshots.mode() == SnapshotMode::Copy {
-            self.disk.check_snapshot()?;
-        }
         let applied = self.metrics().last_applied.map_or(0, |l| l.index);
         let before = self.snapshots.build_state();
-        self.raft.trigger().snapshot().await.map_err(fatal)?;
+        self.trigger_explicit_build().await?;
+        // The build counters when this last triggered one.
+        let mut triggered = before.clone();
+        let mut triggered_at = tokio::time::Instant::now();
+        // When this first saw a build end since that trigger.
+        let mut ended_at: Option<tokio::time::Instant> = None;
         let deadline = tokio::time::Instant::now() + timeout;
         let mut rx = self.raft.metrics();
         loop {
@@ -1356,6 +1370,39 @@ impl RaftNode {
                      shutdown); try again",
                 ));
             }
+            // No build runs and no snapshot covers `applied`, yet a build
+            // ended since the last trigger (one that was running when
+            // asked, below `applied`) or none started after it (openraft
+            // ignored it: it came while openraft was still finishing a
+            // build). After a grace for openraft to publish or start, build
+            // again: the policy's back-off does not apply here.
+            if !now.running() {
+                let since = if now.finished > triggered.finished {
+                    Some(*ended_at.get_or_insert_with(tokio::time::Instant::now))
+                } else if now.started == triggered.started {
+                    Some(triggered_at)
+                } else {
+                    None
+                };
+                if since.is_some_and(|t| t.elapsed() >= EXPLICIT_REBUILD_GRACE) {
+                    if now.finished > triggered.finished {
+                        tracing::info!(
+                            applied,
+                            "cluster snapshot: the build ended below the requested index; \
+                             building again"
+                        );
+                    } else {
+                        tracing::debug!(
+                            applied,
+                            "cluster snapshot: no build started after the trigger; triggering again"
+                        );
+                    }
+                    triggered = now.clone();
+                    triggered_at = tokio::time::Instant::now();
+                    ended_at = None;
+                    self.trigger_explicit_build().await?;
+                }
+            }
             if tokio::time::Instant::now() >= deadline {
                 return Err(fatal(format!(
                     "waiting for the snapshot: no snapshot at or above {applied} after {timeout:?}"
@@ -1366,6 +1413,16 @@ impl RaftNode {
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
         }
+    }
+
+    /// The disk guard (a copy build only; a reference writes no copy, ADR
+    /// 0014), then openraft's trigger: what `cluster snapshot` does before
+    /// each build it asks for.
+    async fn trigger_explicit_build(&self) -> Result<(), StoreError> {
+        if self.snapshots.mode() == SnapshotMode::Copy {
+            self.disk.check_snapshot()?;
+        }
+        self.raft.trigger().snapshot().await.map_err(fatal)
     }
 
     /// Purge the log up to the current snapshot, keeping
@@ -2001,6 +2058,10 @@ pub const SNAPSHOT_FAILURES_LOUD: u32 = 3;
 /// A successful build that took at least this long makes the next one wait
 /// as long as it took (the duty floor; issue #331).
 pub const DUTY_FLOOR_MIN: Duration = Duration::from_secs(5);
+
+/// How long `cluster snapshot` gives openraft to publish a build that just
+/// ended before it builds again (issue #408).
+const EXPLICIT_REBUILD_GRACE: Duration = Duration::from_millis(200);
 
 /// Start-up repair of a crash between a snapshot install's store swap and
 /// the promotion of the received file to the current snapshot (ADR 0004

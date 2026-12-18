@@ -3088,6 +3088,142 @@ fn snapshot_now_answers_a_failed_build_at_once() {
     assert!(index > 0);
 }
 
+/// Issue #408: `cluster snapshot` asked while an automatic build runs is
+/// not answered by that build alone. It ends below the requested index and
+/// (having taken longer than `DUTY_FLOOR_MIN`) makes the policy wait as
+/// long again; the explicit request builds again as soon as it ends,
+/// without that wait, and answers a snapshot at or above its index.
+#[test]
+fn snapshot_now_builds_again_after_an_automatic_build_below_its_index() {
+    let _w = watchdog(
+        "snapshot_now_builds_again_after_an_automatic_build_below_its_index",
+        TEST_LIMIT,
+    );
+    // Longer than DUTY_FLOOR_MIN (5 s), so the policy backs off as long.
+    const PARK: Duration = Duration::from_secs(8);
+    let tb = ClusterTestbed::with_config(1, exts(), |_, c| {
+        c.raft = Some(recovery_raft());
+    });
+    let node = tb.node(1).raft().unwrap().clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    node.snapshots
+        .set_build_hook(Some(Arc::new(move |_: &Path| {
+            // Only the first (automatic) build is slow.
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                std::thread::sleep(PARK);
+            }
+            Ok(())
+        })));
+    let c = tb.client(1);
+    let mut files = 0;
+    let mut write = |n: usize| {
+        for _ in 0..n {
+            let f = small_file(files);
+            c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+            files += 1;
+        }
+    };
+    write(6);
+    entered_rx
+        .recv_timeout(CLUSTER_WAIT)
+        .expect("the automatic build started");
+    let entered = Instant::now();
+    let parked_at = node.metrics().last_applied.unwrap().index;
+    write(3);
+    let applied = node.metrics().last_applied.unwrap().index;
+    assert!(applied > parked_at, "{applied} > {parked_at}");
+    assert!(node.snapshots.build_state().running());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // Before the fix the next build started only after the policy's wait,
+    // at the earliest 2 x PARK after the automatic build began.
+    let (index, _) = rt
+        .block_on(node.snapshot_now(PARK + Duration::from_secs(4)))
+        .expect("a snapshot at or above the requested index");
+    let took = entered.elapsed();
+    assert!(index >= applied, "{index} >= {applied}");
+    assert!(took < PARK * 2, "{took:?}");
+    let st = node.snapshots.build_state();
+    assert!(st.finished >= 2 && st.failed == 0, "{st:?}");
+    node.snapshots.set_build_hook(None);
+}
+
+/// Issue #408: when the build `cluster snapshot` waited on ends below its
+/// index and the disk guard now refuses another, it answers that refusal
+/// at once, not after its timeout.
+#[test]
+fn snapshot_now_answers_a_refused_rebuild_at_once() {
+    let _w = watchdog("snapshot_now_answers_a_refused_rebuild_at_once", TEST_LIMIT);
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let f2 = Arc::clone(&free);
+    let f_hook = Arc::clone(&free);
+    let tb = ClusterTestbed::with_config(1, exts(), move |_, c| {
+        c.raft = Some(recovery_raft());
+        let f = Arc::clone(&f2);
+        c.min_free_disk = 0;
+        c.free_space_probe = Some(Arc::new(move |_| Some(f.load(Ordering::SeqCst))));
+    });
+    let node = tb.node(1).raft().unwrap().clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    // The automatic build parks until the test has asked (the request has
+    // passed the disk guard), then fills the volume before it ends: the
+    // order is fixed by the signal, not by wall-clock time.
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    node.snapshots
+        .set_build_hook(Some(Arc::new(move |_: &Path| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                go_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(CLUSTER_WAIT)
+                    .expect("the test asked for a snapshot");
+                f_hook.store(1, Ordering::SeqCst);
+            }
+            Ok(())
+        })));
+    let c = tb.client(1);
+    for i in 0..9 {
+        let f = small_file(i);
+        c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+        if i == 5 {
+            entered_rx
+                .recv_timeout(CLUSTER_WAIT)
+                .expect("the automatic build started");
+        }
+    }
+    assert!(node.snapshots.build_state().running());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let t = Instant::now();
+    let e = rt
+        .block_on(async {
+            let ask = node.snapshot_now(CLUSTER_WAIT);
+            // `biased`: `ask` is polled first, and its first poll runs the
+            // disk guard before it awaits; only then is the parked build
+            // released, and it fills the volume before it ends.
+            let release = async {
+                go_tx.send(()).unwrap();
+                std::future::pending::<()>().await
+            };
+            tokio::select! { biased; r = ask => r, _ = release => unreachable!() }
+        })
+        .expect_err("the rebuild was refused");
+    assert_eq!(free.load(Ordering::SeqCst), 1);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    let msg = e.to_string();
+    assert!(graph_proto::error::is_disk_full(&msg), "{msg}");
+    node.snapshots.set_build_hook(None);
+}
+
 /// Issue #341: [`recovery_raft`], except that the leader (node 1) keeps 20
 /// entries below its snapshot, so a follower that is merely slow (a loaded
 /// CI host) is caught up from the log, not by a snapshot: the test decides
