@@ -117,6 +117,7 @@ flowchart TD
     PROTO --> STORE
     MCP --> STORE
     CLI --> STORE
+    CLI --> AUTHZ
     SERVER --> STORE
     STORE --> CORE
     LANG --> CORE
@@ -156,7 +157,7 @@ The fingerprint is a SHA-256 of the source bytes, the language, `Extractor::vers
 
 ## 6. Directory index: fingerprint skip and chunked commits
 
-**Built.** `memory-graph index <dir>` walks the tree and streams files into `Store::index_batch` with language `None`. A large batch is committed in chunks (default every 64 MiB of source, `--chunk-bytes`); each file is replaced atomically inside one chunk. While a chunked batch is open, the `open_batch` table names its org and repo, so `describe` can report the repo as in progress, and a crash leaves the marker behind until the next run finishes the repo. There is no repo-level atomic visibility: a reader between chunks sees some files new and some old.
+**Built.** `memory-graph index <dir>` walks the tree and streams files into `Store::index_batch` with language `None`. A large batch is committed in chunks (default every 64 MiB of source, `--chunk-bytes`); each file is replaced atomically inside one chunk. While a batch is open (every index_batch, chunked or not), the `open_batch` table names its org and repo, so `describe` can report the repo as in progress, and a crash leaves the marker behind until the next run finishes the repo. There is no repo-level atomic visibility: a reader between chunks sees some files new and some old.
 
 ```mermaid
 sequenceDiagram
@@ -269,7 +270,7 @@ Raft snapshots are a different thing (diagram 10): a server's point-in-time copy
 flowchart LR
     subgraph CLIENTS["Clients"]
         C1["memory-graph --server host:port (RemoteStore)"]
-        C2["MCP client: memory-graph mcp (stdio) or serve --mcp-listen (HTTP)"]
+        C2["MCP client over HTTP: serve --mcp-listen (memory-graph mcp over stdio is a local process: embedded, or a RemoteStore like the line above)"]
     end
     subgraph NODE["serve node"]
         TLSL["TLS (optional, ADR 0016)"]
