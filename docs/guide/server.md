@@ -118,7 +118,7 @@ memory-graph --server https://10.0.0.5:7443 --tls-ca ca.crt --tls-server-name mg
 ```
 
 - **Server flags.** `--tls-cert` (the chain, leaf first, PEM) and `--tls-key` (PKCS#8 or SEC1 PEM) go together. `--tls-client-ca <pem>` additionally requires a client certificate signed by that CA (mTLS); a client certificate does not identify a principal, tokens still do (ADR 0012). The same certificate serves gRPC, `grpc.health.v1` and `--mcp-listen` (HTTPS); `--metrics-listen` stays plaintext, bind it to loopback.
-- **Handshakes.** Each runs in its own task with a 10 s limit, at most 1024 at once per node; a connection over that is closed at once (`mg_tls_handshake_failures_total{reason="overload"}`).
+- **Handshakes.** Each runs in its own task with a 10 s limit, at most 1024 at once on each TLS listener (the gRPC port and `--mcp-listen` have a cap each, so idle sockets on one do not refuse handshakes on the other); a connection over that is closed at once (`mg_tls_handshake_failures_total{reason="overload"}`).
 - **Keys.** ECDSA P-256 / P-384 or Ed25519 (RSA certificates in a CA file are skipped with a warning). RSA is refused at start, as are a key that does not match the certificate and an expired certificate; a certificate that expires within 30 days is a warning. Make one with openssl:
 
   ```sh
