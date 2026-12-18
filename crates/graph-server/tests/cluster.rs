@@ -3158,9 +3158,9 @@ fn snapshot_now_builds_again_after_an_automatic_build_below_its_index() {
 #[test]
 fn snapshot_now_answers_a_refused_rebuild_at_once() {
     let _w = watchdog("snapshot_now_answers_a_refused_rebuild_at_once", TEST_LIMIT);
-    const PARK: Duration = Duration::from_secs(2);
     let free = Arc::new(AtomicU64::new(u64::MAX));
     let f2 = Arc::clone(&free);
+    let f_hook = Arc::clone(&free);
     let tb = ClusterTestbed::with_config(1, exts(), move |_, c| {
         c.raft = Some(recovery_raft());
         let f = Arc::clone(&f2);
@@ -3170,11 +3170,21 @@ fn snapshot_now_answers_a_refused_rebuild_at_once() {
     let node = tb.node(1).raft().unwrap().clone();
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
     let entered_tx = Mutex::new(Some(entered_tx));
+    // The automatic build parks until the test has asked (the request has
+    // passed the disk guard), then fills the volume before it ends: the
+    // order is fixed by the signal, not by wall-clock time.
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
     node.snapshots
         .set_build_hook(Some(Arc::new(move |_: &Path| {
             if let Some(tx) = entered_tx.lock().unwrap().take() {
                 let _ = tx.send(());
-                std::thread::sleep(PARK);
+                go_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(CLUSTER_WAIT)
+                    .expect("the test asked for a snapshot");
+                f_hook.store(1, Ordering::SeqCst);
             }
             Ok(())
         })));
@@ -3197,21 +3207,18 @@ fn snapshot_now_answers_a_refused_rebuild_at_once() {
     let e = rt
         .block_on(async {
             let ask = node.snapshot_now(CLUSTER_WAIT);
-            // The request passed the guard; the volume fills up before the
-            // parked build ends.
-            let fill = async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                free.store(1, Ordering::SeqCst);
+            // `biased`: `ask` is polled first, and its first poll runs the
+            // disk guard before it awaits; only then is the parked build
+            // released, and it fills the volume before it ends.
+            let release = async {
+                go_tx.send(()).unwrap();
                 std::future::pending::<()>().await
             };
-            tokio::select! { r = ask => r, _ = fill => unreachable!() }
+            tokio::select! { biased; r = ask => r, _ = release => unreachable!() }
         })
         .expect_err("the rebuild was refused");
-    assert!(
-        t.elapsed() < PARK + Duration::from_secs(5),
-        "{:?}",
-        t.elapsed()
-    );
+    assert_eq!(free.load(Ordering::SeqCst), 1);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     let msg = e.to_string();
     assert!(graph_proto::error::is_disk_full(&msg), "{msg}");
     node.snapshots.set_build_hook(None);

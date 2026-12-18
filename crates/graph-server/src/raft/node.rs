@@ -1329,6 +1329,11 @@ impl RaftNode {
     /// (a refusal answers at once), and not after the policy's back-off or
     /// duty floor: an explicit request is not throttled by the automatic
     /// policy (issue #408).
+    ///
+    /// The grace before building again (`EXPLICIT_REBUILD_GRACE`, 200 ms) is
+    /// a heuristic for openraft publishing a just-finished snapshot into its
+    /// metrics: on a busy node that takes longer, this can start a redundant
+    /// build, correct but costly (a full copy in copy mode).
     pub async fn snapshot_now(&self, timeout: Duration) -> Result<(u64, u64), StoreError> {
         let applied = self.metrics().last_applied.map_or(0, |l| l.index);
         let before = self.snapshots.build_state();
@@ -1380,10 +1385,18 @@ impl RaftNode {
                     None
                 };
                 if since.is_some_and(|t| t.elapsed() >= EXPLICIT_REBUILD_GRACE) {
-                    tracing::info!(
-                        applied,
-                        "cluster snapshot: no build covers the requested index; building again"
-                    );
+                    if now.finished > triggered.finished {
+                        tracing::info!(
+                            applied,
+                            "cluster snapshot: the build ended below the requested index; \
+                             building again"
+                        );
+                    } else {
+                        tracing::debug!(
+                            applied,
+                            "cluster snapshot: no build started after the trigger; triggering again"
+                        );
+                    }
                     triggered = now.clone();
                     triggered_at = tokio::time::Instant::now();
                     ended_at = None;
