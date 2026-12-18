@@ -204,7 +204,44 @@ The corpus has grown since September (31 repos, one `index` process each), so it
 
 **Caveats.** `generate_tree` draws from about 24 words, so the dictionary stays tiny and real source would intern more strings. All three nodes share one NVMe and one CPU: this is the worst case for the "apply under contention" effect, and separate disks or machines (issue #319 item 1) would likely shrink the 3-node minus 1-node delta. The Defender exclusion covered the scratch dir only for these runs; earlier sections ran with Defender on. `mg_apply_duration_seconds` times the apply call; time an entry waits for apply is not in it.
 
-**Conclusion.** The three-node gap grows in the state-machine apply, not in the Raft log append or the follower fsync. The apply already exceeds embedded ingest on a single node, and sharing one disk and CPU with two more appliers adds roughly 10% to it at 50 M. Faster apply is the lever, if the margin ever matters; the log path is not.
+**Conclusion.** The three-node gap grows in the state-machine apply, not in the Raft log append or the follower fsync. The apply already exceeds embedded ingest on a single node, and sharing one disk and CPU with two more appliers adds roughly 10% to it at 50 M. Faster apply is the lever, if the margin ever matters; the log path is not. Issue #406 followed it up (next section).
+
+### Apply profile (#406) [M]
+
+Date 2026-12-18. Branch `perf/406-apply` from `86c1c51`, the same machine and disk as above (Ryzen 9 7950X, one NVMe `D:`), `--release`, runs back to back. Defender was on (no exclusion), so absolute times are a little higher than in the #319 section.
+
+**Method.** `MG_PROFILE_RAFT=1` now also splits every `IndexChunk` apply into three counters: decode (the log command bytes to a message), prepare (`Store::prepare` of every file: decode, parse, tokenize, lay out the v2 stream) and store commit (`index_prepared_marked`: the one marked transaction, fsync included). They are exported as `mg_apply_decode_seconds_total`, `mg_apply_prepare_seconds_total`, `mg_apply_commit_seconds_total` and `mg_apply_index_chunks_total`, under the same switch and with the same "not part of the metric contract" rule as the append timers. `measure_replication_at_scale` prints them next to the apply sum.
+
+```sh
+MG_PROFILE_RAFT=1 MG_SCALE_TOKENS=10000000 cargo test --release -p graph-cli --test cluster_e2e measure_replication_at_scale -- --ignored --nocapture
+```
+
+**Where the apply time went (before, 10 M, node 1, three runs).**
+
+| run | embedded | 1-node (share) | 1-node apply | decode | prepare | store commit | 3-node (share) | 3-node leader apply (prepare / commit) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 10.847 s | 13.550 s (80%) | 12.340 s | 0.012 | 3.996 | 8.325 | 14.433 s (75%) | 13.203 s (4.247 / 8.934) |
+| 2 | 11.157 s | 13.804 s (81%) | 12.703 s | 0.011 | 4.091 | 8.594 | 15.203 s (73%) | 13.815 s (4.353 / 9.437) |
+| 3 | 10.984 s | 13.674 s (80%) | 12.452 s | 0.011 | 4.016 | 8.417 | 14.675 s (75%) | 13.366 s (4.197 / 9.149) |
+
+**Reading it.**
+- Decoding the log command is free (about 0.01 s; the bytes are already a protobuf message).
+- A third of the apply (4.0 s of 12.4 s) was the prepare: every node parses the files of each entry itself (by design: ADR 0015 D3, each node records its own extractors hash), and `apply_command` did it on one thread, file after file, before the entry's transaction. The embedded ingest parses on every core and overlaps that with its single writer, so it never pays the parse on the critical path.
+- The store commit (8.3-8.6 s, one transaction per entry of up to 8 MiB, so a few dozen commits and fsyncs in all) is the rest. It is below the whole embedded ingest (10.3-11.2 s), whose writer does the same commits; per-entry fsync is not the lever at this entry size.
+
+**Fix (Phase 2).** `apply_command` now prepares an `IndexChunk`'s files on up to `available_parallelism()` scoped threads (`prepare_chunk`, with the extractor stack size, #245), then commits them in the same single marked transaction as before. Each file is prepared exactly as before (`Store::prepare`, its fingerprint pre-check against the store as it was before the entry's commit), results are kept in file order and the first error in file order is returned, so the outcome, a refusal included, is identical on every replica and for any thread count (unit test `a_parallel_prepare_matches_the_serial_one`, 1/2/8/64 threads, a duplicate path, two bad files). Nothing on disk, on the wire, in the `LogCommand` or in the Raft durability changes; the `raft_sm` marker, failpoints and the disk-stall retry are untouched (a retried entry re-prepares, as before).
+
+**After (10 M, three runs).**
+
+| run | embedded | 1-node (share) | 1-node apply | decode | prepare | store commit | 3-node (share) | 3-node leader apply (prepare / commit) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 10.905 s | 10.418 s (105%) | 9.226 s | 0.012 | 0.795 | 8.412 | 11.700 s (93%) | 10.389 s (1.101 / 9.265) |
+| 2 | 10.567 s | 10.546 s (100%) | 9.286 s | 0.012 | 0.756 | 8.512 | 11.575 s (91%) | 10.394 s (1.126 / 9.245) |
+| 3 | 10.295 s | 10.424 s (99%) | 9.323 s | 0.012 | 0.781 | 8.523 | 11.690 s (88%) | 10.401 s (1.138 / 9.240) |
+
+Means: the 1-node share goes from 80% to 101% of embedded (ingest 13.68 s to 10.46 s), the 3-node share from 74% to 91% (14.77 s to 11.66 s), and the 1-node apply from 12.50 s to 9.28 s. Prepare drops from 4.03 s to 0.78 s (1.1 s on three nodes, which share the 16 cores); the store commit is unchanged.
+
+**What is left.** The apply is now the store commit (about 90% of it). Further gains would need the commit to overlap the next entry's prepare (pipelining applies, which openraft hands to the state machine one batch at a time and the leader's `index_here` proposes one entry at a time), or fewer, larger transactions across entries (several entries in one redb transaction, which changes the per-entry exactly-once unit and would want an ADR note). Neither is needed for D5: the 3-node margin to the trigger is now about 41 points at 10 M. The caveats of the #319 section apply (generated source with a tiny dictionary; all nodes on one disk and CPU; `mg_apply_duration_seconds` excludes the time an entry waits for apply). 50 M was not re-measured.
 
 ### Soak (60 minutes) [M]
 
