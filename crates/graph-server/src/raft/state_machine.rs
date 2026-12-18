@@ -582,7 +582,7 @@ fn prepare_chunk(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut slots: Vec<Option<Result<graph_store::PreparedFile, StoreError>>> =
         (0..c.files.len()).map(|_| None).collect();
-    std::thread::scope(|sc| -> Result<(), StoreError> {
+    let started = std::thread::scope(|sc| {
         let (one, next) = (&one, &next);
         let mut handles = Vec::with_capacity(threads);
         for k in 0..threads {
@@ -597,17 +597,19 @@ fn prepare_chunk(
                         done.push((i, one(f)));
                     }
                     done
-                })
-                .map_err(|e| StoreError::Storage(format!("apply: start a prepare thread: {e}")));
+                });
             match h {
                 Ok(h) => handles.push(h),
-                // The threads already started finish the work.
-                Err(e) if !handles.is_empty() => {
-                    tracing::warn!(error = %e, "apply: fewer prepare threads");
+                // Not a reason to stop the node: the threads already
+                // started finish the work, or with none, the caller does.
+                Err(e) => {
+                    tracing::warn!(error = %e, started = handles.len(), "apply: fewer prepare threads");
                     break;
                 }
-                Err(e) => return Err(e),
             }
+        }
+        if handles.is_empty() {
+            return false;
         }
         for h in handles {
             let done = h.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
@@ -615,8 +617,11 @@ fn prepare_chunk(
                 slots[i] = Some(r);
             }
         }
-        Ok(())
-    })?;
+        true
+    });
+    if !started {
+        return c.files.iter().map(one).collect();
+    }
     slots
         .into_iter()
         .map(|r| r.expect("every file of the chunk was prepared"))
