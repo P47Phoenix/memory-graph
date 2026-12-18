@@ -2056,22 +2056,39 @@ mod tests {
     /// it signals once it is running, then waits (at most a minute) until
     /// the build is asked to stop.
     fn parked_until_cancelled(snaps: &Arc<SnapshotDir>) -> std::sync::mpsc::Receiver<()> {
+        parked_until_cancelled_signalled(snaps).0
+    }
+
+    /// [`parked_until_cancelled`], also signalling (second receiver) once
+    /// the parked build has seen its cancellation. Issue #417: a test must
+    /// wait on this rather than poll `cancel_requested()`, which is true
+    /// only between the cancel and the build ending; a test thread
+    /// descheduled for longer than that window would never see it.
+    fn parked_until_cancelled_signalled(
+        snaps: &Arc<SnapshotDir>,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Receiver<()>) {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel::<()>();
         let tx = std::sync::Mutex::new(Some(tx));
+        let cancelled_tx = std::sync::Mutex::new(Some(cancelled_tx));
         let weak = Arc::downgrade(snaps);
         snaps.set_build_hook(Some(Arc::new(move |_: &Path| {
             if let Some(tx) = tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
             let until = std::time::Instant::now() + Duration::from_secs(60);
-            while std::time::Instant::now() < until
-                && !weak.upgrade().is_some_and(|s| s.cancel_requested())
-            {
+            while std::time::Instant::now() < until {
+                if weak.upgrade().is_some_and(|s| s.cancel_requested()) {
+                    if let Some(tx) = cancelled_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(())
         })));
-        rx
+        (rx, cancelled_rx)
     }
 
     /// Issue #337: a snapshot install arriving while a build copies the
@@ -2152,7 +2169,7 @@ mod tests {
         let (slot, mut sm) = sm_at(d.path());
         sm.apply(vec![blank(1)]).await.unwrap();
         let snaps = Arc::clone(&sm.snapshots);
-        let entered = parked_until_cancelled(&snaps);
+        let (entered, cancelled) = parked_until_cancelled_signalled(&snaps);
         let build = {
             let (snaps, slot) = (Arc::clone(&snaps), Arc::clone(&slot));
             std::thread::spawn(move || snaps.build(&slot).map(|s| s.meta.last_log_id))
@@ -2182,14 +2199,11 @@ mod tests {
         // Once the compact holds the write lock and has cancelled the build
         // (before #336 it waited for the lock instead and never got here),
         // reads queue behind it only until the build lets go.
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while !snaps.cancel_requested() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the compact never cancelled the build"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // Issue #417: wait for the build itself to report the cancel (it
+        // may end, clearing `cancel_requested()`, before a poll here runs).
+        cancelled
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the compact never cancelled the build");
         for _ in 0..5 {
             let took = read(&slot);
             assert!(took < Duration::from_secs(5), "a read took {took:?}");
