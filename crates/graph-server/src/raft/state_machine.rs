@@ -291,13 +291,11 @@ impl StoreStateMachine {
                     .mark_only(marker, Some(&bytes))
                     .map(|()| LogResponse::Marked)
             }
-            EntryPayload::Normal(req) => match {
+            EntryPayload::Normal(req) => {
                 let t = std::time::Instant::now();
-                req.decode().map(|c| (c, t.elapsed()))
-            } {
-                Ok((cmd, decode)) => Self::apply_command(store, cmd, marker, hash, decode),
-                Err(e) => Err(e),
-            },
+                req.decode()
+                    .and_then(|cmd| Self::apply_command(store, cmd, marker, hash, t.elapsed()))
+            }
         };
         match r {
             Ok(resp) => Ok(resp),
