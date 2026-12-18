@@ -124,6 +124,7 @@ A node started with `--tls-cert` / `--tls-key` serves TLS and dials every peer w
 - **A joiner's TLS mode must match the cluster's.** A plaintext node joining a TLS cluster (or the reverse) fails at once with exit 10, not after the join timeout.
 - **Switching a cluster to TLS (or back) is stop-all, restart-all**: stop every node, restart each with the TLS flags and a CA. The stored addresses stay valid. A rolling switch is not supported (half the nodes could not reach the other half).
 - Certificates are reloaded with the token files, so a renewal needs no restart.
+- Writes, membership changes and a `--join` sent to a TLS follower are forwarded to the leader over TLS, like on a plaintext cluster (tested in process by `graph-server/tests/tls_cluster.rs`: a three-node TLS cluster that replicates, a forwarded write, a learner joining through a follower).
 
 ```sh
 memory-graph serve --data-dir /data --bootstrap --node-id 1 --listen 0.0.0.0:7000 \

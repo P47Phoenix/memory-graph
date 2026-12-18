@@ -236,6 +236,9 @@ pub struct ClusterTestbed {
     plan: FaultPlan,
     /// What [`client`](Self::client) authenticates with (ADR 0012).
     credentials: Option<graph_client::Credentials>,
+    /// What [`client`](Self::client) dials with: `Some` for a cluster
+    /// whose nodes run TLS (`https://`, ADR 0016).
+    client_tls: Option<graph_client::tls::TlsClient>,
     // Last: the directories outlive the nodes.
     _root: tempfile::TempDir,
 }
@@ -315,6 +318,7 @@ impl ClusterTestbed {
             nodes,
             plan,
             credentials: None,
+            client_tls: None,
             _root: root,
         }
     }
@@ -535,7 +539,15 @@ impl ClusterTestbed {
     /// A client of node `id` only (short write deadline). Build it outside
     /// any runtime (the test thread).
     pub fn client(&self, id: NodeId) -> RemoteStore {
-        let mut cfg = ClientConfig::new(self.node(id).endpoint());
+        let endpoint = self.node(id).endpoint();
+        let mut cfg = match &self.client_tls {
+            Some(tls) => {
+                let mut c = ClientConfig::new(format!("https://{endpoint}"));
+                c.tls = Some(tls.clone());
+                c
+            }
+            None => ClientConfig::new(endpoint),
+        };
         cfg.write_deadline = Duration::from_secs(15);
         cfg.credentials = self.credentials.clone();
         RemoteStore::connect(cfg).unwrap_or_else(|e| panic!("connect to node {id}: {e}"))
@@ -545,6 +557,13 @@ impl ClusterTestbed {
     /// from now on (a cluster with `--auth-tokens`).
     pub fn set_client_credentials(&mut self, creds: Option<graph_client::Credentials>) {
         self.credentials = creds;
+    }
+
+    /// The TLS client [`client`](Self::client) (and [`form`](Self::form))
+    /// dial with from now on (`https://`): set it for a cluster whose
+    /// nodes have `cfg.tls`.
+    pub fn set_client_tls(&mut self, tls: Option<graph_client::tls::TlsClient>) {
+        self.client_tls = tls;
     }
 
     /// Run `f` with a client of the current leader.
