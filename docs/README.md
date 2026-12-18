@@ -32,13 +32,22 @@ How to use and run memory-graph (the [README](../README.md) has the quick start)
 ## Architecture decision records
 | ADR | Status | One line |
 |---|---|---|
-| [0001 Storage engine](adr/0001-storage.md) | Accepted (provisional); JSON-node part proposed to be superseded by 0003 | Where the data lives: the redb database with our own graph on top, each node knowing its `parent`. |
+| [0001 Storage engine](adr/0001-storage.md) | Accepted (provisional); JSON-node-per-token part superseded by 0003 | Where the data lives: the redb database with our own graph on top, each node knowing its `parent`. |
 | [0002 Parsing and crate layout](adr/0002-parsing-and-crate-layout.md) | Accepted | How the code is split into three crates, how language readers report spans, the fallback tokenizer for any language, and the pure-Rust check in CI. |
-| [0003 Data model](adr/0003-data-model.md) | **Proposed** (not accepted; Q4 and Q5 decided by the user 2026-09-20) | A proposal to store tokens in a much smaller form (a dictionary, one stream per file, and count postings) instead of one record per token; also covers sharding, snapshots and migration. Opens with an "In plain words" section. Decided: an owning daemon for cross-process access, and shard by (org, repo) with the sharding build deferred. |
+| [0003 Data model](adr/0003-data-model.md) | **Accepted** (by the owner, 2026-10-09; amended 2026-12-17, #108) | The storage format as built (`V2Store`, the only format since v1 was retired on 2026-09-25): a dictionary, one stream per file, and count postings instead of one record per token; also covers snapshots, versioning and the deferred sharding design (unbuilt until about 1 B tokens per store). Opens with an "In plain words" section. |
 | [0004 Client/server and replication](adr/0004-client-server-and-replication.md) | **Accepted** (by the user, 2026-09-28) | Runs memory-graph as a real database: `memory-graph serve` reached over gRPC from any machine, hostable as a Raft cluster where every node serves reads, any node accepts writes, and a write is acknowledged only once a majority has it on disk. Supersedes the Unix-socket transport of ADR 0003 Q5. Opens with an "In plain words" section. |
 | [0005 MCP access](adr/0005-mcp.md) | **Accepted** (by the user, 2026-09-29) | Read-only MCP tools over stdio (`memory-graph mcp`) and an opt-in loopback streamable HTTP endpoint (`serve --mcp-listen`), so AI assistants can query the graph. |
 | [0006 Snapshots to object storage](adr/0006-snapshots-object-storage.md) | **Accepted** (by the user, 2026-09-29) | The leader copies each Raft snapshot to `file://` or S3-compatible storage (`--backup-url`), and `--restore` seeds a new cluster from one. |
 | [0007 Source encodings](adr/0007-source-encodings.md) | **Accepted** (by the owner, 2026-09-30) | Index files in any encoding (UTF-16, Windows-1252, the ANSI code page, Shift_JIS, GBK, Big5, ...): each file is decoded to UTF-8, spans point into the decoded text, the encoding is recorded, and `--encoding` overrides detection. |
+| [0008 Read cache](adr/0008-read-cache.md) | **Accepted** (by the owner, 2026-10-05) | Size redb's page cache from available memory; later phases gated on measurement. |
+| [0009 OpenTelemetry](adr/0009-opentelemetry.md) | **Accepted** (by the owner, 2026-10-09) | Optional OTLP traces, metrics and logs from `serve`. |
+| [0010 Symbol lookup and positions](adr/0010-symbol-lookup-and-positions.md) | **Accepted** (by the owner, 2026-10-09) | Case-insensitive symbol lookup (`sym_fold`) and position queries. |
+| [0011 Infix search](adr/0011-infix-search.md) | **Accepted** (by the owner, 2026-10-10) | Substring search over the dictionary. |
+| [0012 Authentication](adr/0012-authentication.md) | **Accepted** (by the owner, 2026-10-10) | Bearer tokens, roles and a cluster secret for `serve`. |
+| [0013 Policy authorization](adr/0013-policy-authorization.md) | **Accepted** (by the owner, 2026-11-20) | Per-org and per-repo policies (a strict Cedar subset) on top of the tokens. |
+| [0014 Reference snapshots](adr/0014-reference-snapshots.md) | **Accepted** (by the owner, 2026-12-02) | A single-node `--db` server's Raft snapshot is a reference to its live store, with copies made on demand. |
+| [0015 Indexed revision](adr/0015-indexed-revision.md) | **Accepted** (by the owner, 2026-12-03) | Record which revision each repo was indexed at. |
+| [0016 TLS on the wire](adr/0016-tls-on-the-wire.md) | **Accepted** (by the owner, 2026-12-07) | Native TLS 1.3 for clients, peers and MCP HTTP (rustls, pure Rust). |
 
 ## Spikes (evidence)
 | Spike | TL;DR | Raw data |
