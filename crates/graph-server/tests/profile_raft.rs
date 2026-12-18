@@ -31,6 +31,20 @@ fn append_timers_are_absent_when_off_and_grow_when_on() {
     let appends = sample(&first, "mg_raft_appends_total").expect("appends");
     let commit = sample(&first, "mg_raft_append_commit_seconds_total").expect("commit");
     assert!(sample(&first, "mg_raft_append_encode_seconds_total").is_some());
+    // Issue #406: the IndexChunk apply split.
+    assert!(
+        sample(&first, "mg_apply_index_chunks_total").unwrap() >= 1.0,
+        "{first}"
+    );
+    assert!(
+        sample(&first, "mg_apply_prepare_seconds_total").unwrap() > 0.0,
+        "{first}"
+    );
+    assert!(
+        sample(&first, "mg_apply_commit_seconds_total").unwrap() > 0.0,
+        "{first}"
+    );
+    assert!(sample(&first, "mg_apply_decode_seconds_total").is_some());
     assert!(appends >= 1.0 && commit > 0.0, "{first}");
     index_files(&tb.client(1), "o", "r", &[small_file(2)]);
     let second = tb.client(1).admin_metrics().unwrap();

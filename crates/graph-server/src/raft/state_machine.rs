@@ -291,8 +291,11 @@ impl StoreStateMachine {
                     .mark_only(marker, Some(&bytes))
                     .map(|()| LogResponse::Marked)
             }
-            EntryPayload::Normal(req) => match req.decode() {
-                Ok(cmd) => Self::apply_command(store, cmd, marker, hash),
+            EntryPayload::Normal(req) => match {
+                let t = std::time::Instant::now();
+                req.decode().map(|c| (c, t.elapsed()))
+            } {
+                Ok((cmd, decode)) => Self::apply_command(store, cmd, marker, hash, decode),
                 Err(e) => Err(e),
             },
         };
@@ -330,6 +333,7 @@ impl StoreStateMachine {
         cmd: pb::LogCommand,
         marker: RaftMarker,
         extractors_hash: &str,
+        decode: std::time::Duration,
     ) -> Result<LogResponse, StoreError> {
         use pb::log_command::Cmd;
         let Some(cmd) = cmd.cmd else {
@@ -358,6 +362,7 @@ impl StoreStateMachine {
                     }),
                     ..Default::default()
                 };
+                let t_prepare = std::time::Instant::now();
                 let prepared = c
                     .files
                     .iter()
@@ -375,8 +380,13 @@ impl StoreStateMachine {
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                let prepare = t_prepare.elapsed();
+                let t_commit = std::time::Instant::now();
                 let results =
                     store.index_prepared_marked(&c.org, &c.repo, prepared, opts, marker, None)?;
+                if super::profile::enabled() {
+                    super::profile::record_apply(decode, prepare, t_commit.elapsed());
+                }
                 Ok(LogResponse::Index(
                     results
                         .into_iter()

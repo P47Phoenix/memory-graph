@@ -9,7 +9,10 @@
 //! is read once into a static, nothing is timed and neither family is
 //! exported, so the metric contract (`observe::METRIC_NAMES`, the OTLP
 //! mapping, the golden file) is unchanged: these are diagnostics, not part
-//! of it. The state-machine apply time is `mg_apply_duration_seconds`.
+//! of it. The state-machine apply time is `mg_apply_duration_seconds`;
+//! issue #406 adds its split for `IndexChunk` entries (decode, prepare,
+//! store commit) as `mg_apply_{decode,prepare,commit}_seconds_total` and
+//! `mg_apply_index_chunks_total`, under the same switch.
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -21,6 +24,25 @@ static STATE: AtomicU8 = AtomicU8::new(0);
 static ENCODE_NANOS: AtomicU64 = AtomicU64::new(0);
 static COMMIT_NANOS: AtomicU64 = AtomicU64::new(0);
 static APPENDS: AtomicU64 = AtomicU64::new(0);
+// Issue #406: where an IndexChunk apply spends its time.
+static APPLY_DECODE_NANOS: AtomicU64 = AtomicU64::new(0);
+static APPLY_PREPARE_NANOS: AtomicU64 = AtomicU64::new(0);
+static APPLY_COMMIT_NANOS: AtomicU64 = AtomicU64::new(0);
+static APPLY_CHUNKS: AtomicU64 = AtomicU64::new(0);
+
+/// Issue #406: adds one IndexChunk apply's decode (log command bytes to a
+/// message), prepare (parse, tokenize and encode every file) and commit
+/// (the marked store write, its fsync included) times.
+pub fn record_apply(
+    decode: std::time::Duration,
+    prepare: std::time::Duration,
+    commit: std::time::Duration,
+) {
+    APPLY_DECODE_NANOS.fetch_add(nanos(decode), Ordering::Relaxed);
+    APPLY_PREPARE_NANOS.fetch_add(nanos(prepare), Ordering::Relaxed);
+    APPLY_COMMIT_NANOS.fetch_add(nanos(commit), Ordering::Relaxed);
+    APPLY_CHUNKS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Whether profiling is on: the environment, read once.
 #[inline]
@@ -68,7 +90,28 @@ pub fn render_into(out: &mut String) {
         return;
     }
     let (encode, commit, appends) = totals();
+    let secs = |a: &AtomicU64| format!("{}", a.load(Ordering::Relaxed) as f64 / 1e9);
     for (name, help, v) in [
+        (
+            "mg_apply_decode_seconds_total",
+            "Seconds spent decoding IndexChunk log commands in apply (MG_PROFILE_RAFT=1).",
+            secs(&APPLY_DECODE_NANOS),
+        ),
+        (
+            "mg_apply_prepare_seconds_total",
+            "Seconds spent preparing (parsing) IndexChunk files in apply (MG_PROFILE_RAFT=1).",
+            secs(&APPLY_PREPARE_NANOS),
+        ),
+        (
+            "mg_apply_commit_seconds_total",
+            "Seconds spent in the marked store write of IndexChunk applies (MG_PROFILE_RAFT=1).",
+            secs(&APPLY_COMMIT_NANOS),
+        ),
+        (
+            "mg_apply_index_chunks_total",
+            "IndexChunk applies timed (MG_PROFILE_RAFT=1).",
+            APPLY_CHUNKS.load(Ordering::Relaxed).to_string(),
+        ),
         (
             "mg_raft_append_encode_seconds_total",
             "Seconds spent encoding and inserting Raft log entries (MG_PROFILE_RAFT=1).",
