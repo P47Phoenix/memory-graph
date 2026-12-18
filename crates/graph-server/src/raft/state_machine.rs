@@ -647,9 +647,27 @@ mod tests {
             node_id: 1,
         };
         slot.with_store(|s| {
-            StoreStateMachine::apply_command(s, del("o", None, Some(&["a"])), m(1), "h")?;
-            StoreStateMachine::apply_command(s, del("p", None, None), m(2), "h")?;
-            StoreStateMachine::apply_command(s, del("q", Some("a"), Some(&[])), m(3), "h")?;
+            StoreStateMachine::apply_command(
+                s,
+                del("o", None, Some(&["a"])),
+                m(1),
+                "h",
+                Default::default(),
+            )?;
+            StoreStateMachine::apply_command(
+                s,
+                del("p", None, None),
+                m(2),
+                "h",
+                Default::default(),
+            )?;
+            StoreStateMachine::apply_command(
+                s,
+                del("q", Some("a"), Some(&[])),
+                m(3),
+                "h",
+                Default::default(),
+            )?;
             Ok(())
         })
         .unwrap();
