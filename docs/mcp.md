@@ -160,7 +160,7 @@ All seven are read-only (`readOnlyHint: true`), address things by org, repo and 
 | `list_files` | `org`, `repo`, `prefix?`, paging | items `{path, language, has_errors}`, plus `encoding`/`lossy` for a non-UTF-8 file |
 
 **How search matches (#412).** The tool descriptions carry these rules, since they decide whether a query finds anything:
-- `search` matches one whole token exactly. A quoted string is one literal token including its quotes, so a hostname or bucket name inside `"my-bucket-name"` is found by searching `"my-bucket-name"` (quotes included, in the file's own quote style; add `token_class: "literal"`), not by `my-bucket-name`.
+- `search` matches one whole token exactly. A quoted string is one literal token including its quotes, so a hostname or bucket name inside `"my-bucket-name"` is found by searching `"my-bucket-name"` (quotes included, in the file's own quote style; add `token_class: "literal"`), not by `my-bucket-name`. One exception: a Terraform/HCL block label (`resource "aws_s3_bucket" "logs"`) is split into `"`, the bare name and `"`, so `aws_s3_bucket` and `logs` are identifier tokens; `find_symbols` finds that resource as `aws_s3_bucket.logs` (`*logs*`).
 - An identifier is one token and is never split at case changes: `ExternalPartnerAPI` is found by `ExternalPartnerAPI`, not by `Partner`. To match part of a name, use `find_symbols` with `*Partner*` (symbol names only).
 - `find_symbols` takes one wildcard needle: `*Partner*` works, `*a*b*` is refused (`rejected`).
 - `file_outline` and `file_tokens` take `path` (not `file`); `find_symbols` takes `file` as a filter.

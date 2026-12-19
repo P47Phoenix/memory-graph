@@ -1046,6 +1046,7 @@ dependencies = [
  "graph-lang-gdscript",
  "graph-lang-go",
  "graph-lang-haskell",
+ "graph-lang-hcl",
  "graph-lang-html",
  "graph-lang-java",
  "graph-lang-javascript",
@@ -1201,6 +1202,14 @@ dependencies = [
 
 [[package]]
 name = "graph-lang-haskell"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-hcl"
 version = "0.1.0"
 dependencies = [
  "graph-core",
