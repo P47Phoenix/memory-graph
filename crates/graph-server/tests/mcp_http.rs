@@ -563,6 +563,9 @@ fn a_call_past_the_deadline_times_out() {
     // The wire contract: -32001 (REQUEST_TIMEOUT).
     assert_eq!(r["error"]["code"], -32001, "{r}");
     assert_eq!(REQUEST_TIMEOUT, -32001);
+    // #412: a read that times out says how to narrow it.
+    let msg = r["error"]["message"].as_str().unwrap();
+    assert!(msg.ends_with(graph_mcp::TIMEOUT_HINT), "{r}");
     let metrics = RemoteStore::connect(ClientConfig::new(srv.endpoint()))
         .unwrap()
         .admin_metrics()

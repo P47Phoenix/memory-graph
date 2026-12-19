@@ -151,13 +151,21 @@ All seven are read-only (`readOnlyHint: true`), address things by org, repo and 
 
 | Tool | Arguments | Answer |
 |---|---|---|
-| `describe` | `org?`, `repo?` | `{repos, stale_possible}`: per repo its files, languages, symbol kinds and token classes, `encodings` (files per non-UTF-8 source encoding), `lossy`, and `indexed_revision` / `indexed_extractors_hash` when a completed run recorded them (ADR 0015; the same as `describe --json`). The write tools do not set a revision: `index_path` records the server's hash and clears the revision, the single-file writes leave the record as it is, so a recorded revision can describe data changed since (see the indexing guide) |
+| `describe` | `org?`, `repo?` | `{repos, orgs, languages, languages_with_symbols, stale_possible}`: the orgs and languages of the repos listed, the languages with at least one symbol indexed (the others have no symbol extractor, so `find_symbols` and `file_outline` find nothing in them while `search` still does), and per repo its files, languages, symbol kinds and token classes, `encodings` (files per non-UTF-8 source encoding), `lossy`, and `indexed_revision` / `indexed_extractors_hash` when a completed run recorded them (ADR 0015; the same as `describe --json`). The write tools do not set a revision: `index_path` records the server's hash and clears the revision, the single-file writes leave the record as it is, so a recorded revision can describe data changed since (see the indexing guide) |
 | `list_repos` | `org?`, paging | items `{org, repo}` |
 | `search` | `text` (one whole token, exact and case-sensitive), `grain?` (`token`, `symbol` (default), `method`, `class`, `file`, `repo`, `org`), `language?`, `org?`, `repo?`, `token_class?`, `symbol_kind?`, paging | items as in `search --json`: `{grain, org, repo, file, language, symbol, symbol_kind, lang_kind, token_class, span, name_pos, count, no_symbols, no_matching_symbol}`, plus `encoding`/`lossy` for a non-UTF-8 file |
 | `find_symbols` | `pattern` (`name`, `prefix*`, `*needle*`, `*needle`, `*`), `kind?`, `language?`, `org?`, `repo?`, `file?`, `exact_case?` (default `false`: ASCII letters match in either case), paging. Infix and suffix as in `symbols` ([patterns](guide/querying.md#symbol-patterns)) | items as in `symbols --json`, with `name_pos` (without the CLI's flat `name_line`/`name_col`) |
 | `file_outline` | `org`, `repo`, `path`, paging | the file's symbols in source order |
 | `file_tokens` | `org`, `repo`, `path`, `start_line?`, `end_line?`, paging | items `{text, token_class, span}` of the tokens starting on those lines |
 | `list_files` | `org`, `repo`, `prefix?`, paging | items `{path, language, has_errors}`, plus `encoding`/`lossy` for a non-UTF-8 file |
+
+**How search matches (#412).** The tool descriptions carry these rules, since they decide whether a query finds anything:
+- `search` matches one whole token exactly. A quoted string is one literal token including its quotes, so a hostname or bucket name inside `"my-bucket-name"` is found by searching `"my-bucket-name"` (quotes included, in the file's own quote style; add `token_class: "literal"`), not by `my-bucket-name`.
+- An identifier is one token and is never split at case changes: `ExternalPartnerAPI` is found by `ExternalPartnerAPI`, not by `Partner`. To match part of a name, use `find_symbols` with `*Partner*` (symbol names only).
+- `find_symbols` takes one wildcard needle: `*Partner*` works, `*a*b*` is refused (`rejected`).
+- `file_outline` and `file_tokens` take `path` (not `file`); `find_symbols` takes `file` as a filter.
+
+**Hints.** An empty first page may carry a `hint` string (in `structuredContent` and so in the text block) saying why nothing matched: an empty `search` restates the token rules above with the query quoted, an empty `find_symbols` names the languages in scope with no symbols indexed (or says the `language` asked for has none), and an empty `file_outline` of a file whose language has no symbols says so and points at `file_tokens`. A hint never changes `items`. A miss in a language that has symbols, and a later empty page, carry no hint.
 
 A span is `{start, end, start_line, start_col, end_line, end_col}`: byte offsets `[start, end)` and 1-based lines and columns, as in the CLI's `--json`.
 
@@ -175,8 +183,8 @@ A span is `{start, end, start_line, start_col, end_line, end_col}`: byte offsets
 
 **Errors.** Every refusal of a call to a known tool is a tool result with `isError: true` (a tool execution error, so the model sees it and can correct the call) whose text block is `{"code", "message", "retryable"}`:
 - `invalid_params`: the arguments do not fit the `inputSchema` (a wrong type, an unknown argument, `limit` out of range, an unknown `grain` or `token_class`, `start_line` after `end_line`, `symbol_kind` with a grain that cannot hold it). The message lists the valid values.
-- `invalid_argument`: the arguments name something not indexed (an org, repo, language, symbol kind or file). The message lists what is present.
-- A store error has its kind as the code (`no_leader`, `locked`, `corrupt`, `rejected`, ...). `unavailable` is a lost connection to the server (a transport error, a deadline, the server unreachable). `no_leader`, `not_leader` and `unavailable` are retryable; `no_leader` carries `retry_after_ms`.
+- `invalid_argument`: the arguments name something not indexed (an org, repo, language, symbol kind or file). The message lists what is present; an unknown `org` lists the orgs on every tool, as `list_files` does.
+- A store error has its kind as the code (`no_leader`, `locked`, `corrupt`, `rejected`, ...). `unavailable` is a lost connection to the server (a transport error, a deadline, the server unreachable). `no_leader`, `not_leader` and `unavailable` are retryable; `no_leader` carries `retry_after_ms`. A read that ran out of time (`deadline_exceeded`, `cancelled`, or `unavailable` from a deadline) also carries `hint`: narrow by `org` and `repo`, add a `language` or `token_class` filter, lower `limit`, and prefer `prefix*` or an exact name to a `*needle*` scan. Over HTTP, a read past the endpoint's 30 s per-call deadline gets the same advice at the end of its `-32001` message.
 
 An unknown tool name and a malformed request (bad JSON, a batch, a bad id, a non-object `arguments`) are JSON-RPC errors instead.
 
