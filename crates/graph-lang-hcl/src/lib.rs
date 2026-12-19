@@ -1,9 +1,10 @@
 //! Terraform and HCL extractor: a token-stream scanner, not a parser.
 //!
 //! Two extractors share one scanner: [`TerraformExtractor`] (language `tf`,
-//! extensions `tf` and `tfvars`; `tf` is the language name these files had
-//! before there was an extractor, so existing `language` filters keep
-//! working) and [`HclExtractor`] (language `hcl`, extension `hcl`: Terragrunt,
+//! extensions `tf` and `tfvars`; `tf` is the language name `.tf` files had
+//! before there was an extractor, so existing `language=tf` filters keep
+//! working, while `.tfvars` files move from language `tfvars` to `tf` on
+//! re-index, so a `tfvars` filter stops matching) and [`HclExtractor`] (language `hcl`, extension `hcl`: Terragrunt,
 //! Packer, Nomad, Consul, `.tftest.hcl`, ...).
 //!
 //! Tokens come from the shared tokenizer (`#`, `//` and `/* */` comments,
@@ -36,7 +37,9 @@
 //! are found. Blocks nested more than 64 deep are not scanned.
 //!
 //! A file with unbalanced brackets or an unterminated string or heredoc is
-//! flagged `has_errors` and gets tokens only (as Python does).
+//! flagged `has_errors` and gets tokens only (as Python does). Strings nested
+//! inside interpolations more than 32 deep (`"${"${"${...}"}"}"`) are not
+//! lexed and also flag `has_errors`, even in an otherwise valid file.
 use graph_core::scan::{code_close_table, code_index, mark_keywords, span_between};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, Span, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -450,7 +453,11 @@ fn split_labels(tokens: Vec<TokenDecl>, labels: Vec<usize>) -> Vec<TokenDecl> {
 }
 
 fn char_count(s: &str, upto: u32) -> u32 {
-    s[..upto as usize].chars().count() as u32
+    // A BOM is not a column, as in the shared tokenizer.
+    s[..upto as usize]
+        .chars()
+        .filter(|&c| c != '\u{feff}')
+        .count() as u32
 }
 
 /// Whether a Literal is a label that can be split: `"x"` with a non-empty

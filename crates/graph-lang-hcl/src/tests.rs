@@ -348,12 +348,60 @@ fn pathological_runs_are_linear() {
     }
 }
 
+/// Proptest cases: `PROPTEST_CASES` if set, else 512.
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512)
+}
+
+/// A BOM inside a label is not a column (as in the shared tokenizer).
+#[test]
+fn bom_inside_label() {
+    let src = "data \"ab\u{feff}c\" \"d\" {}\n";
+    let ex = TerraformExtractor.extract(src);
+    check_spans(src, &ex);
+    assert_eq!(ex.symbols[0].name, "ab\u{feff}c.d");
+}
+
+/// Only a line that is exactly the delimiter closes a heredoc.
+#[test]
+fn heredoc_needs_whole_delimiter_line() {
+    let src = "x = <<EOF\nEOFX\nEOF_MORE\n  EOF  \ny = 1\n";
+    let ex = HclExtractor.extract(src);
+    assert!(!ex.has_errors);
+    let s = syms_of(&ex, src);
+    assert_eq!(
+        s,
+        [("x", "x = <<EOF\nEOFX\nEOF_MORE\n  EOF"), ("y", "y = 1")]
+    );
+}
+
+/// CRLF line ends: heredoc closed by `EOT\r\n`, attribute values end at `\r\n`.
+#[test]
+fn crlf_line_ends() {
+    let src = "a = <<-EOT\r\n  body {\r\n  EOT\r\nb = \"x\"\r\nresource \"t\" \"n\" {\r\n  c = 1\r\n}\r\n";
+    let ex = TerraformExtractor.extract(src);
+    assert!(!ex.has_errors);
+    check_spans(src, &ex);
+    let s = syms_of(&ex, src);
+    assert_eq!(
+        s,
+        [
+            ("a", "a = <<-EOT\r\n  body {\r\n  EOT"),
+            ("b", "b = \"x\""),
+            ("t.n", "resource \"t\" \"n\" {\r\n  c = 1\r\n}"),
+        ]
+    );
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
 
     /// Any input: exact token and symbol spans, nested symbols, no panic.
     #[test]
-    fn spans_match_source(src in "[a-z\"{}()\\[\\]=$%<#/*\\\\\n \t.é-]{0,120}") {
+    fn spans_match_source(src in "[a-z\"{}()\\[\\]=$%<#/*\\\\\n \t.é\u{feff}-]{0,120}") {
         let ex = TerraformExtractor.extract(&src);
         check_spans(&src, &ex);
         assert_nested(&ex);
