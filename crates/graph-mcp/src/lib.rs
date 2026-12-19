@@ -21,6 +21,6 @@ pub use server::{
 };
 pub use tools::{
     is_write_tool, listed_tools, tool_definitions, write_tool_definitions, McpBackend, PageArgs,
-    StaleCounter, StoreBackend, ToolCall, ToolError, DEFAULT_LIMIT, MAX_LIMIT,
+    StaleCounter, StoreBackend, ToolCall, ToolError, DEFAULT_LIMIT, MAX_LIMIT, TIMEOUT_HINT,
 };
 pub use write::{McpWriter, StoreWriter, WriteAccess, WriteFile, WRITE_TOOL_NAMES};

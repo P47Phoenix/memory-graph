@@ -1095,10 +1095,19 @@ async fn handle(State(st): State<Arc<McpState>>, req: Request) -> Response {
                 rpc_error(
                     id,
                     REQUEST_TIMEOUT,
-                    &format!(
-                        "the call did not finish within {} s (the endpoint's per-call deadline)",
-                        call_timeout.as_secs_f64()
-                    ),
+                    &if is_write {
+                        format!(
+                            "the call did not finish within {} s (the endpoint's per-call deadline); it may still complete, and retrying it is safe",
+                            call_timeout.as_secs_f64()
+                        )
+                    } else {
+                        // #412: say how to make the read cheaper.
+                        format!(
+                            "the call did not finish within {} s (the endpoint's per-call deadline); {}",
+                            call_timeout.as_secs_f64(),
+                            graph_mcp::TIMEOUT_HINT
+                        )
+                    },
                 ),
             );
         }

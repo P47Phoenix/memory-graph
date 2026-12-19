@@ -200,7 +200,24 @@ fn is_connection_loss(e: &StoreError) -> bool {
         if m.contains("connection lost") || m.contains(" unavailable: "))
 }
 
-/// The `{code, message, retryable[, retry_after_ms]}` body of an `isError`
+/// What a timed-out read is told to try (#412).
+pub const TIMEOUT_HINT: &str = "the query ran out of time: narrow it with org and repo (describe lists them), add a language or token_class filter, and lower limit; a find_symbols `*needle*` scan is the slowest pattern, a `prefix*` or exact name is fast";
+
+/// Whether a store error is a read that ran out of time: a deadline or a
+/// cancel, or a lost connection reported as a deadline.
+fn is_timeout(e: &StoreError) -> bool {
+    match e {
+        StoreError::DeadlineExceeded(_) | StoreError::Cancelled(_) => true,
+        StoreError::Storage(m) => {
+            let m = m.to_ascii_lowercase();
+            is_connection_loss(e)
+                && (m.contains("deadline") || m.contains("timed out") || m.contains("timeout"))
+        }
+        _ => false,
+    }
+}
+
+/// The `{code, message, retryable[, retry_after_ms, hint]}` body of an `isError`
 /// result, or `None` for an unknown tool (a JSON-RPC error instead).
 pub fn error_body(e: &ToolError) -> Option<Value> {
     match e {
@@ -224,6 +241,9 @@ pub fn error_body(e: &ToolError) -> Option<Value> {
             });
             if let StoreError::NoLeader { retry_after_ms } = se {
                 b["retry_after_ms"] = json!(retry_after_ms);
+            }
+            if is_timeout(se) {
+                b["hint"] = TIMEOUT_HINT.into();
             }
             Some(b)
         }
@@ -389,6 +409,7 @@ fn page_schema(item: Value) -> Value {
         "properties": {
             "items": {"type": "array", "items": item},
             "next_offset": {"type": ["integer", "null"], "minimum": 0},
+            "hint": {"type": "string", "description": "An empty first page may carry a hint: why nothing may have matched and what to try instead"},
             "stale_possible": {"type": "boolean"}
         },
         "required": ["items", "next_offset", "stale_possible"],
@@ -444,6 +465,9 @@ pub fn tool_definitions() -> Vec<Value> {
         "type": "object",
         "properties": {
             "repos": {"type": "array", "items": repo_info_schema()},
+            "orgs": {"type": "array", "items": {"type": "string"}, "description": "The orgs of the repos listed"},
+            "languages": {"type": "array", "items": {"type": "string"}, "description": "The languages of the repos listed"},
+            "languages_with_symbols": {"type": "array", "items": {"type": "string"}, "description": "The languages with at least one symbol indexed; the others have no symbol extractor (or no symbols yet), so find_symbols and file_outline find nothing in them"},
             "stale_possible": {"type": "boolean"}
         },
         "required": ["repos", "stale_possible"],
@@ -460,7 +484,7 @@ pub fn tool_definitions() -> Vec<Value> {
     }));
 
     let mut search_p = json!({
-        "text": s("Exact token text to find"),
+        "text": s("Exact text of one whole token, e.g. `Widget`. A string value is one literal token with its quotes: `\"my-bucket\"` (with token_class literal) finds it, `my-bucket` does not"),
         "grain": {
             "type": "string", "enum": GRAINS.split(", ").collect::<Vec<_>>(), "default": "symbol",
             "description": "Level results are rolled up to: token, symbol (nearest enclosing symbol), method (nearest enclosing method or function), class (nearest enclosing type or impl block), file, repo or org"
@@ -539,22 +563,22 @@ pub fn tool_definitions() -> Vec<Value> {
     };
     vec![
         def("describe", "Describe the index",
-            "What is indexed: per repo, its files, languages, symbol kinds and token classes, and how many files were decoded from a non-UTF-8 source encoding or lossily. Start here to learn the valid org, repo, language and kind values.",
+            "What is indexed: the orgs, the languages and which of them have symbols (find_symbols and file_outline find nothing in the others; search still does), then per repo its files, languages, symbol kinds and token classes, and how many files were decoded from a non-UTF-8 source encoding or lossily. Start here to learn the valid org, repo, language and kind values. On a large index pass org or repo to answer faster.",
             describe_in, describe_out),
         def("list_repos", "List repositories",
             "The indexed repositories (org and repo names), optionally of one org.",
             input(list_repos_p, &[]), list_repos_out),
         def("search", "Search tokens",
-            "Find a whole token by its exact text (case-sensitive; no wildcards, no partial-word match) and roll the matches up to a grain: the enclosing symbol (default), method, class, file, repo or org, or each token. Symbol, method and class rows carry that symbol's full span.",
+            "Find a whole token by its exact text (case-sensitive; no wildcards, no partial-word match) and roll the matches up to a grain: the enclosing symbol (default), method, class, file, repo or org, or each token. Symbol, method and class rows carry that symbol's full span. How tokens are cut: an identifier is one token, never split at case changes (`ExternalPartnerAPI` matches only `ExternalPartnerAPI`, not `Partner`); a quoted string is one literal token including its quotes (search `\"my-bucket\"` with token_class literal, not `my-bucket`); operators and punctuation are tokens of their own. To find symbols by part of a name use find_symbols (`*Partner*`). An empty answer may carry a `hint`.",
             input(search_p, &["text"]), page_schema(hit_schema())),
         def("find_symbols", "Find symbols",
-            "Find symbol definitions (functions, types, methods, ...) by name: exact, `prefix*`, `*needle*` (inside a name), `*needle` (end of a name), `*` for all, or `name\\*` for a literal `*`. ASCII letters match in either case unless exact_case is true.",
+            "Find symbol definitions (functions, types, methods, ...) by name: exact, `prefix*`, `*needle*` (inside a name), `*needle` (end of a name), `*` for all, or `name\\*` for a literal `*`. One wildcard needle only: `*Partner*` works, `*a*b*` is refused. ASCII letters match in either case unless exact_case is true. Only languages with a symbol extractor have symbols (describe's languages_with_symbols); for others use search. An empty answer may carry a `hint`.",
             input(find_p, &["pattern"]), page_schema(symbol_hit_schema())),
         def("file_outline", "Outline a file",
-            "The symbols defined in one file, in source order, with their kinds and spans.",
+            "The symbols defined in one file, in source order, with their kinds and spans. Arguments are org, repo and path (not `file`), e.g. {\"org\": \"acme\", \"repo\": \"geo\", \"path\": \"src/lib.rs\"}. A file whose language has no symbols answers an empty list with a `hint`.",
             input(outline_p, &["org", "repo", "path"]), page_schema(symbol_hit_schema())),
         def("file_tokens", "Read a file's tokens",
-            "The tokens of one file in source order (text, class and exact span), optionally only lines start_line..=end_line.",
+            "The tokens of one file in source order (text, class and exact span), optionally only lines start_line..=end_line. Arguments are org, repo and path (not `file`).",
             input(tokens_p, &["org", "repo", "path"]), page_schema(token_item)),
         def("list_files", "List files",
             "The indexed files of one repository, optionally under a path prefix.",
@@ -1037,7 +1061,19 @@ impl StoreBackend {
         let infos = self.store.describe(org, repo)?;
         if infos.is_empty() {
             if org.is_some() || repo.is_some() {
+                // The org list comes from describe (the caller's Read
+                // scope), while the query itself runs under its own scope;
+                // it names only orgs the caller may already describe.
                 let all = self.store.describe(None, None)?;
+                if let Some(o) = org {
+                    if !all.iter().any(|i| i.org == o) {
+                        let orgs: BTreeSet<String> = all.iter().map(|i| i.org.clone()).collect();
+                        return Err(ToolError::InvalidArgument(format!(
+                            "no org `{o}` is indexed; orgs present: {}",
+                            join(orgs.iter())
+                        )));
+                    }
+                }
                 let names: BTreeSet<String> = all
                     .iter()
                     .map(|i| format!("{}/{}", i.org, i.repo))
@@ -1072,6 +1108,45 @@ impl StoreBackend {
             }
         }
         Ok(())
+    }
+
+    /// Why a symbol query in this scope found nothing, when the cause is
+    /// that the language (or every language in scope) has no symbols
+    /// indexed: no extractor for it. `None` when symbols exist.
+    fn no_symbols_hint(
+        &self,
+        org: Option<&str>,
+        repo: Option<&str>,
+        language: Option<&str>,
+    ) -> Result<Option<String>, ToolError> {
+        let infos = self.store.describe(org, repo)?;
+        let mut symbols: std::collections::BTreeMap<&String, usize> = Default::default();
+        for (n, l) in infos.iter().flat_map(|i| i.languages.iter()) {
+            *symbols.entry(n).or_default() += l.symbols;
+        }
+        if let Some(lang) = language {
+            let none = symbols
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(lang))
+                .all(|(_, c)| *c == 0);
+            return Ok(none.then(|| {
+                format!(
+                    "language `{lang}` has no symbols indexed (no extractor, or no declarations in scope), so symbol queries find nothing in it; search finds its tokens (e.g. grain file)"
+                )
+            }));
+        }
+        let without: Vec<&String> = symbols
+            .iter()
+            .filter(|(_, c)| **c == 0)
+            .map(|(n, _)| *n)
+            .collect();
+        if without.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "no symbol matched; languages in scope with no symbols indexed (no extractor, or no declarations in scope; find_symbols cannot see them, use search): {}",
+            join(without.into_iter())
+        )))
     }
 
     /// The repo node of `org`/`repo`, or an `invalid_argument` naming what
@@ -1118,7 +1193,21 @@ impl StoreBackend {
             ToolCall::Describe { org, repo } => {
                 self.validate_filters(org.as_deref(), repo.as_deref(), None, None)?;
                 let infos = self.store.describe(org.as_deref(), repo.as_deref())?;
-                json!({ "repos": infos })
+                let orgs: BTreeSet<&String> = infos.iter().map(|i| &i.org).collect();
+                let langs: BTreeSet<&String> =
+                    infos.iter().flat_map(|i| i.languages.keys()).collect();
+                let with_symbols: BTreeSet<&String> = infos
+                    .iter()
+                    .flat_map(|i| i.languages.iter())
+                    .filter(|(_, l)| l.symbols > 0)
+                    .map(|(n, _)| n)
+                    .collect();
+                json!({
+                    "repos": infos,
+                    "orgs": orgs,
+                    "languages": langs,
+                    "languages_with_symbols": with_symbols,
+                })
             }
             ToolCall::ListRepos { org, page } => {
                 if let Some(o) = org {
@@ -1161,7 +1250,11 @@ impl StoreBackend {
                 q.limit = Some(page.limit + 1);
                 q.offset = Some(page.offset);
                 let hits = self.store.search(&q)?;
-                fetched_page(to_values(&hits), *page)
+                let mut out = fetched_page(to_values(&hits), *page);
+                if hits.is_empty() && page.offset == 0 {
+                    out["hint"] = search_hint(query).into();
+                }
+                out
             }
             ToolCall::FindSymbols { query, page } => {
                 self.validate_filters(
@@ -1174,7 +1267,23 @@ impl StoreBackend {
                 q.limit = Some(page.limit + 1);
                 q.offset = Some(page.offset);
                 let hits = self.store.search_symbols(&q)?;
-                fetched_page(to_values(&hits), *page)
+                let mut out = fetched_page(to_values(&hits), *page);
+                // A kind or file filter is the likelier cause of a miss
+                // there, so the languages-without-symbols hint is skipped.
+                if hits.is_empty()
+                    && page.offset == 0
+                    && query.kind.is_none()
+                    && query.file.is_none()
+                {
+                    if let Some(h) = self.no_symbols_hint(
+                        query.org.as_deref(),
+                        query.repo.as_deref(),
+                        query.language.as_deref(),
+                    )? {
+                        out["hint"] = h.into();
+                    }
+                }
+                out
             }
             ToolCall::FileOutline {
                 org,
@@ -1183,14 +1292,14 @@ impl StoreBackend {
                 page,
             } => {
                 let r = self.repo_node(org, repo)?;
-                if !self
+                let Some(file) = self
                     .store
                     .children(r.id)?
-                    .iter()
-                    .any(|n| n.kind == NodeKind::File && n.name == *path)
-                {
+                    .into_iter()
+                    .find(|n| n.kind == NodeKind::File && n.name == *path)
+                else {
                     return Err(no_file(org, repo, path));
-                }
+                };
                 let mut q = SymbolQuery::new("*");
                 q.org = Some(org.clone());
                 q.repo = Some(repo.clone());
@@ -1198,7 +1307,21 @@ impl StoreBackend {
                 let mut hits = self.store.search_symbols(&q)?;
                 // Source order: by start, the outer symbol before the inner.
                 hits.sort_by_key(|h| h.span.map(|s| (s.start, std::cmp::Reverse(s.end))));
-                page_of(to_values(&hits), *page)
+                let mut out = page_of(to_values(&hits), *page);
+                if hits.is_empty() {
+                    let hint = match file.language.as_deref() {
+                        Some(l) => self
+                            .no_symbols_hint(Some(org), Some(repo), Some(l))?
+                            .map(|h| format!("{h}; file_tokens reads this file's tokens")),
+                        None => Some(
+                            "this file has no detected language, so it has no symbols; file_tokens reads its tokens".to_string(),
+                        ),
+                    };
+                    if let Some(h) = hint {
+                        out["hint"] = h.into();
+                    }
+                }
+                out
             }
             ToolCall::FileTokens {
                 org,
@@ -1303,6 +1426,26 @@ impl McpBackend for StoreBackend {
         };
         out["stale_possible"] = Value::Bool(stale);
         Ok(out)
+    }
+}
+
+/// Why a token search may have found nothing: the text is likely
+/// inside a literal or a longer identifier.
+fn search_hint(q: &Query) -> String {
+    let t = q.text.as_str();
+    let quoted = t.len() >= 2 && (t.starts_with('"') || t.starts_with('\'') || t.starts_with('`'));
+    if quoted {
+        "no token is exactly this text. A string literal token is its whole quoted value, quotes included, with the file's own quote style (try '...' or `...` too); pass token_class literal to search literals only".to_string()
+    } else if t.len() >= graph_store::MIN_NEEDLE_BYTES
+        && t.chars().all(|c| c.is_alphanumeric() || c == '_')
+    {
+        format!(
+            "no token is exactly `{t}`. Tokens are whole: an identifier is never split (`Partner` does not match `ExternalPartnerAPI`; find_symbols with `*{t}*` matches symbol names containing it), and a string value is one literal token with its quotes (search `\"{t}\"` with token_class literal)"
+        )
+    } else {
+        format!(
+            "no token is exactly `{t}`. Text like this usually sits inside a string literal, which is one token with its quotes: search `\"{t}\"`, `'{t}'` or `` `{t}` `` (Markdown backticks) with token_class literal"
+        )
     }
 }
 
@@ -1596,6 +1739,26 @@ mod tests {
             let r = crate::schema::validate(&d["inputSchema"], &json!({}));
             assert_eq!(r.is_ok(), req.is_empty(), "{}: {r:?}", d["name"]);
             crate::schema::validate(&json!({"type": "object"}), &d["outputSchema"]).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_timeout_suggests_narrowing_and_other_errors_do_not() {
+        for e in [
+            StoreError::DeadlineExceeded("infix scan".into()),
+            StoreError::Cancelled("x".into()),
+            StoreError::Storage("server h:1 connection lost: deadline has elapsed".into()),
+        ] {
+            let b = error_body(&ToolError::Store(e)).unwrap();
+            assert_eq!(b["hint"], TIMEOUT_HINT, "{b}");
+        }
+        assert!(TIMEOUT_HINT.contains("org and repo") && TIMEOUT_HINT.contains("lower limit"));
+        for e in [
+            StoreError::Corrupt("x".into()),
+            StoreError::Storage("server h:1 connection lost: transport error".into()),
+        ] {
+            let b = error_body(&ToolError::Store(e)).unwrap();
+            assert!(b.get("hint").is_none(), "{b}");
         }
     }
 
