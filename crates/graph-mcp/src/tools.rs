@@ -409,7 +409,7 @@ fn page_schema(item: Value) -> Value {
         "properties": {
             "items": {"type": "array", "items": item},
             "next_offset": {"type": ["integer", "null"], "minimum": 0},
-            "hint": {"type": "string", "description": "Present only on an empty answer that has a likely cause: why nothing matched and what to try instead"},
+            "hint": {"type": "string", "description": "An empty first page may carry a hint: why nothing may have matched and what to try instead"},
             "stale_possible": {"type": "boolean"}
         },
         "required": ["items", "next_offset", "stale_possible"],
@@ -1061,6 +1061,9 @@ impl StoreBackend {
         let infos = self.store.describe(org, repo)?;
         if infos.is_empty() {
             if org.is_some() || repo.is_some() {
+                // The org list comes from describe (the caller's Read
+                // scope), while the query itself runs under its own scope;
+                // it names only orgs the caller may already describe.
                 let all = self.store.describe(None, None)?;
                 if let Some(o) = org {
                     if !all.iter().any(|i| i.org == o) {
@@ -1128,7 +1131,7 @@ impl StoreBackend {
                 .all(|(_, c)| *c == 0);
             return Ok(none.then(|| {
                 format!(
-                    "language `{lang}` has no symbols indexed (no symbol extractor for it), so symbol queries find nothing in it; search finds its tokens (e.g. grain file)"
+                    "language `{lang}` has no symbols indexed (no extractor, or no declarations in scope), so symbol queries find nothing in it; search finds its tokens (e.g. grain file)"
                 )
             }));
         }
@@ -1141,7 +1144,7 @@ impl StoreBackend {
             return Ok(None);
         }
         Ok(Some(format!(
-            "no symbol matched; languages in scope with no symbols indexed (no symbol extractor, so find_symbols cannot see them; use search): {}",
+            "no symbol matched; languages in scope with no symbols indexed (no extractor, or no declarations in scope; find_symbols cannot see them, use search): {}",
             join(without.into_iter())
         )))
     }
@@ -1265,7 +1268,13 @@ impl StoreBackend {
                 q.offset = Some(page.offset);
                 let hits = self.store.search_symbols(&q)?;
                 let mut out = fetched_page(to_values(&hits), *page);
-                if hits.is_empty() && page.offset == 0 {
+                // A kind or file filter is the likelier cause of a miss
+                // there, so the languages-without-symbols hint is skipped.
+                if hits.is_empty()
+                    && page.offset == 0
+                    && query.kind.is_none()
+                    && query.file.is_none()
+                {
                     if let Some(h) = self.no_symbols_hint(
                         query.org.as_deref(),
                         query.repo.as_deref(),
@@ -1427,9 +1436,15 @@ fn search_hint(q: &Query) -> String {
     let quoted = t.len() >= 2 && (t.starts_with('"') || t.starts_with('\'') || t.starts_with('`'));
     if quoted {
         "no token is exactly this text. A string literal token is its whole quoted value, quotes included, with the file's own quote style (try '...' or `...` too); pass token_class literal to search literals only".to_string()
-    } else {
+    } else if t.len() >= graph_store::MIN_NEEDLE_BYTES
+        && t.chars().all(|c| c.is_alphanumeric() || c == '_')
+    {
         format!(
             "no token is exactly `{t}`. Tokens are whole: an identifier is never split (`Partner` does not match `ExternalPartnerAPI`; find_symbols with `*{t}*` matches symbol names containing it), and a string value is one literal token with its quotes (search `\"{t}\"` with token_class literal)"
+        )
+    } else {
+        format!(
+            "no token is exactly `{t}`. Text like this usually sits inside a string literal, which is one token with its quotes: search `\"{t}\"`, `'{t}'` or `` `{t}` `` (Markdown backticks) with token_class literal"
         )
     }
 }

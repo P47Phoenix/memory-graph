@@ -70,7 +70,26 @@ fn an_empty_search_says_how_tokens_are_cut() {
         h.contains("\"my-bucket-name\"") && h.contains("token_class literal"),
         "{h}"
     );
-    assert!(h.contains("*my-bucket-name*"), "{h}");
+    assert!(
+        !h.contains("never split") && !h.contains("find_symbols"),
+        "{h}"
+    );
+    assert!(
+        h.contains("'my-bucket-name'") && h.contains("`my-bucket-name`"),
+        "{h}"
+    );
+    let h = c.ok("search", json!({"text": "api.example.internal"}))["hint"].clone();
+    assert!(
+        h.as_str().unwrap().contains("\"api.example.internal\""),
+        "{h}"
+    );
+    // An identifier-like text gets the split rule and the find_symbols tip.
+    let h = c.ok("search", json!({"text": "Partner"}))["hint"].clone();
+    let h = h.as_str().unwrap();
+    assert!(h.contains("never split") && h.contains("*Partner*"), "{h}");
+    // One byte is below the needle minimum: no find_symbols tip.
+    let h = c.ok("search", json!({"text": "Q"}))["hint"].clone();
+    assert!(!h.as_str().unwrap().contains("find_symbols"), "{h}");
     let r = c.ok("search", json!({"text": "'my-bucket-name'"}));
     assert!(
         r["hint"].as_str().unwrap().contains("quotes included"),
@@ -100,6 +119,18 @@ fn a_language_without_symbols_is_named_on_an_empty_answer() {
     );
     assert!(!h.contains("rust"), "{h}");
 
+    assert!(h.contains("no extractor, or no declarations"), "{h}");
+    // A kind or file filter is the likelier cause: no languages hint.
+    for args in [
+        json!({"pattern": "handler", "kind": "function"}),
+        json!({"pattern": "handler", "file": "src/lib.rs"}),
+    ] {
+        let r = c.ok("find_symbols", args.clone());
+        assert!(
+            items(&r).is_empty() && r.get("hint").is_none(),
+            "{args}: {r}"
+        );
+    }
     // A miss in a language that has symbols is a plain miss.
     let r = c.ok(
         "find_symbols",
