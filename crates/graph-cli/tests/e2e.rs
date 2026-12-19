@@ -3723,3 +3723,96 @@ fn index_revision_is_recorded_and_described_embedded() {
     }
     assert_eq!(repo()["indexed_revision"], "ignored-all", "nothing written");
 }
+
+/// Issue #411: Terraform and HCL files get symbols, so the searches from the
+/// issue (`*cdn*`, `*cloudfront*`, `*redirect*`, `*maintenance*`) find them,
+/// with `--language tf` and without, and a `.tf` file has an outline.
+#[test]
+fn terraform_symbols() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("infra");
+    std::fs::create_dir_all(&root).unwrap();
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../graph-lang-hcl/tests/fixtures");
+    for f in ["main.tf", "variables.tf", "outputs.tf"] {
+        std::fs::copy(fixtures.join(f), root.join(f)).unwrap();
+    }
+    std::fs::write(root.join("prod.tfvars"), "region = \"us-west-2\"\n").unwrap();
+    std::fs::write(
+        root.join("terragrunt.hcl"),
+        "include \"root\" {\n  path = find_in_parent_folders()\n}\ninputs = {\n  maintenance_mode = false\n}\n",
+    )
+    .unwrap();
+    let db = d.path().join("g").to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        root.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    let names = |args: &[&str]| -> Vec<(String, String)> {
+        let mut a = vec!["--db", &db, "symbols", "--json"];
+        a.extend_from_slice(args);
+        let (ok, out, err) = run(&a);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                (s("name"), s("lang_kind"))
+            })
+            .collect()
+    };
+    let has = |hits: &[(String, String)], name: &str, lk: &str| {
+        assert!(
+            hits.iter().any(|(n, k)| n == name && k == lk),
+            "{name}/{lk} not in {hits:?}"
+        );
+    };
+    for lang in [None, Some("tf")] {
+        let with = |p: &'static str| -> Vec<(String, String)> {
+            match lang {
+                Some(l) => names(&[p, "--language", l]),
+                None => names(&[p]),
+            }
+        };
+        has(
+            &with("*cdn*"),
+            "aws_cloudfront_distribution.cdn",
+            "resource",
+        );
+        has(&with("*cdn*"), "cdn_domain", "output");
+        has(
+            &with("*cloudfront*"),
+            "aws_cloudfront_distribution.cdn",
+            "resource",
+        );
+        has(
+            &with("*redirect*"),
+            "aws_iam_policy_document.redirect",
+            "data",
+        );
+        has(&with("*maintenance*"), "maintenance_page", "module");
+    }
+    has(
+        &names(&["region", "--language", "tf"]),
+        "region",
+        "variable",
+    );
+    has(
+        &names(&["region", "--language", "tf"]),
+        "region",
+        "attribute",
+    );
+    has(&names(&["root", "--language", "hcl"]), "root", "include");
+    has(&names(&["*", "--file", "main.tf"]), "bucket_name", "local");
+    assert!(names(&["*", "--file", "outputs.tf"]).len() == 2);
+}

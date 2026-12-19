@@ -26,8 +26,11 @@ Languages are detected per file from the extension, the filename (`Makefile`) or
 | COBOL | `cbl`, `cob`, `cpy` | sentence scanner: programs, divisions, sections, paragraphs, level-01/77 items (fixed and free format) |
 | RPG IV / RPGLE | `rpgle`, `sqlrpgle`, `rpgleinc`, `rpg` | token-stream scanner: procedures, subroutines, prototypes, interfaces, data structures, standalone fields, constants, tags (`**FREE`, mixed and fixed form) |
 | Assembly | `asm`, `s` (not `inc`: PHP, Pascal and POV-Ray use it too) | line scanner (NASM, MASM, GNU as; x86 and ARM): labels, procs, macros, sections, segments, structs, constants |
+| Terraform (language `tf`) / HCL (language `hcl`) | `tf`, `tfvars` / `hcl` | block scanner: `resource` and `data` (named `type.name`, e.g. `aws_s3_bucket.logs`), `module`, `variable`, `output`, `provider`, each `locals` key, other top-level blocks (`terraform`, Packer `source`, Terragrunt `include`, ...) and labeled nested blocks (`dynamic "ingress"`), top-level attributes (`.tfvars` values). Block labels are split into `"`, name, `"` tokens so `search` finds the bare name; other strings stay one literal with their quotes. Strings with `${...}` and heredocs are one literal each. Unbalanced brackets or an unterminated string or heredoc flag `has_errors` (tokens only) |
 
 Everything else (YAML, ...) is tokenized with exact spans and no symbols; the same happens to a Rust file if the Rust extractor is not registered (a library build without it). Language names are lowercased, a UTF-8 BOM is ignored, and paths are normalized (`./a.rs` = `a.rs`).
+
+A release that adds an extractor (Terraform/HCL in #411) re-extracts the files it claims on the next `index` (unchanged files of other languages are skipped); `.tfvars` files move from language `tfvars` to `tf`. The new extractor also changes the extractors hash that cluster nodes compare, so upgrade every node of a cluster together.
 
 ## Tokenizer dialects
 

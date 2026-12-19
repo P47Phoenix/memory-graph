@@ -386,11 +386,7 @@ fn balanced(tokens: &[TokenDecl], code: &[usize]) -> bool {
             "(" => stack.push(")"),
             "[" => stack.push("]"),
             "{" => stack.push("}"),
-            t @ (")" | "]" | "}") => {
-                if stack.pop() != Some(t) {
-                    return false;
-                }
-            }
+            t @ (")" | "]" | "}") if stack.pop() != Some(t) => return false,
             _ => {}
         }
     }
