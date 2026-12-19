@@ -55,6 +55,10 @@ pub fn shipped_extractors() -> Vec<Box<dyn graph_core::Extractor>> {
     v.push(Box::new(graph_lang_elixir::ElixirExtractor));
     #[cfg(feature = "lang-gdscript")]
     v.push(Box::new(graph_lang_gdscript::GdscriptExtractor));
+    #[cfg(feature = "lang-hcl")]
+    v.push(Box::new(graph_lang_hcl::TerraformExtractor));
+    #[cfg(feature = "lang-hcl")]
+    v.push(Box::new(graph_lang_hcl::HclExtractor));
     #[cfg(feature = "lang-c")]
     v.push(Box::new(graph_lang_c::CExtractor));
     #[cfg(feature = "lang-c")]
