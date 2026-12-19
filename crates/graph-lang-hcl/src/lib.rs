@@ -229,6 +229,9 @@ fn literal_regions(src: &str) -> (Vec<(usize, usize)>, bool) {
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut error = false;
+    // After one interpolation or heredoc fails to close, later ones are not
+    // looked for (the file is flagged anyway), so lexing stays linear.
+    let mut off = Off::default();
     let mut i = 0;
     while i < b.len() {
         match b[i] {
@@ -238,18 +241,19 @@ fn literal_regions(src: &str) -> (Vec<(usize, usize)>, bool) {
                 i = find(b, i + 2, b"*/").map_or(b.len(), |e| e + 2);
             }
             b'"' => {
-                let (end, ok) = quoted(b, i, 0);
+                let (end, ok) = quoted(b, i, 0, &mut off);
                 error |= !ok;
                 out.push((i, end));
                 i = end;
             }
-            b'<' if b.get(i + 1) == Some(&b'<') => match heredoc(b, i) {
+            b'<' if !off.heredoc && b.get(i + 1) == Some(&b'<') => match heredoc(b, i) {
                 Some(Ok(end)) => {
                     out.push((i, end));
                     i = end;
                 }
                 Some(Err(())) => {
                     error = true;
+                    off.heredoc = true;
                     i += 2;
                 }
                 None => i += 2,
@@ -274,13 +278,20 @@ fn find(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
         .map(|p| from + p)
 }
 
+/// Forms no longer looked for after one of them failed to close.
+#[derive(Default)]
+struct Off {
+    interpolation: bool,
+    heredoc: bool,
+}
+
 /// Deepest string-in-interpolation nesting lexed as one template.
 const MAX_TEMPLATE_DEPTH: usize = 32;
 
 /// End (exclusive) of the quoted template opening at `b[i] == '"'`, and
 /// whether it closed. Outside an interpolation a template never spans lines:
 /// an unterminated one ends before its line break.
-fn quoted(b: &[u8], i: usize, depth: usize) -> (usize, bool) {
+fn quoted(b: &[u8], i: usize, depth: usize, off: &mut Off) -> (usize, bool) {
     let mut j = i + 1;
     while j < b.len() {
         match b[j] {
@@ -289,12 +300,15 @@ fn quoted(b: &[u8], i: usize, depth: usize) -> (usize, bool) {
             b'\n' => return (j, false),
             // `$${` and `%%{` are escapes for a literal `${` / `%{`.
             b'$' | b'%' if b.get(j + 1) == Some(&b[j]) && b.get(j + 2) == Some(&b'{') => j += 3,
-            b'$' | b'%' if b.get(j + 1) == Some(&b'{') => {
-                match interpolation(b, j + 2, depth) {
+            b'$' | b'%' if !off.interpolation && b.get(j + 1) == Some(&b'{') => {
+                match interpolation(b, j + 2, depth, off) {
                     Some(end) => j = end,
                     // An interpolation that never closes: the template ends
                     // at its line break, as if the `${` were text.
-                    None => return (line_end(b, j), false),
+                    None => {
+                        off.interpolation = true;
+                        return (line_end(b, j), false);
+                    }
                 }
             }
             _ => j += 1,
@@ -305,7 +319,7 @@ fn quoted(b: &[u8], i: usize, depth: usize) -> (usize, bool) {
 
 /// End (exclusive, after the `}`) of an interpolation whose body starts at
 /// `j`, or `None` if it does not close.
-fn interpolation(b: &[u8], mut j: usize, depth: usize) -> Option<usize> {
+fn interpolation(b: &[u8], mut j: usize, depth: usize, off: &mut Off) -> Option<usize> {
     if depth >= MAX_TEMPLATE_DEPTH {
         return None;
     }
@@ -316,7 +330,7 @@ fn interpolation(b: &[u8], mut j: usize, depth: usize) -> Option<usize> {
             b'}' if braces == 0 => return Some(j + 1),
             b'}' => braces -= 1,
             b'"' => {
-                let (end, ok) = quoted(b, j, depth + 1);
+                let (end, ok) = quoted(b, j, depth + 1, off);
                 if !ok {
                     return None;
                 }
@@ -547,6 +561,17 @@ impl Scanner<'_> {
                         Ctx::Nested => {}
                     }
                     c = last + 1;
+                    continue;
+                }
+                // Every start inside the run reaches the same `k`, so none
+                // is a block; only the run's last word can be a key (`=`).
+                // Skipping keeps a long run of words linear.
+                if k > c + 1 {
+                    c = if k < hi && self.text(k) == "=" {
+                        k - 1
+                    } else {
+                        k
+                    };
                     continue;
                 }
             }

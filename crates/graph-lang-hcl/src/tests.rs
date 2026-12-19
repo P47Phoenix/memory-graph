@@ -330,6 +330,24 @@ fn metadata() {
     assert!(HclExtractor.version().starts_with("hcl-scan-1+tok"));
 }
 
+/// Unclosed interpolations and heredocs, and long runs of words, stay
+/// linear (each would rescan the rest of the file otherwise).
+#[test]
+fn pathological_runs_are_linear() {
+    for shape in ["x = \"${", "<<A\n", "a ", "\"${\"", "a b = "] {
+        let src = shape.repeat(40_000);
+        let t = std::time::Instant::now();
+        let ex = HclExtractor.extract(&src);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{shape:?}");
+        for tok in &ex.tokens {
+            assert_eq!(
+                &src[tok.span.start as usize..tok.span.end as usize],
+                tok.text
+            );
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
