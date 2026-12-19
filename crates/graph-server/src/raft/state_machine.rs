@@ -291,10 +291,11 @@ impl StoreStateMachine {
                     .mark_only(marker, Some(&bytes))
                     .map(|()| LogResponse::Marked)
             }
-            EntryPayload::Normal(req) => match req.decode() {
-                Ok(cmd) => Self::apply_command(store, cmd, marker, hash),
-                Err(e) => Err(e),
-            },
+            EntryPayload::Normal(req) => {
+                let t = std::time::Instant::now();
+                req.decode()
+                    .and_then(|cmd| Self::apply_command(store, cmd, marker, hash, t.elapsed()))
+            }
         };
         match r {
             Ok(resp) => Ok(resp),
@@ -330,6 +331,7 @@ impl StoreStateMachine {
         cmd: pb::LogCommand,
         marker: RaftMarker,
         extractors_hash: &str,
+        decode: std::time::Duration,
     ) -> Result<LogResponse, StoreError> {
         use pb::log_command::Cmd;
         let Some(cmd) = cmd.cmd else {
@@ -358,25 +360,15 @@ impl StoreStateMachine {
                     }),
                     ..Default::default()
                 };
-                let prepared = c
-                    .files
-                    .iter()
-                    .map(|f| {
-                        graph_store::Store::prepare(
-                            store,
-                            &c.org,
-                            &c.repo,
-                            &f.as_batch_file()
-                                .map_err(|e| StoreError::Protocol(e.to_string()))?,
-                            IndexOptions {
-                                reindex: c.reindex,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let t_prepare = std::time::Instant::now();
+                let prepared = prepare_chunk(store, &c, prepare_threads())?;
+                let prepare = t_prepare.elapsed();
+                let t_commit = std::time::Instant::now();
                 let results =
                     store.index_prepared_marked(&c.org, &c.repo, prepared, opts, marker, None)?;
+                if super::profile::enabled() {
+                    super::profile::record_apply(decode, prepare, t_commit.elapsed());
+                }
                 Ok(LogResponse::Index(
                     results
                         .into_iter()
@@ -547,6 +539,110 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
     }
 }
 
+/// How many threads prepare one `IndexChunk`'s files: the machine's
+/// parallelism (issue #406). The outcome never depends on it.
+fn prepare_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// Prepare (parse, tokenize, lay out) every file of an `IndexChunk` on up
+/// to `threads` threads, before the entry's one marked transaction (issue
+/// #406: done serially this was a third of the apply, while the embedded
+/// ingest parses on every core). Each file is prepared exactly as before
+/// (`Store::prepare`, its own fingerprint pre-check against the store as it
+/// stands before this entry's commit, which no prepare can change), the
+/// results are kept in the entry's file order, and the first error *in
+/// that order* is returned, so the outcome, a refusal included, is the same
+/// on every replica whatever the thread count or timing. The threads get
+/// the extractor stack (`EXTRACT_STACK_BYTES`, #245).
+fn prepare_chunk(
+    store: &V2Store,
+    c: &pb::log_command::IndexChunk,
+    threads: usize,
+) -> Result<Vec<graph_store::PreparedFile>, StoreError> {
+    prepare_files(&c.files, threads, usize::MAX, |f: &pb::FileBytes| {
+        graph_store::Store::prepare(
+            store,
+            &c.org,
+            &c.repo,
+            &f.as_batch_file()
+                .map_err(|e| StoreError::Protocol(e.to_string()))?,
+            IndexOptions {
+                reindex: c.reindex,
+                ..Default::default()
+            },
+        )
+    })
+}
+
+/// The body of [`prepare_chunk`]: `one` over `files` on up to `threads`
+/// threads, results in file order, the first error in file order. Every
+/// file is prepared even after an early error (only wasted work: the entry
+/// is refused either way). A panic in `one` propagates, as on the serial
+/// path. `spawnable` is a test seam: spawns past it fail as an OS refusal
+/// would (`usize::MAX` in production). A failed spawn never fails the
+/// apply: the threads already started do the work, or with none, the files
+/// are prepared serially on this thread.
+fn prepare_files<T: Send>(
+    files: &[pb::FileBytes],
+    threads: usize,
+    spawnable: usize,
+    one: impl Fn(&pb::FileBytes) -> Result<T, StoreError> + Sync,
+) -> Result<Vec<T>, StoreError> {
+    let threads = threads.clamp(1, files.len().max(1));
+    if threads == 1 {
+        return files.iter().map(&one).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut slots: Vec<Option<Result<T, StoreError>>> = (0..files.len()).map(|_| None).collect();
+    let started = std::thread::scope(|sc| {
+        let (one, next) = (&one, &next);
+        let mut handles = Vec::with_capacity(threads);
+        for k in 0..threads {
+            let h = if k >= spawnable {
+                Err(std::io::Error::other("testing: spawn refused"))
+            } else {
+                std::thread::Builder::new()
+                    .name(format!("apply-prepare-{k}"))
+                    .stack_size(graph_core::EXTRACT_STACK_BYTES)
+                    .spawn_scoped(sc, move || {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(f) = files.get(i) else { break };
+                            done.push((i, one(f)));
+                        }
+                        done
+                    })
+            };
+            match h {
+                Ok(h) => handles.push(h),
+                Err(e) => {
+                    tracing::warn!(error = %e, started = handles.len(), "apply: fewer prepare threads");
+                    break;
+                }
+            }
+        }
+        if handles.is_empty() {
+            return false;
+        }
+        for h in handles {
+            let done = h.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            for (i, r) in done {
+                slots[i] = Some(r);
+            }
+        }
+        true
+    });
+    if !started {
+        return files.iter().map(&one).collect();
+    }
+    slots
+        .into_iter()
+        .map(|r| r.expect("every file of the chunk was prepared"))
+        .collect()
+}
+
 /// What a failed build answers openraft: the current snapshot, or an empty
 /// one (see [`SnapshotBuilder::build_snapshot`]).
 fn not_built(snaps: &SnapshotDir) -> Snapshot<TypeConfig> {
@@ -637,9 +733,27 @@ mod tests {
             node_id: 1,
         };
         slot.with_store(|s| {
-            StoreStateMachine::apply_command(s, del("o", None, Some(&["a"])), m(1), "h")?;
-            StoreStateMachine::apply_command(s, del("p", None, None), m(2), "h")?;
-            StoreStateMachine::apply_command(s, del("q", Some("a"), Some(&[])), m(3), "h")?;
+            StoreStateMachine::apply_command(
+                s,
+                del("o", None, Some(&["a"])),
+                m(1),
+                "h",
+                Default::default(),
+            )?;
+            StoreStateMachine::apply_command(
+                s,
+                del("p", None, None),
+                m(2),
+                "h",
+                Default::default(),
+            )?;
+            StoreStateMachine::apply_command(
+                s,
+                del("q", Some("a"), Some(&[])),
+                m(3),
+                "h",
+                Default::default(),
+            )?;
             Ok(())
         })
         .unwrap();
@@ -699,6 +813,142 @@ mod tests {
         let marker = slot.with_store(|s| s.raft_marker()).unwrap().unwrap();
         assert_eq!(marker.index, 3);
         assert_eq!(stall.current(), None);
+    }
+
+    fn chunk_of(files: Vec<pb::FileBytes>) -> pb::log_command::IndexChunk {
+        pb::log_command::IndexChunk {
+            org: "o".into(),
+            repo: "r".into(),
+            reindex: false,
+            files,
+            revision: None,
+            last: false,
+        }
+    }
+
+    fn source(i: usize) -> pb::FileBytes {
+        pb::FileBytes {
+            // Path 5 twice: a duplicate path inside one chunk.
+            path: format!("src/f{}.rs", if i == 6 { 5 } else { i }),
+            bytes: format!("fn f{i}() {{ let x = {i}; }}\n")
+                .repeat(i % 4 + 1)
+                .into_bytes(),
+            ..Default::default()
+        }
+    }
+
+    /// Issue #406: the parallel prepare gives the serial outcome, whatever
+    /// the thread count: the same applied results and store contents, and
+    /// for a chunk with two bad files, the error of the first in file order.
+    #[test]
+    fn a_parallel_prepare_matches_the_serial_one() {
+        let mut runs = Vec::new();
+        for threads in [1, 2, 8, 64] {
+            let d = tempfile::tempdir().unwrap();
+            let (slot, _) = sm_at(d.path());
+            let good = chunk_of((0..40).map(source).collect());
+            let out = slot
+                .with_store(|s| {
+                    let p = prepare_chunk(s, &good, threads)?;
+                    let r = s.index_prepared_marked(
+                        "o",
+                        "r",
+                        p,
+                        IndexOptions::default(),
+                        marker_of(&log_id(1)),
+                        None,
+                    )?;
+                    let r: Vec<_> = r.into_iter().map(|r| format!("{r:?}")).collect();
+                    let infos = graph_store::StoreRead::describe(s, Some("o"), None)?;
+                    Ok::<_, StoreError>((r, format!("{infos:?}")))
+                })
+                .unwrap();
+            // Files 7 and 23 name different unknown encodings: file 7 wins.
+            let mut bad: Vec<_> = (0..40).map(source).collect();
+            bad[7].encoding_hint = Some("bogus-seven".into());
+            bad[23].encoding_hint = Some("no-such-encoding".into());
+            let err = slot
+                .with_store(|s| match prepare_chunk(s, &chunk_of(bad), threads) {
+                    Ok(_) => panic!("a bad chunk prepared"),
+                    Err(e) => Ok::<_, StoreError>(format!("{e:?}")),
+                })
+                .unwrap();
+            runs.push((threads, out, err));
+        }
+        let (_, out1, err1) = &runs[0];
+        assert!(err1.contains("bogus-seven"), "{err1}");
+        for (threads, out, err) in &runs[1..] {
+            assert_eq!(out, out1, "threads {threads}");
+            assert_eq!(err, err1, "threads {threads}");
+        }
+    }
+
+    /// A per-file stand-in for `Store::prepare`: the path, or an error
+    /// naming the file for paths containing "bad".
+    fn fake_one(f: &pb::FileBytes) -> Result<String, StoreError> {
+        if f.path.contains("bad") {
+            Err(StoreError::Rejected(f.path.clone()))
+        } else {
+            Ok(f.path.clone())
+        }
+    }
+
+    fn named(paths: &[&str]) -> Vec<pb::FileBytes> {
+        paths
+            .iter()
+            .map(|p| pb::FileBytes {
+                path: (*p).into(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// Issue #406: a panic while preparing one file, on a worker thread,
+    /// propagates out of the apply as a panic (as on the serial path): it is
+    /// neither swallowed nor turned into an entry refusal.
+    #[test]
+    fn a_panicking_prepare_propagates_at_every_thread_count() {
+        let files = named(&["a", "b", "boom", "c", "d", "e", "f", "g"]);
+        for threads in [1, 2, 8] {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prepare_files(&files, threads, usize::MAX, |f| {
+                    if f.path == "boom" {
+                        panic!("testing: extractor panic");
+                    }
+                    fake_one(f)
+                })
+            }));
+            let p = r.expect_err(&format!("threads {threads}: no panic"));
+            assert_eq!(
+                p.downcast_ref::<&str>(),
+                Some(&"testing: extractor panic"),
+                "threads {threads}"
+            );
+        }
+    }
+
+    /// Issue #406: a refused spawn never fails the apply: with some threads
+    /// started they do the work, with none the files are prepared serially;
+    /// the outcome is the same either way.
+    #[test]
+    fn a_refused_spawn_falls_back_with_the_same_outcome() {
+        let good = named(&["a", "b", "c", "d", "e", "f", "g", "h", "i"]);
+        let bad = named(&["a", "bad1", "c", "bad2", "e", "f"]);
+        let serial = prepare_files(&good, 1, usize::MAX, fake_one).unwrap();
+        let serial_err = format!("{:?}", prepare_files(&bad, 1, usize::MAX, fake_one));
+        assert!(serial_err.contains("bad1"), "{serial_err}");
+        for spawnable in [0, 1, 3] {
+            assert_eq!(
+                prepare_files(&good, 8, spawnable, fake_one).unwrap(),
+                serial,
+                "spawnable {spawnable}"
+            );
+            assert_eq!(
+                format!("{:?}", prepare_files(&bad, 8, spawnable, fake_one)),
+                serial_err,
+                "spawnable {spawnable}"
+            );
+        }
     }
 
     #[test]

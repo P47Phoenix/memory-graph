@@ -1303,9 +1303,9 @@ fn measure_replication_at_scale() {
         }
         v
     }
-    let scrape = |n: &Node| -> [f64; 3] {
+    let scrape = |n: &Node| -> [f64; 6] {
         let Some(m) = n.metrics else {
-            return [0.0; 3];
+            return [0.0; 6];
         };
         let r = http(m, "GET", "/metrics", &[], b"").unwrap();
         let v = |name: &str| {
@@ -1321,20 +1321,28 @@ fn measure_replication_at_scale() {
             v("mg_raft_append_encode_seconds_total"),
             v("mg_raft_append_commit_seconds_total"),
             v("mg_apply_duration_seconds_sum"),
+            // Issue #406: the IndexChunk apply split.
+            v("mg_apply_decode_seconds_total"),
+            v("mg_apply_prepare_seconds_total"),
+            v("mg_apply_commit_seconds_total"),
         ]
     };
-    let report = |phase: &str, nodes: &[&Node], before: &[[f64; 3]]| {
+    let report = |phase: &str, nodes: &[&Node], before: &[[f64; 6]]| {
         if !profiling {
             return;
         }
         for (n, b) in nodes.iter().zip(before) {
             let a = scrape(n);
             println!(
-                "profile {phase} node {}: encode {:.3} s, commit {:.3} s, apply {:.3} s",
+                "profile {phase} node {}: encode {:.3} s, commit {:.3} s, apply {:.3} s \
+                 (decode {:.3} s, prepare {:.3} s, store commit {:.3} s)",
                 n.id,
                 a[0] - b[0],
                 a[1] - b[1],
-                a[2] - b[2]
+                a[2] - b[2],
+                a[3] - b[3],
+                a[4] - b[4],
+                a[5] - b[5]
             );
         }
     };
@@ -1470,7 +1478,7 @@ fn measure_replication_at_scale() {
     let n2 = Node::start(2, &dirs[1], "127.0.0.1:0", &join);
     let n3 = Node::start(3, &dirs[2], "127.0.0.1:0", &join);
     wait_for("three voters", || (voters(&n1).len() == 3).then_some(()));
-    let before: Vec<[f64; 3]> = [&n1, &n2, &n3].iter().map(|n| scrape(n)).collect();
+    let before: Vec<[f64; 6]> = [&n1, &n2, &n3].iter().map(|n| scrape(n)).collect();
     let t = Instant::now();
     index_tree(&n1.server(), &root, &repos);
     let triple = secs(t);
