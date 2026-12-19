@@ -14,6 +14,7 @@ use graph_mcp::StoreBackend;
 use graph_server::testing::TestServer;
 use graph_store::{open_store, Grain, Query, Store, StoreRead, SymbolQuery};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 fn rust() -> Vec<Box<dyn Extractor>> {
     vec![Box::new(graph_lang_rust::RustExtractor)]
@@ -155,7 +156,18 @@ fn paged(all: Vec<Value>, args: &Value) -> Value {
 fn oracle(store: &dyn StoreRead, name: &str, a: &Value) -> Value {
     match name {
         "describe" => {
-            json!({"repos": store.describe(s(a, "org").as_deref(), s(a, "repo").as_deref()).unwrap()})
+            let infos = store
+                .describe(s(a, "org").as_deref(), s(a, "repo").as_deref())
+                .unwrap();
+            let orgs: BTreeSet<&String> = infos.iter().map(|i| &i.org).collect();
+            let langs: BTreeSet<&String> = infos.iter().flat_map(|i| i.languages.keys()).collect();
+            let with: BTreeSet<&String> = infos
+                .iter()
+                .flat_map(|i| i.languages.iter())
+                .filter(|(_, l)| l.symbols > 0)
+                .map(|(n, _)| n)
+                .collect();
+            json!({"repos": infos, "orgs": orgs, "languages": langs, "languages_with_symbols": with})
         }
         "list_repos" => {
             let mut all = Vec::new();
@@ -279,6 +291,11 @@ fn check_with(client: &mut impl Tools, expected: &[Value], label: &str, fresh: b
             assert_eq!(got["stale_possible"], false, "{label} {name} {args}");
         }
         got.as_object_mut().unwrap().remove("stale_possible");
+        // #412: a hint only rides on an empty answer and never changes items.
+        if let Some(h) = got.as_object_mut().unwrap().remove("hint") {
+            assert!(h.is_string(), "{label} {name} {args}");
+            assert_eq!(got["items"], json!([]), "{label} {name} {args}");
+        }
         assert_eq!(&got, want, "{label}: {name} {args}");
     }
 }
@@ -313,7 +330,16 @@ fn check_refusals(c: &mut impl Tools) {
     assert!(e["message"].as_str().unwrap().contains("struct"), "{e}");
     let e = c.tool_error("find_symbols", json!({"pattern": "*", "kind": "classy"}));
     assert!(e["message"].as_str().unwrap().contains("trait"), "{e}");
+    // #412: an unknown org lists the orgs, as list_files does.
     let e = c.tool_error("search", json!({"text": "x", "org": "nobody"}));
+    assert_eq!(
+        e["message"], "no org `nobody` is indexed; orgs present: acme, zeta",
+        "{e}"
+    );
+    let e = c.tool_error(
+        "search",
+        json!({"text": "x", "org": "acme", "repo": "nope"}),
+    );
     assert!(e["message"].as_str().unwrap().contains("acme/geo"), "{e}");
     let e = c.tool_error("list_files", json!({"org": "acme", "repo": "nope"}));
     assert!(e["message"].as_str().unwrap().contains("geo"), "{e}");
@@ -351,7 +377,11 @@ fn check_refusals(c: &mut impl Tools) {
     ] {
         let e = c.tool_error("describe", args);
         assert_eq!(e["code"], "invalid_argument");
-        assert!(e["message"].as_str().unwrap().contains("acme/geo"), "{e}");
+        let m = e["message"].as_str().unwrap();
+        assert!(
+            m.contains("acme/geo") || m.contains("orgs present: acme, zeta"),
+            "{e}"
+        );
     }
     let e = c.rpc_error("nope", json!({}));
     assert_eq!(e["code"], graph_mcp::INVALID_PARAMS);
