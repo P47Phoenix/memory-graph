@@ -539,8 +539,6 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
     }
 }
 
-/// What a failed build answers openraft: the current snapshot, or an empty
-/// one (see [`SnapshotBuilder::build_snapshot`]).
 /// How many threads prepare one `IndexChunk`'s files: the machine's
 /// parallelism (issue #406). The outcome never depends on it.
 fn prepare_threads() -> usize {
@@ -562,7 +560,7 @@ fn prepare_chunk(
     c: &pb::log_command::IndexChunk,
     threads: usize,
 ) -> Result<Vec<graph_store::PreparedFile>, StoreError> {
-    let one = |f: &pb::FileBytes| {
+    prepare_files(&c.files, threads, usize::MAX, |f: &pb::FileBytes| {
         graph_store::Store::prepare(
             store,
             &c.org,
@@ -574,34 +572,51 @@ fn prepare_chunk(
                 ..Default::default()
             },
         )
-    };
-    let threads = threads.clamp(1, c.files.len().max(1));
+    })
+}
+
+/// The body of [`prepare_chunk`]: `one` over `files` on up to `threads`
+/// threads, results in file order, the first error in file order. Every
+/// file is prepared even after an early error (only wasted work: the entry
+/// is refused either way). A panic in `one` propagates, as on the serial
+/// path. `spawnable` is a test seam: spawns past it fail as an OS refusal
+/// would (`usize::MAX` in production). A failed spawn never fails the
+/// apply: the threads already started do the work, or with none, the files
+/// are prepared serially on this thread.
+fn prepare_files<T: Send>(
+    files: &[pb::FileBytes],
+    threads: usize,
+    spawnable: usize,
+    one: impl Fn(&pb::FileBytes) -> Result<T, StoreError> + Sync,
+) -> Result<Vec<T>, StoreError> {
+    let threads = threads.clamp(1, files.len().max(1));
     if threads == 1 {
-        return c.files.iter().map(one).collect();
+        return files.iter().map(&one).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut slots: Vec<Option<Result<graph_store::PreparedFile, StoreError>>> =
-        (0..c.files.len()).map(|_| None).collect();
+    let mut slots: Vec<Option<Result<T, StoreError>>> = (0..files.len()).map(|_| None).collect();
     let started = std::thread::scope(|sc| {
         let (one, next) = (&one, &next);
         let mut handles = Vec::with_capacity(threads);
         for k in 0..threads {
-            let h = std::thread::Builder::new()
-                .name(format!("apply-prepare-{k}"))
-                .stack_size(graph_core::EXTRACT_STACK_BYTES)
-                .spawn_scoped(sc, move || {
-                    let mut done = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(f) = c.files.get(i) else { break };
-                        done.push((i, one(f)));
-                    }
-                    done
-                });
+            let h = if k >= spawnable {
+                Err(std::io::Error::other("testing: spawn refused"))
+            } else {
+                std::thread::Builder::new()
+                    .name(format!("apply-prepare-{k}"))
+                    .stack_size(graph_core::EXTRACT_STACK_BYTES)
+                    .spawn_scoped(sc, move || {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(f) = files.get(i) else { break };
+                            done.push((i, one(f)));
+                        }
+                        done
+                    })
+            };
             match h {
                 Ok(h) => handles.push(h),
-                // Not a reason to stop the node: the threads already
-                // started finish the work, or with none, the caller does.
                 Err(e) => {
                     tracing::warn!(error = %e, started = handles.len(), "apply: fewer prepare threads");
                     break;
@@ -620,7 +635,7 @@ fn prepare_chunk(
         true
     });
     if !started {
-        return c.files.iter().map(one).collect();
+        return files.iter().map(&one).collect();
     }
     slots
         .into_iter()
@@ -628,6 +643,8 @@ fn prepare_chunk(
         .collect()
 }
 
+/// What a failed build answers openraft: the current snapshot, or an empty
+/// one (see [`SnapshotBuilder::build_snapshot`]).
 fn not_built(snaps: &SnapshotDir) -> Snapshot<TypeConfig> {
     snaps
         .current_snapshot()
@@ -863,6 +880,74 @@ mod tests {
         for (threads, out, err) in &runs[1..] {
             assert_eq!(out, out1, "threads {threads}");
             assert_eq!(err, err1, "threads {threads}");
+        }
+    }
+
+    /// A per-file stand-in for `Store::prepare`: the path, or an error
+    /// naming the file for paths containing "bad".
+    fn fake_one(f: &pb::FileBytes) -> Result<String, StoreError> {
+        if f.path.contains("bad") {
+            Err(StoreError::Rejected(f.path.clone()))
+        } else {
+            Ok(f.path.clone())
+        }
+    }
+
+    fn named(paths: &[&str]) -> Vec<pb::FileBytes> {
+        paths
+            .iter()
+            .map(|p| pb::FileBytes {
+                path: (*p).into(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// Issue #406: a panic while preparing one file, on a worker thread,
+    /// propagates out of the apply as a panic (as on the serial path): it is
+    /// neither swallowed nor turned into an entry refusal.
+    #[test]
+    fn a_panicking_prepare_propagates_at_every_thread_count() {
+        let files = named(&["a", "b", "boom", "c", "d", "e", "f", "g"]);
+        for threads in [1, 2, 8] {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prepare_files(&files, threads, usize::MAX, |f| {
+                    if f.path == "boom" {
+                        panic!("testing: extractor panic");
+                    }
+                    fake_one(f)
+                })
+            }));
+            let p = r.expect_err(&format!("threads {threads}: no panic"));
+            assert_eq!(
+                p.downcast_ref::<&str>(),
+                Some(&"testing: extractor panic"),
+                "threads {threads}"
+            );
+        }
+    }
+
+    /// Issue #406: a refused spawn never fails the apply: with some threads
+    /// started they do the work, with none the files are prepared serially;
+    /// the outcome is the same either way.
+    #[test]
+    fn a_refused_spawn_falls_back_with_the_same_outcome() {
+        let good = named(&["a", "b", "c", "d", "e", "f", "g", "h", "i"]);
+        let bad = named(&["a", "bad1", "c", "bad2", "e", "f"]);
+        let serial = prepare_files(&good, 1, usize::MAX, fake_one).unwrap();
+        let serial_err = format!("{:?}", prepare_files(&bad, 1, usize::MAX, fake_one));
+        assert!(serial_err.contains("bad1"), "{serial_err}");
+        for spawnable in [0, 1, 3] {
+            assert_eq!(
+                prepare_files(&good, 8, spawnable, fake_one).unwrap(),
+                serial,
+                "spawnable {spawnable}"
+            );
+            assert_eq!(
+                format!("{:?}", prepare_files(&bad, 8, spawnable, fake_one)),
+                serial_err,
+                "spawnable {spawnable}"
+            );
         }
     }
 
