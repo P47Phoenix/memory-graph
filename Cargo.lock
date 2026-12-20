@@ -1041,6 +1041,8 @@ dependencies = [
  "graph-lang-c",
  "graph-lang-cobol",
  "graph-lang-csharp",
+ "graph-lang-css",
+ "graph-lang-docs",
  "graph-lang-elixir",
  "graph-lang-fsharp",
  "graph-lang-gdscript",

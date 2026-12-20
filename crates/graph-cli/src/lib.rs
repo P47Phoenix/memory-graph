@@ -59,6 +59,16 @@ pub fn shipped_extractors() -> Vec<Box<dyn graph_core::Extractor>> {
     v.push(Box::new(graph_lang_hcl::TerraformExtractor));
     #[cfg(feature = "lang-hcl")]
     v.push(Box::new(graph_lang_hcl::HclExtractor));
+    #[cfg(feature = "lang-docs")]
+    v.push(Box::new(graph_lang_docs::MarkdownExtractor));
+    #[cfg(feature = "lang-docs")]
+    v.push(Box::new(graph_lang_docs::RstExtractor));
+    #[cfg(feature = "lang-docs")]
+    v.push(Box::new(graph_lang_docs::AsciiDocExtractor));
+    #[cfg(feature = "lang-css")]
+    v.push(Box::new(graph_lang_css::CssExtractor));
+    #[cfg(feature = "lang-css")]
+    v.push(Box::new(graph_lang_css::ScssExtractor));
     #[cfg(feature = "lang-c")]
     v.push(Box::new(graph_lang_c::CExtractor));
     #[cfg(feature = "lang-c")]
