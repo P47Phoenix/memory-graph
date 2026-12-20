@@ -89,7 +89,7 @@ Files in UTF-16, Windows code pages, Shift_JIS, GBK, Big5 and other encodings ar
 
 Languages are detected per file from the extension, the filename or a `#!` line, so a polyglot repo needs no flags. Every file gets exact-span tokens; these also get symbols:
 
-Rust (`syn`), C#, JavaScript, TypeScript, Python, Java, HTML, ASP.NET markup, SQL, shell, R, F#, Haskell, Elixir, GDScript, C, C++, Go, Scala, COBOL, RPG IV, assembly, Terraform / HCL, CSS and SCSS, and the documentation formats Markdown, reStructuredText and AsciiDoc (sections from their headings).
+Rust (`syn`), C#, JavaScript, TypeScript, Python, Java, HTML, ASP.NET markup, SQL, shell, R, F#, Haskell, Elixir, GDScript, C, C++, Go, Scala, COBOL, RPG IV, assembly, Terraform / HCL, CSS and SCSS, the documentation formats Markdown, reStructuredText and AsciiDoc (sections from their headings), and the config and data formats YAML, JSON (with comments), JSON5, TOML and INI (keys, tables and sections).
 
 Extensions and what each extractor finds: [docs/guide/languages.md](docs/guide/languages.md). To add one: [docs/adding-a-language.md](docs/adding-a-language.md).
 
