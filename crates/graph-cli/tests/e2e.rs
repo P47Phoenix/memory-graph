@@ -3842,12 +3842,22 @@ fn symbols_lists_identifier_tokens_of_languages_without_symbols() {
     assert!(ok, "{out}{err}");
     let (ok, out, err) = run(&["--db", &db, "symbols", "Widget"]);
     assert!(ok, "{err}");
+    // stdout is rows only: the symbol rows, then the token rows; the note
+    // saying what the token rows are goes to stderr.
     let lines: Vec<&str> = out.lines().collect();
     assert!(lines[0].starts_with("o/r/lib.rs:1:12\trust\ttype"), "{out}");
-    assert!(lines[1].starts_with("# identifier tokens"), "{out}");
-    assert_eq!(lines[2], "o/r/notes.txt:1:5\ttxt\ttoken\tWidget", "{out}");
-    assert_eq!(lines[3], "o/r/notes.txt:2:1\ttxt\ttoken\tWidget", "{out}");
-    assert_eq!(lines.len(), 4, "exact case: `widget` is not listed: {out}");
+    assert_eq!(lines[1], "o/r/notes.txt:1:5\ttxt\ttoken\tWidget", "{out}");
+    assert_eq!(lines[2], "o/r/notes.txt:2:1\ttxt\ttoken\tWidget", "{out}");
+    assert_eq!(lines.len(), 3, "exact case: `widget` is not listed: {out}");
+    assert!(!out.contains('#'), "{out}");
+    assert!(
+        err.contains("identifier tokens") && err.contains("--no-token-fallback"),
+        "{err}"
+    );
+    // The fallback ran and found nothing (case differs): a note on stderr.
+    let (ok, out, err) = run(&["--db", &db, "symbols", "--exact-case", "WIDGET"]);
+    assert!(ok && out.is_empty(), "{out}{err}");
+    assert!(err.contains("no identifier token"), "{err}");
 
     let (ok, out, err) = run(&["--db", &db, "symbols", "--json", "Widget"]);
     assert!(ok, "{err}");
@@ -3867,8 +3877,12 @@ fn symbols_lists_identifier_tokens_of_languages_without_symbols() {
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(v["token_matches"].as_array().unwrap().len(), 1, "{v}");
     assert_eq!(v["token_matches_truncated"], true, "{v}");
-    let (_, out, _) = run(&["--db", &db, "symbols", "--limit", "1", "Widget"]);
-    assert!(out.contains("# more identifier tokens matched"), "{out}");
+    let (_, out, err) = run(&["--db", &db, "symbols", "--limit", "1", "Widget"]);
+    assert!(err.contains("# more identifier tokens matched"), "{err}");
+    assert_eq!(out.lines().count(), 2, "{out}");
+    // --limit 0 is refused by the argument parser, as before.
+    let (ok, _, _) = run(&["--db", &db, "symbols", "--limit", "0", "Widget"]);
+    assert!(!ok);
 
     // Off: a wildcard, a kind, a later page, --no-token-fallback, and a
     // language that has symbols.
@@ -3887,7 +3901,10 @@ fn symbols_lists_identifier_tokens_of_languages_without_symbols() {
         assert!(v.get("token_matches").is_none(), "{extra:?}: {v}");
         let mut args = vec!["--db", db.as_str(), "symbols"];
         args.extend_from_slice(extra);
-        let (_, out, _) = run(&args);
-        assert!(!out.contains("identifier tokens"), "{extra:?}: {out}");
+        let (_, out, err) = run(&args);
+        assert!(
+            !out.contains("token") && !err.contains("identifier token"),
+            "{extra:?}: {out}{err}"
+        );
     }
 }

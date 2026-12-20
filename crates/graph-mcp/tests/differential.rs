@@ -38,6 +38,12 @@ fn fill(store: &dyn Store) {
     store
         .index_bytes("acme", "geo", "NOTES.txt", NOTES.as_bytes(), None)
         .unwrap();
+    // Issue #426: a second language without symbols whose file sorts
+    // between the two txt files, so the token fallback's cross-language
+    // order and a cut inside one language are compared on every backend.
+    store
+        .index_bytes("acme", "geo", "MID.md", b"Point in the middle\n", None)
+        .unwrap();
     store
         .index_bytes("acme", "app", "main.rs", MAIN.as_bytes(), None)
         .unwrap();
@@ -131,6 +137,8 @@ fn cases() -> Vec<(&'static str, Value)> {
         ("find_symbols", json!({"pattern": "Point", "limit": 3})),
         ("find_symbols", json!({"pattern": "shift"})),
         ("find_symbols", json!({"pattern": "Point", "language": "txt"})),
+        ("find_symbols", json!({"pattern": "Point", "language": "md"})),
+        ("find_symbols", json!({"pattern": "Point", "limit": 4})),
         ("find_symbols", json!({"pattern": "Point", "file": "NOTES.txt"})),
         ("find_symbols", json!({"pattern": "Point", "org": "acme", "repo": "geo", "file": "LOSSY.txt"})),
         ("find_symbols", json!({"pattern": "Point", "file": "src/lib.rs"})),
@@ -585,7 +593,11 @@ fn embedded_tools_equal_store_read() {
     let r = c.ok("find_symbols", json!({"pattern": "Point"}));
     let toks = r["token_matches"].as_array().unwrap();
     let files: Vec<&str> = toks.iter().map(|t| t["file"].as_str().unwrap()).collect();
-    assert_eq!(files, ["LOSSY.txt", "NOTES.txt", "NOTES.txt"], "{r}");
+    assert_eq!(
+        files,
+        ["LOSSY.txt", "MID.md", "NOTES.txt", "NOTES.txt"],
+        "{r}"
+    );
     assert!(r["items"]
         .as_array()
         .unwrap()
@@ -594,6 +606,8 @@ fn embedded_tools_equal_store_read() {
     assert_eq!(r["token_matches_truncated"], false);
     let r = c.ok("find_symbols", json!({"pattern": "Point", "limit": 2}));
     assert_eq!(r["token_matches"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(r["token_matches"][1]["file"], "MID.md", "{r}");
+    assert!(r.get("token_matches_languages_skipped").is_none(), "{r}");
     assert_eq!(r["token_matches_truncated"], true);
     let o = c.ok(
         "file_outline",

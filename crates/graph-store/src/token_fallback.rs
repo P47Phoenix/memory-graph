@@ -18,19 +18,29 @@
 //! - matching is exact-case only (the token dictionary is exact);
 //! - wildcard patterns are not covered (they would need a dictionary scan
 //!   inside the store);
-//! - a file stored with no language at all is not covered by
-//!   [`token_matches`] (it is in no language's posting set), though
-//!   [`identifier_outline`] still outlines it.
+//! - at most [`MAX_FALLBACK_LANGUAGES`] languages are searched per lookup
+//!   (without a `language` or `file` filter); the rest are counted in
+//!   [`TokenMatches::languages_skipped`];
+//! - a file stored with no language at all (a null language, not the
+//!   `unknown` of an extension-less file, which is covered) is not covered
+//!   by [`token_matches`], though [`identifier_outline`] still outlines it.
 use crate::{parse_symbol_pattern, Query, StoreError, StoreRead, SymbolPattern, SymbolQuery};
 use graph_core::{NodeKind, Span, TokenClass};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 type Result<T> = std::result::Result<T, StoreError>;
 
 /// The cap on [`token_matches`] when the caller gives no limit (the CLI
 /// without `--limit`).
 pub const DEFAULT_TOKEN_MATCH_LIMIT: usize = 50;
+
+/// The most languages without symbols [`token_matches`] searches in one
+/// lookup (one `search` each; over `--server` one RPC each). Unknown
+/// extensions become languages of their own, so the set is open-ended.
+/// The languages with the most tokens in scope come first (then by name);
+/// a `language` or `file` filter is not capped.
+pub const MAX_FALLBACK_LANGUAGES: usize = 16;
 
 /// One identifier token whose text is exactly the name looked up, in a file
 /// of a language with no symbols. A use of the name, not a declaration.
@@ -45,11 +55,16 @@ pub struct TokenMatch {
 }
 
 /// The answer of [`token_matches`]: at most `limit` rows, and whether more
-/// were left out.
+/// were (or may have been) left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenMatches {
     pub items: Vec<TokenMatch>,
+    /// More rows matched than `limit`, or languages were skipped.
     pub truncated: bool,
+    /// Languages without symbols in scope that were not searched (past
+    /// [`MAX_FALLBACK_LANGUAGES`]); pass `language` to search one of them.
+    #[serde(default)]
+    pub languages_skipped: usize,
 }
 
 /// The filters of a symbol lookup that [`token_matches`] honours (those of
@@ -88,25 +103,43 @@ pub fn exact_name(pattern: &str) -> Option<String> {
 }
 
 /// The languages present in the `org`/`repo` scope with no symbols at all
-/// there (summed over the repos in scope), as stored (lowercase). The same
-/// rule as the MCP tools' no-symbols hint, so the hint and the fallback
-/// agree.
+/// there (summed over the repos in scope), as stored (lowercase), most
+/// tokens first, then by name. The same rule as the MCP tools' no-symbols
+/// hint, so the hint and the fallback agree.
 pub fn languages_without_symbols(
     store: &dyn StoreRead,
     org: Option<&str>,
     repo: Option<&str>,
-) -> Result<BTreeSet<String>> {
-    let mut symbols: BTreeMap<String, usize> = BTreeMap::new();
+) -> Result<Vec<String>> {
+    // language -> (symbols, tokens)
+    let mut per: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for info in store.describe(org, repo)? {
         for (lang, li) in info.languages {
-            *symbols.entry(lang).or_default() += li.symbols;
+            let e = per.entry(lang).or_default();
+            e.0 += li.symbols;
+            e.1 += li.tokens;
         }
     }
-    Ok(symbols
+    let mut out: Vec<(String, usize)> = per
         .into_iter()
-        .filter(|(_, n)| *n == 0)
-        .map(|(l, _)| l)
-        .collect())
+        .filter(|(_, (syms, _))| *syms == 0)
+        .map(|(l, (_, toks))| (l, toks))
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(out.into_iter().map(|(l, _)| l).collect())
+}
+
+/// The languages a lookup searches, from [`fallback_languages`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackLanguages {
+    /// The exact name looked up.
+    pub name: String,
+    /// The languages without symbols to search, at most
+    /// [`MAX_FALLBACK_LANGUAGES`] unless a `language` or `file` filter is
+    /// given.
+    pub languages: Vec<String>,
+    /// Languages without symbols left out by the cap.
+    pub skipped: usize,
 }
 
 /// Whether a lookup with this pattern and these filters gets a token
@@ -117,7 +150,7 @@ pub fn fallback_languages(
     store: &dyn StoreRead,
     pattern: &str,
     f: &TokenFilters<'_>,
-) -> Result<Option<(String, BTreeSet<String>)>> {
+) -> Result<Option<FallbackLanguages>> {
     if f.kind.is_some() {
         return Ok(None);
     }
@@ -128,7 +161,21 @@ pub fn fallback_languages(
     if let Some(want) = f.language {
         langs.retain(|l| l.eq_ignore_ascii_case(want));
     }
-    Ok((!langs.is_empty()).then_some((name, langs)))
+    if langs.is_empty() {
+        return Ok(None);
+    }
+    // The cap bounds the per-language searches; a file filter reads one
+    // file per repo whatever its language, so it needs none.
+    let mut skipped = 0;
+    if f.file.is_none() && langs.len() > MAX_FALLBACK_LANGUAGES {
+        skipped = langs.len() - MAX_FALLBACK_LANGUAGES;
+        langs.truncate(MAX_FALLBACK_LANGUAGES);
+    }
+    Ok(Some(FallbackLanguages {
+        name,
+        languages: langs,
+        skipped,
+    }))
 }
 
 /// Identifier tokens whose text is exactly the name of `pattern` (exact
@@ -142,41 +189,49 @@ pub fn token_matches(
     f: &TokenFilters<'_>,
     limit: usize,
 ) -> Result<Option<TokenMatches>> {
-    let Some((name, langs)) = fallback_languages(store, pattern, f)? else {
+    let Some(FallbackLanguages {
+        name,
+        languages: langs,
+        skipped,
+    }) = fallback_languages(store, pattern, f)?
+    else {
         return Ok(None);
     };
     let mut rows: Vec<TokenMatch> = Vec::new();
     match f.file {
         // `search` has no file filter: read the file's tokens in each repo
-        // in scope that holds it (bounded by the file's size).
+        // in scope (bounded by the file's size), and look up the file's
+        // language only once a token matches.
         Some(path) => {
             for info in store.describe(f.org, f.repo)? {
                 if !info.languages.keys().any(|l| langs.contains(l)) {
                     continue;
                 }
-                let Some(lang) = file_language(store, &info.org, &info.repo, path)? else {
+                let Some(tokens) = store.file_tokens(&info.org, &info.repo, path)? else {
+                    continue;
+                };
+                let mut hits = tokens
+                    .into_iter()
+                    .filter(|t| t.token_class == Some(TokenClass::Identifier) && t.name == name)
+                    .peekable();
+                let Some(first) = hits.peek() else {
+                    continue;
+                };
+                let Some(lang) = file_language_of(store, first.id)? else {
                     continue;
                 };
                 if !langs.contains(&lang) {
                     continue;
                 }
-                let Some(tokens) = store.file_tokens(&info.org, &info.repo, path)? else {
-                    continue;
-                };
-                for t in tokens {
-                    if t.token_class == Some(TokenClass::Identifier) && t.name == name {
-                        rows.push(TokenMatch {
-                            org: info.org.clone(),
-                            repo: info.repo.clone(),
-                            file: path.to_string(),
-                            language: Some(lang.clone()),
-                            text: t.name,
-                            span: t.span,
-                        });
-                        if rows.len() > limit {
-                            break;
-                        }
-                    }
+                for t in hits.take(limit.saturating_add(1).saturating_sub(rows.len())) {
+                    rows.push(TokenMatch {
+                        org: info.org.clone(),
+                        repo: info.repo.clone(),
+                        file: path.to_string(),
+                        language: Some(lang.clone()),
+                        text: t.name,
+                        span: t.span,
+                    });
                 }
                 if rows.len() > limit {
                     break;
@@ -209,40 +264,22 @@ pub fn token_matches(
             rows.sort_by(|a, b| (&a.org, &a.repo, &a.file).cmp(&(&b.org, &b.repo, &b.file)));
         }
     }
-    let truncated = rows.len() > limit;
+    let truncated = rows.len() > limit || skipped > 0;
     rows.truncate(limit);
     Ok(Some(TokenMatches {
         items: rows,
         truncated,
+        languages_skipped: skipped,
     }))
 }
 
-/// The stored language of `org`/`repo`/`path`, `None` if it is not indexed
-/// or has no language.
-fn file_language(
-    store: &dyn StoreRead,
-    org: &str,
-    repo: &str,
-    path: &str,
-) -> Result<Option<String>> {
-    let Some(o) = store
-        .roots()?
-        .into_iter()
-        .find(|n| n.kind == NodeKind::Org && n.name == org)
-    else {
-        return Ok(None);
-    };
-    let Some(r) = store
-        .children(o.id)?
-        .into_iter()
-        .find(|n| n.kind == NodeKind::Repo && n.name == repo)
-    else {
-        return Ok(None);
-    };
+/// The stored language of the file holding token `id` (its nearest File
+/// ancestor), `None` if it has none.
+fn file_language_of(store: &dyn StoreRead, id: graph_core::NodeId) -> Result<Option<String>> {
     Ok(store
-        .children(r.id)?
+        .ancestors(id)?
         .into_iter()
-        .find(|n| n.kind == NodeKind::File && n.name == path)
+        .find(|n| n.kind == NodeKind::File)
         .and_then(|n| n.language))
 }
 
@@ -286,6 +323,20 @@ pub fn identifier_outline(
     if !store.search_symbols(&q)?.is_empty() {
         return Ok(None);
     }
+    identifier_outline_of_symbolless(store, org, repo, path, limit, offset)
+}
+
+/// [`identifier_outline`] for a caller that already knows the file has no
+/// symbols (it just listed them): skips that check. `None` when the file
+/// is not indexed.
+pub fn identifier_outline_of_symbolless(
+    store: &dyn StoreRead,
+    org: &str,
+    repo: &str,
+    path: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<Option<IdentifierOutline>> {
     let Some(tokens) = store.file_tokens(org, repo, path)? else {
         return Ok(None);
     };
@@ -459,6 +510,105 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!((m.items.len(), m.truncated), (1, true));
+    }
+
+    /// The per-language searches are capped: the languages with the most
+    /// tokens first (then by name), the rest counted as skipped; a
+    /// `language` or `file` filter is not capped.
+    #[test]
+    fn at_most_max_fallback_languages_are_searched() {
+        let d = tempfile::tempdir().unwrap();
+        let s = open_store(&d.path().join("g.redb"), rust()).unwrap();
+        let n = MAX_FALLBACK_LANGUAGES + 3;
+        for i in 0..n {
+            // Language `l00`..: `l00` has the most tokens, so the last
+            // three by token count (`l16`, `l17`, `l18`) are skipped.
+            let body = format!("Point {}\n", "x ".repeat(n - i));
+            s.index_bytes("o", "a", &format!("f{i:02}.l{i:02}"), body.as_bytes(), None)
+                .unwrap();
+        }
+        let ranked = languages_without_symbols(&*s, None, None).unwrap();
+        assert_eq!(ranked.len(), n);
+        assert_eq!(ranked[0], "l00");
+        let m = token_matches(&*s, "Point", &TokenFilters::default(), 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.items.len(), MAX_FALLBACK_LANGUAGES, "{m:?}");
+        assert_eq!(m.languages_skipped, 3);
+        assert!(m.truncated, "skipped languages truncate the answer");
+        let langs: std::collections::BTreeSet<&str> = m
+            .items
+            .iter()
+            .map(|r| r.language.as_deref().unwrap())
+            .collect();
+        assert!(!langs.contains("l16") && !langs.contains("l18") && langs.contains("l15"));
+        // A language filter searches that language, skipped or not.
+        let f = TokenFilters {
+            language: Some("l18"),
+            ..Default::default()
+        };
+        let m = token_matches(&*s, "Point", &f, 100).unwrap().unwrap();
+        assert_eq!(
+            (m.items.len(), m.languages_skipped, m.truncated),
+            (1, 0, false)
+        );
+        // So does a file filter.
+        let f = TokenFilters {
+            file: Some("f18.l18"),
+            ..Default::default()
+        };
+        let m = token_matches(&*s, "Point", &f, 100).unwrap().unwrap();
+        assert_eq!((m.items.len(), m.languages_skipped), (1, 0));
+    }
+
+    /// The file filter gives the rows the unfiltered lookup gives for that
+    /// file, and resolves the language without listing the repo's files.
+    #[test]
+    fn the_file_filter_equals_the_unfiltered_rows_of_that_file() {
+        let (_d, s) = store();
+        let all = token_matches(&*s, "Point", &TokenFilters::default(), 50)
+            .unwrap()
+            .unwrap();
+        for path in ["notes.txt", "z.md", "a.txt"] {
+            let f = TokenFilters {
+                file: Some(path),
+                ..Default::default()
+            };
+            let got = token_matches(&*s, "Point", &f, 50).unwrap().unwrap();
+            let want: Vec<&TokenMatch> = all.items.iter().filter(|r| r.file == path).collect();
+            assert_eq!(got.items.iter().collect::<Vec<_>>(), want, "{path}");
+        }
+    }
+
+    /// Through a scoped view (ADR 0013 D5) the fallback sees only the
+    /// visible repos: no rows, languages or outlines from the others.
+    #[test]
+    fn a_scoped_store_sees_only_its_repos() {
+        let (_d, s) = store();
+        let mut rules = crate::ScopeRules::default();
+        rules.repos.insert(("o".into(), "b".into()));
+        let view = s.scoped(crate::ReadScope::from_rules(rules));
+        let m = token_matches(&*view, "Point", &TokenFilters::default(), 50)
+            .unwrap()
+            .unwrap();
+        assert!(!m.items.is_empty());
+        assert!(m.items.iter().all(|r| r.repo == "b"), "{m:?}");
+        let f = TokenFilters {
+            file: Some("notes.txt"),
+            ..Default::default()
+        };
+        let m = token_matches(&*view, "Point", &f, 50).unwrap().unwrap();
+        assert!(m.items.is_empty(), "{m:?}");
+        // Naming the hidden repo is refused, as every read of it is.
+        let f = TokenFilters {
+            repo: Some("a"),
+            ..Default::default()
+        };
+        assert!(matches!(
+            token_matches(&*view, "Point", &f, 50),
+            Err(StoreError::PermissionDenied { .. })
+        ));
+        assert!(identifier_outline(&*view, "o", "a", "notes.txt", 50, 0).is_err());
     }
 
     #[test]

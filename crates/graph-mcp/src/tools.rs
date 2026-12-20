@@ -447,7 +447,11 @@ fn find_symbols_out_schema() -> Value {
     });
     o["properties"]["token_matches_truncated"] = json!({
         "type": "boolean",
-        "description": "Present with token_matches: more identifier tokens matched than limit; narrow with org, repo, language or file, or use search"
+        "description": "Present with token_matches: more identifier tokens matched than limit, or languages were left unsearched (token_matches_languages_skipped); narrow with org, repo, language or file, or use search"
+    });
+    o["properties"]["token_matches_languages_skipped"] = json!({
+        "type": "integer", "minimum": 1,
+        "description": "Present when more languages in scope have no symbols than are searched (the ones with the most tokens are): how many were not searched; pass language to search one of them"
     });
     o
 }
@@ -1338,6 +1342,9 @@ impl StoreBackend {
                 if let Some(m) = &tokens {
                     out["token_matches"] = Value::Array(to_values(&m.items));
                     out["token_matches_truncated"] = m.truncated.into();
+                    if m.languages_skipped > 0 {
+                        out["token_matches_languages_skipped"] = m.languages_skipped.into();
+                    }
                 }
                 let found_tokens = tokens.as_ref().is_some_and(|m| !m.items.is_empty());
                 // A kind or file filter is the likelier cause of a miss
@@ -1353,9 +1360,24 @@ impl StoreBackend {
                         query.language.as_deref(),
                     )?;
                     let wildcard = token_fallback::exact_name(&query.pattern).is_none();
-                    let hint = match (base, &tokens) {
+                    // One language named (asked for, or the only one in
+                    // scope without symbols): singular wording.
+                    let those = if query.language.is_some()
+                        || token_fallback::languages_without_symbols(
+                            self.store.as_store_read(),
+                            query.org.as_deref(),
+                            query.repo.as_deref(),
+                        )?
+                        .len()
+                            == 1
+                    {
+                        "that language"
+                    } else {
+                        "those languages"
+                    };
+                    let mut hint = match (base, &tokens) {
                         (Some(h), Some(m)) if !m.items.is_empty() => Some(format!(
-                            "{h}; token_matches lists the identifier tokens with exactly this text (exact case) in those languages: every use of the name, not declarations"
+                            "{h}; token_matches lists the identifier tokens with exactly this text (exact case) in {those}: every use of the name, not declarations"
                         )),
                         (Some(h), Some(_)) => Some(format!(
                             "{h}; no identifier token there has exactly this text (exact case) either"
@@ -1369,6 +1391,15 @@ impl StoreBackend {
                         ),
                         (None, _) => None,
                     };
+                    if let (Some(h), Some(m)) = (&mut hint, &tokens) {
+                        if m.languages_skipped > 0 {
+                            h.push_str(&format!(
+                                "; {} languages without symbols not searched (at most {} are); pass `language` to search one",
+                                m.languages_skipped,
+                                token_fallback::MAX_FALLBACK_LANGUAGES
+                            ));
+                        }
+                    }
                     if let Some(h) = hint {
                         out["hint"] = h.into();
                     }
@@ -1409,7 +1440,7 @@ impl StoreBackend {
                     };
                     // Issue #426: the file's identifier tokens instead,
                     // paged by the call's limit and offset.
-                    if let Some(ids) = token_fallback::identifier_outline(
+                    if let Some(ids) = token_fallback::identifier_outline_of_symbolless(
                         self.store.as_store_read(),
                         org,
                         repo,
@@ -1852,6 +1883,14 @@ mod tests {
         with["token_matches"] = json!([row]);
         with["token_matches_truncated"] = json!(true);
         validate(&fs, &with).unwrap();
+        with["token_matches_languages_skipped"] = json!(3);
+        validate(&fs, &with).unwrap();
+        let mut bad = with.clone();
+        bad["token_matches_languages_skipped"] = json!(0);
+        assert!(
+            validate(&fs, &bad).is_err(),
+            "present only when some were skipped"
+        );
         let mut bad = with.clone();
         bad["token_matches"][0]["kind"] = json!("function");
         assert!(validate(&fs, &bad).is_err(), "a token row has no kind");

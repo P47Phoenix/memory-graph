@@ -3164,6 +3164,9 @@ fn run() -> Result<i32> {
             let hits = store.search_symbols(&q)?;
             // Issue #426: identifier tokens of languages without symbols,
             // for an exact name on the first page, the same helper as MCP's.
+            let cap = q
+                .limit
+                .unwrap_or(graph_store::token_fallback::DEFAULT_TOKEN_MATCH_LIMIT);
             let tokens = if no_token_fallback || q.offset.unwrap_or(0) > 0 {
                 None
             } else {
@@ -3171,8 +3174,7 @@ fn run() -> Result<i32> {
                     store.as_store_read(),
                     &pattern,
                     &graph_store::token_fallback::TokenFilters::of(&q),
-                    q.limit
-                        .unwrap_or(graph_store::token_fallback::DEFAULT_TOKEN_MATCH_LIMIT),
+                    cap,
                 )?
             };
             if json {
@@ -3185,6 +3187,9 @@ fn run() -> Result<i32> {
                 if let Some(m) = &tokens {
                     doc["token_matches"] = serde_json::to_value(&m.items)?;
                     doc["token_matches_truncated"] = m.truncated.into();
+                    if m.languages_skipped > 0 {
+                        doc["token_matches_languages_skipped"] = m.languages_skipped.into();
+                    }
                 }
                 let out = graph_cli::target::with_read_meta(doc);
                 out!("{}", serde_json::to_string(&out)?);
@@ -3207,10 +3212,18 @@ fn run() -> Result<i32> {
                         encoding_column(h.encoding.as_deref(), h.lossy)
                     );
                 }
-                if let Some(m) = tokens.as_ref().filter(|m| !m.items.is_empty()) {
-                    out!(
-                        "# identifier tokens with exactly this text in languages without symbols (uses, not declarations):"
-                    );
+                // Token rows follow the symbol rows on stdout; the notes
+                // about them go to stderr, so stdout stays rows only.
+                if let Some(m) = &tokens {
+                    if !m.items.is_empty() {
+                        eprintln!(
+                            "# the rows after the symbols are identifier tokens with exactly this text in languages without symbols (uses, not declarations; --no-token-fallback turns them off)"
+                        );
+                    } else if hits.is_empty() {
+                        eprintln!(
+                            "# no symbol matched, and no identifier token with exactly this text (exact case) in the languages without symbols in scope"
+                        );
+                    }
                     for t in &m.items {
                         let loc = t
                             .span
@@ -3225,8 +3238,17 @@ fn run() -> Result<i32> {
                             t.text
                         );
                     }
-                    if m.truncated {
-                        out!(
+                    if m.languages_skipped > 0 {
+                        eprintln!(
+                            "# {} languages without symbols not searched (at most {} are); pass --language to search one",
+                            m.languages_skipped,
+                            graph_store::token_fallback::MAX_FALLBACK_LANGUAGES
+                        );
+                    }
+                    // Rows were cut (with skipped languages `truncated` is
+                    // set anyway, so judge by a full page).
+                    if m.truncated && (m.languages_skipped == 0 || m.items.len() >= cap) {
+                        eprintln!(
                             "# more identifier tokens matched; raise --limit, narrow with --org/--repo/--language/--file, or use `search`"
                         );
                     }

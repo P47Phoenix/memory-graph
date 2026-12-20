@@ -229,6 +229,7 @@ fn exact_names_fall_back_to_identifier_tokens() {
         h.contains("token_matches") && h.contains("not declarations"),
         "{h}"
     );
+    assert!(h.contains("in that language:"), "one language: {h}");
     // Exact case only, whatever exact_case says.
     let r = c.ok("find_symbols", json!({"pattern": "HANDLER"}));
     assert_eq!(r["token_matches"], json!([]), "{r}");
