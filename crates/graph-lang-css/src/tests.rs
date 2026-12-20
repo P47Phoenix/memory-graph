@@ -400,6 +400,15 @@ fn names_drop_comments_and_kinds_are_snake_case() {
     assert_eq!(k, ["#{$n}-in", "\"q\""]);
 }
 
+/// A last declaration without `;` ends at its value, not at the `}`.
+#[test]
+fn last_declaration_without_semicolon() {
+    let s = syms(&CssExtractor, "a{--x:red}");
+    assert_eq!(find(&s, "--x").3, "--x:red");
+    let s = syms(&ScssExtractor, ".b { $v: 1px + 2px }");
+    assert_eq!(find(&s, "$v").3, "$v: 1px + 2px");
+}
+
 #[test]
 fn metadata() {
     assert_eq!(CssExtractor.language(), "css");

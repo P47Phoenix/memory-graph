@@ -410,6 +410,26 @@ fn asciidoc_titles_start_blocks() {
     assert_eq!(got, [("Real", "h2"), ("Code", "h2"), ("foo", "h2")]);
 }
 
+/// Asciidoctor's two-line title rule: any line with a letter or digit that
+/// does not start with `.`; otherwise the underline would open a block that
+/// never closes and hide every later heading.
+#[test]
+fn asciidoc_two_line_titles_with_punctuation() {
+    let src = "= Doc\n\n`git status` matters\n--------------------\n\n\"git bisect\" overview\n~~~~~~~~~~~~~~~~~~~~~\n\n`commit`\n^^^^^^^^\n\n.Not a title\n------------\nlisting\n------------\n\n== Later\n";
+    let s = syms(&AsciiDocExtractor, src);
+    let got: Vec<(&str, &str)> = s.iter().map(|x| (x.0.as_str(), x.1.as_str())).collect();
+    assert_eq!(
+        got,
+        [
+            ("Doc", "h1"),
+            ("`git status` matters", "h2"),
+            ("\"git bisect\" overview", "h3"),
+            ("`commit`", "h4"),
+            ("Later", "h2"),
+        ]
+    );
+}
+
 #[test]
 fn asciidoc_crlf_bom() {
     let src = "\u{feff}= Tïtle\r\n\r\n== Ünder\r\ntext\r\n";

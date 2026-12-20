@@ -10,8 +10,9 @@
 //!   character; open block `--`; tables `|===`, `,===`, `:===`, `!===`; and
 //!   fenced ```` ``` ```` code), so a heading-like line inside one is not a
 //!   section; and `//` comment lines.
-//! - Two-line (setext-style) titles: a line starting with a letter or digit
-//!   followed by an underline of `=`, `-`, `~`, `^` or `+` (levels 1 to 5)
+//! - Two-line (setext-style) titles: a line of two or more characters that
+//!   does not start with `.` or a blank and holds a letter or digit (as in
+//!   Asciidoctor: `` `git status` matters `` is a title), followed by an underline of `=`, `-`, `~`, `^` or `+` (levels 1 to 5)
 //!   whose length differs from the title's by at most one character, as in
 //!   Asciidoctor. Such an underline is a title, not a block delimiter.
 //! - Titles start a block: a heading-like line inside a paragraph (after a
@@ -70,7 +71,7 @@ pub(crate) fn heads(src: &str) -> Vec<Head> {
             if t.starts_with('[') || t.starts_with(':') {
                 continue;
             }
-            if t.starts_with(char::is_alphanumeric) {
+            if title_line(t) {
                 prev = Some(line);
             }
         }
@@ -89,6 +90,15 @@ fn head(start: usize, level: usize, name: &str, line_end: usize) -> Head {
         lang_kind: format!("h{level}"),
         inner_cuts: Vec::new(),
     }
+}
+
+/// Whether `t` can be the first line of a two-line title (Asciidoctor's
+/// `SetextSectionTitleRx`): at least two characters, not starting with `.`
+/// or a blank, with a letter or digit somewhere.
+fn title_line(t: &str) -> bool {
+    !t.starts_with(['.', ' ', '\t'])
+        && t.chars().nth(1).is_some()
+        && t.chars().any(char::is_alphanumeric)
 }
 
 /// The level a two-line title's underline `t` gives under `title`.
