@@ -207,3 +207,117 @@ fn the_descriptions_carry_the_search_rules() {
     let e = c.tool_error("find_symbols", json!({"pattern": "*a*b*"}));
     assert_eq!(e["code"], "rejected", "{e}");
 }
+
+/// Issue #426: an exact name also finds identifier tokens of languages
+/// without symbols, in their own list; wildcards, a kind or a language
+/// with symbols get none.
+#[test]
+fn exact_names_fall_back_to_identifier_tokens() {
+    let (_d, mut c) = client();
+    let r = c.ok("find_symbols", json!({"pattern": "handler"}));
+    assert!(items(&r).is_empty(), "{r}");
+    let toks = r["token_matches"].as_array().unwrap();
+    assert_eq!(toks.len(), 1, "{r}");
+    assert_eq!(toks[0]["file"], "deploy/handler.py");
+    assert_eq!(toks[0]["language"], "python");
+    assert_eq!(toks[0]["text"], "handler");
+    assert!(toks[0].get("kind").is_none(), "a token has no kind: {r}");
+    assert_eq!(toks[0]["span"]["start_line"], 1);
+    assert_eq!(r["token_matches_truncated"], false);
+    let h = r["hint"].as_str().unwrap();
+    assert!(
+        h.contains("token_matches") && h.contains("not declarations"),
+        "{h}"
+    );
+    // Exact case only, whatever exact_case says.
+    let r = c.ok("find_symbols", json!({"pattern": "HANDLER"}));
+    assert_eq!(r["token_matches"], json!([]), "{r}");
+    assert!(r["hint"].as_str().unwrap().contains("either"), "{r}");
+    // The fallback tokenizer has no keyword class: `def` is an identifier.
+    let r = c.ok("find_symbols", json!({"pattern": "def"}));
+    assert_eq!(r["token_matches"].as_array().unwrap().len(), 1, "{r}");
+    // A wildcard: no token list, and the hint says why.
+    let r = c.ok("find_symbols", json!({"pattern": "hand*"}));
+    assert!(items(&r).is_empty() && r.get("token_matches").is_none(), "{r}");
+    let h = r["hint"].as_str().unwrap();
+    assert!(
+        h.contains("exact names only") && h.contains("search") && h.contains("python"),
+        "{h}"
+    );
+    // A kind: no token list (a token has no kind).
+    let r = c.ok(
+        "find_symbols",
+        json!({"pattern": "handler", "kind": "function"}),
+    );
+    assert!(r.get("token_matches").is_none(), "{r}");
+    // A language with symbols: no token list, a plain miss.
+    let r = c.ok(
+        "find_symbols",
+        json!({"pattern": "handler", "language": "rust"}),
+    );
+    assert!(
+        r.get("token_matches").is_none() && r.get("hint").is_none(),
+        "{r}"
+    );
+    // A declared symbol is never repeated as a token (rust has symbols),
+    // and its items are unchanged.
+    let r = c.ok("find_symbols", json!({"pattern": "bucket"}));
+    assert_eq!(items(&r).len(), 1, "{r}");
+    assert_eq!(r["token_matches"], json!([]), "{r}");
+    assert!(r.get("hint").is_none(), "{r}");
+    // A later page carries no token list.
+    let r = c.ok("find_symbols", json!({"pattern": "handler", "offset": 1}));
+    assert!(r.get("token_matches").is_none(), "{r}");
+    // The file filter: tokens found there carry the hint too.
+    let r = c.ok(
+        "find_symbols",
+        json!({"pattern": "event", "file": "deploy/handler.py"}),
+    );
+    assert_eq!(r["token_matches"].as_array().unwrap().len(), 1, "{r}");
+    assert!(r["hint"].as_str().unwrap().contains("token_matches"), "{r}");
+}
+
+/// Issue #426: file_outline of a file with no symbols lists its distinct
+/// identifier tokens; a file with symbols gets none.
+#[test]
+fn file_outline_lists_identifiers_of_a_file_without_symbols() {
+    let (_d, mut c) = client();
+    let r = c.ok(
+        "file_outline",
+        json!({"org": "acme", "repo": "infra", "path": "deploy/handler.py"}),
+    );
+    assert!(items(&r).is_empty() && r["next_offset"].is_null(), "{r}");
+    let ids: Vec<(&str, u64)> = r["identifiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["text"].as_str().unwrap(), i["count"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        ids,
+        [("def", 1), ("handler", 1), ("event", 1), ("return", 1)],
+        "{r}"
+    );
+    assert_eq!(r["identifiers_total"], 4);
+    assert!(r["identifiers_next_offset"].is_null());
+    let h = r["hint"].as_str().unwrap();
+    assert!(
+        h.contains("`python` has no symbols")
+            && h.contains("identifiers")
+            && h.contains("not declarations"),
+        "{h}"
+    );
+    let r = c.ok(
+        "file_outline",
+        json!({"org": "acme", "repo": "infra", "path": "deploy/handler.py", "limit": 2, "offset": 1}),
+    );
+    assert_eq!(r["identifiers"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(r["identifiers"][0]["text"], "handler");
+    assert_eq!(r["identifiers_next_offset"], 3);
+    let r = c.ok(
+        "file_outline",
+        json!({"org": "acme", "repo": "infra", "path": "src/lib.rs"}),
+    );
+    assert!(!items(&r).is_empty(), "{r}");
+    assert!(r.get("identifiers").is_none(), "{r}");
+}

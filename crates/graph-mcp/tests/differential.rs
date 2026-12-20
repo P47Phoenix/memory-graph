@@ -120,6 +120,24 @@ fn cases() -> Vec<(&'static str, Value)> {
         ("file_outline", json!({"org": "acme", "repo": "geo", "path": "src/lib.rs"})),
         ("file_outline", json!({"org": "acme", "repo": "geo", "path": "src/lib.rs", "limit": 2, "offset": 1})),
         ("file_outline", json!({"org": "acme", "repo": "geo", "path": "NOTES.txt"})),
+        // Issue #426: the identifier outline is paged by limit/offset.
+        ("file_outline", json!({"org": "acme", "repo": "geo", "path": "NOTES.txt", "limit": 2, "offset": 1})),
+        ("file_outline", json!({"org": "acme", "repo": "geo", "path": "NOTES.txt", "offset": 99})),
+        // Issue #426: exact names get identifier tokens of the languages
+        // without symbols (txt here), capped by limit; wildcards, a kind
+        // or a language with symbols get none.
+        ("find_symbols", json!({"pattern": "Point", "limit": 1})),
+        ("find_symbols", json!({"pattern": "Point", "limit": 2})),
+        ("find_symbols", json!({"pattern": "Point", "limit": 3})),
+        ("find_symbols", json!({"pattern": "shift"})),
+        ("find_symbols", json!({"pattern": "Point", "language": "txt"})),
+        ("find_symbols", json!({"pattern": "Point", "file": "NOTES.txt"})),
+        ("find_symbols", json!({"pattern": "Point", "org": "acme", "repo": "geo", "file": "LOSSY.txt"})),
+        ("find_symbols", json!({"pattern": "Point", "file": "src/lib.rs"})),
+        ("find_symbols", json!({"pattern": "Point", "language": "rust"})),
+        ("find_symbols", json!({"pattern": "Point", "kind": "struct"})),
+        ("find_symbols", json!({"pattern": "Po*"})),
+        ("find_symbols", json!({"pattern": "Point", "offset": 1})),
         ("file_tokens", json!({"org": "acme", "repo": "geo", "path": "src/util.rs"})),
         ("file_tokens", json!({"org": "acme", "repo": "geo", "path": "src/util.rs", "start_line": 3, "end_line": 4})),
         ("file_tokens", json!({"org": "acme", "repo": "geo", "path": "src/util.rs", "start_line": 8})),
@@ -150,6 +168,78 @@ fn paged(all: Vec<Value>, args: &Value) -> Value {
     let items: Vec<Value> = all.iter().skip(offset).take(limit).cloned().collect();
     let next = (offset + items.len() < all.len()).then(|| offset + items.len());
     json!({"items": items, "next_offset": next})
+}
+
+/// Issue #426: what `find_symbols`' `token_matches` must be, built without
+/// the helper under test: the languages with no symbols in the org/repo
+/// scope (from describe), then a walk of every in-scope file of those
+/// languages and its tokens, sorted (org, repo, file, position) and capped.
+/// `None` when the fallback does not apply.
+fn token_oracle(store: &dyn StoreRead, a: &Value) -> Option<(Vec<Value>, bool)> {
+    let offset = a.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let graph_store::SymbolPattern::Exact(name) =
+        graph_store::parse_symbol_pattern(&s(a, "pattern").unwrap()).ok()?
+    else {
+        return None;
+    };
+    if offset != 0 || s(a, "kind").is_some() {
+        return None;
+    }
+    let (org, repo) = (s(a, "org"), s(a, "repo"));
+    let mut syms: std::collections::BTreeMap<String, usize> = Default::default();
+    for i in store.describe(org.as_deref(), repo.as_deref()).unwrap() {
+        for (l, li) in i.languages {
+            *syms.entry(l).or_default() += li.symbols;
+        }
+    }
+    let langs: BTreeSet<String> = syms
+        .into_iter()
+        .filter(|(l, n)| *n == 0 && s(a, "language").is_none_or(|w| w.eq_ignore_ascii_case(l)))
+        .map(|(l, _)| l)
+        .collect();
+    if langs.is_empty() {
+        return None;
+    }
+    let mut rows: Vec<(String, String, String, u32, Value)> = Vec::new();
+    for o in store.roots().unwrap() {
+        if org.as_ref().is_some_and(|x| *x != o.name) {
+            continue;
+        }
+        for r in store.children(o.id).unwrap() {
+            if repo.as_ref().is_some_and(|x| *x != r.name) {
+                continue;
+            }
+            for f in store.children(r.id).unwrap() {
+                let lang = f.language.clone().unwrap_or_default();
+                if f.kind != NodeKind::File
+                    || !langs.contains(&lang)
+                    || s(a, "file").is_some_and(|p| p != f.name)
+                {
+                    continue;
+                }
+                for t in store.file_tokens(&o.name, &r.name, &f.name).unwrap().unwrap() {
+                    if t.token_class == Some(TokenClass::Identifier) && t.name == name {
+                        let span = t.span.unwrap();
+                        rows.push((
+                            o.name.clone(),
+                            r.name.clone(),
+                            f.name.clone(),
+                            span.start,
+                            json!({"org": o.name, "repo": r.name, "file": f.name,
+                                   "language": lang, "text": t.name, "span": span}),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    rows.sort_by(|x, y| (&x.0, &x.1, &x.2, x.3).cmp(&(&y.0, &y.1, &y.2, y.3)));
+    let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+    let truncated = rows.len() > limit;
+    Some((
+        rows.into_iter().take(limit).map(|r| r.4).collect(),
+        truncated,
+    ))
 }
 
 /// What a call must answer, straight from `StoreRead` (no `stale_possible`).
@@ -206,14 +296,52 @@ fn oracle(store: &dyn StoreRead, name: &str, a: &Value) -> Value {
                 .get("exact_case")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            paged(to_values(store.search_symbols(&q).unwrap()), a)
+            let mut out = paged(to_values(store.search_symbols(&q).unwrap()), a);
+            if let Some((rows, truncated)) = token_oracle(store, a) {
+                out["token_matches"] = Value::Array(rows);
+                out["token_matches_truncated"] = truncated.into();
+            }
+            out
         }
         "file_outline" => {
             let mut q = SymbolQuery::new("*");
             (q.org, q.repo, q.file) = (s(a, "org"), s(a, "repo"), s(a, "path"));
             let mut hits = store.search_symbols(&q).unwrap();
             hits.sort_by_key(|h| h.span.map(|s| (s.start, std::cmp::Reverse(s.end))));
-            paged(to_values(hits), a)
+            let empty = hits.is_empty();
+            let mut out = paged(to_values(hits), a);
+            if empty {
+                // Issue #426: distinct identifier tokens, first occurrence
+                // and count, read straight from file_tokens.
+                let toks = store
+                    .file_tokens(
+                        &s(a, "org").unwrap(),
+                        &s(a, "repo").unwrap(),
+                        &s(a, "path").unwrap(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                let mut ids: Vec<(String, Value, usize)> = Vec::new();
+                for t in toks {
+                    if t.token_class != Some(TokenClass::Identifier) {
+                        continue;
+                    }
+                    match ids.iter_mut().find(|(n, _, _)| *n == t.name) {
+                        Some(e) => e.2 += 1,
+                        None => ids.push((t.name, json!(t.span), 1)),
+                    }
+                }
+                let all: Vec<Value> = ids
+                    .into_iter()
+                    .map(|(text, span, count)| json!({"text": text, "span": span, "count": count}))
+                    .collect();
+                let total = all.len();
+                let p = paged(all, a);
+                out["identifiers"] = p["items"].clone();
+                out["identifiers_total"] = total.into();
+                out["identifiers_next_offset"] = p["next_offset"].clone();
+            }
+            out
         }
         "file_tokens" => {
             let toks = store
@@ -448,6 +576,27 @@ fn embedded_tools_equal_store_read() {
     assert_eq!(r["name_pos"]["col"], 8, "{rows}");
     let rows = c.ok("search", json!({"text": "widen", "grain": "token"}));
     assert!(rows["items"][0].get("name_pos").is_none(), "{rows}");
+    // Issue #426: the fixture really has token matches (NOTES.txt twice,
+    // LOSSY.txt once), apart from the declared symbols, and the cap holds.
+    let r = c.ok("find_symbols", json!({"pattern": "Point"}));
+    let toks = r["token_matches"].as_array().unwrap();
+    let files: Vec<&str> = toks.iter().map(|t| t["file"].as_str().unwrap()).collect();
+    assert_eq!(files, ["LOSSY.txt", "NOTES.txt", "NOTES.txt"], "{r}");
+    assert!(r["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|h| h["language"] == "rust" && h.get("kind").is_some()));
+    assert_eq!(r["token_matches_truncated"], false);
+    let r = c.ok("find_symbols", json!({"pattern": "Point", "limit": 2}));
+    assert_eq!(r["token_matches"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(r["token_matches_truncated"], true);
+    let o = c.ok(
+        "file_outline",
+        json!({"org": "acme", "repo": "geo", "path": "NOTES.txt"}),
+    );
+    assert_eq!(o["identifiers"][0], json!({"text": "Point", "count": 2, "span": o["identifiers"][0]["span"]}));
+    assert!(o["identifiers_total"].as_u64().unwrap() >= 5, "{o}");
 }
 
 #[test]
