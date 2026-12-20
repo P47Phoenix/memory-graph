@@ -238,7 +238,10 @@ fn exact_names_fall_back_to_identifier_tokens() {
     assert_eq!(r["token_matches"].as_array().unwrap().len(), 1, "{r}");
     // A wildcard: no token list, and the hint says why.
     let r = c.ok("find_symbols", json!({"pattern": "hand*"}));
-    assert!(items(&r).is_empty() && r.get("token_matches").is_none(), "{r}");
+    assert!(
+        items(&r).is_empty() && r.get("token_matches").is_none(),
+        "{r}"
+    );
     let h = r["hint"].as_str().unwrap();
     assert!(
         h.contains("exact names only") && h.contains("search") && h.contains("python"),

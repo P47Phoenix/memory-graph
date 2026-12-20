@@ -217,7 +217,11 @@ fn token_oracle(store: &dyn StoreRead, a: &Value) -> Option<(Vec<Value>, bool)> 
                 {
                     continue;
                 }
-                for t in store.file_tokens(&o.name, &r.name, &f.name).unwrap().unwrap() {
+                for t in store
+                    .file_tokens(&o.name, &r.name, &f.name)
+                    .unwrap()
+                    .unwrap()
+                {
                     if t.token_class == Some(TokenClass::Identifier) && t.name == name {
                         let span = t.span.unwrap();
                         rows.push((
@@ -595,7 +599,10 @@ fn embedded_tools_equal_store_read() {
         "file_outline",
         json!({"org": "acme", "repo": "geo", "path": "NOTES.txt"}),
     );
-    assert_eq!(o["identifiers"][0], json!({"text": "Point", "count": 2, "span": o["identifiers"][0]["span"]}));
+    assert_eq!(
+        o["identifiers"][0],
+        json!({"text": "Point", "count": 2, "span": o["identifiers"][0]["span"]})
+    );
     assert!(o["identifiers_total"].as_u64().unwrap() >= 5, "{o}");
 }
 

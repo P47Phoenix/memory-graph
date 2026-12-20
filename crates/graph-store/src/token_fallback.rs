@@ -373,7 +373,8 @@ mod tests {
         s.index_bytes("o", "a", "notes.txt", b"Point and Point, point\n", None)
             .unwrap();
         s.index_bytes("o", "a", "z.md", b"Point\n", None).unwrap();
-        s.index_bytes("o", "b", "a.txt", b"x Point\n", None).unwrap();
+        s.index_bytes("o", "b", "a.txt", b"x Point\n", None)
+            .unwrap();
         (d, s)
     }
 
@@ -392,7 +393,12 @@ mod tests {
         // exact case (`point` is not `Point`).
         assert_eq!(
             at,
-            [("a", "notes.txt", 0), ("a", "notes.txt", 10), ("a", "z.md", 0), ("b", "a.txt", 2)]
+            [
+                ("a", "notes.txt", 0),
+                ("a", "notes.txt", 10),
+                ("a", "z.md", 0),
+                ("b", "a.txt", 2)
+            ]
         );
         assert!(!m.truncated);
         assert!(m.items.iter().all(|r| r.text == "Point"));
@@ -426,7 +432,10 @@ mod tests {
         assert_eq!(n(f(None, Some("b"), None, None, None)), Some(1));
         assert_eq!(n(f(None, None, None, Some("TXT"), None)), Some(3));
         assert_eq!(n(f(None, None, Some("notes.txt"), None, None)), Some(2));
-        assert_eq!(n(f(Some("o"), Some("a"), Some("z.md"), None, None)), Some(1));
+        assert_eq!(
+            n(f(Some("o"), Some("a"), Some("z.md"), None, None)),
+            Some(1)
+        );
         assert_eq!(n(f(None, None, Some("missing.txt"), None, None)), Some(0));
         // A language with symbols, or a kind, gets no fallback at all.
         assert_eq!(n(f(None, None, None, Some("rust"), None)), None);

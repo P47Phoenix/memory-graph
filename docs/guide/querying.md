@@ -66,6 +66,22 @@ Worked example, a file `Gadget.cs` containing `public class Gadget { }`:
 
 An empty answer therefore means "no name, prefix or infix matched", not "not indexed": `describe` shows what a repo holds, and `symbols '*' --file <path>` lists every symbol in one file.
 
+## Identifier-token fallback
+
+Languages without a symbol extractor have tokens only, so `symbols` alone finds nothing in them (`describe` shows which languages have symbols). For an **exact name** (no wildcard), `symbols` therefore also lists the **identifier tokens** with exactly that text in the languages in scope that have no symbols indexed, after the symbols and under their own heading:
+
+```text
+$ memory-graph --db g.redb symbols Widget
+o/r/lib.rs:1:12	rust	type (struct)	Widget
+# identifier tokens with exactly this text in languages without symbols (uses, not declarations):
+o/r/notes.txt:1:5	txt	token	Widget
+o/r/notes.txt:2:1	txt	token	Widget
+```
+
+`--json` adds `token_matches` (`[{org, repo, file, language, text, span}]`) and `token_matches_truncated` beside `results`; both are absent when the fallback does not apply. The list is capped at `--limit` (50 without it). It is skipped for a wildcard pattern, with `--kind` (a token has no kind), with `--offset`, for a `--language` that has symbols, and with `--no-token-fallback`. `--org`, `--repo`, `--language` and `--file` narrow it as they narrow the symbols.
+
+Limits: every use of the name matches, not only its declaration; the fallback tokenizer has no keyword class, so words like `if` count as identifiers; matching is exact-case only, even without `--exact-case`; wildcards are not covered (use `search` with the exact text). The MCP tools give the same answer (`find_symbols`' `token_matches`, and `file_outline`'s `identifiers` for a file with no symbols; see [MCP](../mcp.md#identifier-token-fallback-426)).
+
 ## Symbol patterns
 
 `symbols` patterns, parsed the same way by the embedded store, the server and the client:
