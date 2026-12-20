@@ -490,6 +490,19 @@ fn asciidoc_two_line_title_after_stacked_conditionals() {
     );
 }
 
+/// Only a whole `[...]` line is block metadata, and a `.Title` line inside a
+/// paragraph is text: neither lets a following `==` line become a heading.
+#[test]
+fn asciidoc_paragraph_text_that_looks_like_metadata() {
+    for src in [
+        "Para\n[1] a footnote\n== x\n",
+        "Para\n[link](x)\n== x\n",
+        "Para\n.5 seconds later\n== x\n",
+    ] {
+        assert!(names(&AsciiDocExtractor, src).is_empty(), "{src:?}");
+    }
+}
+
 #[test]
 fn asciidoc_crlf_bom() {
     let src = "\u{feff}= Tïtle\r\n\r\n== Ünder\r\ntext\r\n";

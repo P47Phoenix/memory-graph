@@ -18,8 +18,9 @@
 //! - Titles start a block: a heading-like line inside a paragraph (after a
 //!   non-blank text line) is paragraph text, as in Asciidoctor, while a
 //!   delimiter line still ends the paragraph (`text` then `----` opens a
-//!   listing block). Block attribute (`[...]`), anchor (`[[x]]`) and block
-//!   title (`.Title`) lines end a paragraph and may precede a title, as may
+//!   listing block). Block attribute (`[...]`, the whole line) and anchor
+//!   (`[[x]]`) lines end a paragraph, block title (`.Title`) lines outside a
+//!   paragraph are metadata, and may precede a title, as may
 //!   attribute entries (`:name:`); conditional preprocessor lines
 //!   (`ifdef::`, `ifndef::`, `ifeval::`, `endif::`) are skipped and
 //!   `include::` lines end a paragraph, since Asciidoctor resolves them
@@ -71,7 +72,7 @@ pub(crate) fn heads(src: &str) -> Vec<Head> {
             in_para = false;
             continue;
         }
-        if t.starts_with('[') || block_title(t) {
+        if (t.starts_with('[') && t.ends_with(']')) || (!in_para && block_title(t)) {
             // Block attribute, anchor or block title lines: metadata of the
             // next block, which ends any paragraph.
             in_para = false;

@@ -348,6 +348,13 @@ fn line_soup_never_panics_and_tokens_are_exact() {
         " ",
         "a",
         "",
+        // Structured frames: titles indented with Unicode whitespace between
+        // adornments (the rst panic), setext and two-line titles.
+        "=====\n\u{a0}éa\n=====",
+        "\"\"\"\"\"\n\u{3000}é\n\"\"\"\"\"",
+        "\u{a0}é\n=====",
+        "Tïtle\n-----",
+        "`é` x\n~~~~~",
     ];
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = || {
@@ -367,6 +374,32 @@ fn line_soup_never_panics_and_tokens_are_exact() {
         }
         for ex in &extractors {
             let out = ex.extract(&src);
+            let lang = ex.language();
+            for sym in &out.symbols {
+                let sp = &sym.span;
+                let (a, b) = (sp.start as usize, sp.end as usize);
+                assert!(
+                    a <= b && src.get(a..b).is_some(),
+                    "{lang}: symbol {sp:?} in {src:?}"
+                );
+                assert_eq!(
+                    line_col(&src, a),
+                    (sp.start_line, sp.start_col),
+                    "{lang}: {src:?}"
+                );
+                assert_eq!(
+                    line_col(&src, b),
+                    (sp.end_line, sp.end_col),
+                    "{lang}: {src:?}"
+                );
+                for other in &out.symbols {
+                    let o = &other.span;
+                    let disjoint = sp.end <= o.start || o.end <= sp.start;
+                    let nested = (sp.start <= o.start && o.end <= sp.end)
+                        || (o.start <= sp.start && sp.end <= o.end);
+                    assert!(disjoint || nested, "{lang}: {sp:?} {o:?} in {src:?}");
+                }
+            }
             for t in &out.tokens {
                 assert_eq!(
                     src.get(t.span.start as usize..t.span.end as usize),
@@ -377,4 +410,18 @@ fn line_soup_never_panics_and_tokens_are_exact() {
             }
         }
     }
+}
+
+/// Line and column (1-based, Unicode scalars, BOM not counted) of byte `at`.
+fn line_col(src: &str, at: usize) -> (u32, u32) {
+    let (mut line, mut col) = (1, 1);
+    for c in src[..at].chars() {
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else if c != '\u{feff}' {
+            col += 1;
+        }
+    }
+    (line, col)
 }
