@@ -298,3 +298,83 @@ fn parse_stack_budget_does_not_change_the_store() {
     let b = graph_store::open_store(&large, graph_cli::shipped_extractors()).expect("open");
     graph_store::conformance::run_differential(&*a, &*b);
 }
+
+/// No shipped extractor panics on line-shaped soup of markup, adornments,
+/// quotes, braces and Unicode whitespace (NBSP, U+3000, BOM), and every
+/// token is the exact source text it spans (#429: an rst title indented
+/// with NBSP once split a character). Deterministic (xorshift), so a
+/// failure reproduces.
+#[test]
+fn line_soup_never_panics_and_tokens_are_exact() {
+    let pieces = [
+        "# h",
+        "## h ##",
+        "===",
+        "=====",
+        "---",
+        "~~~~",
+        "^^^^",
+        "```",
+        "\"\"\"\"\"",
+        "'''''",
+        "`x`",
+        "\"q",
+        "/*",
+        "*/",
+        "{",
+        "}",
+        "(",
+        ")",
+        "#{",
+        "$v:",
+        "--x:",
+        "@media",
+        ".. _t:",
+        "== s",
+        "----",
+        "<!--",
+        "-->",
+        "\u{feff}",
+        "\u{a0}",
+        "\u{3000}",
+        "é",
+        "\u{a0}éa",
+        "ifdef::x[]",
+        "[[a]]",
+        ".T",
+        "\\",
+        "url(",
+        "\t",
+        " ",
+        "a",
+        "",
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let extractors = graph_cli::shipped_extractors();
+    for _ in 0..400 {
+        let mut src = String::new();
+        for _ in 0..(next() % 40) {
+            for _ in 0..(next() % 3 + 1) {
+                src.push_str(pieces[(next() % pieces.len() as u64) as usize]);
+            }
+            src.push_str(if next() % 5 == 0 { "\r\n" } else { "\n" });
+        }
+        for ex in &extractors {
+            let out = ex.extract(&src);
+            for t in &out.tokens {
+                assert_eq!(
+                    src.get(t.span.start as usize..t.span.end as usize),
+                    Some(t.text.as_str()),
+                    "{}: {src:?}",
+                    ex.language()
+                );
+            }
+        }
+    }
+}

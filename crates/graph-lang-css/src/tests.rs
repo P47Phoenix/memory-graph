@@ -433,7 +433,7 @@ proptest! {
     /// Any input: exact token and symbol spans, nested symbols, no token
     /// leaving a symbol, no panic.
     #[test]
-    fn spans_match_source(src in "[a-z{}();:\"'/*#$%@&.,\\-\n\r \t`\\\\é\u{feff}]{0,160}") {
+    fn spans_match_source(src in "[a-z{}();:\"'/*#$%@&.,\\-\n\r \t`\\\\é\u{feff}\u{a0}\u{3000}]{0,160}") {
         for scss in [false, true] {
             let ex = extract(&src, scss);
             check(&src, &ex);

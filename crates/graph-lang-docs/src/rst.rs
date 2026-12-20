@@ -46,9 +46,16 @@ pub(crate) fn heads(src: &str) -> Vec<Head> {
                     let title = text(i + 1).trim();
                     if title.chars().count() <= n && adornment(title).is_none() {
                         let level = level_of((c, true));
-                        let tl = lines[i + 1];
-                        let ts = tl.start + indent(tl.text(src)).1;
-                        let cuts = vec![tl.start, ts, ts + title.len(), lines[i + 2].start];
+                        // `title` is a slice of `src`: its own offset, so
+                        // any trimmed whitespace (NBSP, U+3000) is counted.
+                        let ts = title.as_ptr() as usize - src.as_ptr() as usize;
+                        let cuts = vec![
+                            lines[i + 1].start,
+                            ts,
+                            ts + title.len(),
+                            lines[i + 2].start,
+                            lines[i + 2].end,
+                        ];
                         out.push(section(lines[i], title, level, lines[i + 2].end, cuts));
                         i += 3;
                         after_break = true;
@@ -61,7 +68,11 @@ pub(crate) fn heads(src: &str) -> Vec<Head> {
                     let title = t.trim_end();
                     if n >= title.chars().count() || n >= 4 {
                         let level = level_of((c, false));
-                        let cuts = vec![lines[i].start + title.len(), lines[i + 1].start];
+                        let cuts = vec![
+                            lines[i].start + title.len(),
+                            lines[i + 1].start,
+                            lines[i + 1].end,
+                        ];
                         out.push(section(lines[i], title, level, lines[i + 1].end, cuts));
                         i += 2;
                         after_break = true;

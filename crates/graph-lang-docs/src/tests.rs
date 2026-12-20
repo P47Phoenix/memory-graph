@@ -314,18 +314,21 @@ fn rst_targets() {
 #[test]
 fn rst_quote_adornments_keep_title_tokens() {
     for src in [
-        "\"\"\"\"\"\nTitle\n\"\"\"\"\"\n",
-        "Title\n'''''\n\ntext\n",
-        "```````\n Title\n```````\n",
+        "\"\"\"\"\"\nTitle\n\"\"\"\"\"\n\nbody\n",
+        "Title\n'''''\n\nbody\n",
+        "```````\n Title\n```````\n\nbody\n",
+        "Title\n\"\"\"\"\"\n\nbody\n",
     ] {
         let ex = RstExtractor.extract(src);
         check(src, &ex);
         assert_eq!(ex.symbols[0].name, "Title", "{src:?}");
-        assert!(
-            ex.tokens.iter().any(|t| t.text == "Title"),
-            "{src:?}: {:?}",
-            ex.tokens
-        );
+        for word in ["Title", "body"] {
+            assert!(
+                ex.tokens.iter().any(|t| t.text == word),
+                "{src:?} {word}: {:?}",
+                ex.tokens
+            );
+        }
     }
 }
 
@@ -430,6 +433,42 @@ fn asciidoc_two_line_titles_with_punctuation() {
     );
 }
 
+/// Preprocessor directives, includes, anchors and block titles do not hide
+/// the heading after them.
+#[test]
+fn asciidoc_metadata_lines_before_headings() {
+    let src = "= Doc\n\nifdef::env-github[]\n:tip-caption: x\nendif::[]\n== After ifdef\n\ninclude::a.adoc[]\n== After include\n\ntext\n[[anchor]]\n== After anchor\n\n.Block title\n== After block title\n\ntext\ninclude::b.adoc[]\n== After include in para\n";
+    let names: Vec<String> = syms(&AsciiDocExtractor, src)
+        .into_iter()
+        .map(|x| x.0)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Doc",
+            "After ifdef",
+            "After include",
+            "After anchor",
+            "After block title",
+            "After include in para"
+        ]
+    );
+}
+
+/// A title indented with Unicode whitespace (trimmed, but not by `indent`)
+/// must not split a character.
+#[test]
+fn rst_unicode_whitespace_before_title() {
+    for src in [
+        "=====\n\u{a0}éa\n=====\nbody\n",
+        "======\n\u{3000}éa\n======\nbody\n",
+    ] {
+        let ex = RstExtractor.extract(src);
+        check(src, &ex);
+        assert_eq!(ex.symbols[0].name, "éa");
+    }
+}
+
 #[test]
 fn asciidoc_crlf_bom() {
     let src = "\u{feff}= Tïtle\r\n\r\n== Ünder\r\ntext\r\n";
@@ -500,7 +539,7 @@ fn cases() -> u32 {
         .unwrap_or(512)
 }
 
-const ALPHABET: &str = "[a-z#=\\-~`\"*/._: \t\n\r>|<!+é\u{feff}]{0,160}";
+const ALPHABET: &str = "[a-z#=\\-~`\"*/._: \t\n\r>|<!+é\u{feff}\u{a0}\u{3000}]{0,160}";
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(cases()))]
@@ -530,7 +569,7 @@ proptest! {
             Just("".to_string()), Just("text \"q".to_string()), Just("a /* b".to_string()),
             Just(".. _t:".to_string()), Just("== s".to_string()), Just("----".to_string()),
             Just("<!--".to_string()), Just("-->".to_string()), Just("\u{feff}é`".to_string()),
-            Just("    # code".to_string()), Just("- item".to_string()), Just("\r".to_string()),
+            Just("    # code".to_string()), Just("\u{a0}é\u{3000}a".to_string()), Just("- item".to_string()), Just("\r".to_string()),
         ],
         0..40,
     )) {
