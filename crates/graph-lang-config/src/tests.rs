@@ -64,19 +64,30 @@ fn line_col(src: &str, at: usize) -> (u32, u32) {
     (line, col)
 }
 
-/// Exact token and symbol spans, tokens in order and disjoint, symbols
-/// nested or disjoint, no token crossing a symbol boundary.
+/// Exact token and symbol spans, tokens in order and disjoint and covering
+/// every character but whitespace, symbols nested or disjoint, no token
+/// crossing a symbol boundary.
 fn check(src: &str, ex: &Extraction) {
     let mut prev_end = 0;
     for t in &ex.tokens {
         let (a, b) = (t.span.start as usize, t.span.end as usize);
         assert!(a >= prev_end, "tokens overlap at {a} in {src:?}");
+        let gap = &src[prev_end..a];
+        assert!(
+            gap.chars().all(|c| c.is_whitespace() || c == '\u{feff}'),
+            "text {gap:?} before byte {a} has no token in {src:?}"
+        );
         prev_end = b;
         assert_eq!(src.get(a..b), Some(t.text.as_str()), "{src:?}");
         assert!(!t.text.is_empty());
         assert_eq!(line_col(src, a), (t.span.start_line, t.span.start_col));
         assert_eq!(line_col(src, b), (t.span.end_line, t.span.end_col));
     }
+    let tail = &src[prev_end..];
+    assert!(
+        tail.chars().all(|c| c.is_whitespace() || c == '\u{feff}'),
+        "text {tail:?} at the end has no token in {src:?}"
+    );
     if ex.has_errors {
         assert!(ex.symbols.is_empty());
     }
@@ -575,6 +586,19 @@ fn ini_setup_cfg_continuations() {
         "install_requires =\n    requests>=2\n    click\n    foo = bar"
     );
     assert!(find(&s, "options").3.ends_with("foo = bar"));
+}
+
+/// `.cfg` files that are not INI (HAProxy, OpenOCD Tcl, game consoles)
+/// give no keys from `host:port` words or code.
+#[test]
+fn ini_non_ini_cfg_shapes() {
+    let src = "global\n    maxconn 256\nfrontend http\n    bind *:80\n    server s1 10.0.0.1:8000 check\n\
+               if { $_ENDIAN == \"big\" } {\n   set _CPUTAPID 0x3ba00477\n}\n\
+               connect 1.2.3.4:27015\nbind \"w\" \"+forward\"\nalias x \"say a=b\"\n";
+    assert!(syms(&IniExtractor, src).is_empty());
+    // Still keys: `key:value` with a blank, and a trailing `:`.
+    let s = syms(&IniExtractor, "a: 1\nb:\nc:d\nurl = http://x:80\n");
+    assert_eq!(names(&s), ["a", "b", "url"]);
 }
 
 #[test]

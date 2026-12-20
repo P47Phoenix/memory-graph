@@ -1,5 +1,8 @@
 //! INI: a line scanner. `[section]` headers, `key = value` / `key: value`
-//! entries (the first `=` or `:` splits them), full-line `;` and `#`
+//! entries (the first `=`, or `:` followed by a blank or the line end,
+//! splits them; a key holding `{ } ( ) $ " ' * < > ;` or a backtick is not
+//! one, so code and other config syntax in a non-INI `.cfg` give no
+//! symbols), full-line `;` and `#`
 //! comments (one Comment token each; a `;` or `#` after a value is part of
 //! the value, as in Python's `configparser`). A line indented further than
 //! the key before it continues that key's value (`setup.cfg`'s
@@ -59,10 +62,9 @@ pub(crate) fn extract(src: &str) -> Extraction {
             section = out.open(&src[c + 1..r], SymbolKind::Module, "section", first);
             rest(&mut out, b, r + 1, le);
         } else {
-            let sep = b[c..le].iter().position(|&x| x == b'=' || x == b':');
             let first = out.tokens.len();
             out.chunk(c, le, PLAIN);
-            if let Some(s) = sep.map(|s| c + s).filter(|&s| s > c) {
+            if let Some(s) = separator(b, c, le).filter(|&s| plain_key(&b[c..s])) {
                 let slot = out.open(&src[c..s], SymbolKind::Variable, "key", first);
                 key = Some((slot, indent));
             }
@@ -74,6 +76,28 @@ pub(crate) fn extract(src: &str) -> Extraction {
     }
     out.close(section);
     out.finish(false)
+}
+
+/// The key/value separator of the line `b[c..le]`: the first `=`, or the
+/// first `:` followed by a blank or the line end, whichever comes first
+/// (so `host:port` in a non-INI `.cfg` is not one).
+fn separator(b: &[u8], c: usize, le: usize) -> Option<usize> {
+    (c..le).find(|&i| {
+        b[i] == b'=' || (b[i] == b':' && (i + 1 == le || b[i + 1] == b' ' || b[i + 1] == b'\t'))
+    })
+}
+
+/// Whether the text before a separator looks like an INI key: not empty,
+/// and none of the characters that mark code or other config syntax
+/// (`if { $x == 1 }` in a Tcl `.cfg`, `bind *:80` in HAProxy).
+fn plain_key(key: &[u8]) -> bool {
+    key.iter().any(|c| !c.is_ascii_whitespace())
+        && !key.iter().any(|c| {
+            matches!(
+                c,
+                b'{' | b'}' | b'(' | b')' | b'$' | b'"' | b'\'' | b'*' | b'<' | b'>' | b';' | b'`'
+            )
+        })
 }
 
 /// After a header's `]`: a comment, or other text as tokens.
