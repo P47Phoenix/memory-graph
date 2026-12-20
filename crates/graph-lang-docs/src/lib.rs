@@ -18,7 +18,7 @@
 //! | Markdown | ATX (`#`..`######`) and setext (`===` / `---`) headings | Module | `h1`..`h6` | the heading text as written, without the `#`s, closing `#`s or underline |
 //! | rst | section titles (underline, or overline and underline) | Module | `section` | the title text |
 //! | rst | `.. _label:` hyperlink targets | Other | `target` | `label` |
-//! | AsciiDoc | `=`..`======` (and Markdown-style `#`) headings | Module | `h1`..`h6` (the number of markers: `= Title` is `h1`, `== Section` is `h2`) | the heading text |
+//! | AsciiDoc | `=`..`======` (and Markdown-style `#`) headings, and two-line titles (`=`, `-`, `~`, `^`, `+` underlines: levels 1 to 5) | Module | `h1`..`h6` (the number of markers: `= Title` is `h1`, `== Section` is `h2`) | the heading text |
 //!
 //! A heading's span runs from its first character (the `#`, the first
 //! character of a setext or rst title, or an rst overline) to the last token

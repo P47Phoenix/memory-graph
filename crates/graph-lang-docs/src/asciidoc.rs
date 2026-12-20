@@ -10,15 +10,19 @@
 //!   character; open block `--`; tables `|===`, `,===`, `:===`, `!===`; and
 //!   fenced ```` ``` ```` code), so a heading-like line inside one is not a
 //!   section; and `//` comment lines.
-//!
-//! Not handled: two-line (setext-style) titles from older AsciiDoc.
-use crate::{cap, lines, Head};
+//! - Two-line (setext-style) titles: a line starting with a letter or digit
+//!   followed by an underline of `=`, `-`, `~`, `^` or `+` (levels 1 to 5)
+//!   whose length differs from the title's by at most one character, as in
+//!   Asciidoctor. Such an underline is a title, not a block delimiter.
+use crate::{cap, lines, Head, Line};
 use graph_core::SymbolKind;
 
 pub(crate) fn heads(src: &str) -> Vec<Head> {
     let mut out = Vec::new();
     // The delimiter line that closes the open block.
     let mut block: Option<&str> = None;
+    // The previous line, if it is text that a two-line title could start.
+    let mut prev: Option<Line> = None;
     for line in lines(src) {
         let t = line.text(src).trim_end();
         if let Some(d) = block {
@@ -26,6 +30,14 @@ pub(crate) fn heads(src: &str) -> Vec<Head> {
                 block = None;
             }
             continue;
+        }
+        let title = prev.take();
+        if let Some(p) = title {
+            let name = p.text(src).trim_end();
+            if let Some(level) = underline(t, name) {
+                out.push(head(p.start, level, name, line.end));
+                continue;
+            }
         }
         if let Some(d) = delimiter(t) {
             block = Some(d);
@@ -35,17 +47,35 @@ pub(crate) fn heads(src: &str) -> Vec<Head> {
             continue;
         }
         if let Some((level, name)) = heading(t) {
-            out.push(Head {
-                start: line.start,
-                level: Some(level),
-                line_end: line.end,
-                name: cap(name),
-                kind: SymbolKind::Module,
-                lang_kind: format!("h{level}"),
-            });
+            out.push(head(line.start, level, name, line.end));
+            continue;
+        }
+        if t.starts_with(char::is_alphanumeric) {
+            prev = Some(line);
         }
     }
     out
+}
+
+fn head(start: usize, level: usize, name: &str, line_end: usize) -> Head {
+    Head {
+        start,
+        level: Some(level),
+        line_end,
+        name: cap(name),
+        kind: SymbolKind::Module,
+        lang_kind: format!("h{level}"),
+    }
+}
+
+/// The level a two-line title's underline `t` gives under `title`.
+fn underline(t: &str, title: &str) -> Option<usize> {
+    let c = *t.as_bytes().first()?;
+    let level = b"=-~^+".iter().position(|&x| x == c)? + 1;
+    let n = t.len();
+    let m = title.chars().count();
+    (n >= 2 && t != "--" && t.bytes().all(|x| x == c) && m >= 2 && n.abs_diff(m) <= 1)
+        .then_some(level)
 }
 
 /// The line that closes a block opened by `t`, if `t` opens one.

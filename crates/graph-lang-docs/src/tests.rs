@@ -351,6 +351,22 @@ fn asciidoc_blocks() {
 }
 
 #[test]
+fn asciidoc_two_line_titles() {
+    let src = "Document Title\n==============\nAuthor\n\nSection A\n---------\n\nSome text:\n----\ncode\n== in listing\n----\n\nDeep\n~~~~\n";
+    let s = syms(&AsciiDocExtractor, src);
+    let got: Vec<(&str, &str)> = s.iter().map(|x| (x.0.as_str(), x.1.as_str())).collect();
+    assert_eq!(
+        got,
+        [
+            ("Document Title", "h1"),
+            ("Section A", "h2"),
+            ("Deep", "h3")
+        ]
+    );
+    assert!(s[1].2.starts_with("Section A\n---------") && s[1].2.ends_with("Deep\n~~~~"));
+}
+
+#[test]
 fn asciidoc_crlf_bom() {
     let src = "\u{feff}= Tïtle\r\n\r\n== Ünder\r\ntext\r\n";
     let s = syms(&AsciiDocExtractor, src);
