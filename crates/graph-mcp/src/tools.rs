@@ -22,6 +22,7 @@
 //! they are not listed and a call is an unknown tool.
 use crate::write::{WriteAccess, WRITE_TOOL_NAMES};
 use graph_core::{NodeKind, SymbolKind, TokenClass};
+use graph_store::token_fallback::{self, TokenFilters};
 use graph_store::{Grain, Query, StoreError, StoreRead, SymbolQuery};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -417,6 +418,63 @@ fn page_schema(item: Value) -> Value {
     })
 }
 
+/// One row of `find_symbols`' `token_matches` (issue #426): an identifier
+/// token, not a symbol, so it has no kind.
+fn token_match_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "An identifier token whose text is exactly the name looked up, in a file of a language with no symbols indexed: a use of the name, not a declaration",
+        "properties": {
+            "org": {"type": "string"},
+            "repo": {"type": "string"},
+            "file": {"type": "string"},
+            "language": opt_str(),
+            "text": {"type": "string"},
+            "span": span_schema()
+        },
+        "required": ["org", "repo", "file", "language", "text", "span"],
+        "additionalProperties": false
+    })
+}
+
+/// `find_symbols`' output: a page of symbols plus the optional identifier
+/// token fallback (issue #426).
+fn find_symbols_out_schema() -> Value {
+    let mut o = page_schema(symbol_hit_schema());
+    o["properties"]["token_matches"] = json!({
+        "type": "array", "items": token_match_schema(),
+        "description": "Present on the first page of an exact-name lookup (no wildcard, no kind) when languages in scope have no symbols indexed: identifier tokens with exactly this text (exact case, whatever exact_case says) in those languages, in (org, repo, file, position) order, at most limit of them. Every use of the name counts, not only its declaration, and the fallback tokenizer has no keyword class, so words like `if` count too. Never mixed into items"
+    });
+    o["properties"]["token_matches_truncated"] = json!({
+        "type": "boolean",
+        "description": "Present with token_matches: more identifier tokens matched than limit, or languages were left unsearched (token_matches_languages_skipped); narrow with org, repo, language or file, or use search"
+    });
+    o["properties"]["token_matches_languages_skipped"] = json!({
+        "type": "integer", "minimum": 1,
+        "description": "Present when more languages in scope have no symbols than are searched (the ones with the most tokens are): how many were not searched; pass language to search one of them"
+    });
+    o
+}
+
+/// `file_outline`'s output: a page of symbols plus, for a file with no
+/// symbols, its identifier tokens (issue #426).
+fn file_outline_out_schema() -> Value {
+    let mut o = page_schema(symbol_hit_schema());
+    o["properties"]["identifiers"] = json!({
+        "type": "array",
+        "description": "Present only for a file with no symbols: its distinct identifier tokens in order of first occurrence (limit and offset page this list), with the first occurrence's span and how often each occurs. Identifier tokens, not declarations: every use counts, and words like `if` count too in a language without an extractor",
+        "items": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}, "span": span_schema(), "count": {"type": "integer", "minimum": 1}},
+            "required": ["text", "span", "count"],
+            "additionalProperties": false
+        }
+    });
+    o["properties"]["identifiers_total"] = json!({"type": "integer", "minimum": 0, "description": "Present with identifiers: how many distinct identifiers the file has"});
+    o["properties"]["identifiers_next_offset"] = json!({"type": ["integer", "null"], "minimum": 0, "description": "Present with identifiers: the offset of the next page of identifiers, null on the last"});
+    o
+}
+
 /// An input schema. An optional argument may also be `null` (the same as
 /// leaving it out), so its `type` (and `enum`) admit `null`.
 fn input(mut props: Value, required: &[&str]) -> Value {
@@ -572,11 +630,11 @@ pub fn tool_definitions() -> Vec<Value> {
             "Find a whole token by its exact text (case-sensitive; no wildcards, no partial-word match) and roll the matches up to a grain: the enclosing symbol (default), method, class, file, repo or org, or each token. Symbol, method and class rows carry that symbol's full span. How tokens are cut: an identifier is one token, never split at case changes (`ExternalPartnerAPI` matches only `ExternalPartnerAPI`, not `Partner`); a quoted string is one literal token including its quotes (search `\"my-bucket\"` with token_class literal, not `my-bucket`); operators and punctuation are tokens of their own. To find symbols by part of a name use find_symbols (`*Partner*`). An empty answer may carry a `hint`.",
             input(search_p, &["text"]), page_schema(hit_schema())),
         def("find_symbols", "Find symbols",
-            "Find symbol definitions (functions, types, methods, ...) by name: exact, `prefix*`, `*needle*` (inside a name), `*needle` (end of a name), `*` for all, or `name\\*` for a literal `*`. One wildcard needle only: `*Partner*` works, `*a*b*` is refused. ASCII letters match in either case unless exact_case is true. Only languages with a symbol extractor have symbols (describe's languages_with_symbols); for others use search. An empty answer may carry a `hint`.",
-            input(find_p, &["pattern"]), page_schema(symbol_hit_schema())),
+            "Find symbol definitions (functions, types, methods, ...) by name: exact, `prefix*`, `*needle*` (inside a name), `*needle` (end of a name), `*` for all, or `name\\*` for a literal `*`. One wildcard needle only: `*Partner*` works, `*a*b*` is refused. ASCII letters match in either case unless exact_case is true. Only languages with a symbol extractor have symbols (describe's languages_with_symbols). For an exact name (no wildcard, no kind) the first page also lists, under `token_matches` and never in items, identifier tokens with exactly that text (exact case) in languages in scope with no symbols: uses of the name, not declarations. Wildcards get no token fallback; use search there. An empty answer may carry a `hint`.",
+            input(find_p, &["pattern"]), find_symbols_out_schema()),
         def("file_outline", "Outline a file",
-            "The symbols defined in one file, in source order, with their kinds and spans. Arguments are org, repo and path (not `file`), e.g. {\"org\": \"acme\", \"repo\": \"geo\", \"path\": \"src/lib.rs\"}. A file whose language has no symbols answers an empty list with a `hint`.",
-            input(outline_p, &["org", "repo", "path"]), page_schema(symbol_hit_schema())),
+            "The symbols defined in one file, in source order, with their kinds and spans. Arguments are org, repo and path (not `file`), e.g. {\"org\": \"acme\", \"repo\": \"geo\", \"path\": \"src/lib.rs\"}. A file with no symbols answers an empty list, a `hint`, and `identifiers`: its distinct identifier tokens (first occurrence and count of every use; not declarations), paged by limit and offset.",
+            input(outline_p, &["org", "repo", "path"]), file_outline_out_schema()),
         def("file_tokens", "Read a file's tokens",
             "The tokens of one file in source order (text, class and exact span), optionally only lines start_line..=end_line. Arguments are org, repo and path (not `file`).",
             input(tokens_p, &["org", "repo", "path"]), page_schema(token_item)),
@@ -1268,18 +1326,81 @@ impl StoreBackend {
                 q.offset = Some(page.offset);
                 let hits = self.store.search_symbols(&q)?;
                 let mut out = fetched_page(to_values(&hits), *page);
+                // Issue #426: identifier tokens of languages without
+                // symbols, on the first page of an exact-name lookup only,
+                // in their own list (never in items).
+                let tokens = if page.offset == 0 {
+                    token_fallback::token_matches(
+                        self.store.as_store_read(),
+                        &query.pattern,
+                        &TokenFilters::of(query),
+                        page.limit,
+                    )?
+                } else {
+                    None
+                };
+                if let Some(m) = &tokens {
+                    out["token_matches"] = Value::Array(to_values(&m.items));
+                    out["token_matches_truncated"] = m.truncated.into();
+                    if m.languages_skipped > 0 {
+                        out["token_matches_languages_skipped"] = m.languages_skipped.into();
+                    }
+                }
+                let found_tokens = tokens.as_ref().is_some_and(|m| !m.items.is_empty());
                 // A kind or file filter is the likelier cause of a miss
-                // there, so the languages-without-symbols hint is skipped.
+                // there, so the languages-without-symbols hint is skipped
+                // (unless identifier tokens were found).
                 if hits.is_empty()
                     && page.offset == 0
-                    && query.kind.is_none()
-                    && query.file.is_none()
+                    && ((query.kind.is_none() && query.file.is_none()) || found_tokens)
                 {
-                    if let Some(h) = self.no_symbols_hint(
+                    let base = self.no_symbols_hint(
                         query.org.as_deref(),
                         query.repo.as_deref(),
                         query.language.as_deref(),
-                    )? {
+                    )?;
+                    let wildcard = token_fallback::exact_name(&query.pattern).is_none();
+                    // One language named (asked for, or the only one in
+                    // scope without symbols): singular wording.
+                    let those = if query.language.is_some()
+                        || token_fallback::languages_without_symbols(
+                            self.store.as_store_read(),
+                            query.org.as_deref(),
+                            query.repo.as_deref(),
+                        )?
+                        .len()
+                            == 1
+                    {
+                        "that language"
+                    } else {
+                        "those languages"
+                    };
+                    let mut hint = match (base, &tokens) {
+                        (Some(h), Some(m)) if !m.items.is_empty() => Some(format!(
+                            "{h}; token_matches lists the identifier tokens with exactly this text (exact case) in {those}: every use of the name, not declarations"
+                        )),
+                        (Some(h), Some(_)) => Some(format!(
+                            "{h}; no identifier token there has exactly this text (exact case) either"
+                        )),
+                        (Some(h), None) if wildcard => Some(format!(
+                            "{h}; the identifier-token fallback (token_matches) covers exact names only, not wildcards: search those languages by exact token text"
+                        )),
+                        (Some(h), None) => Some(h),
+                        (None, Some(m)) if !m.items.is_empty() => Some(
+                            "no declared symbol matched; token_matches lists identifier tokens with exactly this text (exact case) in languages with no symbols indexed: every use of the name, not declarations".to_string(),
+                        ),
+                        (None, _) => None,
+                    };
+                    if let (Some(h), Some(m)) = (&mut hint, &tokens) {
+                        if m.languages_skipped > 0 {
+                            h.push_str(&format!(
+                                "; {} languages without symbols not searched (at most {} are); pass `language` to search one",
+                                m.languages_skipped,
+                                token_fallback::MAX_FALLBACK_LANGUAGES
+                            ));
+                        }
+                    }
+                    if let Some(h) = hint {
                         out["hint"] = h.into();
                     }
                 }
@@ -1309,7 +1430,7 @@ impl StoreBackend {
                 hits.sort_by_key(|h| h.span.map(|s| (s.start, std::cmp::Reverse(s.end))));
                 let mut out = page_of(to_values(&hits), *page);
                 if hits.is_empty() {
-                    let hint = match file.language.as_deref() {
+                    let mut hint = match file.language.as_deref() {
                         Some(l) => self
                             .no_symbols_hint(Some(org), Some(repo), Some(l))?
                             .map(|h| format!("{h}; file_tokens reads this file's tokens")),
@@ -1317,6 +1438,28 @@ impl StoreBackend {
                             "this file has no detected language, so it has no symbols; file_tokens reads its tokens".to_string(),
                         ),
                     };
+                    // Issue #426: the file's identifier tokens instead,
+                    // paged by the call's limit and offset.
+                    if let Some(ids) = token_fallback::identifier_outline_of_symbolless(
+                        self.store.as_store_read(),
+                        org,
+                        repo,
+                        path,
+                        page.limit,
+                        page.offset,
+                    )? {
+                        let next = ids
+                            .has_more
+                            .then(|| page.offset.saturating_add(ids.items.len()));
+                        out["identifiers"] = Value::Array(to_values(&ids.items));
+                        out["identifiers_total"] = ids.total.into();
+                        out["identifiers_next_offset"] = json!(next);
+                        const IDS: &str = "identifiers lists its distinct identifier tokens (first occurrence, and a count of every use): uses, not declarations";
+                        hint = Some(match hint {
+                            Some(h) => format!("{h}; {IDS}"),
+                            None => format!("this file has no symbols; {IDS}"),
+                        });
+                    }
                     if let Some(h) = hint {
                         out["hint"] = h.into();
                     }
@@ -1726,6 +1869,48 @@ mod tests {
         bad["repos"][0]["indexed_revision"] = json!(7);
         assert!(crate::schema::validate(&output_schema("describe").unwrap(), &bad).is_err());
     }
+    /// Issue #426: the token fallback fields are optional, typed, and only
+    /// on find_symbols / file_outline; a token row has no `kind`.
+    #[test]
+    fn token_fallback_fields_are_optional_and_closed() {
+        use crate::schema::validate;
+        let span = json!({"start": 0, "end": 1, "start_line": 1, "start_col": 1, "end_line": 1, "end_col": 2});
+        let row = json!({"org": "o", "repo": "r", "file": "a.txt", "language": "txt", "text": "x", "span": span});
+        let fs = output_schema("find_symbols").unwrap();
+        let base = json!({"items": [], "next_offset": null, "stale_possible": false});
+        validate(&fs, &base).unwrap();
+        let mut with = base.clone();
+        with["token_matches"] = json!([row]);
+        with["token_matches_truncated"] = json!(true);
+        validate(&fs, &with).unwrap();
+        with["token_matches_languages_skipped"] = json!(3);
+        validate(&fs, &with).unwrap();
+        let mut bad = with.clone();
+        bad["token_matches_languages_skipped"] = json!(0);
+        assert!(
+            validate(&fs, &bad).is_err(),
+            "present only when some were skipped"
+        );
+        let mut bad = with.clone();
+        bad["token_matches"][0]["kind"] = json!("function");
+        assert!(validate(&fs, &bad).is_err(), "a token row has no kind");
+        let mut bad = with.clone();
+        bad["token_matches_truncated"] = json!("yes");
+        assert!(validate(&fs, &bad).is_err());
+        // Not on another tool's output.
+        assert!(validate(&output_schema("search").unwrap(), &with).is_err());
+        let fo = output_schema("file_outline").unwrap();
+        let mut ids = base.clone();
+        ids["identifiers"] = json!([{"text": "x", "span": span, "count": 2}]);
+        ids["identifiers_total"] = json!(1);
+        ids["identifiers_next_offset"] = json!(null);
+        validate(&fo, &ids).unwrap();
+        let mut bad = ids.clone();
+        bad["identifiers"][0]["count"] = json!(0);
+        assert!(validate(&fo, &bad).is_err());
+        assert!(validate(&fs, &ids).is_err());
+    }
+
     #[test]
     fn every_definition_is_read_only_and_every_schema_is_checkable() {
         let defs = tool_definitions();

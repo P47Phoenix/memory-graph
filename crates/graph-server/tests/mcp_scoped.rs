@@ -163,6 +163,15 @@ fn mcp_read_tools_follow_the_scope_on_both_transports() {
         ("search", json!({"text": "samecontent", "grain": "file"})),
         ("find_symbols", json!({"pattern": "*"})),
         ("find_symbols", json!({"pattern": "dup*", "limit": 2})),
+        // Issue #426: the identifier-token fallback sees the visible repos
+        // only (hidden o1/r2 has `foo` in m.txt too).
+        ("find_symbols", json!({"pattern": "foo"})),
+        ("find_symbols", json!({"pattern": "foo", "file": "m.txt"})),
+        ("find_symbols", json!({"pattern": "foo", "language": "txt"})),
+        (
+            "file_outline",
+            json!({"org": "o2", "repo": "r1", "path": "other.txt"}),
+        ),
         // Named, visible: answered like B; repo-only `r1` keeps o2/r1 only.
         ("describe", json!({"org": "o1"})),
         ("search", json!({"text": "foo", "repo": "r1"})),
@@ -186,6 +195,13 @@ fn mcp_read_tools_follow_the_scope_on_both_transports() {
         let h = http_call(&mut http, tool, args.clone());
         assert_eq!(content(&h), w, "http {tool} {args}");
     }
+    let v = content(&stdio.call("find_symbols", json!({"pattern": "foo"})));
+    let toks = v["token_matches"].as_array().unwrap();
+    assert!(!toks.is_empty(), "{v}");
+    assert!(
+        toks.iter().all(|t| t["repo"] != "r2" || t["org"] != "o1"),
+        "{v}"
+    );
     // Named tools on an existing hidden repo (or org): refused, HTTP 200.
     for (tool, args) in [
         ("list_files", json!({"org": "o1", "repo": "r2"})),
@@ -215,6 +231,7 @@ fn mcp_read_tools_follow_the_scope_on_both_transports() {
         ("list_repos", json!({})),
         ("search", json!({"text": "foo"})),
         ("find_symbols", json!({"pattern": "*"})),
+        ("find_symbols", json!({"pattern": "foo"})),
     ] {
         for v in [
             zs.call(tool, args.clone()),

@@ -40,6 +40,7 @@ mod v2;
 pub use deadline::with_query_deadline;
 mod pattern;
 mod scope;
+pub mod token_fallback;
 pub use api::{
     detect_format, open_store, AsStoreRead, FingerprintSnapshot, Page, PreparedFile, RemoteParts,
     SnapshotStats, Store, StoreRead,
