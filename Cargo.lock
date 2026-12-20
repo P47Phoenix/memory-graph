@@ -1041,6 +1041,8 @@ dependencies = [
  "graph-lang-c",
  "graph-lang-cobol",
  "graph-lang-csharp",
+ "graph-lang-css",
+ "graph-lang-docs",
  "graph-lang-elixir",
  "graph-lang-fsharp",
  "graph-lang-gdscript",
@@ -1162,6 +1164,22 @@ dependencies = [
 
 [[package]]
 name = "graph-lang-csharp"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-css"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-docs"
 version = "0.1.0"
 dependencies = [
  "graph-core",

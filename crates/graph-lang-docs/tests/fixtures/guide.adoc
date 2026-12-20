@@ -1,0 +1,22 @@
+= Document Title
+Author Name
+
+== Getting started
+
+Text.
+
+----
+== not a heading
+----
+
+=== Details ===
+
+// == commented heading
+
+////
+== in a comment block
+////
+
+== Reference
+
+## Markdown style

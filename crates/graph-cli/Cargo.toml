@@ -13,7 +13,7 @@ name = "memory-graph"
 path = "src/main.rs"
 
 [features]
-default = ["lang-rust", "lang-csharp", "lang-javascript", "lang-aspx", "lang-html", "lang-sql", "lang-shell", "lang-r", "lang-fsharp", "lang-haskell", "lang-elixir", "lang-gdscript", "lang-c", "lang-go", "lang-scala", "lang-cobol", "lang-rpg", "lang-asm", "lang-typescript", "lang-python", "lang-java", "lang-hcl"]
+default = ["lang-rust", "lang-csharp", "lang-javascript", "lang-aspx", "lang-html", "lang-sql", "lang-shell", "lang-r", "lang-fsharp", "lang-haskell", "lang-elixir", "lang-gdscript", "lang-c", "lang-go", "lang-scala", "lang-cobol", "lang-rpg", "lang-asm", "lang-typescript", "lang-python", "lang-java", "lang-hcl", "lang-docs", "lang-css"]
 lang-rust = ["dep:graph-lang-rust"]
 lang-csharp = ["dep:graph-lang-csharp"]
 lang-javascript = ["dep:graph-lang-javascript"]
@@ -30,6 +30,11 @@ lang-haskell = ["dep:graph-lang-haskell"]
 lang-elixir = ["dep:graph-lang-elixir"]
 lang-gdscript = ["dep:graph-lang-gdscript"]
 lang-hcl = ["dep:graph-lang-hcl"]
+# One feature for Markdown, reStructuredText and AsciiDoc (one crate, one
+# section core).
+lang-docs = ["dep:graph-lang-docs"]
+# One feature for both CSS and SCSS (one crate, one scanner).
+lang-css = ["dep:graph-lang-css"]
 # One feature for both the C and the C++ extractor (one crate, one scanner).
 lang-c = ["dep:graph-lang-c"]
 lang-go = ["dep:graph-lang-go"]
@@ -64,6 +69,8 @@ graph-lang-haskell = { path = "../graph-lang-haskell", optional = true }
 graph-lang-elixir = { path = "../graph-lang-elixir", optional = true }
 graph-lang-gdscript = { path = "../graph-lang-gdscript", optional = true }
 graph-lang-hcl = { path = "../graph-lang-hcl", optional = true }
+graph-lang-docs = { path = "../graph-lang-docs", optional = true }
+graph-lang-css = { path = "../graph-lang-css", optional = true }
 graph-lang-c = { path = "../graph-lang-c", optional = true }
 graph-lang-go = { path = "../graph-lang-go", optional = true }
 graph-lang-scala = { path = "../graph-lang-scala", optional = true }

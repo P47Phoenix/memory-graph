@@ -3817,6 +3817,130 @@ fn terraform_symbols() {
     assert!(names(&["*", "--file", "outputs.tf"]).len() == 2);
 }
 
+/// Issue #429: Markdown, reStructuredText and AsciiDoc headings and CSS /
+/// SCSS selectors, variables and at-rules are symbols, found by `symbols`
+/// with and without `--language`; `.markdown` files are language `md` and
+/// `.asciidoc` files `adoc`.
+#[test]
+fn docs_and_styles_symbols() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("site");
+    std::fs::create_dir_all(&root).unwrap();
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let docs = manifest.join("../graph-lang-docs/tests/fixtures");
+    for f in ["guide.md", "guide.rst", "guide.adoc"] {
+        std::fs::copy(docs.join(f), root.join(f)).unwrap();
+    }
+    let css = manifest.join("../graph-lang-css/tests/fixtures");
+    for f in ["site.css", "theme.scss"] {
+        std::fs::copy(css.join(f), root.join(f)).unwrap();
+    }
+    std::fs::write(root.join("CHANGES.markdown"), "# Changelog\n\n## v1.0\n").unwrap();
+    std::fs::write(root.join("api.asciidoc"), "= API\n\n== Endpoints\n").unwrap();
+    let db = d.path().join("g").to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        root.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    // (name, lang_kind, language, file)
+    let names = |args: &[&str]| -> Vec<(String, String, String, String)> {
+        let mut a = vec!["--db", &db, "symbols", "--json"];
+        a.extend_from_slice(args);
+        let (ok, out, err) = run(&a);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                (s("name"), s("lang_kind"), s("language"), s("file"))
+            })
+            .collect()
+    };
+    let has = |args: &[&str], name: &str, lk: &str, lang: &str| {
+        let hits = names(args);
+        assert!(
+            hits.iter()
+                .any(|(n, k, l, _)| n == name && k == lk && l == lang),
+            "{name}/{lk}/{lang} not in {hits:?} for {args:?}"
+        );
+    };
+    has(&["*guide*"], "Memory graph guide", "h1", "md");
+    has(&["Querying", "--language", "md"], "Querying", "h2", "md");
+    has(&["FAQ", "--language", "md"], "FAQ", "h2", "md");
+    has(
+        &["Installation", "--language", "rst"],
+        "Installation",
+        "section",
+        "rst",
+    );
+    has(
+        &["install", "--language", "rst"],
+        "install",
+        "target",
+        "rst",
+    );
+    has(
+        &["*Details*", "--language", "adoc"],
+        "Details",
+        "h3",
+        "adoc",
+    );
+    has(
+        &["*btn-primary*", "--language", "css"],
+        ".btn-primary, .btn-primary:hover",
+        "rule",
+        "css",
+    );
+    has(&["*brand-color"], "--brand-color", "custom_property", "css");
+    has(
+        &["*max-width*", "--language", "css"],
+        "@media (max-width: 600px)",
+        "media",
+        "css",
+    );
+    has(
+        &["respond", "--language", "scss"],
+        "respond",
+        "mixin",
+        "scss",
+    );
+    has(
+        &["$primary", "--language", "scss"],
+        "$primary",
+        "variable",
+        "scss",
+    );
+    has(&["%button-base"], "%button-base", "placeholder", "scss");
+    // Renamed languages.
+    has(&["Changelog", "--language", "md"], "Changelog", "h1", "md");
+    has(
+        &["Endpoints", "--language", "adoc"],
+        "Endpoints",
+        "h2",
+        "adoc",
+    );
+    let (ok, _, err) = run(&["--db", &db, "symbols", "*", "--language", "markdown"]);
+    assert!(
+        !ok && err.contains("no files of language `markdown`"),
+        "{err}"
+    );
+    // Headings in fenced code or comments are not symbols.
+    assert!(names(&["*not a heading*"]).is_empty());
+    assert!(names(&["*commented*"]).is_empty());
+    // Everything in guide.md is under its file.
+    assert_eq!(names(&["*", "--file", "guide.md"]).len(), 6);
+}
+
 /// Issue #426: `symbols` with an exact name also lists identifier tokens of
 /// languages without symbols, under their own heading (`token_matches` in
 /// --json), never as symbols; wildcards, `--kind`, `--offset` and

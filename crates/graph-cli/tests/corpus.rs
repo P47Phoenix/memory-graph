@@ -1016,10 +1016,14 @@ fn non_rust_corpus_token_streams_are_unchanged() {
 /// (`variant`) became `Constant` symbols, +18 (cjson's `patch_operation`,
 /// 7; cxxopts' `ImplicitArgPolicy` and `PositionalMode`, 4; anyhow's
 /// `ChainState` and three test enums, 7); with those filtered out the old
-/// pin matched exactly.
+/// pin matched exactly. Re-pinned again for #429: Markdown headings and CSS
+/// rules became symbols, +74 (72 `md` headings in the READMEs, LICENSE.md
+/// and UPSTREAM.md files, 2 `css` rules in conduit-ui's
+/// `home.component.css`); with the `md`, `rst`, `adoc`, `css` and `scss`
+/// symbols filtered out the old pin matched exactly.
 #[test]
 fn non_aspx_corpus_symbols_are_unchanged() {
-    const EXPECTED: (usize, usize, u64) = (787, 7001, 7423260416691283572);
+    const EXPECTED: (usize, usize, u64) = (787, 7075, 5980196057275521908);
     let registry = shipped_registry();
     let (mut n, mut syms, mut h) = (0usize, 0usize, 0xcbf29ce484222325u64);
     for r in manifest()["repos"].as_array().unwrap() {

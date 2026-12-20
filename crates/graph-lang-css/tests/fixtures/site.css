@@ -1,0 +1,35 @@
+@charset "utf-8";
+@import url(http://fonts.example.com/css?family=Open+Sans);
+
+:root {
+  --brand-color: #3366ff;
+  --spacing: calc(1rem + 2px);
+}
+
+/* .commented { } */
+.btn-primary,
+.btn-primary:hover {
+  color: var(--brand-color);
+  background: url(data:image/png;base64,iVBOR//w0KGgo=) no-repeat;
+  font-family: 'Open Sans', "Helvetica Neue", sans-serif;
+}
+
+@media (max-width: 600px) {
+  .nav > li a[href^="http"] {
+    display: none;
+  }
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@font-face {
+  font-family: "Brand";
+  src: url('brand.woff2') format("woff2");
+}
+
+@supports (display: grid) {
+  .grid { display: grid; }
+}

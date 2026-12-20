@@ -29,6 +29,12 @@ fn bumped_extractor_versions_are_pinned() {
         // #411: Terraform and HCL symbols.
         ("tf", "hcl-tf-scan-1+tok"),
         ("hcl", "hcl-scan-1+tok"),
+        // #429: Markdown, reStructuredText, AsciiDoc, CSS and SCSS symbols.
+        ("md", "md-scan-1+tok"),
+        ("rst", "rst-scan-1+tok"),
+        ("adoc", "adoc-scan-1+tok"),
+        ("css", "css-scan-1+tok"),
+        ("scss", "scss-scan-1+tok"),
         // `+deep1` (#245): Rust nested too deep for `syn` is tokens only.
         ("rust", "rust-syn-2+kw1+deep1+em1+sb1+tok"),
     ] {
