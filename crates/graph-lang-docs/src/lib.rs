@@ -219,7 +219,7 @@ pub(crate) fn build(src: &str, heads: Vec<Head>) -> Extraction {
             .unwrap_or(src.len());
         if tokens
             .get(i)
-            .is_some_and(|t| (t.span.start as usize) < chunk_end.max(h.start + 1))
+            .is_some_and(|t| (t.span.start as usize) < chunk_end)
         {
             kept.push((i, h));
         }
