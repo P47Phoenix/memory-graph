@@ -14,6 +14,11 @@
 //!   followed by an underline of `=`, `-`, `~`, `^` or `+` (levels 1 to 5)
 //!   whose length differs from the title's by at most one character, as in
 //!   Asciidoctor. Such an underline is a title, not a block delimiter.
+//! - Titles start a block: a heading-like line inside a paragraph (after a
+//!   non-blank text line) is paragraph text, as in Asciidoctor, while a
+//!   delimiter line still ends the paragraph (`text` then `----` opens a
+//!   listing block). Block attribute (`[...]`), anchor and attribute entry
+//!   (`:name:`) lines before a title do not make it paragraph text.
 use crate::{cap, lines, Head, Line};
 use graph_core::SymbolKind;
 
@@ -23,36 +28,53 @@ pub(crate) fn heads(src: &str) -> Vec<Head> {
     let mut block: Option<&str> = None;
     // The previous line, if it is text that a two-line title could start.
     let mut prev: Option<Line> = None;
+    // Whether the previous line is paragraph text: a heading-like line
+    // there is paragraph text too (a delimiter still ends the paragraph).
+    let mut in_para = false;
     for line in lines(src) {
         let t = line.text(src).trim_end();
         if let Some(d) = block {
             if t == d || (d == "```" && t.starts_with("```") && t.bytes().all(|c| c == b'`')) {
                 block = None;
+                in_para = false;
             }
             continue;
         }
-        let title = prev.take();
-        if let Some(p) = title {
+        if let Some(p) = prev.take() {
             let name = p.text(src).trim_end();
             if let Some(level) = underline(t, name) {
                 out.push(head(p.start, level, name, line.end));
+                in_para = false;
                 continue;
             }
         }
         if let Some(d) = delimiter(t) {
             block = Some(d);
+            in_para = false;
+            continue;
+        }
+        if t.is_empty() {
+            in_para = false;
             continue;
         }
         if t.starts_with("//") {
             continue;
         }
-        if let Some((level, name)) = heading(t) {
-            out.push(head(line.start, level, name, line.end));
-            continue;
+        if !in_para {
+            if let Some((level, name)) = heading(t) {
+                out.push(head(line.start, level, name, line.end));
+                continue;
+            }
+            // Block attribute, anchor and attribute entry lines may come
+            // before a title.
+            if t.starts_with('[') || t.starts_with(':') {
+                continue;
+            }
+            if t.starts_with(char::is_alphanumeric) {
+                prev = Some(line);
+            }
         }
-        if t.starts_with(char::is_alphanumeric) {
-            prev = Some(line);
-        }
+        in_para = true;
     }
     out
 }
@@ -65,6 +87,7 @@ fn head(start: usize, level: usize, name: &str, line_end: usize) -> Head {
         name: cap(name),
         kind: SymbolKind::Module,
         lang_kind: format!("h{level}"),
+        inner_cuts: Vec::new(),
     }
 }
 

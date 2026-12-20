@@ -309,6 +309,39 @@ fn rst_targets() {
     );
 }
 
+/// Quote and backtick adornments would swallow the title as one literal;
+/// the title line is tokenized on its own.
+#[test]
+fn rst_quote_adornments_keep_title_tokens() {
+    for src in [
+        "\"\"\"\"\"\nTitle\n\"\"\"\"\"\n",
+        "Title\n'''''\n\ntext\n",
+        "```````\n Title\n```````\n",
+    ] {
+        let ex = RstExtractor.extract(src);
+        check(src, &ex);
+        assert_eq!(ex.symbols[0].name, "Title", "{src:?}");
+        assert!(
+            ex.tokens.iter().any(|t| t.text == "Title"),
+            "{src:?}: {:?}",
+            ex.tokens
+        );
+    }
+}
+
+/// An rst target cuts tokenization too, so a file with only targets is
+/// tokenized in pieces.
+#[test]
+fn rst_targets_cut_tokens() {
+    let src = "see \"quote\n.. _x:\nmore\" text\n";
+    let ex = RstExtractor.extract(src);
+    check(src, &ex);
+    assert_eq!(ex.symbols.len(), 1);
+    assert_ne!(ex.tokens, tokenize_with(src, TokenizerOptions::DEFAULT));
+    let s = &ex.symbols[0].span;
+    assert_eq!(&src[s.start as usize..s.end as usize], ".. _x:");
+}
+
 #[test]
 fn rst_crlf_bom_unicode() {
     let src = "\u{feff}Überblick\r\n=========\r\n\r\nText \"open\r\n\r\nTeil\r\n----\r\n";
@@ -346,7 +379,7 @@ fn asciidoc_fixture() {
 
 #[test]
 fn asciidoc_blocks() {
-    let src = "====\n== in example\n====\n|===\n| == cell\n|===\n--\n== in open\n--\n```ruby\n== code\n```\n======= seven\n==no space\n== Real ==\n";
+    let src = "====\n== in example\n====\n|===\n| == cell\n|===\n--\n== in open\n--\n```ruby\n== code\n```\n======= seven\n==no space\n\n== Real ==\n";
     assert_eq!(names(&AsciiDocExtractor, src), pairs(&[("Real", "h2")]));
 }
 
@@ -364,6 +397,17 @@ fn asciidoc_two_line_titles() {
         ]
     );
     assert!(s[1].2.starts_with("Section A\n---------") && s[1].2.ends_with("Deep\n~~~~"));
+}
+
+#[test]
+fn asciidoc_titles_start_blocks() {
+    // Mid-paragraph lines are text; `----` after text opens a listing.
+    let src = "First line of a paragraph\nnext\n----\n== in listing\n----\n\nPara\n== not a title\n\n[[anchor]]\n[discrete]\n== Real\n\nCode\n----\nfoo\n----\n";
+    let s = syms(&AsciiDocExtractor, src);
+    let got: Vec<(&str, &str)> = s.iter().map(|x| (x.0.as_str(), x.1.as_str())).collect();
+    // As in Asciidoctor, `Code` over `----` is a two-line title, and so is
+    // `foo` over the next `----` (each starts a block, lengths within one).
+    assert_eq!(got, [("Real", "h2"), ("Code", "h2"), ("foo", "h2")]);
 }
 
 #[test]

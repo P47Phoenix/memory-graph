@@ -364,6 +364,42 @@ fn pathological_runs_are_linear() {
     }
 }
 
+/// Unclosed `#{` inside SCSS strings on one long line (each one used to
+/// rescan the rest of the line): >= 1 MB, linear.
+#[test]
+fn unclosed_string_interpolations_are_linear() {
+    let nested = format!("\"{}\"", "#{".repeat(50));
+    for shape in ["\"#{", nested.as_str()] {
+        let src = shape.repeat(1_048_576 / shape.len() + 1);
+        let t = std::time::Instant::now();
+        let ex = extract(&src, true);
+        let took = t.elapsed();
+        eprintln!("{} bytes of {shape:.12?}: {took:?}", src.len());
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{shape:?}: {took:?}"
+        );
+        assert!(!ex.tokens.is_empty());
+    }
+}
+
+#[test]
+fn names_drop_comments_and_kinds_are_snake_case() {
+    let src = "a /* c */ b,/*d*/.e { x: y }\n@starting-style { .f { o: 0 } }\n";
+    let s = syms(&CssExtractor, src);
+    assert_eq!(s[0].0, "a b, .e");
+    assert_eq!(
+        (s[1].0.as_str(), s[1].2.as_str()),
+        ("@starting-style", "starting_style")
+    );
+    let s = syms(
+        &ScssExtractor,
+        "@keyframes #{$n}-in { to { o: 1 } }\n@keyframes \"q\" {}\n",
+    );
+    let k: Vec<&str> = s.iter().map(|x| x.0.as_str()).collect();
+    assert_eq!(k, ["#{$n}-in", "\"q\""]);
+}
+
 #[test]
 fn metadata() {
     assert_eq!(CssExtractor.language(), "css");

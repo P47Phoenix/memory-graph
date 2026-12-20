@@ -19,8 +19,8 @@
 //! |---|---|---|---|
 //! | a style rule `sel { }` (nested rules too) | Other | `rule` | the selector as written, whitespace runs collapsed to one space |
 //! | a custom property `--name: v` | Variable | `custom_property` | `--name` |
-//! | `@media`, `@supports`, `@container`, `@layer`, `@document`, `@scope`, `@starting-style` blocks | Module | the at-keyword (`media`, ...) | the whole prelude (`@media (max-width: 600px)`) |
-//! | `@keyframes name` (and vendor-prefixed) | Other | `keyframes` | `name` |
+//! | `@media`, `@supports`, `@container`, `@layer`, `@document`, `@scope`, `@starting-style` blocks | Module | the at-keyword, `-` as `_` (`media`, `starting_style`, ...) | the whole prelude (`@media (max-width: 600px)`) |
+//! | `@keyframes name` (and vendor-prefixed) | Other | `keyframes` | the rest of the prelude (`name`, `#{$name}`) |
 //! | `@font-face` | Other | `font_face` | `@font-face` |
 //! | SCSS `$name: v` | Variable | `variable` | `$name` |
 //! | SCSS `@mixin name` | Function | `mixin` | `name` |
@@ -40,9 +40,16 @@
 //! complete), names cut to [`MAX_NAME_CHARS`] characters, and blocks nested
 //! more than [`MAX_DEPTH`] deep are not scanned.
 //!
+//! Names are the source text of their tokens without comments (`a /* c */
+//! b` is `a b`).
+//!
 //! A file with unbalanced brackets, an unterminated comment or an
 //! unterminated string (a line break inside quotes) is flagged `has_errors`
-//! and gets tokens only.
+//! and gets tokens only. Known edges: a stray backtick (not CSS) is read by
+//! the shared tokenizer as a string to the next backtick or the end of its
+//! gap, which can hide braces and flag the file; an escape of a line break
+//! outside a string (`\` at a line end) is one literal holding the line
+//! break.
 use graph_core::scan::{code_close_table, code_index, span_between};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, Span, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -242,6 +249,8 @@ fn literal_regions(src: &str, scss: bool) -> (Vec<(usize, usize)>, bool) {
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut error = false;
+    // Interpolations are not looked for before this byte (see `string_end`).
+    let mut off_until = 0;
     let mut i = 0;
     while i < b.len() {
         match b[i] {
@@ -266,7 +275,7 @@ fn literal_regions(src: &str, scss: bool) -> (Vec<(usize, usize)>, bool) {
                 i = end;
             }
             q @ (b'"' | b'\'') => {
-                let (end, ok) = string_end(b, i, q, scss);
+                let (end, ok) = string_end(b, i, q, scss, &mut off_until);
                 error |= !ok;
                 out.push((i, end));
                 i = end;
@@ -295,15 +304,17 @@ fn find(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 
 /// End (exclusive) of the string opening at `b[i] == q`, and whether it
 /// closed. A line break ends it unclosed (a backslash before one continues
-/// it). In SCSS a `#{...}` on the same line may hold quotes.
-fn string_end(b: &[u8], i: usize, q: u8, scss: bool) -> (usize, bool) {
+/// it). In SCSS a `#{...}` on the same line may hold quotes; after one `#{`
+/// finds no `}` before its line break (at byte `*off_until`), later `#{`
+/// before that line break are plain text, so a long line stays linear.
+fn string_end(b: &[u8], i: usize, q: u8, scss: bool, off_until: &mut usize) -> (usize, bool) {
     let mut j = i + 1;
     while j < b.len() {
         match b[j] {
             b'\\' => j += 2,
             c if c == q => return (j + 1, true),
             b'\n' => return (j, false),
-            b'#' if scss && b.get(j + 1) == Some(&b'{') => {
+            b'#' if scss && j >= *off_until && b.get(j + 1) == Some(&b'{') => {
                 let mut depth = 0usize;
                 let mut k = j + 1;
                 let mut close = None;
@@ -321,7 +332,13 @@ fn string_end(b: &[u8], i: usize, q: u8, scss: bool) -> (usize, bool) {
                     }
                     k += 1;
                 }
-                j = close.map_or(j + 1, |k| k + 1);
+                match close {
+                    Some(k) => j = k + 1,
+                    None => {
+                        *off_until = k;
+                        j += 1;
+                    }
+                }
             }
             _ => j += 1,
         }
@@ -491,19 +508,22 @@ impl Scanner<'_> {
             .push(SymbolDecl::new(name, kind, Some(lk.to_string()), span));
     }
 
-    /// The source text of code positions `first..=last`, whitespace runs
-    /// collapsed to one space.
+    /// The source text of code positions `first..=last` without comments,
+    /// each run of whitespace or comments between tokens as one space.
     fn prelude(&self, first: usize, last: usize) -> String {
-        let s = &self.src[self.start(first)..self.tok(last).span.end as usize];
-        let mut out = String::with_capacity(s.len().min(4 * MAX_NAME_CHARS));
-        for w in s.split_whitespace() {
-            if out.chars().count() > MAX_NAME_CHARS {
+        let mut out = String::new();
+        let mut chars = 0;
+        for p in first..=last {
+            if chars > MAX_NAME_CHARS {
                 break;
             }
-            if !out.is_empty() {
+            let t = self.tok(p);
+            if p > first && self.tok(p - 1).span.end < t.span.start {
                 out.push(' ');
+                chars += 1;
             }
-            out.push_str(w);
+            out.push_str(&t.text);
+            chars += t.text.chars().count();
         }
         out
     }
@@ -595,20 +615,23 @@ impl Scanner<'_> {
                 return String::new();
             }
             let t = self.tok(k);
-            if t.class == TokenClass::Literal {
-                return t.text.clone();
-            }
             let at = self.start(k);
             self.src[at..self.ident_end(at).max(t.span.end as usize)].to_string()
         };
         if GROUPING.contains(&bare) {
             let name = self.prelude(c, open - 1);
-            self.emit(&name, SymbolKind::Module, bare, c, close);
+            self.emit(&name, SymbolKind::Module, &bare.replace('-', "_"), c, close);
             return true;
         }
         match bare {
             "keyframes" => {
-                let name = name_after();
+                // The rest of the prelude: `fade-in`, `"x"`, `#{$name}`.
+                let k = self.pos_at(c, open, kw_end);
+                let name = if k < open {
+                    self.prelude(k, open - 1)
+                } else {
+                    String::new()
+                };
                 self.emit(&name, SymbolKind::Other, "keyframes", c, close);
                 false
             }

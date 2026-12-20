@@ -102,6 +102,7 @@ fn head(start: usize, level: usize, name: &str, line_end: usize) -> Head {
         name: cap(name),
         kind: SymbolKind::Module,
         lang_kind: format!("h{level}"),
+        inner_cuts: Vec::new(),
     }
 }
 

@@ -46,7 +46,10 @@ pub(crate) fn heads(src: &str) -> Vec<Head> {
                     let title = text(i + 1).trim();
                     if title.chars().count() <= n && adornment(title).is_none() {
                         let level = level_of((c, true));
-                        out.push(section(lines[i], title, level, lines[i + 2].end));
+                        let tl = lines[i + 1];
+                        let ts = tl.start + indent(tl.text(src)).1;
+                        let cuts = vec![tl.start, ts, ts + title.len(), lines[i + 2].start];
+                        out.push(section(lines[i], title, level, lines[i + 2].end, cuts));
                         i += 3;
                         after_break = true;
                         continue;
@@ -58,7 +61,8 @@ pub(crate) fn heads(src: &str) -> Vec<Head> {
                     let title = t.trim_end();
                     if n >= title.chars().count() || n >= 4 {
                         let level = level_of((c, false));
-                        out.push(section(lines[i], title, level, lines[i + 1].end));
+                        let cuts = vec![lines[i].start + title.len(), lines[i + 1].start];
+                        out.push(section(lines[i], title, level, lines[i + 1].end, cuts));
                         i += 2;
                         after_break = true;
                         continue;
@@ -74,6 +78,7 @@ pub(crate) fn heads(src: &str) -> Vec<Head> {
                 name: cap(label),
                 kind: SymbolKind::Other,
                 lang_kind: "target".into(),
+                inner_cuts: Vec::new(),
             });
         }
         after_break = blank(i);
@@ -82,7 +87,13 @@ pub(crate) fn heads(src: &str) -> Vec<Head> {
     out
 }
 
-fn section(first: Line, title: &str, level: usize, line_end: usize) -> Head {
+fn section(
+    first: Line,
+    title: &str,
+    level: usize,
+    line_end: usize,
+    inner_cuts: Vec<usize>,
+) -> Head {
     Head {
         start: first.start,
         level: Some(level),
@@ -90,6 +101,7 @@ fn section(first: Line, title: &str, level: usize, line_end: usize) -> Head {
         name: cap(title),
         kind: SymbolKind::Module,
         lang_kind: "section".into(),
+        inner_cuts,
     }
 }
 

@@ -31,7 +31,8 @@
 //! extractor, but each section is tokenized on its own: the tokenizer reads
 //! an unmatched `"` or backtick, or a `/*` in a glob, as running to the end
 //! of the file, and a token must never cross the start or end of a symbol.
-//! A file without headings gets exactly the tokens it had. The formats never
+//! A file without headings (or, in rst, targets) gets exactly the tokens it
+//! had. The formats never
 //! set `has_errors`: any text is a valid document.
 use graph_core::scan::span_between;
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
@@ -191,6 +192,9 @@ pub(crate) struct Head {
     pub name: String,
     pub kind: SymbolKind,
     pub lang_kind: String,
+    /// More places to split tokenization at, inside the symbol (an rst
+    /// title line between adornments a quote character would swallow).
+    pub inner_cuts: Vec<usize>,
 }
 
 /// Tokens and symbols for `src` given its heads (sorted by `start`).
@@ -203,6 +207,7 @@ pub(crate) fn build(src: &str, heads: Vec<Head>) -> Extraction {
         if h.level.is_none() {
             cuts.push(h.line_end);
         }
+        cuts.extend_from_slice(&h.inner_cuts);
     }
     cuts.sort_unstable();
     cuts.dedup();
