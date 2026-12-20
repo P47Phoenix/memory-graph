@@ -469,6 +469,27 @@ fn rst_unicode_whitespace_before_title() {
     }
 }
 
+/// git/git `rev-list-options.adoc`: a two-line title after stacked
+/// conditional directives.
+#[test]
+fn asciidoc_two_line_title_after_stacked_conditionals() {
+    let src = "== Options\n\ntext\n\nifndef::git-shortlog[]\nifdef::git-rev-list[]\nBisection Helpers\n~~~~~~~~~~~~~~~~~\n\nmore\nendif::git-rev-list[]\n\nifdef::env-github[]\n== After ifdef\nendif::[]\n== After endif\n\ninclude::x.adoc[]\n== After include\n";
+    let got: Vec<(String, String)> = syms(&AsciiDocExtractor, src)
+        .into_iter()
+        .map(|x| (x.0, x.1))
+        .collect();
+    assert_eq!(
+        got,
+        pairs(&[
+            ("Options", "h2"),
+            ("Bisection Helpers", "h3"),
+            ("After ifdef", "h2"),
+            ("After endif", "h2"),
+            ("After include", "h2"),
+        ])
+    );
+}
+
 #[test]
 fn asciidoc_crlf_bom() {
     let src = "\u{feff}= Tïtle\r\n\r\n== Ünder\r\ntext\r\n";
