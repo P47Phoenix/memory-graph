@@ -1059,6 +1059,13 @@ enum Cmd {
         /// (`widget` finds `Widget`); other characters always match exactly (ADR 0010 D4)
         #[arg(long)]
         exact_case: bool,
+        /// Do not list identifier tokens of languages without symbols. By default an exact name
+        /// (no wildcard, no --kind, no --offset) also lists, under a separate heading (`token_matches`
+        /// in --json), identifier tokens with exactly that text (exact case) in languages in scope that
+        /// have no symbols indexed: uses of the name, not declarations, at most --limit of them (50
+        /// without --limit)
+        #[arg(long)]
+        no_token_fallback: bool,
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
@@ -3138,6 +3145,7 @@ fn run() -> Result<i32> {
             limit,
             offset,
             exact_case,
+            no_token_fallback,
             json,
         } => {
             let store = open_existing(&target, overrides)?;
@@ -3154,15 +3162,31 @@ fn run() -> Result<i32> {
             q.offset = offset.map(|o| o as usize);
             q.exact_case = exact_case;
             let hits = store.search_symbols(&q)?;
+            // Issue #426: identifier tokens of languages without symbols,
+            // for an exact name on the first page, the same helper as MCP's.
+            let tokens = if no_token_fallback || q.offset.unwrap_or(0) > 0 {
+                None
+            } else {
+                graph_store::token_fallback::token_matches(
+                    store.as_store_read(),
+                    &pattern,
+                    &graph_store::token_fallback::TokenFilters::of(&q),
+                    q.limit
+                        .unwrap_or(graph_store::token_fallback::DEFAULT_TOKEN_MATCH_LIMIT),
+                )?
+            };
             if json {
                 let results = with_name_fields(
                     serde_json::to_value(&hits)?,
                     hits.iter()
                         .map(|h| graph_store::Position::name_or_start(h.name_pos, h.span.as_ref())),
                 );
-                let out = graph_cli::target::with_read_meta(
-                    serde_json::json!({ "query": pattern, "results": results }),
-                );
+                let mut doc = serde_json::json!({ "query": pattern, "results": results });
+                if let Some(m) = &tokens {
+                    doc["token_matches"] = serde_json::to_value(&m.items)?;
+                    doc["token_matches_truncated"] = m.truncated.into();
+                }
+                let out = graph_cli::target::with_read_meta(doc);
                 out!("{}", serde_json::to_string(&out)?);
             } else {
                 for h in &hits {
@@ -3182,6 +3206,30 @@ fn run() -> Result<i32> {
                         h.qualified,
                         encoding_column(h.encoding.as_deref(), h.lossy)
                     );
+                }
+                if let Some(m) = tokens.as_ref().filter(|m| !m.items.is_empty()) {
+                    out!(
+                        "# identifier tokens with exactly this text in languages without symbols (uses, not declarations):"
+                    );
+                    for t in &m.items {
+                        let loc = t
+                            .span
+                            .map(|s| format!(":{}:{}", s.start_line, s.start_col))
+                            .unwrap_or_default();
+                        out!(
+                            "{}/{}/{}{loc}\t{}\ttoken\t{}",
+                            t.org,
+                            t.repo,
+                            t.file,
+                            t.language.as_deref().unwrap_or("-"),
+                            t.text
+                        );
+                    }
+                    if m.truncated {
+                        out!(
+                            "# more identifier tokens matched; raise --limit, narrow with --org/--repo/--language/--file, or use `search`"
+                        );
+                    }
                 }
             }
         }

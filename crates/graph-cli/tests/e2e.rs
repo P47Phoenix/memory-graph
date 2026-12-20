@@ -3816,3 +3816,78 @@ fn terraform_symbols() {
     has(&names(&["*", "--file", "main.tf"]), "bucket_name", "local");
     assert!(names(&["*", "--file", "outputs.tf"]).len() == 2);
 }
+
+/// Issue #426: `symbols` with an exact name also lists identifier tokens of
+/// languages without symbols, under their own heading (`token_matches` in
+/// --json), never as symbols; wildcards, `--kind`, `--offset` and
+/// `--no-token-fallback` turn it off; `--limit` caps it.
+#[test]
+fn symbols_lists_identifier_tokens_of_languages_without_symbols() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("src");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("lib.rs"), "pub struct Widget;\n").unwrap();
+    std::fs::write(root.join("notes.txt"), "the Widget\nWidget again widget\n").unwrap();
+    let db = d.path().join("g").to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        root.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    let (ok, out, err) = run(&["--db", &db, "symbols", "Widget"]);
+    assert!(ok, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("o/r/lib.rs:1:12\trust\ttype"), "{out}");
+    assert!(lines[1].starts_with("# identifier tokens"), "{out}");
+    assert_eq!(lines[2], "o/r/notes.txt:1:5\ttxt\ttoken\tWidget", "{out}");
+    assert_eq!(lines[3], "o/r/notes.txt:2:1\ttxt\ttoken\tWidget", "{out}");
+    assert_eq!(lines.len(), 4, "exact case: `widget` is not listed: {out}");
+
+    let (ok, out, err) = run(&["--db", &db, "symbols", "--json", "Widget"]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["results"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["results"][0]["language"], "rust", "{v}");
+    let t = v["token_matches"].as_array().unwrap();
+    assert_eq!(t.len(), 2, "{v}");
+    assert_eq!(t[0]["file"], "notes.txt");
+    assert_eq!(t[0]["text"], "Widget");
+    assert!(t[0].get("kind").is_none(), "{v}");
+    assert_eq!(v["token_matches_truncated"], false);
+
+    // --limit caps the token list too, and says more matched.
+    let (ok, out, _) = run(&["--db", &db, "symbols", "--json", "--limit", "1", "Widget"]);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["token_matches"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["token_matches_truncated"], true, "{v}");
+    let (_, out, _) = run(&["--db", &db, "symbols", "--limit", "1", "Widget"]);
+    assert!(out.contains("# more identifier tokens matched"), "{out}");
+
+    // Off: a wildcard, a kind, a later page, --no-token-fallback, and a
+    // language that has symbols.
+    for extra in [
+        &["Widg*"][..],
+        &["--kind", "struct", "Widget"],
+        &["--offset", "1", "Widget"],
+        &["--no-token-fallback", "Widget"],
+        &["--language", "rust", "Widget"],
+    ] {
+        let mut args = vec!["--db", db.as_str(), "symbols", "--json"];
+        args.extend_from_slice(extra);
+        let (ok, out, err) = run(&args);
+        assert!(ok, "{extra:?}: {err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert!(v.get("token_matches").is_none(), "{extra:?}: {v}");
+        let mut args = vec!["--db", db.as_str(), "symbols"];
+        args.extend_from_slice(extra);
+        let (_, out, _) = run(&args);
+        assert!(!out.contains("identifier tokens"), "{extra:?}: {out}");
+    }
+}
