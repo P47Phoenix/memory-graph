@@ -219,6 +219,20 @@ fn css_has_no_line_comments() {
     assert_eq!(s[0].3, ".a{background:url(http://x/y)}");
 }
 
+/// Escaped characters in selectors (Tailwind utilities) are not quotes or
+/// braces.
+#[test]
+fn escapes_outside_strings() {
+    let src = ".sm\\:flex{a:b}.content-\\[\\'\\'\\]{c:d}.x\\{y{e:f}";
+    for scss in [false, true] {
+        let ex = extract(src, scss);
+        assert!(!ex.has_errors, "{scss}");
+        check(src, &ex);
+        let names: Vec<&str> = ex.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, [".sm\\:flex", ".content-\\[\\'\\'\\]", ".x\\{y"]);
+    }
+}
+
 #[test]
 fn exact_spans() {
     let src = "/* c */\n.a,\n  .b {\n  --x: 1;\n}\n";

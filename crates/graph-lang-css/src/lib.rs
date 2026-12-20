@@ -9,9 +9,11 @@
 //! Tokens come from the shared tokenizer (`/* */` comments, and `//` in
 //! SCSS only, so `url(http://x)` is not a comment in CSS; `-` inside names,
 //! so `font-family` and `btn-primary` are one identifier each), except for
-//! two forms this crate lexes itself and emits as one Literal each: a quoted
-//! string (`"..."` or `'...'`), and the body of an unquoted `url(...)`, so a
-//! `//`, quote or brace in a URL never reads as code.
+//! three forms this crate lexes itself and emits as one Literal each: a
+//! quoted string (`"..."` or `'...'`), the body of an unquoted `url(...)`,
+//! so a `//`, quote or brace in a URL never reads as code, and an escape
+//! outside a string (`\:` in `.sm\:flex`), so an escaped quote or brace in a
+//! selector never opens a string or a block.
 //!
 //! | CSS / SCSS | `SymbolKind` | `lang_kind` | name |
 //! |---|---|---|---|
@@ -255,6 +257,13 @@ fn literal_regions(src: &str, scss: bool) -> (Vec<(usize, usize)>, bool) {
                     .iter()
                     .position(|&c| c == b'\n')
                     .map_or(b.len(), |p| i + p);
+            }
+            // An escape outside a string (`.sm\:flex`, `.content-\[\'\'\]`):
+            // the escaped character is never a quote, brace or comment.
+            b'\\' => {
+                let end = i + 1 + src[i + 1..].chars().next().map_or(0, char::len_utf8);
+                out.push((i, end));
+                i = end;
             }
             q @ (b'"' | b'\'') => {
                 let (end, ok) = string_end(b, i, q, scss);
