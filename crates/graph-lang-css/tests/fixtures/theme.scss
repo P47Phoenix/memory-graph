@@ -1,0 +1,42 @@
+// Theme variables { not a block
+@use 'sass:math';
+
+$primary: #336699 !default;
+$breakpoints: (small: 576px, large: 992px);
+
+%button-base {
+  padding: 0 math.div(10px, 2);
+}
+
+@mixin respond($size) {
+  @media (min-width: map-get($breakpoints, $size)) {
+    @content;
+  }
+}
+
+@function rem($px) {
+  @return math.div($px, 16px) * 1rem;
+}
+
+.card {
+  @extend %button-base;
+  background: url(http://cdn.example.com/bg.png);
+  $local: 4px;
+
+  &__title {
+    font: {
+      family: $font;
+      weight: bold;
+    }
+  }
+
+  &:hover { color: darken($primary, 10%); }
+
+  .icon-#{$name} {
+    content: "#{$name}";
+  }
+
+  @include respond(small) {
+    .inner { margin: 0; }
+  }
+}

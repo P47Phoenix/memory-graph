@@ -1169,6 +1169,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-lang-css"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-docs"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
 name = "graph-lang-elixir"
 version = "0.1.0"
 dependencies = [
