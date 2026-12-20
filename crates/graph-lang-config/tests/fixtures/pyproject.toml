@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "example"
+dependencies = [
+  "requests>=2",
+]
+
+[project.scripts]
+example-cli = "example.cli:main"
+
+[tool.ruff.lint]
+select = ["E", "F"]
+"quoted key" = 1

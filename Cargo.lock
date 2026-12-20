@@ -1040,6 +1040,7 @@ dependencies = [
  "graph-lang-aspx",
  "graph-lang-c",
  "graph-lang-cobol",
+ "graph-lang-config",
  "graph-lang-csharp",
  "graph-lang-css",
  "graph-lang-docs",
@@ -1156,6 +1157,14 @@ dependencies = [
 
 [[package]]
 name = "graph-lang-cobol"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-config"
 version = "0.1.0"
 dependencies = [
  "graph-core",

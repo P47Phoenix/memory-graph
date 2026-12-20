@@ -1,0 +1,25 @@
+[package]
+name = "memory-graph"
+version = "0.1.0"
+edition = "2021"
+description = """
+A graph database
+for source code."""
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde-json = "1"
+toml.workspace = true
+
+[dev-dependencies]
+proptest = "1" # property tests
+
+[[bin]]
+name = "memory-graph"
+path = 'src/main.rs'
+
+[features]
+default = [
+    "lang-rust",
+    "lang-yaml",
+]

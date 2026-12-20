@@ -1,0 +1,12 @@
+// TypeScript settings (JSON with comments).
+{
+  /* Compiler options */
+  "compilerOptions": {
+    "target": "ES2022",
+    "paths": {
+      "@app/*": ["src/app/*"],
+    },
+    "strict": true, // trailing comma next
+  },
+  "include": ["src/**/*.ts"],
+}

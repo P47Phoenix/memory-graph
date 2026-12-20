@@ -69,6 +69,16 @@ pub fn shipped_extractors() -> Vec<Box<dyn graph_core::Extractor>> {
     v.push(Box::new(graph_lang_css::CssExtractor));
     #[cfg(feature = "lang-css")]
     v.push(Box::new(graph_lang_css::ScssExtractor));
+    #[cfg(feature = "lang-config")]
+    v.push(Box::new(graph_lang_config::YamlExtractor));
+    #[cfg(feature = "lang-config")]
+    v.push(Box::new(graph_lang_config::JsonExtractor));
+    #[cfg(feature = "lang-config")]
+    v.push(Box::new(graph_lang_config::Json5Extractor));
+    #[cfg(feature = "lang-config")]
+    v.push(Box::new(graph_lang_config::TomlExtractor));
+    #[cfg(feature = "lang-config")]
+    v.push(Box::new(graph_lang_config::IniExtractor));
     #[cfg(feature = "lang-c")]
     v.push(Box::new(graph_lang_c::CExtractor));
     #[cfg(feature = "lang-c")]
