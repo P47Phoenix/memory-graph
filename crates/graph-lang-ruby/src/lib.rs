@@ -699,8 +699,15 @@ impl Scanner<'_> {
                     && self.text(c + 2) == "<"
                     && adjacent(self.toks, c + 1, c + 2)
                 {
-                    let name = self.text(c + 3).to_string();
-                    self.push(name, SymbolKind::Other, "singleton class", c, end, None);
+                    // Named by its object when that is a name (`self`, `obj`,
+                    // `@x`, `Foo`); any other expression gives no symbol.
+                    let t = &self.toks[c + 3];
+                    let named = t.class == TokenClass::Identifier
+                        || (t.class == TokenClass::Keyword && t.text == "self");
+                    if named {
+                        let name = t.text.clone();
+                        self.push(name, SymbolKind::Other, "singleton class", c, end, None);
+                    }
                     self.body(c + 4, end, Ctx::Singleton);
                     return end;
                 }

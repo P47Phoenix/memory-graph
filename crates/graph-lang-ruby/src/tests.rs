@@ -452,6 +452,8 @@ fn constants() {
 fn tricky_but_valid() {
     let cases: &[(&str, &[&str])] = &[
         ("def a; end", &["a"]),
+        ("class << ?\u{a0}\n  def x; end\nend\n", &["x"]),
+        ("class << @obj\n  def x; end\nend\n", &["@obj", "x"]),
         (
             "def a\n  s.scan(/x/) { l << \"#{$`}::#{$'}#{$\"}\" }\nend\ndef b; end",
             &["a", "b"],
