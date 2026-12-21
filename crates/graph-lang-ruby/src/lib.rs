@@ -729,7 +729,7 @@ impl Scanner<'_> {
         let mut name = String::new();
         let mut last = None;
         let colons = |j: usize| {
-            j + 1 <= end
+            j < end
                 && self.text(j) == ":"
                 && self.text(j + 1) == ":"
                 && adjacent(self.toks, j, j + 1)
