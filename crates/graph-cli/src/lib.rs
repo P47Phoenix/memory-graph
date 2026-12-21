@@ -89,6 +89,12 @@ pub fn shipped_extractors() -> Vec<Box<dyn graph_core::Extractor>> {
     v.push(Box::new(graph_lang_schema::ProtoExtractor));
     #[cfg(feature = "lang-schema")]
     v.push(Box::new(graph_lang_schema::GraphqlExtractor));
+    #[cfg(feature = "lang-kotlin")]
+    v.push(Box::new(graph_lang_kotlin::KotlinExtractor));
+    #[cfg(feature = "lang-swift")]
+    v.push(Box::new(graph_lang_swift::SwiftExtractor));
+    #[cfg(feature = "lang-dart")]
+    v.push(Box::new(graph_lang_dart::DartExtractor));
     #[cfg(feature = "lang-c")]
     v.push(Box::new(graph_lang_c::CExtractor));
     #[cfg(feature = "lang-c")]

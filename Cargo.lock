@@ -1044,6 +1044,7 @@ dependencies = [
  "graph-lang-config",
  "graph-lang-csharp",
  "graph-lang-css",
+ "graph-lang-dart",
  "graph-lang-docs",
  "graph-lang-elixir",
  "graph-lang-fsharp",
@@ -1054,6 +1055,7 @@ dependencies = [
  "graph-lang-html",
  "graph-lang-java",
  "graph-lang-javascript",
+ "graph-lang-kotlin",
  "graph-lang-python",
  "graph-lang-r",
  "graph-lang-rpg",
@@ -1062,6 +1064,7 @@ dependencies = [
  "graph-lang-schema",
  "graph-lang-shell",
  "graph-lang-sql",
+ "graph-lang-swift",
  "graph-lang-typescript",
  "graph-lang-xml",
  "graph-mcp",
@@ -1199,6 +1202,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-lang-dart"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
 name = "graph-lang-docs"
 version = "0.1.0"
 dependencies = [
@@ -1279,6 +1290,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-lang-kotlin"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
 name = "graph-lang-python"
 version = "0.1.0"
 dependencies = [
@@ -1337,6 +1356,14 @@ dependencies = [
 
 [[package]]
 name = "graph-lang-sql"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-swift"
 version = "0.1.0"
 dependencies = [
  "graph-core",

@@ -4396,6 +4396,242 @@ fn proto_and_graphql_symbols() {
     }
 }
 
+/// Issue #440: Kotlin, Swift and Dart symbols, found by `symbols`; `.kts`
+/// files are language `kotlin`; `--grain class` rolls a Kotlin extension
+/// function up to its receiver type (owner hint), a Swift extension member
+/// up to the extension and a Dart factory up to its class; `--grain
+/// method` finds the enclosing callable; a file with an unterminated
+/// string gets tokens only.
+#[test]
+fn kotlin_swift_and_dart_symbols() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("repo");
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for (from, to) in [
+        (
+            "graph-lang-kotlin/tests/fixtures/Shapes.kt",
+            "app/Shapes.kt",
+        ),
+        (
+            "graph-lang-swift/tests/fixtures/Shapes.swift",
+            "app/Shapes.swift",
+        ),
+        (
+            "graph-lang-dart/tests/fixtures/shapes.dart",
+            "app/shapes.dart",
+        ),
+    ] {
+        std::fs::copy(crates.join(from), root.join(to)).unwrap();
+    }
+    std::fs::write(
+        root.join("build.gradle.kts"),
+        "plugins {\n    kotlin(\"jvm\")\n}\nval ktorVersion: String by project\nfun gradleHelper() = 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/Widget.swift"),
+        "struct Widget {}\n\nextension Widget {\n    func spin() {\n        rotateNow()\n    }\n}\n",
+    )
+    .unwrap();
+    // Unterminated string: tokens only.
+    std::fs::write(
+        root.join("app/Broken.kt"),
+        "class Broken {\n    val s = \"open\n}\n",
+    )
+    .unwrap();
+    let db = d.path().join("g").to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        root.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    // (name, kind, lang_kind, language, file)
+    let rows = |args: &[&str]| -> Vec<[String; 5]> {
+        let mut a = vec!["--db", &db, "symbols", "--json", "--no-token-fallback"];
+        a.extend_from_slice(args);
+        let (ok, out, err) = run(&a);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                [
+                    s("name"),
+                    s("kind"),
+                    s("lang_kind"),
+                    s("language"),
+                    s("file"),
+                ]
+            })
+            .collect()
+    };
+    let has = |args: &[&str], name: &str, kind: &str, lk: &str, lang: &str| {
+        let hits = rows(args);
+        assert!(
+            hits.iter()
+                .any(|r| r[0] == name && r[1] == kind && r[2] == lk && r[3] == lang),
+            "{name}/{kind}/{lk}/{lang} not in {hits:?} for {args:?}"
+        );
+    };
+    has(
+        &["Circle", "--language", "kotlin"],
+        "Circle",
+        "type",
+        "data class",
+        "kotlin",
+    );
+    has(&["Color"], "Color", "type", "enum class", "kotlin");
+    has(&["GREEN"], "GREEN", "constant", "enum entry", "kotlin");
+    has(&["diagonal"], "diagonal", "method", "fun", "kotlin");
+    has(
+        &["Companion"],
+        "Companion",
+        "type",
+        "companion object",
+        "kotlin",
+    );
+    has(&["ktorVersion"], "ktorVersion", "variable", "val", "kotlin");
+    has(
+        &["gradleHelper"],
+        "gradleHelper",
+        "function",
+        "fun",
+        "kotlin",
+    );
+    has(
+        &["Shape", "--language", "swift"],
+        "Shape",
+        "type",
+        "protocol",
+        "swift",
+    );
+    has(&["Registry"], "Registry", "type", "actor", "swift");
+    has(&["Widget"], "Widget", "type", "extension", "swift");
+    has(&["mix"], "mix", "constant", "case", "swift");
+    has(&["subscript"], "subscript", "method", "subscript", "swift");
+    has(
+        &["Circle.fromJson"],
+        "Circle.fromJson",
+        "method",
+        "factory",
+        "dart",
+    );
+    has(&["Logger"], "Logger", "type", "mixin class", "dart");
+    has(
+        &["Meters", "--language", "dart"],
+        "Meters",
+        "type",
+        "extension type",
+        "dart",
+    );
+    has(
+        &["red", "--language", "dart"],
+        "red",
+        "constant",
+        "enum value",
+        "dart",
+    );
+    // The owner hint of a Kotlin extension function.
+    let (ok, out, err) = run(&["--db", &db, "symbols", "--json", "diagonal"]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["results"][0]["owner"], "Rect", "{out}");
+    let grain = |token: &str, grain: &str, lang: &str| -> Vec<(String, String)> {
+        let (ok, out, err) = run(&[
+            "--db",
+            &db,
+            "search",
+            token,
+            "--grain",
+            grain,
+            "--language",
+            lang,
+            "--json",
+        ]);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                (s("symbol"), s("lang_kind"))
+            })
+            .collect()
+    };
+    // Kotlin: `sqrt` in `fun Rect.diagonal()` rolls up to `class Rect` (in
+    // the same file, through the owner hint); `lowercase` to `fun label`.
+    let rows_k = grain("sqrt", "class", "kotlin");
+    assert_eq!(rows_k.len(), 1, "{rows_k:?}");
+    assert!(
+        rows_k[0].0.ends_with("Rect") && rows_k[0].1 == "class",
+        "{rows_k:?}"
+    );
+    let rows_k = grain("lowercase", "method", "kotlin");
+    assert!(
+        rows_k.len() == 1 && rows_k[0].0.ends_with("label"),
+        "{rows_k:?}"
+    );
+    // Swift: a member of an extension rolls up to the extension.
+    let rows_s = grain("rotateNow", "class", "swift");
+    assert_eq!(rows_s.len(), 1, "{rows_s:?}");
+    assert!(
+        rows_s[0].0.ends_with("Widget") && rows_s[0].1 == "extension",
+        "{rows_s:?}"
+    );
+    let rows_s = grain("rotateNow", "method", "swift");
+    assert!(
+        rows_s.len() == 1 && rows_s[0].0.ends_with("spin"),
+        "{rows_s:?}"
+    );
+    // Dart: a `$` name is one token, inside a factory of class Circle.
+    let rows_d = grain("_$CircleFromJson", "class", "dart");
+    assert!(
+        rows_d.len() == 1 && rows_d[0].0.ends_with("Circle"),
+        "{rows_d:?}"
+    );
+    let rows_d = grain("_$CircleFromJson", "method", "dart");
+    assert!(
+        rows_d.len() == 1 && rows_d[0].0.ends_with("Circle.fromJson"),
+        "{rows_d:?}"
+    );
+    // The broken file has tokens but no symbols.
+    assert!(rows(&["*", "--file", "app/Broken.kt"]).is_empty());
+    let (ok, out, _) = run(&["--db", &db, "search", "Broken", "--json"]);
+    assert!(ok && out.contains("Broken.kt"), "{out}");
+    let (ok, out, _) = run(&["--db", &db, "describe", "--json"]);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let langs = &v["repos"][0]["languages"];
+    assert_eq!(langs["kotlin"]["files"], 3, "{langs}");
+    assert_eq!(langs["swift"]["files"], 2, "{langs}");
+    assert_eq!(langs["dart"]["files"], 1, "{langs}");
+    // `describe` lists a closed set of symbol kinds for these languages.
+    for (lang, set) in [
+        ("kotlin", graph_lang_kotlin::LANG_KINDS),
+        ("swift", graph_lang_swift::LANG_KINDS),
+        ("dart", graph_lang_dart::LANG_KINDS),
+    ] {
+        let kinds = langs[lang]["symbol_kinds"].as_object().unwrap();
+        assert!(!kinds.is_empty());
+        for k in kinds.keys() {
+            let lk = k.split_once('/').map_or(k.as_str(), |(_, l)| l);
+            assert!(set.contains(&lk), "{lang}: {k}");
+        }
+    }
+}
+
 /// Issue #426: `symbols` with an exact name also lists identifier tokens of
 /// languages without symbols, under their own heading (`token_matches` in
 /// --json), never as symbols; wildcards, `--kind`, `--offset` and

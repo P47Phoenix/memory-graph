@@ -104,13 +104,14 @@ MANIFEST_EXT = [
 # Extension -> language, for the summary only (indexing uses graph-core's detection).
 EXT_LANG = {
     ".rs": "Rust", ".c": "C", ".h": "C/C++ header", ".cc": "C++", ".cpp": "C++", ".cxx": "C++",
-    ".hpp": "C++", ".hh": "C++", ".go": "Go", ".java": "Java", ".kt": "Kotlin", ".scala": "Scala",
+    ".hpp": "C++", ".hh": "C++", ".go": "Go", ".java": "Java", ".kt": "Kotlin", ".kts": "Kotlin", ".scala": "Scala",
     ".cs": "C#", ".js": "JavaScript", ".mjs": "JavaScript", ".jsx": "JavaScript", ".ts": "TypeScript",
     ".tsx": "TypeScript", ".py": "Python", ".sql": "SQL", ".sh": "shell", ".bash": "shell", ".zsh": "shell",
     ".r": "R", ".fs": "F#", ".fsi": "F#", ".fsx": "F#", ".hs": "Haskell", ".ex": "Elixir", ".exs": "Elixir",
     ".gd": "GDScript", ".cbl": "COBOL", ".cob": "COBOL", ".cpy": "COBOL", ".s": "assembly", ".asm": "assembly",
     ".html": "HTML", ".htm": "HTML", ".cshtml": "Razor", ".razor": "Razor", ".aspx": "ASP.NET",
     ".rpgle": "RPG", ".sqlrpgle": "RPG", ".rpg": "RPG", ".pl": "Perl", ".pm": "Perl",
+    ".swift": "Swift", ".dart": "Dart",
 }
 
 def entry(t):
