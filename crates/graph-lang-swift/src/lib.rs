@@ -24,8 +24,9 @@
 //! extension (which carries the type's name) whether or not the type is
 //! declared in the same file. An initializer is named `init`, a
 //! deinitializer `deinit`, a subscript `subscript`, an operator function by
-//! its operator (`==`); `class func` and `class var` are members, not
-//! classes.
+//! its operator (`==`, `∪`); `class func` and `class var` are members, not
+//! classes. Statements at file level (`guard`, `if`, `for`, `switch`,
+//! ...) and scoped imports declare nothing.
 //!
 //! A declaration's span starts at its first attribute or modifier and runs
 //! through the last token before a `;`, the enclosing closer, a line
@@ -239,6 +240,11 @@ const DECL_KEYWORDS: &[&str] = &[
     "macro",
 ];
 
+/// Statement keywords that start no declaration at file level.
+const STATEMENTS: &[&str] = &[
+    "guard", "if", "while", "for", "switch", "repeat", "do", "defer",
+];
+
 /// Nesting depth past which bodies are not scanned (deeper symbols are
 /// dropped), so that pathological input cannot overflow the stack.
 pub const MAX_DEPTH: usize = 64;
@@ -289,11 +295,11 @@ impl Scanner<'_> {
     }
 
     /// The name a token stands for: a backticked name without its
-    /// backticks.
+    /// backticks and the whitespace inside them (`` `a b ` `` is `a b`).
     fn name(&self, c: usize) -> String {
         let t = self.text(c);
         match t.strip_prefix('`').and_then(|t| t.strip_suffix('`')) {
-            Some(inner) if !inner.trim().is_empty() => inner.to_string(),
+            Some(inner) if !inner.trim().is_empty() => inner.trim().to_string(),
             _ => t.to_string(),
         }
     }
@@ -314,6 +320,16 @@ impl Scanner<'_> {
             // `x.init`, `.default`: a member, not a declaration.
             if c > lo && self.text(c - 1) == "." && self.adjacent(c - 1, c) {
                 c += 1;
+                continue;
+            }
+            // Statements in a script or `main.swift` (`guard let x = y
+            // else { ... }`, `if`, `for`, ...) declare nothing.
+            if ctx == Ctx::File
+                && STATEMENTS.contains(&self.text(c))
+                && self.is_ident(c)
+                && !(c > lo && self.text(c - 1) == "#" && self.adjacent(c - 1, c))
+            {
+                c = self.statement_end(c, hi);
                 continue;
             }
             // `import struct M.T`, `@testable import M`: not declarations.
@@ -375,6 +391,39 @@ impl Scanner<'_> {
             k = self.after_modifier(k, hi)?;
         }
         None
+    }
+
+    /// The position after the statement whose keyword is at `c`: its
+    /// condition and every `{ ... }` block chained by `else` or `catch`,
+    /// or the next line at or left of its column when it has no block
+    /// (`repeat { } while x`, `defer`).
+    fn statement_end(&self, c: usize, hi: usize) -> usize {
+        let col = self.tok(c).span.start_col;
+        let mut k = c + 1;
+        while k < hi {
+            let t = self.text(k);
+            if self.new_line(k) && self.tok(k).span.start_col <= col && t != "{" {
+                return k;
+            }
+            match t {
+                "{" => {
+                    k = self.close_of(k).filter(|&x| x < hi).map_or(hi, |x| x + 1);
+                    if k < hi && matches!(self.text(k), "else" | "catch") {
+                        continue;
+                    }
+                    return k;
+                }
+                "(" | "[" => {
+                    k = self
+                        .close_of(k)
+                        .filter(|&x| x < hi)
+                        .map_or(k + 1, |x| x + 1)
+                }
+                ";" | "}" => return k,
+                _ => k += 1,
+            }
+        }
+        hi
     }
 
     /// Whether the `class` at `k` is a modifier (`class func`, `class
@@ -481,9 +530,20 @@ impl Scanner<'_> {
     }
 
     /// An operator name from `k`: adjacent operator characters and dots
-    /// (`==`, `..<`, `<*>`).
+    /// (`==`, `..<`, `<*>`), Unicode operator characters included (`∪`,
+    /// `√`, which the tokenizer gives as punctuation).
     fn operator_name(&self, k: usize, end: usize) -> Option<String> {
-        let op = |c: usize| self.tok(c).class == TokenClass::Operator || self.text(c) == ".";
+        let op = |c: usize| {
+            let t = self.tok(c);
+            match t.class {
+                TokenClass::Operator => true,
+                TokenClass::Punctuation => !matches!(
+                    t.text.as_str(),
+                    "(" | ")" | "[" | "]" | "{" | "}" | ":" | ";" | "," | "#" | "`" | "\\"
+                ),
+                _ => false,
+            }
+        };
         if k > end || !op(k) {
             return None;
         }

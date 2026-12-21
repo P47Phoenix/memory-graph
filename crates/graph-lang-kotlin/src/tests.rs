@@ -432,6 +432,13 @@ fn functions_and_properties() {
             ("f", Function, "fun"),
         ]
     );
+    // A receiver that is the function's own type parameter names no type.
+    let src = "fun <T> T.ext() = 1\nfun <T : Any, reified R> R.ext2() = 1\nval <T> T.p: Int get() = 1\nfun <T : (Int) -> Unit, R> R.ext3() = 1\nfun <T> List<T>.ok() = 1";
+    for n in ["ext", "ext2", "p", "ext3"] {
+        assert_eq!(owner_of(src, n), None, "{n}");
+    }
+    assert_eq!(owner_of(src, "ok").as_deref(), Some("List"));
+    assert_eq!(find(&syms(src), "ext").1, Method);
     let src = "fun <T> List<T>.second() = 1\nfun Map.Entry<K, V>.k() = 1\nfun String?.e() = 1\nfun ((Int) -> Unit).c() = 1\nfun d() = 1";
     assert_eq!(owner_of(src, "second").as_deref(), Some("List"));
     assert_eq!(owner_of(src, "k").as_deref(), Some("Entry"));
@@ -544,6 +551,21 @@ fn enum_forms() {
         .find(|x| x.0 == "A" && x.3.starts_with('@'))
         .unwrap();
     assert_eq!(g.3, "@Deprecated(\"x\") A { override fun g() = 1 }");
+}
+
+/// Whitespace inside backticks is not part of a name; regression for a
+/// proptest failure (an NBSP inserted in the fixture's `` `area of all` ``).
+#[test]
+fn backticked_names_are_trimmed() {
+    let s = syms("fun ` a`() {}\nfun `b `() {}\nfun `\u{a0}c\u{a0}`() {}\nval `\u{3000}d e\t` = 1\nfun ` `() {}");
+    assert_eq!(names(&s), ["a", "b", "c", "d e", "` `"]);
+    let mut src = SHAPES.to_string();
+    let at = src.find("`area of all`").unwrap();
+    src.insert(at + 1, '\u{a0}');
+    let s = syms(&src);
+    find(&s, "area of all");
+    src.insert(at + "`\u{a0}area of all".len(), '\u{a0}');
+    find(&syms(&src), "area of all");
 }
 
 #[test]

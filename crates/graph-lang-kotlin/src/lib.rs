@@ -24,7 +24,8 @@
 //! String.size`) is named by itself (`area`) and carries the receiver's
 //! type name (`Rect`; `Bar` for `Foo.Bar<T>`, `String` for `String?`) as its
 //! owner hint, so `--grain class` rolls it up under that type when the type
-//! is declared in the same file or package directory. A companion object
+//! is declared in the same file or package directory (no owner when the
+//! receiver is the function's own type parameter, `fun <T> T.f()`). A companion object
 //! without a name is named `Companion`; a constructor is named by its
 //! class.
 //!
@@ -257,11 +258,11 @@ impl Scanner<'_> {
     }
 
     /// The name a token stands for: a backticked name without its
-    /// backticks.
+    /// backticks and the whitespace inside them (`` `a b ` `` is `a b`).
     fn name(&self, c: usize) -> String {
         let t = self.text(c);
         match t.strip_prefix('`').and_then(|t| t.strip_suffix('`')) {
-            Some(inner) if !inner.trim().is_empty() => inner.to_string(),
+            Some(inner) if !inner.trim().is_empty() => inner.trim().to_string(),
             _ => t.to_string(),
         }
     }
@@ -745,8 +746,11 @@ impl Scanner<'_> {
     /// The third value says whether it has a receiver.
     fn callable_name(&self, n: usize, end: usize) -> Option<(String, Option<String>, bool)> {
         let mut k = n;
+        let mut params = Vec::new();
         if k <= end && self.text(k) == "<" {
-            k = self.angle_end(k, end + 1)? + 1;
+            let close = self.angle_end(k, end + 1)?;
+            params = self.type_params(k, close);
+            k = close + 1;
         }
         if k <= end && self.text(k) == "(" {
             // A function-type receiver; otherwise an anonymous function.
@@ -759,18 +763,50 @@ impl Scanner<'_> {
         }
         let (name, owner, next) = self.receiver_chain(k, end)?;
         let receiver = owner.is_some();
+        // `fun <T> T.ext()`: a type parameter names no declared type.
+        let owner = owner.filter(|o| !params.contains(o));
         (next <= end && self.text(next) == "(").then_some((name, owner, receiver))
+    }
+
+    /// The names of the type parameters in the `<...>` from `open` to
+    /// `close` (`T` and `R` in `<reified T : Any, out R>`).
+    fn type_params(&self, open: usize, close: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut depth = 0usize;
+        let mut expect = false;
+        for k in open..close {
+            match self.text(k) {
+                "<" => {
+                    depth += 1;
+                    expect = depth == 1;
+                }
+                ">" if !(self.text(k - 1) == "-" && self.adjacent(k - 1, k)) => {
+                    depth = depth.saturating_sub(1)
+                }
+                "," if depth == 1 => expect = true,
+                "in" | "out" | "reified" if expect => {}
+                _ if expect && self.is_ident(k) => {
+                    out.push(self.name(k));
+                    expect = false;
+                }
+                _ => expect = false,
+            }
+        }
+        out
     }
 
     /// The name and receiver type of a `val`/`var` whose header continues
     /// at `n`; `None` for a destructuring declaration.
     fn property_name(&self, n: usize, end: usize) -> Option<(String, Option<String>)> {
         let mut k = n;
+        let mut params = Vec::new();
         if k <= end && self.text(k) == "<" {
-            k = self.angle_end(k, end + 1)? + 1;
+            let close = self.angle_end(k, end + 1)?;
+            params = self.type_params(k, close);
+            k = close + 1;
         }
         self.receiver_chain(k, end)
-            .map(|(name, owner, _)| (name, owner))
+            .map(|(name, owner, _)| (name, owner.filter(|o| !params.contains(o))))
     }
 
     /// `A.B<T>?.name` from `k`: the last name, the simple type name before

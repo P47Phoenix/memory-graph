@@ -205,6 +205,7 @@ fn fixture() {
             ("String", Type, "extension"),
             ("isBlank", Method, "getter"),
             ("Meters", Type, "extension type"),
+            ("value", Variable, "field"),
             ("Json", Type, "typedef"),
             ("Callback", Type, "typedef"),
             ("defaultName", Constant, "const"),
@@ -422,8 +423,14 @@ fn enums_extensions_and_typedefs() {
     let s = syms("extension StringX<T> on List<T> { int get n => length; }\nextension<T> on Set<T> { void f() {} }\nextension type const Id._(int v) implements Object { Id(this.v); }\ntypedef Cb<T> = void Function(T);\ntypedef T Old<T>(T x);\ntypedef Pair = (int, int);");
     assert_eq!(
         names(&s),
-        ["StringX", "n", "Set", "f", "Id", "Id", "Cb", "Old", "Pair"]
+        ["StringX", "n", "Set", "f", "Id", "v", "Id", "Cb", "Old", "Pair"]
     );
+    assert_eq!(find(&s, "v").3, "int v");
+    // The representation field, with type arguments, a named constructor
+    // or an annotation; none without a name.
+    let s = syms("extension type E<T>(List<T> items) {}\nextension type F._(@a int raw) {}\nextension type G() {}");
+    assert_eq!(names(&s), ["E", "items", "F", "raw", "G"]);
+    assert_eq!(find(&s, "items").3, "List<T> items");
 }
 
 #[test]

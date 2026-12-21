@@ -19,7 +19,7 @@
 //! | `factory C()`, `factory C.named()` | Method | `factory` |
 //! | a method / `get x` / `set x(v)` / `operator ==` in a body | Method | `method` / `getter` / `setter` / `operator` |
 //! | a function / getter / setter at file level | Function | `function` / `getter` / `setter` |
-//! | a field / a top-level variable | Variable | `field` / `variable` |
+//! | a field (and an extension type's representation field) / a top-level variable | Variable | `field` / `variable` |
 //! | a `const` field or top-level variable | Constant | `const` |
 //!
 //! A constructor is named by its class (`Point`, `Point.origin`). A
@@ -484,8 +484,12 @@ impl Scanner<'_> {
         let Some(name) = name else {
             return true;
         };
+        let name_at = name;
         let name = self.text(name).to_string();
         self.push(name.clone(), SymbolKind::Type, lang, start, last);
+        if lang == "extension type" {
+            self.representation(name_at + 1, head_end);
+        }
         if let End::Block { open, close } = end {
             let level = Level::Type(name);
             if lang == "enum" {
@@ -497,6 +501,35 @@ impl Scanner<'_> {
             }
         }
         true
+    }
+
+    /// The representation field of an extension type whose header
+    /// continues at `k` after its name: `value` in `extension type
+    /// Id<T>._(int value)`.
+    fn representation(&mut self, mut k: usize, head_end: usize) {
+        if k < head_end && self.text(k) == "<" {
+            match self.angle_end(k, head_end) {
+                Some(x) => k = x + 1,
+                None => return,
+            }
+        }
+        if k + 1 < head_end && self.text(k) == "." && self.is_ident(k + 1) {
+            k += 2;
+        }
+        if k >= head_end || self.text(k) != "(" {
+            return;
+        }
+        let Some(close) = self.close_of(k).filter(|&x| x < head_end) else {
+            return;
+        };
+        let Some(first) = self.skip_annotations(k + 1, close) else {
+            return;
+        };
+        let n = close - 1;
+        if first < close && n > k && self.is_ident(n) {
+            let name = self.text(n).to_string();
+            self.push(name, SymbolKind::Variable, "field", first, n);
+        }
     }
 
     /// The name of `extension Name<T> on T` (from `n`, after the keyword),

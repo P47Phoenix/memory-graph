@@ -417,6 +417,46 @@ fn functions_and_properties() {
     assert_eq!(names(&s), ["f", "g"]);
 }
 
+/// Whitespace inside backticks is not part of a name.
+#[test]
+fn backticked_names_are_trimmed() {
+    let s = syms("func ` a`() {}\nfunc `b `() {}\nfunc `\u{a0}c\u{a0}`() {}\nlet `\u{3000}d e\t` = 1\nextension ` E `.` F ` {}");
+    assert_eq!(names(&s), ["a", "b", "c", "d e", "E.F"]);
+    let mut src = SHAPES.to_string();
+    let at = src.find("`default`").unwrap();
+    src.insert(at + 1, '\u{a0}');
+    find(&syms(&src), "default");
+}
+
+#[test]
+fn operators_and_top_level_statements() {
+    use SymbolKind::*;
+    let s = syms("infix operator ∪: AdditionPrecedence\nprefix operator √\npostfix operator ‼\nfunc ∪ (a: S, b: S) -> S { a }\nprefix func √(x: Double) -> Double { x }\ninfix operator <*>");
+    assert_eq!(
+        triples(&s),
+        [
+            ("∪", Other, "operator"),
+            ("√", Other, "operator"),
+            ("‼", Other, "operator"),
+            ("∪", Function, "func"),
+            ("√", Function, "func"),
+            ("<*>", Other, "operator"),
+        ]
+    );
+    assert_eq!(find(&s, "√").3, "prefix operator √");
+    // Statements at file level (scripts, main.swift) declare nothing.
+    let s = syms("guard let x = y else { fatalError() }\nif let a = b { let c = 1 } else if d { let e = 2 } else { let f = 3 }\nfor i in 0..<3 { let g = i }\nwhile true { break }\nrepeat { let h = 1 } while false\ndo { try f() } catch { let k = 1 }\ndefer { let m = 1 }\nswitch v { case .a: let q = 1\ndefault: break }\nguard let w = v,\n      let u = t\nelse { exit(1) }\nlet z = 1");
+    assert_eq!(names(&s), ["z"]);
+    // `#if` is a directive, not a statement.
+    let s = syms("#if os(iOS)\n    func ios() {}\n#endif\nlet z = 1");
+    assert_eq!(names(&s), ["ios", "z"]);
+    // Inside a type the words are not statements (they cannot be there).
+    assert_eq!(
+        names(&syms("struct S { var x = 1 }\nif a { }\nlet z = 1")),
+        ["S", "x", "z"]
+    );
+}
+
 #[test]
 fn imports_and_dollar_names() {
     // Scoped imports name a declaration kind but declare nothing.
