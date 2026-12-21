@@ -7,15 +7,15 @@ use graph_core::scan::span_between;
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions};
 use graph_core::{Extraction, Span, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
 
-use crate::{MAX_DATA_SYMBOLS, MAX_DEEP_SYMBOLS, MAX_NAME_CHARS, MAX_SYMBOLS};
+use crate::{MAX_DEEP_SYMBOLS, MAX_ITEM_SYMBOLS, MAX_NAME_CHARS, MAX_SYMBOLS};
 
 /// Whether a symbol at `level` may be added to a file holding `count`:
-/// structural symbols (MSBuild targets and properties, Maven dependencies,
-/// ...) up to [`MAX_SYMBOLS`]; other elements up to [`MAX_DATA_SYMBOLS`];
-/// either at level 3 or deeper only below [`MAX_DEEP_SYMBOLS`].
-pub(crate) fn within_caps(level: usize, count: usize, structural: bool) -> bool {
+/// levels 1 and 2 up to [`MAX_SYMBOLS`], level 3 and deeper only below
+/// [`MAX_DEEP_SYMBOLS`] (the rule of `graph-lang-config`), and an MSBuild
+/// item (`item`) only below [`MAX_ITEM_SYMBOLS`].
+pub(crate) fn within_caps(level: usize, count: usize, item: bool) -> bool {
     count < MAX_SYMBOLS
-        && (structural || count < MAX_DATA_SYMBOLS)
+        && (!item || count < MAX_ITEM_SYMBOLS)
         && (level < 3 || count < MAX_DEEP_SYMBOLS)
 }
 
@@ -152,9 +152,9 @@ impl<'a> Out<'a> {
         lang_kind: &str,
         first: usize,
         level: usize,
-        structural: bool,
+        item: bool,
     ) -> Option<usize> {
-        if first >= self.tokens.len() || !within_caps(level, self.pending.len(), structural) {
+        if first >= self.tokens.len() || !within_caps(level, self.pending.len(), item) {
             return None;
         }
         self.pending.push(Pending {

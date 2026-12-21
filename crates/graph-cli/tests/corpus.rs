@@ -1031,10 +1031,13 @@ fn non_rust_corpus_token_streams_are_unchanged() {
 /// `.xml` files, 60: `resultMap` / `select` / ... ids; hellosilicon's two
 /// `makefile`s, 25; the two `web.config` files have no identifying
 /// attributes); with the `xml`, `dockerfile` and `make` symbols filtered
-/// out the old pin matched exactly.
+/// out the old pin matched exactly. Re-pinned again (hash only, same 7,386
+/// symbols) when the XML lang_kinds became a closed set (`element`, `item`,
+/// `target`, `import`, ... instead of the element or item type): the hash
+/// covers lang_kind.
 #[test]
 fn non_aspx_corpus_symbols_are_unchanged() {
-    const EXPECTED: (usize, usize, u64) = (787, 7386, 9743341877108268040);
+    const EXPECTED: (usize, usize, u64) = (787, 7386, 1913866680595107548);
     let registry = shipped_registry();
     let (mut n, mut syms, mut h) = (0usize, 0usize, 0xcbf29ce484222325u64);
     for r in manifest()["repos"].as_array().unwrap() {

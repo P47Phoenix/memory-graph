@@ -76,6 +76,12 @@ mod make;
 
 pub use crate::core::{MAX_DEEP_SYMBOLS, MAX_NAME_CHARS, MAX_SYMBOLS, PLAIN_TOKENIZER};
 
+/// Every `lang_kind` the Dockerfile extractor emits.
+pub const DOCKERFILE_LANG_KINDS: &[&str] = &["stage", "arg", "env", "label"];
+
+/// Every `lang_kind` the Makefile extractor emits.
+pub const MAKE_LANG_KINDS: &[&str] = &["rule", "pattern_rule", "variable", "define", "include"];
+
 /// Dockerfile (and Containerfile), language `dockerfile`.
 pub struct DockerfileExtractor;
 

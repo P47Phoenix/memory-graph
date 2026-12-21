@@ -4149,7 +4149,7 @@ fn xml_docker_and_make_symbols() {
         &["Stamp", "--language", "xml"],
         "Stamp",
         "function",
-        "Target",
+        "target",
         "xml",
     );
     has(
@@ -4163,7 +4163,7 @@ fn xml_docker_and_make_symbols() {
         &["Newtonsoft.Json"],
         "Newtonsoft.Json",
         "other",
-        "PackageReference",
+        "item",
         "xml",
     );
     has(
@@ -4173,8 +4173,8 @@ fn xml_docker_and_make_symbols() {
         "dependency",
         "xml",
     );
-    has(&["OkButton"], "OkButton", "other", "Button", "xml");
-    has(&["app_name"], "app_name", "other", "string", "xml");
+    has(&["OkButton"], "OkButton", "other", "element", "xml");
+    has(&["app_name"], "app_name", "other", "element", "xml");
     has(&["CFBundleName"], "CFBundleName", "variable", "key", "xml");
     has(
         &["build", "--language", "dockerfile"],
@@ -4221,6 +4221,17 @@ fn xml_docker_and_make_symbols() {
     assert_eq!(langs["dockerfile"]["files"], 3, "{langs}");
     assert_eq!(langs["make"]["files"], 2, "{langs}");
     assert_eq!(langs["xml"]["files"], 6, "{langs}");
+    // `describe` lists a closed set of symbol kinds for these languages.
+    for (lang, set) in [
+        ("xml", graph_lang_xml::LANG_KINDS),
+        ("dockerfile", graph_lang_build::DOCKERFILE_LANG_KINDS),
+        ("make", graph_lang_build::MAKE_LANG_KINDS),
+    ] {
+        for k in langs[lang]["symbol_kinds"].as_object().unwrap().keys() {
+            let lk = k.split_once('/').map_or(k.as_str(), |(_, l)| l);
+            assert!(set.contains(&lk), "{lang}: {k}");
+        }
+    }
 }
 
 /// Issue #426: `symbols` with an exact name also lists identifier tokens of

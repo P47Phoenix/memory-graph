@@ -132,6 +132,11 @@ fn check(src: &str, ex: &Extraction) {
         assert_eq!(lc[a], (sp.start_line, sp.start_col));
         assert_eq!(lc[b], (sp.end_line, sp.end_col));
         assert!(!s.name.is_empty() && s.name.chars().count() <= MAX_NAME_CHARS);
+        let lk = s.lang_kind.as_deref().unwrap_or_default();
+        assert!(
+            DOCKERFILE_LANG_KINDS.contains(&lk) || MAKE_LANG_KINDS.contains(&lk),
+            "lang_kind {lk:?}"
+        );
         assert_eq!(s.name.trim(), s.name);
         assert!(
             !crosses(sp.start) && !crosses(sp.end),
@@ -404,9 +409,18 @@ fn makefile_rules_and_targets() {
     assert_eq!(names(&s), [".c.o"]);
     // Target-specific variables are not rules.
     assert!(make("t: CFLAGS += -g\nt: export V := 1\n").is_empty());
-    // A drive letter is part of the target.
-    let s = make("C:\\out\\app.exe: main.c\n\tcl main.c\nD:/x/y: z\n");
-    assert_eq!(names(&s), ["C:\\out\\app.exe", "D:/x/y"]);
+    // A drive letter is part of the target (when more path and a later
+    // `:` follow); `a:/tmp/x` is a rule `a`.
+    let s = make("C:\\out\\app.exe: main.c\n\tcl main.c\nD:/x/y: z\na:/tmp/x\n");
+    assert_eq!(names(&s), ["C:\\out\\app.exe", "D:/x/y", "a"]);
+    // `$(...)` nesting carries over continuation lines.
+    let s = make("$(addprefix x/,a.o \\\n\tb.o): dep\n\tcc\n");
+    assert_eq!(names(&s), ["$(addprefix x/,a.o b.o)"]);
+    assert_eq!(s[0].2, "rule");
+    // A `%` inside a function call is no pattern rule.
+    let s = make("$(patsubst %,%.html,$(PAGES)): t\n%.o: %.c\n");
+    assert_eq!(s[0].2, "rule");
+    assert_eq!(s[1].2, "pattern_rule");
     // `$(...)` hides colons and equals.
     let s = make("$(call f,a:b) x: y\n${D}/out: in\n");
     assert_eq!(names(&s), ["$(call f,a:b)", "x", "${D}/out"]);

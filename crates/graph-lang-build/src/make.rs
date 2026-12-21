@@ -183,7 +183,8 @@ pub(crate) fn extract(src: &str) -> Extraction {
             "include" | "-include" | "sinclude" if body == ca => {
                 for (wa, we) in words_in(b, &code, w.1, usize::MAX) {
                     if let Some((f, l)) = out.range(&mut cursor, wa, we) {
-                        let slot = out.open(&src[wa..we], SymbolKind::Other, "include", f, 1);
+                        let name = word_name(src, (wa, we));
+                        let slot = out.open(&name, SymbolKind::Other, "include", f, 1);
                         out.close_at(slot, Some(l));
                     }
                 }
@@ -222,11 +223,11 @@ pub(crate) fn extract(src: &str) -> Extraction {
                 let range = out.range(&mut cursor, ca, end);
                 if let Some((f, _)) = range {
                     for (a, e) in words_in(b, &code, ca, colon) {
-                        let name = &src[a..e];
+                        let name = &word_name(src, (a, e));
                         if special(name) || name == "&" {
                             continue;
                         }
-                        let lk = if name.contains('%') {
+                        let lk = if pattern(name) {
                             "pattern_rule"
                         } else {
                             "rule"
@@ -322,19 +323,32 @@ fn trim_op(name: &str) -> &str {
 }
 
 /// The words of the code parts inside bytes `from..to`: split on blanks
-/// outside `$(...)` / `${...}`.
+/// outside `$(...)` / `${...}`. The nesting carries over continuation
+/// lines, so `$(addprefix x/,a.o \` + `b.o)` is one word whose range spans
+/// both lines (see [`word_name`]).
 fn words_in(b: &[u8], code: &[(usize, usize)], from: usize, to: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
+    let mut depth = 0usize;
+    // A word still open at the end of a part (inside `$(...)`): its start.
+    let mut open: Option<usize> = None;
+    let mut last_end = 0;
     for &(a, e) in code {
         let (a, e) = (a.max(from), e.min(to));
+        if a >= e {
+            continue;
+        }
         let mut i = a;
         while i < e {
-            i = skip_blank(b, i, e);
-            if i >= e {
-                break;
-            }
-            let start = i;
-            let mut depth = 0usize;
+            let start = match open.take() {
+                Some(s) => s,
+                None => {
+                    i = skip_blank(b, i, e);
+                    if i >= e {
+                        break;
+                    }
+                    i
+                }
+            };
             while i < e {
                 match b[i] {
                     b' ' | b'\t' if depth == 0 => break,
@@ -348,10 +362,60 @@ fn words_in(b: &[u8], code: &[(usize, usize)], from: usize, to: usize) -> Vec<(u
                 }
                 i += 1;
             }
-            out.push((start, i));
+            if i >= e && depth > 0 {
+                open = Some(start);
+            } else {
+                out.push((start, i));
+            }
         }
+        last_end = e;
+    }
+    if let Some(s) = open {
+        out.push((s, last_end));
     }
     out
+}
+
+/// The name of a word from [`words_in`]: its text, with a continuation
+/// (`\`, the line break and the blanks around it) read as one space.
+fn word_name(src: &str, (a, e): (usize, usize)) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    let mut chars = src[a..e].chars().peekable();
+    while let Some(c) = chars.next() {
+        let cont = c == '\\' && matches!(chars.peek(), Some('\n' | '\r'));
+        if cont || matches!(c, ' ' | '\t' | '\n' | '\r') {
+            space = true;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
+    }
+    out
+}
+
+/// Whether `name` has a `%` outside `$(...)` / `${...}` (a pattern rule).
+fn pattern(name: &str) -> bool {
+    let b = name.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'$' if i + 1 < b.len() && (b[i + 1] == b'(' || b[i + 1] == b'{') => {
+                depth += 1;
+                i += 1;
+            }
+            b'(' | b'{' if depth > 0 => depth += 1,
+            b')' | b'}' if depth > 0 => depth -= 1,
+            b'%' if depth == 0 => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 enum Op {
@@ -395,10 +459,15 @@ fn find_op(b: &[u8], code: &[(usize, usize)], from: usize) -> Option<Op> {
                 }
                 b':' => {
                     // A drive letter (`C:\x`, `C:/x`) is part of a word.
+                    // (Only when more path follows and a later `:` ends
+                    // the target: `a:/tmp/x` is a rule `a`.)
                     let drive = i > a
                         && b[i - 1].is_ascii_alphabetic()
                         && (i - 1 == a || matches!(b[i - 2], b' ' | b'\t'))
-                        && matches!(b.get(i + 1), Some(b'\\' | b'/'));
+                        && matches!(b.get(i + 1), Some(b'\\' | b'/'))
+                        && i + 2 < e
+                        && !matches!(b[i + 2], b' ' | b'\t')
+                        && b[i + 2..e].contains(&b':');
                     if drive {
                         i += 1;
                         continue;

@@ -12,25 +12,30 @@
 //! claimed: drawing tools give every shape an id (an Inkscape logo had
 //! 563), which would be symbols nobody searches for.
 //!
-//! | Element | Symbol | `SymbolKind` | `lang_kind` | name |
-//! |---|---|---|---|---|
-//! | any element with an identifying attribute | yes | Other | the element name as written | the attribute value |
-//! | MSBuild (root `Project`) `Target Name=` | yes | Function | `Target` | the name |
-//! | MSBuild a child of `PropertyGroup` | yes | Variable | `property` | the element name |
-//! | MSBuild a child of `ItemGroup` with `Include` / `Update` / `Remove` | yes | Other | the item type (`PackageReference`) | the attribute value |
-//! | MSBuild `Import Project=` | yes | Other | `Import` | the project path |
-//! | MSBuild `UsingTask TaskName=` | yes | Other | `UsingTask` | the task name |
-//! | Maven (root `project`) `dependency`, `plugin`, `parent`, `extension` | yes | Other | the element name | `groupId:artifactId` from its child elements (`artifactId` alone without a `groupId`) |
-//! | Maven `module` | yes | Other | `module` | its text |
-//! | Maven a child of `properties` | yes | Variable | `property` | the element name |
-//! | Ant (root `project`) `target name=` | yes | Function | `target` | the name |
-//! | Ant `property name=` | yes | Variable | `property` | the name |
+//! | Element | `SymbolKind` | `lang_kind` | name |
+//! |---|---|---|---|
+//! | any element with an identifying attribute | Other | `element` | the attribute value |
+//! | MSBuild (root `Project`) `Target Name=` | Function | `target` | the name |
+//! | MSBuild a child of `PropertyGroup` | Variable | `property` | the element name |
+//! | MSBuild a child of `ItemGroup` with `Include` / `Update` / `Remove` | Other | `item` | the attribute value |
+//! | MSBuild `Import Project=` | Other | `import` | the project path |
+//! | MSBuild `UsingTask TaskName=` | Other | `using_task` | the task name |
+//! | Maven (root `project`) `dependency`, `plugin`, `parent`, `extension` | Other | `dependency`, `plugin`, `parent`, `extension` | `groupId:artifactId` from its child elements (`artifactId` alone without a `groupId`) |
+//! | Maven `module` | Other | `module` | its text |
+//! | Maven a child of `properties` | Variable | `property` | the element name |
+//! | Ant (root `project`) `target name=` | Function | `target` | the name |
+//! | Ant `property name=` | Variable | `property` | the name |
+//! | property list (root `plist`) `key` | Variable | `key` | its text |
+//!
+//! `lang_kind` is one of the closed set [`LANG_KINDS`]: the element or item
+//! type (`Button`, `PackageReference`) is not part of the symbol (an open
+//! set of kinds would bloat `describe`); `search` finds the element name's
+//! token.
 //!
 //! The root `project` of a Maven or Ant file is no symbol (it takes no
 //! level). Names read from element text (`groupId`, `artifactId`, `module`,
 //! plist `key`) leave out comments and processing instructions and take a
 //! CDATA section's content; an element with a child element gives none.
-//! | property list (root `plist`) `key` | yes | Variable | `key` | its text |
 //!
 //! Identifying attributes, by priority: `id` (any prefix: `android:id`,
 //! `xml:id`; `ID`, `Id`), `Name` / `name` (`x:Name`, `android:name`),
@@ -43,14 +48,12 @@
 //! [`MAX_DEPTH`] symbol levels (a symbol inside no other symbol is level 1;
 //! elements that are not symbols, such as the root, take no level).
 //!
-//! Caps: structural symbols (MSBuild targets, imports, tasks and properties,
-//! Maven coordinates, modules and properties, Ant targets) up to
-//! [`MAX_SYMBOLS`] per file; other elements (generic ids, MSBuild items,
-//! plist keys) only while the file has fewer than [`MAX_DATA_SYMBOLS`];
-//! any symbol at level 3 or deeper only while it has fewer than
-//! [`MAX_DEEP_SYMBOLS`]. So a legacy `.csproj` with thousands of `Compile`
-//! items keeps its targets, and a large data file stays bounded. Names are
-//! cut to [`MAX_NAME_CHARS`] characters.
+//! Caps (as in `graph-lang-config`): symbols at levels 1 and 2 are kept up
+//! to [`MAX_SYMBOLS`] per file, a symbol at level 3 or deeper only while
+//! the file has fewer than [`MAX_DEEP_SYMBOLS`]; MSBuild items stop at
+//! [`MAX_ITEM_SYMBOLS`], so a legacy `.csproj` with thousands of `Compile`
+//! items keeps its targets and properties. Names are cut to
+//! [`MAX_NAME_CHARS`] characters.
 //!
 //! Errors (`has_errors`, tokens only): an end tag that does not match the
 //! open element (names are case-sensitive), an end tag with no open
@@ -83,12 +86,28 @@ pub const XML_EXTENSIONS: &[&str] = &[
 /// Deepest symbol level (a symbol inside no other symbol is level 1).
 pub const MAX_DEPTH: usize = 10;
 
-/// Most symbols kept per file (structural symbols).
+/// Most symbols kept per file.
 pub const MAX_SYMBOLS: usize = 5_000;
 
-/// Non-structural symbols (generic elements, MSBuild items, plist keys)
-/// are kept only while a file has fewer symbols than this.
-pub const MAX_DATA_SYMBOLS: usize = 4_000;
+/// MSBuild items are kept only while a file has fewer symbols than this,
+/// leaving room for its targets and properties.
+pub const MAX_ITEM_SYMBOLS: usize = 4_000;
+
+/// Every `lang_kind` the extractor emits.
+pub const LANG_KINDS: &[&str] = &[
+    "element",
+    "target",
+    "property",
+    "item",
+    "import",
+    "using_task",
+    "dependency",
+    "plugin",
+    "parent",
+    "extension",
+    "module",
+    "key",
+];
 
 /// Symbols at level 3 or deeper are kept only while a file has fewer
 /// symbols than this.
@@ -187,8 +206,9 @@ struct Frame {
 struct Class {
     name: String,
     kind: SymbolKind,
-    lang_kind: String,
-    structural: bool,
+    lang_kind: &'static str,
+    /// An MSBuild item: subject to [`MAX_ITEM_SYMBOLS`].
+    budgeted: bool,
 }
 
 fn extract(src: &str) -> Extraction {
@@ -465,7 +485,7 @@ impl<'a> Scanner<'a> {
                 return None;
             }
             self.out
-                .open(&c.name, c.kind, &c.lang_kind, first, level, c.structural)
+                .open(&c.name, c.kind, c.lang_kind, first, level, c.budgeted)
         });
         let frame = Frame {
             name,
@@ -554,34 +574,40 @@ impl<'a> Scanner<'a> {
                 .map(|(_, v)| &src[v.0..v.1])
                 .filter(|v| !v.trim().is_empty())
         };
-        let make = |name: &str, kind, lang_kind: &str, structural| Class {
+        let make = |name: &str, kind, lang_kind: &'static str, budgeted| Class {
             name: name.to_string(),
             kind,
-            lang_kind: lang_kind.to_string(),
-            structural,
+            lang_kind,
+            budgeted,
         };
-        let deferred = |kind, lang_kind: &str| make("", kind, lang_kind, true);
+        let deferred = |kind, lang_kind: &'static str| make("", kind, lang_kind, false);
         match dialect {
             Dialect::MsBuild => {
                 if *parent == Ctx::PropertyGroup {
                     return (
-                        Some(make(tag, SymbolKind::Variable, "property", true)),
+                        Some(make(tag, SymbolKind::Variable, "property", false)),
                         Ctx::None,
                     );
                 }
                 if *parent == Ctx::ItemGroup {
                     let id = attr("Include").or(attr("Update")).or(attr("Remove"));
                     return (
-                        id.map(|v| make(v, SymbolKind::Other, tag, false)),
+                        id.map(|v| make(v, SymbolKind::Other, "item", true)),
                         Ctx::None,
                     );
                 }
                 let special = match tag {
                     "PropertyGroup" => return (None, Ctx::PropertyGroup),
                     "ItemGroup" => return (None, Ctx::ItemGroup),
-                    "Target" => attr("Name").map(|v| make(v, SymbolKind::Function, tag, true)),
-                    "Import" => attr("Project").map(|v| make(v, SymbolKind::Other, tag, true)),
-                    "UsingTask" => attr("TaskName").map(|v| make(v, SymbolKind::Other, tag, true)),
+                    "Target" => {
+                        attr("Name").map(|v| make(v, SymbolKind::Function, "target", false))
+                    }
+                    "Import" => {
+                        attr("Project").map(|v| make(v, SymbolKind::Other, "import", false))
+                    }
+                    "UsingTask" => {
+                        attr("TaskName").map(|v| make(v, SymbolKind::Other, "using_task", false))
+                    }
                     _ => None,
                 };
                 if special.is_some() {
@@ -595,7 +621,7 @@ impl<'a> Scanner<'a> {
                 }
                 if *parent == Ctx::MavenProperties {
                     return (
-                        Some(make(tag, SymbolKind::Variable, "property", true)),
+                        Some(make(tag, SymbolKind::Variable, "property", false)),
                         Ctx::None,
                     );
                 }
@@ -606,27 +632,36 @@ impl<'a> Scanner<'a> {
                 }
                 match tag {
                     "dependency" | "plugin" | "parent" | "extension" => {
+                        let lk = match tag {
+                            "dependency" => "dependency",
+                            "plugin" => "plugin",
+                            "parent" => "parent",
+                            _ => "extension",
+                        };
                         let ctx = Ctx::Coordinates {
                             group: None,
                             artifact: None,
                         };
-                        return (Some(deferred(SymbolKind::Other, tag)), ctx);
+                        return (Some(deferred(SymbolKind::Other, lk)), ctx);
                     }
                     "module" => {
-                        return (Some(deferred(SymbolKind::Other, tag)), Ctx::TextName);
+                        return (Some(deferred(SymbolKind::Other, "module")), Ctx::TextName);
                     }
                     "properties" => return (None, Ctx::MavenProperties),
                     "property" => {
                         if let Some(v) = attr("name") {
                             return (
-                                Some(make(v, SymbolKind::Variable, "property", true)),
+                                Some(make(v, SymbolKind::Variable, "property", false)),
                                 Ctx::None,
                             );
                         }
                     }
                     "target" => {
                         if let Some(v) = attr("name") {
-                            return (Some(make(v, SymbolKind::Function, tag, true)), Ctx::None);
+                            return (
+                                Some(make(v, SymbolKind::Function, "target", false)),
+                                Ctx::None,
+                            );
                         }
                     }
                     _ => {}
@@ -644,7 +679,7 @@ impl<'a> Scanner<'a> {
         }
         let id = identifying(src, attrs);
         (
-            id.map(|v| make(v, SymbolKind::Other, tag, false)),
+            id.map(|v| make(v, SymbolKind::Other, "element", false)),
             Ctx::None,
         )
     }

@@ -136,6 +136,11 @@ fn check(src: &str, ex: &Extraction) {
         assert_eq!(lc[a], (sp.start_line, sp.start_col));
         assert_eq!(lc[b], (sp.end_line, sp.end_col));
         assert!(!s.name.is_empty() && s.name.chars().count() <= MAX_NAME_CHARS);
+        let lk = s.lang_kind.as_deref().unwrap_or_default();
+        assert!(
+            LANG_KINDS.contains(&lk),
+            "lang_kind {lk:?} not in LANG_KINDS"
+        );
         assert_eq!(s.name.trim(), s.name);
         assert!(
             !crosses(sp.start) && !crosses(sp.end),
@@ -166,14 +171,14 @@ fn msbuild_fixture() {
             ("TargetFramework", Variable, "property"),
             ("Nullable", Variable, "property"),
             ("Optimize", Variable, "property"),
-            ("Newtonsoft.Json", Other, "PackageReference"),
-            ("Serilog", Other, "PackageReference"),
-            ("..\\Core\\Core.csproj", Other, "ProjectReference"),
-            ("Legacy\\**", Other, "Compile"),
-            ("appsettings.json", Other, "None"),
-            ("$(MSBuildThisFileDirectory)build.props", Other, "Import"),
-            ("Stamp", Other, "UsingTask"),
-            ("Stamp", Function, "Target"),
+            ("Newtonsoft.Json", Other, "item"),
+            ("Serilog", Other, "item"),
+            ("..\\Core\\Core.csproj", Other, "item"),
+            ("Legacy\\**", Other, "item"),
+            ("appsettings.json", Other, "item"),
+            ("$(MSBuildThisFileDirectory)build.props", Other, "import"),
+            ("Stamp", Other, "using_task"),
+            ("Stamp", Function, "target"),
             ("Stamped", Variable, "property"),
         ]
     );
@@ -182,10 +187,10 @@ fn msbuild_fixture() {
         find(&s, "Serilog").3,
         "<PackageReference Update=\"Serilog\">\n      <Version>3.1.1</Version>\n    </PackageReference>"
     );
-    let target = &s.iter().find(|x| x.2 == "Target").unwrap().3;
+    let target = &s.iter().find(|x| x.2 == "target").unwrap().3;
     assert!(target.starts_with("<Target Name=\"Stamp\"") && target.ends_with("</Target>"));
     // The `Message` element has no identifying attribute.
-    assert!(!s.iter().any(|x| x.2 == "Message"));
+    assert!(s.iter().all(|x| x.0 != "high"));
 }
 
 #[test]
@@ -215,6 +220,8 @@ fn maven_fixture() {
     assert_eq!(names(&s), ["a", "b", "clean"]);
     let s = syms("<project><dependencies><dependency><groupId>g</groupId><artifactId><!-- c -->z</artifactId></dependency></dependencies></project>");
     assert_eq!(names(&s), ["g:z"]);
+    let s = syms("<project><dependencies><dependency><groupId>g<!-- c --></groupId><artifactId>z</artifactId></dependency></dependencies></project>");
+    assert_eq!(names(&s), ["g:z"]);
     let s = syms("<plist><dict><key><![CDATA[x]]></key><string>1</string></dict></plist>");
     assert_eq!(names(&s), ["x"]);
 }
@@ -238,7 +245,7 @@ fn ant_targets() {
 fn android_fixtures() {
     let s = syms(LAYOUT);
     assert_eq!(names(&s), ["root", "title", "ok"]);
-    assert_eq!(s[0].2, "LinearLayout");
+    assert_eq!(s[0].2, "element");
     assert!(s[0].3.ends_with("</LinearLayout>"));
     assert_eq!(
         find(&s, "title").3,
@@ -249,10 +256,10 @@ fn android_fixtures() {
     assert_eq!(
         triples(&s),
         [
-            ("app_name", Other, "string"),
-            ("greeting", Other, "string"),
-            ("items", Other, "plurals"),
-            ("accent", Other, "color"),
+            ("app_name", Other, "element"),
+            ("greeting", Other, "element"),
+            ("items", Other, "element"),
+            ("accent", Other, "element"),
         ]
     );
 }
@@ -261,7 +268,7 @@ fn android_fixtures() {
 fn xaml_fixture() {
     let s = syms(XAML);
     assert_eq!(names(&s), ["AccentBrush", "LayoutRoot", "OkButton"]);
-    assert_eq!(s[1].2, "Grid");
+    assert_eq!(s[1].2, "element");
     assert!(s[1].3.contains("OkButton") && s[1].3.ends_with("</Grid>"));
 }
 
@@ -375,7 +382,7 @@ fn bom_crlf_unicode_and_odd_whitespace() {
     check(src, &out);
     let s = syms(src);
     assert_eq!(names(&s)[0], "é");
-    assert_eq!(s[0].2, "ä");
+    assert_eq!(s[0].2, "element");
     assert!(names(&s).contains(&"y z"));
 }
 
@@ -414,7 +421,7 @@ fn depth_limit_and_deep_nesting() {
 #[test]
 fn depth_aware_caps() {
     // A legacy csproj: thousands of Compile items before its targets. Items
-    // stop at MAX_DATA_SYMBOLS; the targets and properties are kept.
+    // stop at MAX_ITEM_SYMBOLS; the targets and properties are kept.
     let items: String = (0..6_000)
         .map(|i| format!("    <Compile Include=\"F{i}.cs\" />\n"))
         .collect();
@@ -422,29 +429,36 @@ fn depth_aware_caps() {
         "<Project>\n  <ItemGroup>\n{items}  </ItemGroup>\n  <PropertyGroup><Late>1</Late></PropertyGroup>\n  <Target Name=\"Build\" />\n  <Target Name=\"Pack\" />\n</Project>\n"
     );
     let s = syms(&src);
-    let compile = s.iter().filter(|x| x.2 == "Compile").count();
-    assert_eq!(compile, MAX_DATA_SYMBOLS);
+    let compile = s.iter().filter(|x| x.2 == "item").count();
+    assert_eq!(compile, MAX_ITEM_SYMBOLS);
     assert!(names(&s).contains(&"Build") && names(&s).contains(&"Pack"));
     assert!(names(&s).contains(&"Late"));
-    // A data file: level 1 and 2 kept to MAX_DATA_SYMBOLS, level 3 only
-    // below MAX_DEEP_SYMBOLS.
+    // 4,500 level-1 elements (a large strings.xml) are all kept.
+    let strings: String = (0..4_500)
+        .map(|i| format!("<string name=\"s{i}\">x</string>\n"))
+        .collect();
+    let s = syms(&format!("<resources>\n{strings}</resources>\n"));
+    assert_eq!(s.len(), 4_500);
+    assert_eq!(s.last().unwrap().0, "s4499");
+    // A data file: levels 1 and 2 up to MAX_SYMBOLS, level 3 only below
+    // MAX_DEEP_SYMBOLS.
     let rows: String = (0..3_000)
         .map(|i| format!("<row id=\"r{i}\"><cell id=\"c{i}\"><v id=\"v{i}\"/></cell></row>"))
         .collect();
-    let src = format!("<data>{rows}</data>");
-    let s = syms(&src);
-    let level3 = s.iter().filter(|x| x.2 == "v").count();
+    let s = syms(&format!("<data>{rows}</data>"));
+    let level3 = s.iter().filter(|x| x.0.starts_with('v')).count();
     assert!(level3 < MAX_DEEP_SYMBOLS / 2, "{level3}");
-    assert_eq!(s.len(), MAX_DATA_SYMBOLS);
-    // Structural symbols up to MAX_SYMBOLS.
+    assert_eq!(s.len(), MAX_SYMBOLS);
+    // Targets up to MAX_SYMBOLS.
     let targets: String = (0..MAX_SYMBOLS + 10)
         .map(|i| format!("<Target Name=\"T{i}\"/>"))
         .collect();
     let s = syms(&format!("<Project>{targets}</Project>"));
     assert_eq!(s.len(), MAX_SYMBOLS);
-    assert!(crate::core::within_caps(2, MAX_DATA_SYMBOLS, true));
-    assert!(!crate::core::within_caps(2, MAX_DATA_SYMBOLS, false));
-    assert!(!crate::core::within_caps(3, MAX_DEEP_SYMBOLS, true));
+    assert!(crate::core::within_caps(2, MAX_ITEM_SYMBOLS, false));
+    assert!(!crate::core::within_caps(2, MAX_ITEM_SYMBOLS, true));
+    assert!(crate::core::within_caps(2, MAX_SYMBOLS - 1, false));
+    assert!(!crate::core::within_caps(3, MAX_DEEP_SYMBOLS, false));
 }
 
 #[test]

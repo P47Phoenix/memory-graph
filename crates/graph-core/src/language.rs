@@ -56,12 +56,16 @@ fn well_known_name(name: &str) -> Option<&'static str> {
 }
 
 /// Final suffixes that keep `Dockerfile.<x>` / `Containerfile.<x>` out of
-/// `dockerfile`: BuildKit's per-Dockerfile ignore file, and documentation,
-/// data, script and markup formats a file next to a Dockerfile is often
+/// `dockerfile`: BuildKit's and Podman's per-file ignore files
+/// (`dockerignore`, `containerignore`), environment and configuration files
+/// (`env`, `conf`), and documentation, data, script and markup formats a file next to a Dockerfile is often
 /// written in. Other suffixes (`.dev`, `.prod`, `.txt`, `.bak`, `.orig`,
 /// `.j2`, `.erb`, `.tmpl`, `.in`, ...) are taken as Dockerfile variants.
 const NOT_DOCKERFILE_SUFFIXES: &[&str] = &[
     "dockerignore",
+    "containerignore",
+    "env",
+    "conf",
     "md",
     "markdown",
     "mdx",
@@ -244,6 +248,10 @@ mod tests {
         assert_eq!(d("Dockerfile.md", ""), "md");
         assert_eq!(d("Dockerfile.ps1", ""), "ps1");
         assert_eq!(d("Dockerfile.json", ""), "json");
+        assert_eq!(d("Containerfile.containerignore", ""), "containerignore");
+        assert_eq!(d("Dockerfile.containerignore", ""), "containerignore");
+        assert_eq!(d("Dockerfile.env", ""), "env");
+        assert_eq!(d("Dockerfile.conf", ""), "conf");
         for p in [
             "Dockerfile.txt",
             "Dockerfile.bak",
