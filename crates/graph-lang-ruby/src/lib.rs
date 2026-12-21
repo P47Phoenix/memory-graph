@@ -734,7 +734,7 @@ impl Scanner<'_> {
                 _ => {}
             }
             if self.stmt_start(c, lo) {
-                if let Some(next) = self.statement(c, hi) {
+                if let Some(next) = self.statement(c, hi, ctx) {
                     c = next;
                     continue;
                 }
@@ -838,7 +838,7 @@ impl Scanner<'_> {
 
     /// A constant, `Struct.new` assignment, `attr_*` or alias statement at
     /// `c`; returns where to go on.
-    fn statement(&mut self, c: usize, hi: usize) -> Option<usize> {
+    fn statement(&mut self, c: usize, hi: usize, ctx: Ctx) -> Option<usize> {
         let t = &self.toks[c];
         if t.class != TokenClass::Identifier {
             return None;
@@ -927,10 +927,13 @@ impl Scanner<'_> {
             }
         }
         // The span runs through a block in the value; what the block holds
-        // is still scanned (`Test = proc do def x ... end end`).
+        // is still scanned, within it (`Test = proc do def x ... end end`).
         let last = self.through_blocks(c, end, hi);
         self.push(word, SymbolKind::Constant, "constant", c, last, None);
-        Some(end + 1)
+        if last > end {
+            self.body(end + 1, last, ctx);
+        }
+        Some(last + 1)
     }
 
     /// `end` (a statement's last position) moved past the `end` of any
