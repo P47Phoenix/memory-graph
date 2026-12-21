@@ -35,7 +35,8 @@
 //! Until a type's or function's body opens, such a line that continues the
 //! header (a `{`, or a line starting with `:`, `where`, `,`, `>`, `&`,
 //! `->`, `throws`, `rethrows` or `async` or following one ending in `,`,
-//! `:`, `&`, `<`, `->` or `where`) does not end it. Bodies of
+//! `:`, `&`, `<`, `->` or `where`) does not end it; nor, for a `typealias`
+//! or `associatedtype`, does such a header line (other than `{`). Bodies of
 //! functions, initializers, accessors and closures are not scanned (no
 //! local declarations). Declarations inside `#if` blocks are found as if
 //! the directives were not there. Bodies nested more than [`MAX_DEPTH`]
@@ -481,6 +482,9 @@ impl Scanner<'_> {
                 | "deinit"
                 | "subscript"
         );
+        // A type alias or associated type continues on header lines too
+        // (`typealias A<\nT\n> = B`, `associatedtype X\n: P`).
+        let alias = matches!(self.text(kw), "typealias" | "associatedtype");
         let mut depth = 0usize;
         let mut last = kw;
         // A `{` or `=` was seen outside brackets; the first `{` before any
@@ -496,6 +500,7 @@ impl Scanner<'_> {
                 if self.new_line(k)
                     && self.tok(k).span.start_col <= col
                     && !(block && !opened && (t == "{" || self.continues_header(k, hi)))
+                    && !(alias && self.continues_header(k, hi))
                 {
                     break;
                 }

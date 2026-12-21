@@ -416,35 +416,76 @@ fn class_forms() {
     );
 }
 
-/// The `new` / `factory` constructor shorthand (declaring constructors, as
-/// used in the Dart SDK's analyzer) is named like the long forms.
+/// The declaring-constructor shorthand of primary constructors (Dart
+/// 3.13): `new(...)`, `new name(...)`, `factory(...)`, `factory name(...)`
+/// are named like the long forms; fields and methods named `factory` stay
+/// what they are.
 #[test]
 fn constructor_shorthand() {
     use SymbolKind::*;
-    let s = syms("class A {\n  new(this.x);\n  const new.named() : x = 0;\n  factory(int x) => A(x);\n  factory.make() => A(1);\n  new._() : x = 1 { init(); }\n  final int x;\n}");
+    let s = syms("class A {\n  new(this.x);\n  new named();\n  const new other() : x = 1;\n  @Deprecated('x')\n  const new deprecated({\n    this.x = 0,\n  });\n  const new _(this.x);\n  factory(int x) => A(x);\n  factory make() => A(1);\n  factory A.long() = A._;\n  const factory A() = A._;\n  final int x;\n}");
     assert_eq!(
         triples(&s),
         [
             ("A", Type, "class"),
             ("A", Method, "constructor"),
             ("A.named", Method, "constructor"),
+            ("A.other", Method, "constructor"),
+            ("A.deprecated", Method, "constructor"),
+            ("A._", Method, "constructor"),
             ("A", Method, "factory"),
             ("A.make", Method, "factory"),
-            ("A._", Method, "constructor"),
+            ("A.long", Method, "factory"),
+            ("A", Method, "factory"),
             ("x", Variable, "field"),
         ]
     );
-    assert_eq!(find(&s, "A.named").3, "const new.named() : x = 0;");
+    assert_eq!(find(&s, "A.other").3, "const new other() : x = 1;");
+    assert!(find(&s, "A.deprecated")
+        .3
+        .starts_with("@Deprecated('x')\n  const new deprecated({"));
+    assert_eq!(find(&s, "A.make").3, "factory make() => A(1);");
+    // `factory` and `new` used otherwise.
+    let s = syms("class B {\n  final x = new Foo();\n  Widget factory() => w;\n  final Factory factory;\n  late Factory factory2;\n  static C factory3() => C();\n  Factory get factory4 => f;\n  var factory = 1;\n}\nfactory() {}");
+    assert_eq!(
+        triples(&s),
+        [
+            ("B", Type, "class"),
+            ("x", Variable, "field"),
+            ("factory", Method, "method"),
+            ("factory", Variable, "field"),
+            ("factory2", Variable, "field"),
+            ("factory3", Method, "method"),
+            ("factory4", Method, "getter"),
+            ("factory", Variable, "field"),
+            ("factory", Function, "function"),
+        ]
+    );
+    // An untyped `factory() {}` in a class is the unnamed factory.
+    let s = syms("class C { factory() { return C._(); } }");
+    assert_eq!(s[1].2, "factory");
     // `late` is part of a field's declaration.
-    let s = syms("class B { late final int y; late var z = 1; }");
-    assert_eq!(names(&s), ["B", "y", "z"]);
+    let s = syms("class D { late final int y; late var z = 1; }");
+    assert_eq!(names(&s), ["D", "y", "z"]);
     assert_eq!(find(&s, "y").3, "late final int y;");
     // Statements starting with `,` (proptest at 200,000 cases).
-    for src in [",;", "// c\n, x;", ",\n;", "class C { , int x; }"] {
+    for src in [",;", "// c\n, x;", ",\n;", "class E { , int x; }"] {
         run(src);
     }
 }
 
+/// Primary-constructor headers declare fields with `final` / `var`.
+#[test]
+fn primary_constructor_fields() {
+    let s = syms("class Point(final int x, var int y, int z);\nclass const Pair<T>(final T a, [final T? b]) {}\nclass Opt({required final String n, var int m = f(1, 2), int k = 0}) { void g() {} }\nenum E(final int v) { a(1); }");
+    assert_eq!(
+        names(&s),
+        ["Point", "x", "y", "Pair", "a", "b", "Opt", "n", "m", "g", "E", "v", "a"]
+    );
+    assert_eq!(find(&s, "x").3, "final int x");
+    assert_eq!(find(&s, "n").3, "required final String n");
+    assert_eq!(find(&s, "Pair").2, "class");
+}
 #[test]
 fn enums_extensions_and_typedefs() {
     let s = syms("enum E { a, b, c }\nenum F { x, y, }\nenum G { @deprecated p(1), q<int>.named(2); void m() {} }\nenum H { ; final int v = 1; }");

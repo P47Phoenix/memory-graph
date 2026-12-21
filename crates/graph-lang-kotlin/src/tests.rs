@@ -593,6 +593,13 @@ fn header_continues_on_the_declaration_column() {
         find(&s, "f").3,
         "fun <T> f(t: T)\nwhere T : Any {\n    t\n}"
     );
+    // A line starting with `->` continues a function header.
+    let s = syms("class A {\nfun f(): (Int)\n-> Int {\n    val local = 1\n}\n}");
+    assert_eq!(names(&s), ["A", "f"]);
+    assert_eq!(
+        find(&s, "f").3,
+        "fun f(): (Int)\n-> Int {\n    val local = 1\n}"
+    );
     // Consecutive secondary constructors stay separate.
     let s = syms("class P(val a: Int) {\n    constructor() : this(0)\n    constructor(s: String) : this(s.length)\n}");
     assert_eq!(names(&s), ["P", "a", "P", "P"]);

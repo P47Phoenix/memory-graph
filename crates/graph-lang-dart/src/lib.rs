@@ -15,14 +15,18 @@
 //! | `extension type E(int i)` | Type | `extension type` |
 //! | `typedef` | Type | `typedef` |
 //! | an enum value | Constant | `enum value` |
-//! | a constructor `C()`, `C.named()`, `const C()` | Method | `constructor` |
-//! | `factory C()`, `factory C.named()` | Method | `factory` |
+//! | a constructor `C()`, `C.named()`, `const C()`, `new()`, `new named()` | Method | `constructor` |
+//! | `factory C()`, `factory C.named()`, `factory()`, `factory named()` | Method | `factory` |
 //! | a method / `get x` / `set x(v)` / `operator ==` in a body | Method | `method` / `getter` / `setter` / `operator` |
 //! | a function / getter / setter at file level | Function | `function` / `getter` / `setter` |
-//! | a field (and an extension type's representation field) / a top-level variable | Variable | `field` / `variable` |
+//! | a field (also an extension type's representation field and a `final` / `var` parameter of a primary constructor, `class Point(final int x)`) / a top-level variable | Variable | `field` / `variable` |
 //! | a `const` field or top-level variable | Constant | `const` |
 //!
-//! A constructor is named by its class (`Point`, `Point.origin`). A
+//! A constructor is named by its class (`Point`, `Point.origin`), also in
+//! the declaring-constructor shorthand of primary constructors (Dart 3.13:
+//! `new(...)`, `new origin(...)`, `factory(...)`, `factory make(...)`); an
+//! untyped `factory() { }` in a class is read as that unnamed factory, though
+//! it could be a method named `factory`. A
 //! declaration's span runs from its first annotation or modifier through
 //! its closing `}` or `;` (an arrow body `=> ...;` included). Bodies of
 //! functions, constructors and accessors are not scanned (no local
@@ -155,7 +159,6 @@ const MEMBER_MODIFIERS: &[&str] = &[
     "var",
     "covariant",
     "abstract",
-    "factory",
     "augment",
 ];
 
@@ -476,6 +479,16 @@ impl Scanner<'_> {
             }
             _ => return false,
         };
+        // `class const Point(...)`: a constant primary constructor.
+        let n = if matches!(lang, "class" | "enum")
+            && at(n) == "const"
+            && n + 1 < head_end
+            && self.is_ident(n + 1)
+        {
+            n + 1
+        } else {
+            n
+        };
         let name = if lang == "extension" {
             self.extension_name(n, head_end)
         } else {
@@ -488,7 +501,9 @@ impl Scanner<'_> {
         let name = self.text(name).to_string();
         self.push(name.clone(), SymbolKind::Type, lang, start, last);
         if lang == "extension type" {
-            self.representation(name_at + 1, head_end);
+            self.primary_fields(name_at + 1, head_end, true);
+        } else if matches!(lang, "class" | "enum") {
+            self.primary_fields(name_at + 1, head_end, false);
         }
         if let End::Block { open, close } = end {
             let level = Level::Type(name);
@@ -503,10 +518,13 @@ impl Scanner<'_> {
         true
     }
 
-    /// The representation field of an extension type whose header
-    /// continues at `k` after its name: `value` in `extension type
-    /// Id<T>._(int value)`.
-    fn representation(&mut self, mut k: usize, head_end: usize) {
+    /// The fields a primary constructor declares in the header whose
+    /// parameter list follows `k` (after the type's name): `value` in
+    /// `extension type Id<T>._(int value)` (`all`: every parameter), `x`
+    /// and `y` in `class Point(final int x, {var int y = 0})` (only `final`
+    /// and `var` parameters). Each spans its parameter from its first token
+    /// (annotations included) through its name.
+    fn primary_fields(&mut self, mut k: usize, head_end: usize, all: bool) {
         if k < head_end && self.text(k) == "<" {
             match self.angle_end(k, head_end) {
                 Some(x) => k = x + 1,
@@ -522,16 +540,36 @@ impl Scanner<'_> {
         let Some(close) = self.close_of(k).filter(|&x| x < head_end) else {
             return;
         };
-        // The span starts at the parameter's first token, annotations
-        // included, as for every other declaration.
-        let first = k + 1;
-        let n = close - 1;
-        if n > k && self.is_ident(n) {
-            let name = self.text(n).to_string();
-            self.push(name, SymbolKind::Variable, "field", first, n);
+        let mut seg = k + 1;
+        let mut name = None;
+        let mut declares = all;
+        let mut default = false;
+        let mut p = k + 1;
+        while p <= close {
+            let t = if p < close { self.text(p) } else { ")" };
+            match t {
+                "," | ")" | "}" | "]" | "{" | "[" => {
+                    if let Some(n) = name.filter(|_| declares) {
+                        let text = self.text(n).to_string();
+                        self.push(text, SymbolKind::Variable, "field", seg, n);
+                    }
+                    seg = p + 1;
+                    name = None;
+                    declares = all;
+                    default = false;
+                }
+                "(" => {
+                    // A function type's parameters or a default's call.
+                    p = self.close_of(p).filter(|&x| x < close).unwrap_or(close - 1);
+                }
+                "=" => default = true,
+                "final" | "var" if !default => declares = true,
+                _ if !default && self.is_ident(p) => name = Some(p),
+                _ => {}
+            }
+            p += 1;
         }
     }
-
     /// The name of `extension Name<T> on T` (from `n`, after the keyword),
     /// or for an unnamed `extension <T> on List<T>` the type after `on`.
     fn extension_name(&self, n: usize, head_end: usize) -> Option<usize> {
@@ -591,40 +629,51 @@ impl Scanner<'_> {
     ) {
         let mut m = h;
         let mut is_const = false;
-        let mut factory = false;
         let mut modifiers = 0;
         while m < head_end && MEMBER_MODIFIERS.contains(&self.text(m)) && self.is_ident(m) {
             is_const |= self.text(m) == "const";
-            factory |= self.text(m) == "factory";
             modifiers += 1;
             m += 1;
         }
         if m >= head_end {
             return;
         }
-        // Constructors declared with the `new` / `factory` shorthand
-        // (`new(...)`, `const new.named(...)`, `factory(...)`,
-        // `factory.make(...)`): named by the class, as the long forms.
+        let mut factory = false;
         if let Level::Type(owner) = level {
-            let rest = if self.text(m) == "new" && self.is_ident(m) {
-                Some(m + 1)
-            } else if factory && matches!(self.text(m), "(" | ".") {
-                Some(m)
-            } else {
-                None
+            let at = |c: usize| if c < head_end { self.text(c) } else { "" };
+            let word = |c: usize| c < head_end && self.is_ident(c);
+            // The declaring-constructor shorthand of primary constructors
+            // (Dart 3.13): `new(...)`, `new name(...)`, `factory(...)`,
+            // `factory name(...)`, named by the class like the long forms
+            // (`A`, `A.name`). An untyped `factory() {}` in a class reads as
+            // the unnamed factory.
+            let short = match at(m) {
+                "new" if word(m) => Some((false, m + 1)),
+                "factory" if word(m) => {
+                    if word(m + 1) && (at(m + 1) == owner || at(m + 2) == ".") {
+                        // The long form `factory A(...)`, `factory A.named(...)`.
+                        factory = true;
+                        m += 1;
+                        None
+                    } else {
+                        Some((true, m + 1))
+                    }
+                }
+                _ => None,
             };
-            if let Some(mut r) = rest {
-                let mut name = owner.clone();
-                if r + 1 < head_end && self.text(r) == "." && self.is_ident(r + 1) {
-                    name.push('.');
-                    name.push_str(self.text(r + 1));
-                    r += 2;
-                }
-                if r < head_end && self.text(r) == "(" {
-                    let lang = if factory { "factory" } else { "constructor" };
+            if let Some((is_factory, r)) = short {
+                let named = word(r) && at(r + 1) == "(";
+                if named || at(r) == "(" {
+                    let mut name = owner.clone();
+                    if named {
+                        name.push('.');
+                        name.push_str(self.text(r));
+                    }
+                    let lang = if is_factory { "factory" } else { "constructor" };
                     self.push(name, SymbolKind::Method, lang, start, last);
+                    return;
                 }
-                return;
+                // Otherwise `factory` is a name (`var factory = 1;`).
             }
         }
         let in_type = matches!(level, Level::Type(_));

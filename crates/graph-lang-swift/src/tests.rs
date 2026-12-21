@@ -488,6 +488,18 @@ fn header_continues_on_the_declaration_column() {
     assert_eq!(names(&s), ["g", "h", "init", "z"]);
     assert_eq!(find(&s, "g").3, "func g<T>(_ t: T)\nwhere T: P { body() }");
     assert_eq!(find(&s, "h").3, "func h()\nasync throws\n-> Int {\n  1\n}");
+    // A line starting with `,` or `&` continues the header.
+    let s = syms("struct S: P\n, Q\n{\n    var x: Int\n}");
+    assert_eq!(names(&s), ["S", "x"]);
+    assert_eq!((s[0].3.lines().count(), s[0].3.ends_with('}')), (5, true));
+    let s = syms("struct S: P\n& Q {\n    var x: Int\n}");
+    assert_eq!(names(&s), ["S", "x"]);
+    assert_eq!((s[0].3.lines().count(), s[0].3.ends_with('}')), (4, true));
+    // Type aliases and associated types continue on header lines too.
+    let s = syms("protocol P {\nassociatedtype X\n: Hashable\nassociatedtype Y\n}\ntypealias Bar2<\nT\n> = [T]\nlet z = 1");
+    assert_eq!(names(&s), ["P", "X", "Y", "Bar2", "z"]);
+    assert_eq!(find(&s, "X").3, "associatedtype X\n: Hashable");
+    assert_eq!(find(&s, "Bar2").3, "typealias Bar2<\nT\n> = [T]");
     // Declarations without a body end at their line.
     let s = syms("protocol P {\nfunc a()\nfunc b() async throws -> Int\nvar c: Int { get }\nassociatedtype D\ninit()\n}\nstruct E\nfunc f()\nlet z = 1");
     assert_eq!(names(&s), ["P", "a", "b", "c", "D", "init", "E", "f", "z"]);
@@ -519,6 +531,9 @@ fn raw_string_edges() {
         assert_eq!(lits, 1, "{src}: {:?}", out.tokens);
     }
     let s = syms("let s = #\"a \\( b\"#\nstruct S {}");
+    assert_eq!(names(&s), ["s", "S"]);
+    // CRLF after a multi-line opener.
+    let s = syms("let s = \"\"\"\r\n  abc \"quoted\"\r\n  \"\"\"\r\nstruct S {}\r\n");
     assert_eq!(names(&s), ["s", "S"]);
     // A multi-line opener may be followed by blanks.
     let s = syms("let m = \"\"\"  \n  a \"\" b\n  \"\"\"\nstruct S {}");
