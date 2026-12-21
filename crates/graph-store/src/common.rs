@@ -1287,6 +1287,65 @@ mod tests {
         assert_eq!(crate::panic_message(&*p), "testing: store panic");
     }
 
+    /// Language `vany`: panics with a non-string payload, or with the
+    /// source text as the message.
+    struct PanicsWith;
+    impl Extractor for PanicsWith {
+        fn language(&self) -> &str {
+            "vany"
+        }
+        fn extract(&self, src: &str) -> Extraction {
+            if src == "any" {
+                std::panic::panic_any(7u32)
+            }
+            panic!("{src}")
+        }
+    }
+
+    /// Issue #443 (QA): a non-string payload has a fixed reason, and a
+    /// message is printable on one line (control characters, ANSI escapes
+    /// and bidi overrides escaped) and bounded, the same on every call.
+    #[test]
+    fn panic_reasons_are_printable_bounded_and_never_empty() {
+        let mut r = Registry::default();
+        r.register(Box::new(PanicsWith));
+        let reason = |src: &str| {
+            let f = BatchFile {
+                path: "a.x",
+                bytes: src.as_bytes(),
+                language: Some("vany"),
+                ..Default::default()
+            };
+            let opts = IndexOptions::default();
+            let p = prepare_file(&r, "o", "r", &f, &opts, |_, _, _| Ok(false)).unwrap();
+            let Prepared::Rejected(e) = p.work else {
+                panic!("not refused");
+            };
+            crate::extractor_panic_reason(&e, "a.x")
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            reason("any"),
+            "extractor panicked: (non-string panic payload)"
+        );
+        let hostile = "a\nb\r\x1b[31mred\u{202e}c\td";
+        let r1 = reason(hostile);
+        assert_eq!(
+            r1,
+            "extractor panicked: a\\u{a}b\\u{d}\\u{1b}[31mred\\u{202e}c\\u{9}d"
+        );
+        assert!(!r1.chars().any(char::is_control), "{r1:?}");
+        assert_eq!(reason(hostile), r1, "deterministic");
+        let long = "é".repeat(2000);
+        let r2 = reason(&long);
+        assert_eq!(r2, format!("extractor panicked: {}...", "é".repeat(512)));
+        assert_eq!(
+            reason(&"é".repeat(512)),
+            format!("extractor panicked: {}", "é".repeat(512))
+        );
+    }
+
     /// Issue #443 (review): the reason is read for the file's own path
     /// only, so a hostile path that contains the marker neither misparses
     /// nor makes another error, or another file's refusal, look like one.
@@ -1316,6 +1375,9 @@ mod tests {
             StoreError::Rejected("`a.x`: is binary".into()),
             StoreError::Rejected("extractor panicked: x".into()),
             StoreError::Rejected("`a.x` extractor panicked: x".into()),
+            // The path in backquotes, but not at the start.
+            StoreError::Rejected("x `a.x`: extractor panicked: y".into()),
+            StoreError::Rejected("a.x`: extractor panicked: y".into()),
             StoreError::InvalidSpan("`a.x`: extractor panicked: x".into()),
             StoreError::Storage("`a.x`: extractor panicked: x".into()),
         ] {

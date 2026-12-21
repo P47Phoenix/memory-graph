@@ -1850,7 +1850,19 @@ fn serve_exits_1_when_its_raft_core_stops() {
         .arg(&db)
         .arg("--listen")
         .arg("127.0.0.1:0");
-    let mut s = start_serve(c, StartOptions::default());
+    // Kill the server if an assertion fails first: a leaked child would
+    // hold the test's output pipes open.
+    struct Kill(common::readiness::ServeProcess);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            if matches!(self.0.child.try_wait(), Ok(None)) {
+                let _ = self.0.child.kill();
+                let _ = self.0.child.wait();
+            }
+        }
+    }
+    let mut guard = Kill(start_serve(c, StartOptions::default()));
+    let s = &mut guard.0;
     let addr = s.addr.clone();
     let mut failed = false;
     for i in 0..10 {

@@ -136,14 +136,47 @@ pub fn extractor_panic_reason<'a>(e: &'a StoreError, path: &str) -> Option<&'a s
     rest.starts_with(EXTRACTOR_PANICKED).then_some(rest)
 }
 
+/// The reason given for a panic whose payload is not a string
+/// (`std::panic::panic_any(7)`), so the refusal never ends empty.
+pub const NON_STRING_PANIC: &str = "(non-string panic payload)";
+
+/// At most this many characters of a panic message are kept; a longer one
+/// ends in `...`.
+const PANIC_MESSAGE_MAX_CHARS: usize = 512;
+
 /// The message of a caught panic's payload (`panic!` with a literal or a
-/// formatted string), or empty for any other payload.
+/// formatted string), or [`NON_STRING_PANIC`] for any other payload. It is
+/// made safe to print on one terminal line: control characters (newlines,
+/// ANSI escapes) and bidirectional overrides become `\u{..}` escapes, and
+/// it is cut at [`PANIC_MESSAGE_MAX_CHARS`] characters. A pure function of
+/// the payload, so every replica of a Raft apply, and `index --db` and
+/// `index --server`, give the same text (issue #443).
 pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
+    let raw = payload
         .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
-        .unwrap_or_default()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied());
+    match raw {
+        Some(s) => printable_panic_text(s),
+        None => NON_STRING_PANIC.to_string(),
+    }
+}
+
+fn printable_panic_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(PANIC_MESSAGE_MAX_CHARS));
+    for (n, c) in s.chars().enumerate() {
+        if n == PANIC_MESSAGE_MAX_CHARS {
+            out.push_str("...");
+            break;
+        }
+        let bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        if c.is_control() || bidi {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Testing only, not a supported API: whether an extractor panic is
