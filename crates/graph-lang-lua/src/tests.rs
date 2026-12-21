@@ -256,6 +256,28 @@ fn dotted_names_and_owners() {
 }
 
 #[test]
+fn review_shapes() {
+    // An assigned function field takes its table as owner.
+    let src = "local b = {}\na.b.e = function() end\n";
+    assert_eq!(owner_of(src, "e").as_deref(), Some("b"));
+    // A `function` without parentheses is no symbol; the next one is.
+    let s = syms("function name_without_parens\nfunction real() end\n");
+    assert_eq!(names(&s), ["real"]);
+    assert_eq!(find(&s, "real").3, "function real() end");
+    // An unterminated short string is an error that ends at its line: the
+    // next line's strings are read as strings.
+    let out = run("local s = \"unterminated\nfunction f() return \"x\" end\n");
+    assert!(out.has_errors);
+    let lits: Vec<&str> = out
+        .tokens
+        .iter()
+        .filter(|t| t.class == TokenClass::Literal)
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(lits, ["\"unterminated", "\"x\""]);
+}
+
+#[test]
 fn tables_only_outside_functions() {
     let s = syms("function f()\n  local t = {}\n  local g = function() end\nend\n");
     assert_eq!(names(&s), ["f", "g"]);

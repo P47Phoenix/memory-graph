@@ -2,19 +2,28 @@
 //! which are found here first and emitted as one token each:
 //!
 //! - strings `"..."`, `'...'` and commands `` `...` ``, whole even when an
-//!   interpolation `#{...}` inside holds quotes, braces or other strings:
-//!   one Literal;
+//!   interpolation `#{...}` inside holds quotes, braces, other strings,
+//!   regexes, percent or char literals or comments (its code is lexed as
+//!   code is, then dropped): one Literal;
 //! - percent literals `%w[]`, `%i()`, `%q{}`, `%Q<>`, `%r{}`, `%x()`,
 //!   `%s()`, `%()` with any delimiter (brackets nest): one Literal;
 //! - regex literals `/.../flags` where an operand is expected (never past
-//!   the end of their line): one Literal;
+//!   the end of their line, unless the flags hold `x`, the body closes
+//!   within [`MAX_EXTENDED`] bytes and no line in between ends with `;`):
+//!   one Literal;
 //! - heredocs: the opener (`<<EOS`, `<<-EOS`, `<<~EOS`, quoted forms) is
 //!   one Literal and its body, from the next line through the terminator
 //!   line, another (several heredocs on one line take the following bodies
 //!   in order);
-//! - symbols `:name`, `:name?`, `:"..."`, `:+`, `:[]=`: one Literal; a
+//! - quoted and operator symbols `:"..."`, `:+`, `:[]=`: one Literal; a
 //!   char literal `?c`, `?\n`: one Literal;
-//! - `@ivar`, `@@cvar`, `$global`, `$1`, `$'`, `$"`, `$-w`: one Identifier;
+//! - named symbols and variables `:name`, `:name?`, `@ivar`, `@@cvar`,
+//!   `$global`: each sigil byte one token (Punctuation `:`, `$`; Operator
+//!   `@`) and the name left to the shared tokenizer (an Identifier, so a
+//!   search for `name` finds `:name` and `@name`), as the fallback
+//!   tokenizer has them; the scanner reads each as one token again
+//!   ([`Fused`]);
+//! - nameless globals `$1`, `$'`, `$"`, `$~`, `$-w`: one Identifier;
 //! - comments `# ...`, `=begin` ... `=end` blocks and everything after a
 //!   line `__END__`: one Comment each.
 //!
@@ -27,11 +36,12 @@
 //! (and `def self.`) an operator is a method name (`def /(o)`, `def <<(x)`,
 //! `` def `(cmd) ``).
 //!
-//! Errors: an unterminated string, command, symbol string, interpolation,
-//! `=begin` block, or `<<~`/`<<-`/quoted heredoc opened where an operand is
+//! Errors: an unterminated string, command, symbol string, `=begin`
+//! block, or `<<~`/`<<-`/quoted heredoc opened where an operand is
 //! expected. Forms recognised by a guess back off instead: a regex that
-//! does not close on its line, a percent literal that does not close, or a
-//! bare `<<NAME` (or one after a method name) with no terminator line stay
+//! does not close on its line, a percent literal that does not close, an
+//! interpolation that does not close (its `#{` is text), or a bare
+//! `<<NAME` (or one after a method name) with no terminator line stay
 //! plain tokens. Lexing is linear: a failed regex or percent literal is not
 //! retried before the end of the line (or input) it scanned, interpolations
 //! nested more than [`MAX_TEMPLATE_DEPTH`] deep fail, and once one fails to

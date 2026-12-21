@@ -4661,6 +4661,17 @@ fn ruby_lua_and_perl_symbols() {
         "#!/usr/bin/perl\nuse strict;\nsub main { return 0 }\nexit main();\n",
     )
     .unwrap();
+    // Sigiled names, found by their bare name.
+    std::fs::write(
+        root.join("lib/sigils.rb"),
+        "def sig\n  @wcount = :wstatus\n  $wglobal = @wcount\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lib/Sigils.pm"),
+        "my @warray = (1);\nmy $wscalar = $warray[0] + $#warray;\nmy %whash; &wfunc();\n",
+    )
+    .unwrap();
     // Unterminated quoted heredoc / string: tokens only.
     std::fs::write(
         root.join("lib/broken.rb"),
@@ -4843,13 +4854,30 @@ fn ruby_lua_and_perl_symbols() {
         ok && out.contains("broken.lua") && out.contains("Broken.pm"),
         "{out}"
     );
+    // A bare name finds its sigiled uses (`@x`, `:x`, `$x[0]`, `$#x`).
+    for (name, hits, file) in [
+        ("wcount", 2, "sigils.rb"),
+        ("wstatus", 1, "sigils.rb"),
+        ("wglobal", 1, "sigils.rb"),
+        ("warray", 3, "Sigils.pm"),
+        ("wscalar", 1, "Sigils.pm"),
+        ("whash", 1, "Sigils.pm"),
+        ("wfunc", 1, "Sigils.pm"),
+    ] {
+        let (ok, out, err) = run(&["--db", &db, "search", name, "--json"]);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        let r = v["results"].as_array().unwrap();
+        assert_eq!(r.len(), hits, "{name}: {out}");
+        assert!(out.contains(file), "{name}: {out}");
+    }
     let (ok, out, _) = run(&["--db", &db, "describe", "--json"]);
     assert!(ok);
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
     let langs = &v["repos"][0]["languages"];
-    assert_eq!(langs["ruby"]["files"], 3, "{langs}");
+    assert_eq!(langs["ruby"]["files"], 4, "{langs}");
     assert_eq!(langs["lua"]["files"], 2, "{langs}");
-    assert_eq!(langs["perl"]["files"], 3, "{langs}");
+    assert_eq!(langs["perl"]["files"], 4, "{langs}");
     // `describe` lists a closed set of symbol kinds for these languages.
     for (lang, set) in [
         ("ruby", graph_lang_ruby::LANG_KINDS),

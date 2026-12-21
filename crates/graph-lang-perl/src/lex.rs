@@ -18,12 +18,17 @@
 //!   in order;
 //! - a `format NAME =` picture body through its `.` line: one Literal;
 //! - a prototype `($$;@)` after `sub NAME` or `sub`: one Literal;
-//! - variables `$x`, `@x`, `$Foo::x`, `$#x`, `$#`, `$_`, `$1`, `$^W` and
-//!   the punctuation variables (`$'`, `$"`, `$/`, `$;`, `$]`, `$$`, ...),
-//!   and `%x`, `&x`, `*x` where an operand is expected: one Identifier
-//!   (`$(` and `$)` only before an operator or a closing `;`, `,`, `)`,
-//!   `]` or `}`, and `${` and `$}` never, so prototypes and blocks keep
-//!   their brackets);
+//! - named variables `$x`, `@x`, `$Foo::x`, `$#x`, and `%x`, `&x`, `*x`
+//!   where an operand is expected: each sigil byte one token (Punctuation
+//!   `$`, `#`; Operator `@`, `%`, `&`, `*`) and the name left to the
+//!   shared tokenizer (an Identifier, so a search for `x` finds `$x`,
+//!   `@x` and `$#x`), as the fallback tokenizer has them; the scanner
+//!   reads each as one token again ([`Fused`]);
+//! - nameless variables `$#`, `$1`, `$^W` and the punctuation
+//!   variables (`$'`, `$"`, `$/`, `$;`, `$]`, `$$`, ...): one Identifier
+//!   (`$(`, `$)` and `$[` only before an operator or a closing `;`, `,`,
+//!   `)`, `]` or `}`, and `${` and `$}` never, so prototypes and blocks
+//!   keep their brackets);
 //! - comments `# ...`, POD from a line starting `=word` through the line
 //!   starting `=cut` (or the end), and everything after a line `__END__` or
 //!   `__DATA__`: one Comment each;
@@ -70,8 +75,14 @@ const MAX_EXTENDED: usize = 8192;
 /// Characters a prototype is made of.
 const PROTO: &[u8] = b"$@%&*;\\[]+_ \t";
 
-/// Perl tokens and whether a form was left unterminated.
-pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool) {
+/// A named variable as the scanner reads it: its byte range (`$x`,
+/// `@Foo::x`, `$#x`) and the class of the one token it was before its
+/// sigil and name became separate tokens.
+pub type Fused = (usize, usize, TokenClass);
+
+/// Perl tokens, whether a form was left unterminated, and the named
+/// variables (in order).
+pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool, Vec<Fused>) {
     let mut lx = Lexer {
         src,
         b: src.as_bytes(),
@@ -92,9 +103,10 @@ pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool) {
         lines: None,
         eol: (usize::MAX, 0),
         slashes: None,
+        fused: Vec::new(),
     };
     lx.run();
-    (assemble(src, &lx.regions), lx.error)
+    (assemble(src, &lx.regions), lx.error, lx.fused)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -157,6 +169,7 @@ struct Lexer<'a> {
     /// Unescaped `/` positions and line-final `;` positions, found on the
     /// first extended regex.
     slashes: Option<(Vec<usize>, Vec<usize>)>,
+    fused: Vec<Fused>,
 }
 
 fn is_word_start(c: u8) -> bool {
@@ -505,15 +518,22 @@ impl<'a> Lexer<'a> {
     /// other punctuation variables, else `$` alone.
     fn scalar(&mut self, i: usize) -> usize {
         let b = self.b;
+        let named =
+            |k: usize| self.ws(k) > 0 || (b.get(k) == Some(&b':') && b.get(k + 1) == Some(&b':'));
+        if named(i + 1) {
+            let end = self.name_end(i + 1);
+            self.sigiled(i, i + 1, end);
+            return end;
+        }
+        if b.get(i + 1) == Some(&b'#') && self.ws(i + 2) > 0 {
+            // `$#array`.
+            let end = self.name_end(i + 2);
+            self.sigiled(i, i + 2, end);
+            return end;
+        }
         let end = match b.get(i + 1) {
-            Some(&c) if self.ws(i + 1) > 0 || (c == b':' && b.get(i + 2) == Some(&b':')) => {
-                self.name_end(i + 1)
-            }
-            Some(b'#') => match b.get(i + 2) {
-                // `$#array`, `$#{expr}`, `$#$ref`: the `$#` part.
-                Some(_) if self.ws(i + 2) > 0 => self.name_end(i + 2),
-                _ => i + 2,
-            },
+            // `$#{expr}`, `$#$ref`: the `$#` part.
+            Some(b'#') => i + 2,
             Some(b'^')
                 if b.get(i + 2)
                     .is_some_and(|c| c.is_ascii_uppercase() || b"[]^_?\\".contains(c)) =>
@@ -539,10 +559,10 @@ impl<'a> Lexer<'a> {
                 }
             }
             Some(c) if b"&`'+!@/\\,;.<>]0_\"?|~=-:%".contains(c) => i + 2,
-            // `$)` / `$(` (effective / real group id) only where a term
-            // ends (`split " ", $);`, `$) == 0`), so `prototype($) {`
-            // keeps its bracket.
-            Some(b')' | b'(')
+            // `$)` / `$(` (effective / real group id) and `$[` (the array
+            // base) only where a term ends (`split " ", $);`, `$) == 0`,
+            // `$[;`), so `prototype($) {` keeps its bracket.
+            Some(b')' | b'(' | b'[')
                 if {
                     let k = i
                         + 2
@@ -564,6 +584,23 @@ impl<'a> Lexer<'a> {
         self.var_end = end;
         self.value();
         end
+    }
+
+    /// A named variable: each sigil byte in `a..k` is its own token (as the
+    /// shared tokenizer makes them), the name `k..end` is left to it, and
+    /// the whole is recorded for the scanner as one Identifier.
+    fn sigiled(&mut self, a: usize, k: usize, end: usize) {
+        for j in a..k {
+            let c = if b"@%&*".contains(&self.b[j]) {
+                TokenClass::Operator
+            } else {
+                TokenClass::Punctuation
+            };
+            self.push(j, j + 1, c);
+        }
+        self.fused.push((a, end, TokenClass::Identifier));
+        self.var_end = end;
+        self.value();
     }
 
     /// End of a name with `::` package separators from `j`.
@@ -590,9 +627,7 @@ impl<'a> Lexer<'a> {
             .is_some_and(|&c| self.ws(i + 1) > 0 || (c == b':' && b.get(i + 2) == Some(&b':')));
         if name && (always || self.strict()) {
             let end = self.name_end(i + 1);
-            self.push(i, end, TokenClass::Identifier);
-            self.var_end = end;
-            self.value();
+            self.sigiled(i, i + 1, end);
             return end;
         }
         self.op();

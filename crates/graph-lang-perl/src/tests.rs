@@ -108,7 +108,7 @@ fn nesting(spans: &[Span]) -> Vec<usize> {
 /// crossing a symbol boundary, lang_kinds from the closed set.
 fn check(src: &str, ex: &Extraction) {
     let lc = line_cols(src);
-    let (plain, error) = lex::tokenize(src);
+    let (plain, error, _) = lex::tokenize(src);
     assert_eq!(error, ex.has_errors);
     assert_eq!(plain.len(), ex.tokens.len(), "{src:?}");
     for (a, b) in plain.iter().zip(&ex.tokens) {
@@ -308,7 +308,39 @@ fn special_variables() {
         .filter(|t| t.class == TokenClass::Identifier)
         .map(|t| t.text.as_str())
         .collect();
-    assert_eq!(ids, ["$\"", "$'", "$]", "$#x", "$$", "$^W"]);
+    assert_eq!(ids, ["$\"", "$'", "$]", "x", "$$", "$^W"]);
+    // `$[` (the array base) is a variable where a term ends.
+    let s = syms("sub v { my $y = $[; return $y }\nsub w { 1 }\n");
+    assert_eq!(names(&s), ["v", "w"]);
+    assert_eq!(find(&s, "v").3, "sub v { my $y = $[; return $y }");
+}
+
+#[test]
+fn named_variables_are_identifiers() {
+    // A bare name finds its variables: the sigils are their own tokens.
+    let out = run("my $wscalar = $warray[0] + @warray + $#warray + %whash + &wfunc() + $Foo::wq;\n$sub = 1; @if = ();\n");
+    let ids: Vec<&str> = out
+        .tokens
+        .iter()
+        .filter(|t| t.class == TokenClass::Identifier)
+        .map(|t| t.text.as_str())
+        .collect();
+    for name in ["wscalar", "warray", "whash", "wfunc", "wq", "sub", "if"] {
+        assert!(ids.contains(&name), "{name} in {ids:?}");
+    }
+    assert_eq!(ids.iter().filter(|&&t| t == "warray").count(), 3);
+    for sigil in ["$", "@", "%", "&", "#"] {
+        assert!(out.tokens.iter().any(|t| t.text == sigil), "{sigil}");
+    }
+    // `$sub` and `@if` are no keywords, and no sub.
+    assert!(out
+        .tokens
+        .iter()
+        .all(|t| t.class != TokenClass::Keyword || t.text == "my"));
+    let src = "$sub = sub { 1 };\nour $VERSION = '1';\nour $Foo::VERSION = 2;\nsub b {}\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["$VERSION", "$Foo::VERSION", "b"]);
+    assert_eq!(find(&s, "$VERSION").3, "our $VERSION = '1'");
 }
 
 #[test]
@@ -407,6 +439,21 @@ fn regex_after_a_block() {
     ] {
         assert!(literals(div).iter().all(|l| l.len() == 1), "{div}");
     }
+}
+
+#[test]
+fn split_patterns() {
+    // `split //` and `split / *' */` take a regex (the quote is in it).
+    let out =
+        run("sub a { my @c = split //, $_[0]; my @d = split / *' */, $_[0]; }\nsub b { 1 }\n");
+    let lits: Vec<&str> = out
+        .tokens
+        .iter()
+        .filter(|t| t.class == TokenClass::Literal)
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(lits, ["//", "0", "/ *' */", "0", "1"]);
+    assert_eq!(out.symbols.len(), 2);
 }
 
 #[test]

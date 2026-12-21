@@ -125,12 +125,14 @@ impl Extractor for PerlExtractor {
     }
 
     fn extract(&self, source: &str) -> Extraction {
-        let (mut tokens, has_errors) = lex::tokenize(source);
+        let (mut tokens, has_errors, fused) = lex::tokenize(source);
         let symbols = if has_errors {
             Vec::new()
         } else {
-            symbols(&tokens)
+            symbols(&tokens, &fused)
         };
+        // A variable's name (`$sub`, `@if`) is no keyword.
+        let named = sigiled(&tokens, &fused);
         // A word after `->` is a method, one before `=>` or alone in `{}`
         // a hash key.
         mark_keywords(&mut tokens, KEYWORDS, |t, i| {
@@ -141,7 +143,7 @@ impl Extractor for PerlExtractor {
                 .get(i + 2)
                 .is_some_and(|g| t[i + 1].text == "=" && g.text == ">" && adj(&t[i + 1], g));
             let key = i > 0 && t[i - 1].text == "{" && t.get(i + 1).is_some_and(|n| n.text == "}");
-            after_arrow || before_fat || key
+            named[i] || after_arrow || before_fat || key
         });
         Extraction {
             symbols,
@@ -151,10 +153,11 @@ impl Extractor for PerlExtractor {
     }
 }
 
-/// Symbols in Perl tokens (as produced by [`lex::tokenize`]).
-pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
+/// Symbols in Perl tokens and named variables (as produced by
+/// [`lex::tokenize`]).
+pub fn symbols(tokens: &[TokenDecl], fused: &[lex::Fused]) -> Vec<SymbolDecl> {
     let code = code_index(tokens, &[TokenClass::Comment]);
-    let toks: Vec<TokenDecl> = code.iter().map(|&i| tokens[i].clone()).collect();
+    let toks = fuse(tokens, &code, fused);
     let mut s = Scanner {
         closes: close_table(&toks),
         toks: &toks,
@@ -163,6 +166,64 @@ pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
     };
     s.body(0, toks.len(), false);
     s.out
+}
+
+/// For every token, whether it is the name (or suffix) of a named variable:
+/// it starts inside one of `fused`, after its first byte.
+fn sigiled(tokens: &[TokenDecl], fused: &[lex::Fused]) -> Vec<bool> {
+    let mut f = 0;
+    tokens
+        .iter()
+        .map(|t| {
+            let s = t.span.start as usize;
+            while f < fused.len() && fused[f].1 <= s {
+                f += 1;
+            }
+            fused.get(f).is_some_and(|r| r.0 < s)
+        })
+        .collect()
+}
+
+/// The code tokens (`code`) with each named variable in `fused` merged back
+/// into one token of its recorded class (`$x`, `@Foo::x`), so the
+/// scanner reads them whole; its span covers whole output tokens.
+fn fuse(tokens: &[TokenDecl], code: &[usize], fused: &[lex::Fused]) -> Vec<TokenDecl> {
+    let mut out = Vec::with_capacity(code.len());
+    let mut f = 0;
+    let mut k = 0;
+    while k < code.len() {
+        let t = &tokens[code[k]];
+        let s = t.span.start as usize;
+        while f < fused.len() && fused[f].0 < s {
+            f += 1;
+        }
+        match fused.get(f) {
+            Some(&(a, e, class)) if a == s => {
+                let mut j = k + 1;
+                let mut text = t.text.clone();
+                while j < code.len()
+                    && tokens[code[j]].span.end as usize <= e
+                    && tokens[code[j - 1]].span.end == tokens[code[j]].span.start
+                {
+                    text.push_str(&tokens[code[j]].text);
+                    j += 1;
+                }
+                let last = &tokens[code[j - 1]].span;
+                out.push(TokenDecl {
+                    text,
+                    class,
+                    span: span_between(&t.span, last),
+                });
+                f += 1;
+                k = j;
+            }
+            _ => {
+                out.push(t.clone());
+                k += 1;
+            }
+        }
+    }
+    out
 }
 
 struct Scanner<'a> {
