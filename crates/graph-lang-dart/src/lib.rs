@@ -522,11 +522,11 @@ impl Scanner<'_> {
         let Some(close) = self.close_of(k).filter(|&x| x < head_end) else {
             return;
         };
-        let Some(first) = self.skip_annotations(k + 1, close) else {
-            return;
-        };
+        // The span starts at the parameter's first token, annotations
+        // included, as for every other declaration.
+        let first = k + 1;
         let n = close - 1;
-        if first < close && n > k && self.is_ident(n) {
+        if n > k && self.is_ident(n) {
             let name = self.text(n).to_string();
             self.push(name, SymbolKind::Variable, "field", first, n);
         }

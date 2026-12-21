@@ -447,6 +447,13 @@ fn operators_and_top_level_statements() {
     // Statements at file level (scripts, main.swift) declare nothing.
     let s = syms("guard let x = y else { fatalError() }\nif let a = b { let c = 1 } else if d { let e = 2 } else { let f = 3 }\nfor i in 0..<3 { let g = i }\nwhile true { break }\nrepeat { let h = 1 } while false\ndo { try f() } catch { let k = 1 }\ndefer { let m = 1 }\nswitch v { case .a: let q = 1\ndefault: break }\nguard let w = v,\n      let u = t\nelse { exit(1) }\nlet z = 1");
     assert_eq!(names(&s), ["z"]);
+    // A statement without a block ends at its line; `catch let` binds no
+    // symbol.
+    assert_eq!(names(&syms("repeat { } while x\nlet z = 1")), ["z"]);
+    assert_eq!(
+        names(&syms("do { try f() } catch let error as E { }\nlet z = 1")),
+        ["z"]
+    );
     // `#if` is a directive, not a statement.
     let s = syms("#if os(iOS)\n    func ios() {}\n#endif\nlet z = 1");
     assert_eq!(names(&s), ["ios", "z"]);

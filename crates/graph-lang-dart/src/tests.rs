@@ -431,6 +431,7 @@ fn enums_extensions_and_typedefs() {
     let s = syms("extension type E<T>(List<T> items) {}\nextension type F._(@a int raw) {}\nextension type G() {}");
     assert_eq!(names(&s), ["E", "items", "F", "raw", "G"]);
     assert_eq!(find(&s, "items").3, "List<T> items");
+    assert_eq!(find(&s, "raw").3, "@a int raw");
 }
 
 #[test]
