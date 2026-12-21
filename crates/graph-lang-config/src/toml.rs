@@ -148,7 +148,7 @@ fn statements(src: &str, out: &mut Out, code: &[usize]) {
             let header = (closed && k > inner).then(|| s.slice(src, inner, k - 1));
             let lk = if array { "array_table" } else { "table" };
             out.close_at(table, (c > 0).then(|| code[c - 1]));
-            table = header.and_then(|h| out.open(unquote(h), SymbolKind::Module, lk, code[c]));
+            table = header.and_then(|h| out.open(unquote(h), SymbolKind::Module, lk, code[c], 1));
         } else {
             let mut k = c;
             while s.on_line(k) && s.text(k) != "=" {
@@ -156,7 +156,8 @@ fn statements(src: &str, out: &mut Out, code: &[usize]) {
             }
             if s.on_line(k) && k > c {
                 let name = s.slice(src, c, k - 1);
-                let slot = out.open(unquote(name), SymbolKind::Variable, "key", code[c]);
+                let level = if table.is_some() { 2 } else { 1 };
+                let slot = out.open(unquote(name), SymbolKind::Variable, "key", code[c], level);
                 out.close_at(slot, Some(code[end]));
             }
         }

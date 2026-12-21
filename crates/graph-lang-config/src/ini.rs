@@ -72,7 +72,7 @@ pub(crate) fn extract(src: &str) -> Extraction {
             out.close(section);
             let first = out.tokens.len();
             out.chunk(c, r + 1, PLAIN);
-            section = out.open(&src[c + 1..r], SymbolKind::Module, "section", first);
+            section = out.open(&src[c + 1..r], SymbolKind::Module, "section", first, 1);
             rest(&mut out, b, r + 1, le);
         } else {
             let first = out.tokens.len();
@@ -81,7 +81,8 @@ pub(crate) fn extract(src: &str) -> Extraction {
             // directives of HAProxy and similar `.cfg` files.
             let may_key = indent == 0 || seen_header;
             if let Some(s) = separator(b, c, le).filter(|&s| may_key && plain_key(&b[c..s])) {
-                let slot = out.open(&src[c..s], SymbolKind::Variable, "key", first);
+                let level = if seen_header { 2 } else { 1 };
+                let slot = out.open(&src[c..s], SymbolKind::Variable, "key", first, level);
                 key = Some((slot, indent));
             }
         }

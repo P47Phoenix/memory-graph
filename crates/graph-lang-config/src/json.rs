@@ -7,7 +7,7 @@
 //! (before the `,` or the closing brace). Comments (`//`, `/* */`) and
 //! trailing commas are accepted, so `tsconfig.json` and other JSON with
 //! comments get symbols too.
-use crate::{cap, JSON5_TOKENIZER, MAX_DEPTH, MAX_SYMBOLS};
+use crate::{cap, within_caps, JSON5_TOKENIZER, MAX_DEPTH, MAX_SYMBOLS};
 use graph_core::scan::{code_close_table, code_index, span_between};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions};
 use graph_core::{Extraction, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -153,7 +153,7 @@ impl Scanner<'_> {
 
     fn members(&mut self, lo: usize, hi: usize, level: usize) {
         let mut c = lo;
-        while c < hi && self.out.len() < MAX_SYMBOLS {
+        while c < hi && within_caps(level, self.out.len()) {
             // The member's extent: up to the next `,` at this level.
             let mut e = c;
             let mut last = None;

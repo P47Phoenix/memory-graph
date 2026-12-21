@@ -680,6 +680,23 @@ fn ini_haproxy_and_tcl_cfg_give_no_symbols() {
     assert!(syms(&IniExtractor, "[x] y\n").is_empty());
 }
 
+/// Each INI rule on its own (mutation tests): one-word keys rejected only
+/// by their characters, a `[` inside a header, an indented key before any
+/// header.
+#[test]
+fn ini_rules_each_reject() {
+    for key in [
+        "a/b", "a:b", "a&b", "x$y", "a[b", "a]b", "a(b", "a*b", "a<b", "a\"b", "a;b",
+    ] {
+        let src = format!("[s]\n{key} = 1\nok = 2\n");
+        assert_eq!(names(&syms(&IniExtractor, &src)), ["s", "ok"], "{key}");
+    }
+    assert!(syms(&IniExtractor, "[a[b]\n").is_empty());
+    assert_eq!(names(&syms(&IniExtractor, "[a[b]\nk = 1\n")), ["k"]);
+    assert!(syms(&IniExtractor, "    k = v\n").is_empty());
+    assert_eq!(names(&syms(&IniExtractor, "[s]\n    k = v\n")), ["s", "k"]);
+}
+
 #[test]
 fn ini_odd_input_degrades() {
     for src in [
@@ -707,22 +724,17 @@ fn ini_odd_input_degrades() {
 
 #[test]
 fn symbol_cap_per_file() {
-    let yaml: String = (0..MAX_SYMBOLS + 100)
-        .map(|i| format!("k{i}: v\n"))
-        .collect();
+    // A 6,000-key flat file stops at MAX_SYMBOLS (5,000).
+    let yaml: String = (0..6_000).map(|i| format!("k{i}: v\n")).collect();
     let json = format!(
         "{{{}}}",
-        (0..MAX_SYMBOLS + 100)
+        (0..6_000)
             .map(|i| format!("\"k{i}\": 1"))
             .collect::<Vec<_>>()
             .join(",")
     );
-    let toml: String = (0..MAX_SYMBOLS + 100)
-        .map(|i| format!("k{i} = 1\n"))
-        .collect();
-    let ini: String = (0..MAX_SYMBOLS + 100)
-        .map(|i| format!("k{i} = 1\n"))
-        .collect();
+    let toml: String = (0..6_000).map(|i| format!("k{i} = 1\n")).collect();
+    let ini: String = (0..6_000).map(|i| format!("k{i} = 1\n")).collect();
     for (ex, src) in [
         (&YamlExtractor as &dyn Extractor, &yaml),
         (&JsonExtractor, &json),
@@ -732,6 +744,66 @@ fn symbol_cap_per_file() {
         let out = ex.extract(src);
         assert_eq!(out.symbols.len(), MAX_SYMBOLS, "{}", ex.language());
         assert!(out.tokens.len() > MAX_SYMBOLS * 2);
+    }
+}
+
+/// Levels 1 and 2 are kept up to MAX_SYMBOLS; level 3 only while the file
+/// has fewer than MAX_DEEP_SYMBOLS symbols, in document order.
+#[test]
+fn depth_aware_caps() {
+    assert_eq!(MAX_SYMBOLS, 5_000);
+    assert_eq!(MAX_DEEP_SYMBOLS, 2_000);
+    // 3,000 top-level keys: all kept (more than MAX_DEEP_SYMBOLS).
+    let flat: String = (0..3_000).map(|i| format!("k{i}: v\n")).collect();
+    assert_eq!(YamlExtractor.extract(&flat).symbols.len(), 3_000);
+    // 100 top-level keys, each with one level-2 key holding 100 level-3
+    // keys: every level 1 and 2 key is kept, level 3 stops at the budget.
+    let mut yaml = String::new();
+    let mut json = Vec::new();
+    for i in 0..100 {
+        yaml.push_str(&format!("t{i}:\n  m:\n"));
+        let mut inner = Vec::new();
+        for j in 0..100 {
+            yaml.push_str(&format!("    d{j}: 1\n"));
+            inner.push(format!("\"d{j}\": 1"));
+        }
+        json.push(format!("\"t{i}\": {{\"m\": {{{}}}}}", inner.join(", ")));
+    }
+    let json = format!("{{{}}}", json.join(", "));
+    for (ex, src) in [
+        (&YamlExtractor as &dyn Extractor, &yaml),
+        (&JsonExtractor, &json),
+    ] {
+        let out = ex.extract(src);
+        check(src, &out);
+        let shallow = out
+            .symbols
+            .iter()
+            .filter(|s| !s.name.starts_with('d'))
+            .count();
+        assert_eq!(shallow, 200, "{}", ex.language());
+        let deep: Vec<&SymbolDecl> = out
+            .symbols
+            .iter()
+            .filter(|s| s.name.starts_with('d'))
+            .collect();
+        assert!(
+            !deep.is_empty() && deep.len() < 2_000,
+            "{}: {}",
+            ex.language(),
+            deep.len()
+        );
+        // The budget ends level 3 for good: no deep key after the last one.
+        let last_deep = deep.last().unwrap().span.start;
+        let count_before = out
+            .symbols
+            .iter()
+            .filter(|s| s.span.start <= last_deep)
+            .count();
+        assert_eq!(count_before, MAX_DEEP_SYMBOLS, "{}", ex.language());
+        assert!(out.symbols.iter().any(|s| s.name == "t99"));
+        // Deterministic.
+        assert_eq!(ex.extract(src).symbols, out.symbols);
     }
 }
 

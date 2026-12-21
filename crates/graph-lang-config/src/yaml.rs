@@ -227,7 +227,8 @@ impl Yaml<'_> {
                     && depth <= MAX_DEPTH
                     && !(name.trim() == "<<" && !quoted)
                 {
-                    self.out.open(name, SymbolKind::Variable, "key", first)
+                    self.out
+                        .open(name, SymbolKind::Variable, "key", first, depth)
                 } else {
                     None
                 };

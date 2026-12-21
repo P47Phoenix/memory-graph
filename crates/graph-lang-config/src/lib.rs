@@ -45,9 +45,15 @@
 //! in an Ansible playbook (a top-level sequence of plays) each play's
 //! `hosts` and `tasks` are level 2. TOML and INI have two levels (table or
 //! section, then key); inline tables, arrays and dotted keys are not
-//! expanded. At most [`MAX_SYMBOLS`] symbols per file (later ones are
-//! dropped; tokens are complete), and names are cut to [`MAX_NAME_CHARS`]
-//! characters, so a large data file stays bounded.
+//! expanded.
+//!
+//! Caps, so a large data file stays bounded while config files keep every
+//! symbol: level 1 and 2 symbols (YAML / JSON keys at depth 1-2, TOML and
+//! INI tables, sections and keys) are kept up to [`MAX_SYMBOLS`] per file;
+//! a level 3 key is kept only while the file has fewer than
+//! [`MAX_DEEP_SYMBOLS`] symbols so far, in document order. Later symbols are
+//! dropped (a dropped key's tokens stay inside its parent; tokens are
+//! complete). Names are cut to [`MAX_NAME_CHARS`] characters.
 //!
 //! Tokens: JSON keeps the shared default tokenizer's tokens for the whole
 //! file, exactly what `.json` files had before; JSON5 uses it with `'...'`
@@ -98,12 +104,21 @@ pub struct IniExtractor;
 /// Deepest YAML / JSON key level that is a symbol (a top-level key is 1).
 pub const MAX_DEPTH: usize = 3;
 
-/// Most symbols kept per file. Config files have far fewer (the largest
-/// config file in the #432 sweep, a CI workflow, had 273; the most in any
-/// file under 50 KB was 767, an npm test fixture); data files such as
-/// npm registry mocks and `package-lock.json` would otherwise add thousands
-/// of `version` / `integrity` keys each and slow indexing down.
-pub const MAX_SYMBOLS: usize = 1_000;
+/// Most symbols kept per file (any level). Large real config files stay
+/// below it: a Helm `values.yaml` of 6,500 lines has about 1,250 symbols, an
+/// OpenStack `parameters.yaml` about 1,600.
+pub const MAX_SYMBOLS: usize = 5_000;
+
+/// Level 3 keys are kept only while a file has fewer symbols than this.
+/// Data files (npm registry mocks, `package-lock.json`) repeat thousands of
+/// level 3 keys such as `version` and `integrity`; their level 1 and 2 keys
+/// are still kept, up to [`MAX_SYMBOLS`].
+pub const MAX_DEEP_SYMBOLS: usize = 2_000;
+
+/// Whether a symbol at `level` may be added to a file holding `count`.
+pub(crate) fn within_caps(level: usize, count: usize) -> bool {
+    count < MAX_SYMBOLS && (level < 3 || count < MAX_DEEP_SYMBOLS)
+}
 
 /// Longest symbol name kept, in characters.
 pub const MAX_NAME_CHARS: usize = 256;
@@ -388,17 +403,19 @@ impl<'a> Out<'a> {
         });
     }
 
-    /// Opens a symbol starting at token `first` (which must exist). `None`
-    /// when the name is empty or the per-file cap is reached.
+    /// Opens a symbol at `level` starting at token `first` (which must
+    /// exist). `None` when the name is empty or [`within_caps`] says no.
     pub fn open(
         &mut self,
         name: &str,
         kind: SymbolKind,
         lang_kind: &'static str,
         first: usize,
+        level: usize,
     ) -> Option<usize> {
         let name = cap(name);
-        if name.is_empty() || first >= self.tokens.len() || self.pending.len() >= MAX_SYMBOLS {
+        if name.is_empty() || first >= self.tokens.len() || !within_caps(level, self.pending.len())
+        {
             return None;
         }
         self.pending.push(Pending {
