@@ -226,10 +226,16 @@ fn fixture() {
     assert_eq!(find(&s, "radius").3, "val radius: Double");
     assert_eq!(find(&s, "label").3, "private var label: String = \"c\"");
     let circle = s.iter().find(|x| x.2 == "constructor").unwrap();
-    assert_eq!(circle.3, "constructor(diameter: Int) : this(diameter / 2.0)");
+    assert_eq!(
+        circle.3,
+        "constructor(diameter: Int) : this(diameter / 2.0)"
+    );
     assert_eq!(find(&s, "UNIT").3, "const val UNIT = 1.0");
     let rect = &find(&s, "Rect").3;
-    assert!(rect.starts_with("class Rect @Inject constructor(\n"), "{rect}");
+    assert!(
+        rect.starts_with("class Rect @Inject constructor(\n"),
+        "{rect}"
+    );
     assert_eq!(find(&s, "RED").3, "RED(0xFF0000)");
     let green = &find(&s, "GREEN").3;
     assert!(green.starts_with("GREEN(0x00FF00) {") && green.ends_with('}'));
@@ -243,10 +249,15 @@ fn fixture() {
     assert_eq!(owner_of(SHAPES, "describe"), None);
     let all = &find(&s, "area of all").3;
     assert!(all.starts_with("fun `area of all`(") && all.ends_with('}'));
-    assert_eq!(find(&s, "Meters").3, "@JvmInline\nvalue class Meters(val value: Double)");
+    assert_eq!(
+        find(&s, "Meters").3,
+        "@JvmInline\nvalue class Meters(val value: Double)"
+    );
     // The package spans the rest of the file; the file annotation is not in it.
     let pkg = &s[0].3;
-    assert!(pkg.starts_with("package com.example.shapes\n") && SHAPES.ends_with(&format!("{pkg}\n")));
+    assert!(
+        pkg.starts_with("package com.example.shapes\n") && SHAPES.ends_with(&format!("{pkg}\n"))
+    );
 }
 
 #[test]
@@ -260,13 +271,19 @@ fn tokens_of_strings_comments_and_names() {
             .collect::<Vec<_>>()
     };
     use TokenClass::*;
-    assert_eq!(class("/** A shape. /* nested */ still a comment { */"), [Comment]);
+    assert_eq!(
+        class("/** A shape. /* nested */ still a comment { */"),
+        [Comment]
+    );
     assert_eq!(
         class("\"${this::class.simpleName} with area ${\"%.2f\".format(area)}\""),
         [Literal]
     );
     assert_eq!(class("\"negative ${'$'}w: ${w}\""), [Literal]);
-    assert_eq!(class("\"\"\"{ \"a\": \"${shapes.size}\" }\"\"\""), [Literal]);
+    assert_eq!(
+        class("\"\"\"{ \"a\": \"${shapes.size}\" }\"\"\""),
+        [Literal]
+    );
     assert_eq!(class("`area of all`"), [Identifier]);
     assert!(class("class").iter().all(|c| *c == Keyword));
     assert!(class("fun").iter().all(|c| *c == Keyword));
@@ -280,7 +297,10 @@ fn tokens_of_strings_comments_and_names() {
         .map(|t| t.text.as_str())
         .collect();
     assert_eq!(lits, ["'\"'", "'{'", "'\\''", "'\\u0041'", "'é'"]);
-    assert_eq!(names(&syms("val a = '\"'; val b = '{'\nfun f() {}")), ["a", "b", "f"]);
+    assert_eq!(
+        names(&syms("val a = '\"'; val b = '{'\nfun f() {}")),
+        ["a", "b", "f"]
+    );
 }
 
 /// The shared tokenizer splits these forms (which is why the crate lexes
@@ -310,6 +330,21 @@ fn templates_and_raw_strings() {
     let s = syms("val a = \"\"\"C:\\\"\"\"\nval b = \"\"\"x\"\"\"\"\"\nval c = 1");
     assert_eq!(names(&s), ["a", "b", "c"]);
     assert_eq!(find(&s, "b").3, "val b = \"\"\"x\"\"\"\"\"");
+    let lits = |src: &str| -> Vec<String> {
+        lex::tokenize(src)
+            .0
+            .into_iter()
+            .filter(|t| t.class == TokenClass::Literal)
+            .map(|t| t.text)
+            .collect()
+    };
+    assert_eq!(lits("val b = \"\"\"x\"\"\"\"\""), ["\"\"\"x\"\"\"\"\""]);
+    // An unterminated one-line string ends at its line break.
+    assert_eq!(lits("val a = \"open\nval b = \"x\""), ["\"open", "\"x\""]);
+    // In a multi-dollar string, `${` with fewer dollars is text, even
+    // holding a quote.
+    let s = syms("val a = $$\"\"\"${ \" \"\"\"\nval b = 1");
+    assert_eq!(names(&s), ["a", "b"]);
     // Multi-dollar strings: `${` is text, `$${` a template.
     let s = syms("val a = $$\"\"\"{ \"$schema\": \"${x}\" $${ \"}\" } }\"\"\"\nval b = 2");
     assert_eq!(names(&s), ["a", "b"]);
@@ -359,7 +394,17 @@ fn class_forms() {
     let s = syms("class A { companion object Factory : F<A> { fun create() = A() } }\nclass B { companion object : F<B> }\nclass C { class D { object E { val x = 1 } } }");
     assert_eq!(
         names(&s),
-        ["A", "Factory", "create", "B", "Companion", "C", "D", "E", "x"]
+        [
+            "A",
+            "Factory",
+            "create",
+            "B",
+            "Companion",
+            "C",
+            "D",
+            "E",
+            "x"
+        ]
     );
     // Secondary constructors are named by their class; `init` is skipped.
     let s = syms("class A {\n    init { val no = 1 }\n    constructor(a: Int) : this() { val no2 = 2 }\n    @Inject internal constructor()\n}");
@@ -400,7 +445,9 @@ fn functions_and_properties() {
     assert_eq!(find(&s, "g").3, "val String.g: Int\n    get() = length");
     assert_eq!(find(&s, "H").1, Constant);
     // Anonymous functions and lambdas are not symbols.
-    assert!(syms("val a = fun(x: Int) = x\nfun (x: Int) {}").iter().all(|x| x.0 == "a"));
+    assert!(syms("val a = fun(x: Int) = x\nfun (x: Int) {}")
+        .iter()
+        .all(|x| x.0 == "a"));
     // Expression bodies spanning lines; a body brace on the next line.
     let s = syms("fun f(): Int =\n    1 +\n        2\nfun g()\n{\n}\nfun h() = 3");
     assert_eq!(names(&s), ["f", "g", "h"]);
@@ -412,14 +459,25 @@ fn functions_and_properties() {
 fn annotations_and_modifiers() {
     let s = syms("@file:Suppress(\"x\")\n@Target(AnnotationTarget.CLASS)\n@Retention(AnnotationRetention.SOURCE)\nannotation class A\n@get:Rule val r = 1\n@field:[Inject Named(\"x\")] var f: F? = null\n@a.b.C<Int>(1) fun g() {}\n@[A B] class D\npublic open override suspend fun e() {}");
     assert_eq!(names(&s), ["A", "r", "f", "g", "D", "e"]);
-    assert!(find(&s, "A").3.starts_with("@Target(AnnotationTarget.CLASS)\n"));
+    assert!(find(&s, "A")
+        .3
+        .starts_with("@Target(AnnotationTarget.CLASS)\n"));
     assert_eq!(find(&s, "r").3, "@get:Rule val r = 1");
     // Soft keywords used as names.
     let s = syms("val data = 1\nval value = 2\nfun open() {}\nval enum = 3\nclass X { val inner = 4; fun sealed() {} }");
-    assert_eq!(names(&s), ["data", "value", "open", "enum", "X", "inner", "sealed"]);
+    assert_eq!(
+        names(&s),
+        ["data", "value", "open", "enum", "X", "inner", "sealed"]
+    );
     // Members and class literals are not declarations.
     let s = syms("val k = Foo::class\nval j = x.`class`\nfun f() = a.fun");
     assert_eq!(names(&s), ["k", "j", "f"]);
+    let s = syms("Foo::class.isData\n          fun f() {}");
+    assert_eq!(names(&s), ["f"]);
+    // A context receiver is part of the declaration.
+    let s = syms("context(Logger) fun a() {}\ncontext(db: Db)\nval b: Int get() = 1");
+    assert_eq!(find(&s, "a").3, "context(Logger) fun a() {}");
+    assert_eq!(find(&s, "b").3, "context(db: Db)\nval b: Int get() = 1");
 }
 
 /// Newer and unusual syntax keeps the file's other symbols.
@@ -456,10 +514,35 @@ fn enum_forms() {
     let s = syms("enum class E { A, B, C }\nenum class F { X, Y; fun f() {} }\nenum class G { @Deprecated(\"x\") A { override fun g() = 1 }, B(), ; val v = 1 }\nenum class H { ; companion object }\nenum class I(val i: Int) { J(1), K(2),\n}\nenum class L { M\n    fun broken() {} }");
     assert_eq!(
         names(&s),
-        ["E", "A", "B", "C", "F", "X", "Y", "f", "G", "A", "B", "v", "H", "Companion", "I", "i", "J", "K", "L", "M", "broken"]
+        [
+            "E",
+            "A",
+            "B",
+            "C",
+            "F",
+            "X",
+            "Y",
+            "f",
+            "G",
+            "A",
+            "B",
+            "v",
+            "H",
+            "Companion",
+            "I",
+            "i",
+            "J",
+            "K",
+            "L",
+            "M",
+            "broken"
+        ]
     );
     assert_eq!(find(&s, "J").3, "J(1)");
-    let g = s.iter().find(|x| x.0 == "A" && x.3.starts_with('@')).unwrap();
+    let g = s
+        .iter()
+        .find(|x| x.0 == "A" && x.3.starts_with('@'))
+        .unwrap();
     assert_eq!(g.3, "@Deprecated(\"x\") A { override fun g() = 1 }");
 }
 
@@ -470,6 +553,10 @@ fn package_forms() {
     assert!(s[0].3.ends_with("fun f() {}"));
     // A stray `package` inside a class is not a package.
     assert_eq!(names(&syms("class A { package }")), ["A"]);
+    assert_eq!(
+        names(&syms("class A {\n    package x\n    fun f() {}\n}")),
+        ["A", "f"]
+    );
     assert_eq!(names(&syms("package\nfun f() {}")), ["f"]);
 }
 
@@ -505,7 +592,13 @@ fn errors_give_tokens_only() {
 /// are one literal.
 #[test]
 fn template_depth_cap() {
-    let nest = |n: usize| format!("val a = {}x{}\nfun f() {{}}", "\"${".repeat(n), "}\"".repeat(n));
+    let nest = |n: usize| {
+        format!(
+            "val a = {}x{}\nfun f() {{}}",
+            "\"${".repeat(n),
+            "}\"".repeat(n)
+        )
+    };
     assert_eq!(names(&syms(&nest(lex::MAX_TEMPLATE_DEPTH))), ["a", "f"]);
     assert!(errors(&nest(lex::MAX_TEMPLATE_DEPTH + 1)));
     // Very deep nesting finishes on a small stack.
@@ -526,7 +619,12 @@ fn bom_crlf_unicode_and_odd_whitespace() {
     assert_eq!(names(&syms("fun f() {}\rval z = 1\r")), ["f", "z"]);
     assert_eq!(names(&syms("val y = 1\rval z = 1\r")), ["y"]);
     assert_eq!(find(&s, "ä").3, "fun ä() = 1");
-    for src in ["\u{feff}class A", "class\u{feff}A", "class A\u{feff}{}", "fun f() {}\r"] {
+    for src in [
+        "\u{feff}class A",
+        "class\u{feff}A",
+        "class A\u{feff}{}",
+        "fun f() {}\r",
+    ] {
         let s = syms(src);
         assert_eq!(s.len(), 1, "{src:?}");
         assert!(!s[0].3.starts_with('\u{feff}'));
@@ -550,34 +648,103 @@ fn depth_limit() {
 #[test]
 fn pathological_inputs_are_linear() {
     let shapes = [
-        "{", "}", "(", ")", "[", "]", "<", ">", "\"", "\"\"\"", "'", "`", "$", "${", "\"${",
-        "\"\"\"${", "/*", "*/", "/* /* */", "//", "@", "@a ", "@a(", ".", ";", ":", "=",
-        "class ", "class A ", "class A(", "class A<", "class A {", "fun ", "fun f(",
-        "fun <", "fun <T> A<", "val ", "val a.", "private ", "data ", "context(",
-        "enum class E {", "A, ", "object ", "companion object ", "constructor(",
-        "package a.", "\u{a0}", "\r", "é", "\u{feff}",
+        "{",
+        "}",
+        "(",
+        ")",
+        "[",
+        "]",
+        "<",
+        ">",
+        "\"",
+        "\"\"\"",
+        "'",
+        "`",
+        "$",
+        "${",
+        "\"${",
+        "\"\"\"${",
+        "/*",
+        "*/",
+        "/* /* */",
+        "//",
+        "@",
+        "@a ",
+        "@a(",
+        ".",
+        ";",
+        ":",
+        "=",
+        "class ",
+        "class A ",
+        "class A(",
+        "class A<",
+        "class A {",
+        "fun ",
+        "fun f(",
+        "fun <",
+        "fun <T> A<",
+        "val ",
+        "val a.",
+        "private ",
+        "data ",
+        "context(",
+        "enum class E {",
+        "A, ",
+        "object ",
+        "companion object ",
+        "constructor(",
+        "package a.",
+        "\u{a0}",
+        "\r",
+        "é",
+        "\u{feff}",
     ];
     for shape in shapes {
         let src = shape.repeat(1_048_576 / shape.len() + 1);
         let t = std::time::Instant::now();
         KotlinExtractor.extract(&src);
         let took = t.elapsed();
-        assert!(took < std::time::Duration::from_secs(5), "{shape:?}: {took:?}");
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{shape:?}: {took:?}"
+        );
     }
-    let members: String = (0..100_000).map(|i| format!("    fun f{i}() = {i}\n")).collect();
+    let members: String = (0..100_000)
+        .map(|i| format!("    fun f{i}() = {i}\n"))
+        .collect();
     let big_class = format!("class A {{\n{members}}}\n");
     let line = "class A(val a: Int) { fun f() = \"${a}\" } ".repeat(70_000);
-    let nested_templates = format!("val a = {}{}", "\"${ \"${".repeat(100_000), "}\" }\"".repeat(100_000));
+    let nested_templates = format!(
+        "val a = {}{}",
+        "\"${ \"${".repeat(100_000),
+        "}\" }\"".repeat(100_000)
+    );
     let modifiers = format!("{}fun f() {{}}", "private ".repeat(200_000));
     let annotations = format!("{}fun f() {{}}", "@A ".repeat(200_000));
-    let generics = format!("fun {}T{}.f() {{}}", "<".repeat(200_000), ">".repeat(200_000));
-    for src in [big_class, line, nested_templates, modifiers, annotations, generics] {
+    let generics = format!(
+        "fun {}T{}.f() {{}}",
+        "<".repeat(200_000),
+        ">".repeat(200_000)
+    );
+    for src in [
+        big_class,
+        line,
+        nested_templates,
+        modifiers,
+        annotations,
+        generics,
+    ] {
         let t = std::time::Instant::now();
         KotlinExtractor.extract(&src);
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
-    let members: String = (0..100_000).map(|i| format!("    fun f{i}() = {i}\n")).collect();
-    let s = KotlinExtractor.extract(&format!("class A {{\n{members}}}\n")).symbols;
+    let members: String = (0..100_000)
+        .map(|i| format!("    fun f{i}() = {i}\n"))
+        .collect();
+    let s = KotlinExtractor
+        .extract(&format!("class A {{\n{members}}}\n"))
+        .symbols;
     assert_eq!(s.len(), 100_001);
 }
 

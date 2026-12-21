@@ -311,9 +311,8 @@ impl Scanner<'_> {
     fn body_inner(&mut self, lo: usize, hi: usize, ctx: Ctx) {
         let mut c = lo;
         while c < hi {
-            // `x.init`, `.default`, `#if`: a member or directive, not a
-            // declaration.
-            if c > lo && matches!(self.text(c - 1), "." | "#") && self.adjacent(c - 1, c) {
+            // `x.init`, `.default`: a member, not a declaration.
+            if c > lo && self.text(c - 1) == "." && self.adjacent(c - 1, c) {
                 c += 1;
                 continue;
             }

@@ -208,7 +208,9 @@ fn fixture() {
         ]
     );
     let circle = &find(&s, "Circle").3;
-    assert!(circle.starts_with("@available(iOS 15, *)\npublic struct Circle") && circle.ends_with('}'));
+    assert!(
+        circle.starts_with("@available(iOS 15, *)\npublic struct Circle") && circle.ends_with('}')
+    );
     assert_eq!(find(&s, "label").3, "private(set) var label = \"c\"");
     assert_eq!(find(&s, "radius").3, "public let radius: Double");
     let inits: Vec<&S> = s.iter().filter(|x| x.0 == "init").collect();
@@ -218,7 +220,10 @@ fn fixture() {
         "static func == (lhs: Circle, rhs: Circle) -> Bool { lhs.radius == rhs.radius }"
     );
     assert_eq!(find(&s, "w").3, "let w: Double, h: Double");
-    assert_eq!(find(&s, "unit").3, "class func unit() -> Rect { Rect(w: 1, h: 1) }");
+    assert_eq!(
+        find(&s, "unit").3,
+        "class func unit() -> Rect { Rect(w: 1, h: 1) }"
+    );
     let ext = s.iter().find(|x| x.2 == "extension").unwrap();
     assert!(ext.3.starts_with("extension Rect: Shape {") && ext.3.ends_with('}'));
     assert_eq!(find(&s, "red").3, "case red");
@@ -313,6 +318,16 @@ fn strings_and_regexes() {
     // Extended regex literals, single- and multi-line; `#` alone is code.
     let s = syms("let r = #/(\\d+)\"/#\nlet m = #/\n  a { b\n/#\nlet n = #selector(f)\n#warning(\"x\")\nlet z = 1");
     assert_eq!(names(&s), ["r", "m", "n", "z"]);
+    // Parentheses nest inside an interpolation.
+    let (t, error) = lex::tokenize("\"\\(f(a) + \"b\")\"");
+    assert!(!error);
+    assert_eq!(t.len(), 1, "{t:?}");
+    // A one-line `#/` regex without its closer on the line is code.
+    let (t, _) = lex::tokenize("let a = 1 #/ 2\nlet b = c /# d");
+    assert!(
+        t.iter().all(|t| t.span.start_line == t.span.end_line),
+        "{t:?}"
+    );
     // An interpolation may span lines.
     let s = syms("let a = \"\\(list.map {\n  $0.name\n})\"\nlet b = 2");
     assert_eq!(names(&s), ["a", "b"]);
@@ -352,9 +367,16 @@ fn type_forms() {
     let s = syms("struct A {\n    var a: Int\n    #if DEBUG\n        var b: Int\n    #endif\n    var c: Int\n}");
     assert_eq!(names(&s), ["A", "a", "b", "c"]);
     assert_eq!(find(&s, "b").3, "var b: Int");
+    // A directive line ends a declaration whatever its indentation.
+    let s = syms("let x = 1\n    #if DEBUG\n    let y = 2\n    #endif\nlet z = 3");
+    assert_eq!(names(&s), ["x", "y", "z"]);
+    assert_eq!(find(&s, "x").3, "let x = 1");
     // Protocol requirements.
     let s = syms("protocol P {\n    associatedtype T: Hashable = Int\n    var x: Int { get set }\n    static var y: Int { get }\n    init(x: Int)\n    func f() async throws -> T\n    subscript(i: Int) -> T { get }\n    @objc optional func g()\n}");
-    assert_eq!(names(&s), ["P", "T", "x", "y", "init", "f", "subscript", "g"]);
+    assert_eq!(
+        names(&s),
+        ["P", "T", "x", "y", "init", "f", "subscript", "g"]
+    );
 }
 
 #[test]
@@ -378,7 +400,10 @@ fn functions_and_properties() {
             ("m", Function, "macro"),
         ]
     );
-    assert_eq!(find(&s, "f").3, "var f: Int {\n    get { 1 }\n    set { }\n}");
+    assert_eq!(
+        find(&s, "f").3,
+        "var f: Int {\n    get { 1 }\n    set { }\n}"
+    );
     // Local functions and closures are not symbols.
     let s = syms("func f() {\n    func local() {}\n    struct Local {}\n    let x = { (a: Int) in a }\n}\nlet y = { () -> Int in\n    func inner() {}\n    return 1\n}()");
     assert_eq!(names(&s), ["f", "y"]);
@@ -388,6 +413,8 @@ fn functions_and_properties() {
     // Contextual keywords as names; `actor`/`macro` used as identifiers.
     let s = syms("var actor = 1\nlet macro = 2\nfunc open() {}\nactor.run()\nlet z = 1");
     assert_eq!(names(&s), ["actor", "macro", "open", "z"]);
+    let s = syms("actor.run()\n    func f() {}\nmacro = 1\n    func g() {}");
+    assert_eq!(names(&s), ["f", "g"]);
 }
 
 #[test]
@@ -414,14 +441,29 @@ fn imports_and_dollar_names() {
 #[test]
 fn enum_cases() {
     let s = syms("enum E {\n    case a, b(Int), c(x: String = \"(\")\n    case d = 1, e\n    @available(*, deprecated) case f\n    indirect case g(E)\n    case h(\n        Int\n    )\n    func m() { switch self { case .a: break; default: break } }\n}");
-    assert_eq!(names(&s), ["E", "a", "b", "c", "d", "e", "f", "g", "h", "m"]);
+    assert_eq!(
+        names(&s),
+        ["E", "a", "b", "c", "d", "e", "f", "g", "h", "m"]
+    );
     assert_eq!(find(&s, "a").3, "case a");
     assert_eq!(find(&s, "b").3, "b(Int)");
     assert_eq!(find(&s, "c").3, "c(x: String = \"(\")");
     assert_eq!(find(&s, "f").3, "@available(*, deprecated) case f");
     assert_eq!(find(&s, "h").3, "case h(\n        Int\n    )");
-    // `case` at file level (a top-level `switch` in a script) is not one.
-    assert_eq!(names(&syms("switch x {\ncase .a: break\ndefault: break\n}\nlet z = 1")), ["z"]);
+    // `case` at file level (a top-level `switch` or `guard case` in a
+    // script) is not one.
+    assert_eq!(
+        names(&syms(
+            "switch x {\ncase .a: break\ndefault: break\n}\nlet z = 1"
+        )),
+        ["z"]
+    );
+    assert_eq!(
+        names(&syms(
+            "guard case let .some(v) = opt else { fatalError() }\nlet z = 1"
+        )),
+        ["z"]
+    );
 }
 
 /// Newer and unusual syntax keeps the file's other symbols.
@@ -454,7 +496,11 @@ fn newer_syntax_keeps_symbols() {
     // An `#if` that splits an opening brace (not valid Swift, but seen in
     // the wild) keeps the symbols the scanner can still find.
     let s = syms("#if os(iOS)\nextension A: UIView {\n#else\nextension A: NSView {\n#endif\n    func f() {}\n}\nstruct Z {}");
-    assert!(names(&s).contains(&"f") && names(&s).contains(&"Z"), "{:?}", names(&s));
+    assert!(
+        names(&s).contains(&"f") && names(&s).contains(&"Z"),
+        "{:?}",
+        names(&s)
+    );
 }
 
 #[test]
@@ -487,8 +533,17 @@ fn errors_give_tokens_only() {
 /// it they are one literal.
 #[test]
 fn interpolation_depth_cap() {
-    let nest = |n: usize| format!("let a = {}x{}\nfunc f() {{}}", "\"\\(".repeat(n), ")\"".repeat(n));
-    assert_eq!(names(&syms(&nest(lex::MAX_INTERPOLATION_DEPTH))), ["a", "f"]);
+    let nest = |n: usize| {
+        format!(
+            "let a = {}x{}\nfunc f() {{}}",
+            "\"\\(".repeat(n),
+            ")\"".repeat(n)
+        )
+    };
+    assert_eq!(
+        names(&syms(&nest(lex::MAX_INTERPOLATION_DEPTH))),
+        ["a", "f"]
+    );
     assert!(errors(&nest(lex::MAX_INTERPOLATION_DEPTH + 1)));
     let deep = nest(300_000);
     let h = std::thread::Builder::new()
@@ -506,7 +561,12 @@ fn bom_crlf_unicode_and_odd_whitespace() {
     assert_eq!(find(&s, "ä").3, "func ä() {}");
     assert_eq!(names(&syms("func f() {}\rlet z = 1\r")), ["f", "z"]);
     assert_eq!(names(&syms("let y = 1\rlet z = 1\r")), ["y"]);
-    for src in ["\u{feff}class A", "class\u{feff}A", "class A\u{feff}{}", "func f() {}\r"] {
+    for src in [
+        "\u{feff}class A",
+        "class\u{feff}A",
+        "class A\u{feff}{}",
+        "func f() {}\r",
+    ] {
         let s = syms(src);
         assert_eq!(s.len(), 1, "{src:?}");
         assert!(!s[0].3.starts_with('\u{feff}'));
@@ -530,21 +590,75 @@ fn depth_limit() {
 #[test]
 fn pathological_inputs_are_linear() {
     let shapes = [
-        "{", "}", "(", ")", "[", "]", "<", ">", "\"", "\"\"\"", "#", "#\"", "\"#", "#/", "#/a",
-        "/#", "`", "\\(", "\"\\(", "\"\"\"\\(", "/*", "*/", "/* /* */", "//", "@", "@a ",
-        "@a(", ".", ";", ":", "=", "class ", "class A ", "class A {", "struct A<", "func ",
-        "func f(", "func <", "var ", "let a = ", "private ", "class func ", "case ", "case a, ",
-        "extension A.", "#if X\n", "enum E {", "init(", "\u{a0}", "\r", "é", "\u{feff}",
+        "{",
+        "}",
+        "(",
+        ")",
+        "[",
+        "]",
+        "<",
+        ">",
+        "\"",
+        "\"\"\"",
+        "#",
+        "#\"",
+        "\"#",
+        "#/",
+        "#/a",
+        "/#",
+        "`",
+        "\\(",
+        "\"\\(",
+        "\"\"\"\\(",
+        "/*",
+        "*/",
+        "/* /* */",
+        "//",
+        "@",
+        "@a ",
+        "@a(",
+        ".",
+        ";",
+        ":",
+        "=",
+        "class ",
+        "class A ",
+        "class A {",
+        "struct A<",
+        "func ",
+        "func f(",
+        "func <",
+        "var ",
+        "let a = ",
+        "private ",
+        "class func ",
+        "case ",
+        "case a, ",
+        "extension A.",
+        "#if X\n",
+        "enum E {",
+        "init(",
+        "\u{a0}",
+        "\r",
+        "é",
+        "\u{feff}",
     ];
     for shape in shapes {
         let src = shape.repeat(1_048_576 / shape.len() + 1);
         let t = std::time::Instant::now();
         SwiftExtractor.extract(&src);
         let took = t.elapsed();
-        assert!(took < std::time::Duration::from_secs(5), "{shape:?}: {took:?}");
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{shape:?}: {took:?}"
+        );
     }
     let line = "struct A { let a: Int; func f() -> String { \"\\(a)\" } } ".repeat(70_000);
-    let nested = format!("let a = {}{}", "\"\\( \"\\(".repeat(100_000), ")\" )\"".repeat(100_000));
+    let nested = format!(
+        "let a = {}{}",
+        "\"\\( \"\\(".repeat(100_000),
+        ")\" )\"".repeat(100_000)
+    );
     let modifiers = format!("{}func f() {{}}", "public ".repeat(200_000));
     let attributes = format!("{}func f() {{}}", "@A ".repeat(200_000));
     let cases = format!("enum E {{ case {} }}", "a, ".repeat(200_000));
@@ -553,8 +667,12 @@ fn pathological_inputs_are_linear() {
         SwiftExtractor.extract(&src);
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
-    let members: String = (0..100_000).map(|i| format!("    func f{i}() {{}}\n")).collect();
-    let s = SwiftExtractor.extract(&format!("struct A {{\n{members}}}\n")).symbols;
+    let members: String = (0..100_000)
+        .map(|i| format!("    func f{i}() {{}}\n"))
+        .collect();
+    let s = SwiftExtractor
+        .extract(&format!("struct A {{\n{members}}}\n"))
+        .symbols;
     assert_eq!(s.len(), 100_001);
 }
 

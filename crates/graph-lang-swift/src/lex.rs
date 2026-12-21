@@ -175,7 +175,8 @@ fn ident_byte(c: u8) -> bool {
 
 /// Whether `b[j..]` starts with `n` `#`.
 fn hashes(b: &[u8], j: usize, n: usize) -> bool {
-    b.get(j..j + n).is_some_and(|h| h.iter().all(|&c| c == b'#'))
+    b.get(j..j + n)
+        .is_some_and(|h| h.iter().all(|&c| c == b'#'))
 }
 
 impl Lexer<'_> {

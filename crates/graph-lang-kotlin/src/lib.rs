@@ -639,7 +639,7 @@ impl Scanner<'_> {
         let mut default = false;
         while p < close {
             match self.text(p) {
-                "," if angle == 0 || default => return p,
+                "," if angle == 0 => return p,
                 "=" => default = true,
                 "<" if !default => angle += 1,
                 ">" if !default && !(self.text(p - 1) == "-" && self.adjacent(p - 1, p)) => {

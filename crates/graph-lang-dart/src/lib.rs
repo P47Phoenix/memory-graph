@@ -75,8 +75,8 @@ pub const LANG_KINDS: &[&str] = &[
 const KEYWORDS: &[&str] = &[
     "assert", "break", "case", "catch", "class", "const", "continue", "default", "do", "else",
     "enum", "extends", "false", "final", "finally", "for", "if", "in", "is", "new", "null",
-    "rethrow", "return", "super", "switch", "this", "throw", "true", "try", "var", "void",
-    "while", "with",
+    "rethrow", "return", "super", "switch", "this", "throw", "true", "try", "var", "void", "while",
+    "with",
 ];
 
 impl Extractor for DartExtractor {
@@ -660,7 +660,11 @@ impl Scanner<'_> {
             return;
         }
         let n = name_end - 1;
-        if n < m || !self.is_ident(n) || (n == m && modifiers == 0) || KEYWORDS.contains(&self.text(n)) {
+        if n < m
+            || !self.is_ident(n)
+            || (n == m && modifiers == 0)
+            || KEYWORDS.contains(&self.text(n))
+        {
             return;
         }
         let (kind, lang) = match (is_const, in_type) {

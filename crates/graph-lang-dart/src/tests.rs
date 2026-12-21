@@ -228,17 +228,33 @@ fn fixture() {
         find(&s, "Circle.fromJson").3,
         "factory Circle.fromJson(Map<String, dynamic> json) => _$CircleFromJson(json);"
     );
-    assert_eq!(find(&s, "label").3, "set label(String value) => _label = value;");
-    assert!(find(&s, "==").3.starts_with("bool operator ==(Object other) =>"));
-    let rect_ctor = s.iter().find(|x| x.0 == "Rect" && x.2 == "constructor").unwrap();
-    assert!(rect_ctor.3.starts_with("Rect(this.w, this.h) : assert(w >= 0)") && rect_ctor.3.ends_with('}'));
+    assert_eq!(
+        find(&s, "label").3,
+        "set label(String value) => _label = value;"
+    );
+    assert!(find(&s, "==")
+        .3
+        .starts_with("bool operator ==(Object other) =>"));
+    let rect_ctor = s
+        .iter()
+        .find(|x| x.0 == "Rect" && x.2 == "constructor")
+        .unwrap();
+    assert!(
+        rect_ctor
+            .3
+            .starts_with("Rect(this.w, this.h) : assert(w >= 0)")
+            && rect_ctor.3.ends_with('}')
+    );
     assert_eq!(find(&s, "w").3, "final double w, h;");
     assert_eq!(find(&s, "onTap").3, "void Function(Rect)? onTap;");
     assert_eq!(find(&s, "red").3, "red(0xFF0000)");
     assert_eq!(find(&s, "blue").3, "blue(0x0000FF)");
     assert_eq!(find(&s, "Json").3, "typedef Json = Map<String, dynamic>;");
     assert_eq!(find(&s, "Callback").3, "typedef void Callback(int code);");
-    assert_eq!(find(&s, "defaultName").3, "const defaultName = r'C:\\shapes\\';");
+    assert_eq!(
+        find(&s, "defaultName").3,
+        "const defaultName = r'C:\\shapes\\';"
+    );
     let main = &find(&s, "main").3;
     assert!(main.starts_with("void main() {") && main.ends_with('}'));
     assert_eq!(find(&s, "origin").3, "(int, int) get origin => (0, 0);");
@@ -255,7 +271,10 @@ fn tokens_of_strings_comments_and_names() {
             .collect::<Vec<_>>()
     };
     use TokenClass::*;
-    assert_eq!(class("/// A shape. /* nested */ still a comment { */"), [Comment]);
+    assert_eq!(
+        class("/// A shape. /* nested */ still a comment { */"),
+        [Comment]
+    );
     assert_eq!(class("\"Circle ${'r=${radius}'}\""), [Literal]);
     assert_eq!(class("r'C:\\shapes\\'"), [Literal]);
     assert_eq!(class("'''\n${registry.length} shapes\n'''"), [Literal]);
@@ -367,16 +386,32 @@ fn class_forms() {
     // Initializer lists with map literals and closures; a body after them.
     let s = syms("class A {\n  A() : m = {}, f = (() => 1), g = {'a': 1} {\n    init();\n  }\n  void after() {}\n}");
     assert_eq!(names(&s), ["A", "A", "after"]);
+    assert!(
+        s[1].3.starts_with("A() : m = {}") && s[1].3.ends_with("init();\n  }"),
+        "{}",
+        s[1].3
+    );
+    // Statements without a type or modifier are not variables.
+    assert_eq!(
+        names(&syms("void f() {}\nfoo;\nbar = 1;\nint ok = 1;")),
+        ["f", "ok"]
+    );
 }
 
 #[test]
 fn enums_extensions_and_typedefs() {
     let s = syms("enum E { a, b, c }\nenum F { x, y, }\nenum G { @deprecated p(1), q<int>.named(2); void m() {} }\nenum H { ; final int v = 1; }");
-    assert_eq!(names(&s), ["E", "a", "b", "c", "F", "x", "y", "G", "p", "q", "m", "H", "v"]);
+    assert_eq!(
+        names(&s),
+        ["E", "a", "b", "c", "F", "x", "y", "G", "p", "q", "m", "H", "v"]
+    );
     assert_eq!(find(&s, "p").3, "@deprecated p(1)");
     assert_eq!(find(&s, "q").3, "q<int>.named(2)");
     let s = syms("extension StringX<T> on List<T> { int get n => length; }\nextension<T> on Set<T> { void f() {} }\nextension type const Id._(int v) implements Object { Id(this.v); }\ntypedef Cb<T> = void Function(T);\ntypedef T Old<T>(T x);\ntypedef Pair = (int, int);");
-    assert_eq!(names(&s), ["StringX", "n", "Set", "f", "Id", "Id", "Cb", "Old", "Pair"]);
+    assert_eq!(
+        names(&s),
+        ["StringX", "n", "Set", "f", "Id", "Id", "Cb", "Old", "Pair"]
+    );
 }
 
 #[test]
@@ -450,7 +485,15 @@ fn errors_give_tokens_only() {
     ] {
         assert_eq!(names(&syms(src)), want, "{src}");
     }
-    for src in ["", "\u{feff}", "// c", "/* c */", "$", "r", "#!/usr/bin/env dart\n"] {
+    for src in [
+        "",
+        "\u{feff}",
+        "// c",
+        "/* c */",
+        "$",
+        "r",
+        "#!/usr/bin/env dart\n",
+    ] {
         assert!(!errors(src), "{src}");
     }
 }
@@ -459,8 +502,17 @@ fn errors_give_tokens_only() {
 /// it they are one literal.
 #[test]
 fn interpolation_depth_cap() {
-    let nest = |n: usize| format!("var a = {}x{};\nvoid f() {{}}", "'${".repeat(n), "}'".repeat(n));
-    assert_eq!(names(&syms(&nest(lex::MAX_INTERPOLATION_DEPTH))), ["a", "f"]);
+    let nest = |n: usize| {
+        format!(
+            "var a = {}x{};\nvoid f() {{}}",
+            "'${".repeat(n),
+            "}'".repeat(n)
+        )
+    };
+    assert_eq!(
+        names(&syms(&nest(lex::MAX_INTERPOLATION_DEPTH))),
+        ["a", "f"]
+    );
     assert!(errors(&nest(lex::MAX_INTERPOLATION_DEPTH + 1)));
     let deep = nest(300_000);
     let h = std::thread::Builder::new()
@@ -476,7 +528,12 @@ fn bom_crlf_unicode_and_odd_whitespace() {
     let s = syms(src);
     assert_eq!(names(&s), ["Ünï", "é", "ä", "b", "名前", "z"]);
     assert_eq!(find(&s, "ä").3, "void ä() {}");
-    for src in ["\u{feff}class A {}", "class\u{feff}A {}", "class A\u{feff}{}", "void f() {}\r"] {
+    for src in [
+        "\u{feff}class A {}",
+        "class\u{feff}A {}",
+        "class A\u{feff}{}",
+        "void f() {}\r",
+    ] {
         let s = syms(src);
         assert_eq!(s.len(), 1, "{src:?}");
         assert!(!s[0].3.starts_with('\u{feff}'));
@@ -501,21 +558,75 @@ fn depth_limit() {
 #[test]
 fn pathological_inputs_are_linear() {
     let shapes = [
-        "{", "}", "(", ")", "[", "]", "<", ">", "\"", "'", "'''", "\"\"\"", "r'", "$", "${",
-        "'${", "'''${", "/*", "*/", "/* /* */", "//", "@", "@a ", "@a(", ".", ";", ":", "=",
-        "=>", "class ", "class A ", "class A {", "class A<", "void f(", "f(", "A() : ",
-        "A() : x = ", "operator ", "get ", "set x(", "var ", "final x = ", "static ",
-        "enum E {", "a, ", "extension on ", "typedef ", "a$", "\u{a0}", "\r", "é", "\u{feff}",
+        "{",
+        "}",
+        "(",
+        ")",
+        "[",
+        "]",
+        "<",
+        ">",
+        "\"",
+        "'",
+        "'''",
+        "\"\"\"",
+        "r'",
+        "$",
+        "${",
+        "'${",
+        "'''${",
+        "/*",
+        "*/",
+        "/* /* */",
+        "//",
+        "@",
+        "@a ",
+        "@a(",
+        ".",
+        ";",
+        ":",
+        "=",
+        "=>",
+        "class ",
+        "class A ",
+        "class A {",
+        "class A<",
+        "void f(",
+        "f(",
+        "A() : ",
+        "A() : x = ",
+        "operator ",
+        "get ",
+        "set x(",
+        "var ",
+        "final x = ",
+        "static ",
+        "enum E {",
+        "a, ",
+        "extension on ",
+        "typedef ",
+        "a$",
+        "\u{a0}",
+        "\r",
+        "é",
+        "\u{feff}",
     ];
     for shape in shapes {
         let src = shape.repeat(1_048_576 / shape.len() + 1);
         let t = std::time::Instant::now();
         DartExtractor.extract(&src);
         let took = t.elapsed();
-        assert!(took < std::time::Duration::from_secs(5), "{shape:?}: {took:?}");
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{shape:?}: {took:?}"
+        );
     }
     let line = "class A { final int a; String f() => '${a}'; } ".repeat(70_000);
-    let nested = format!("var a = {}{};", "'${ '${".repeat(100_000), "}' }'".repeat(100_000));
+    let nested = format!(
+        "var a = {}{};",
+        "'${ '${".repeat(100_000),
+        "}' }'".repeat(100_000)
+    );
     let modifiers = format!("{}int f() {{}}", "static ".repeat(200_000));
     let annotations = format!("{}void f() {{}}", "@a ".repeat(200_000));
     let values = format!("enum E {{ {} }}", "a, ".repeat(200_000));
@@ -524,8 +635,12 @@ fn pathological_inputs_are_linear() {
         DartExtractor.extract(&src);
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
-    let members: String = (0..100_000).map(|i| format!("  void f{i}() {{}}\n")).collect();
-    let s = DartExtractor.extract(&format!("class A {{\n{members}}}\n")).symbols;
+    let members: String = (0..100_000)
+        .map(|i| format!("  void f{i}() {{}}\n"))
+        .collect();
+    let s = DartExtractor
+        .extract(&format!("class A {{\n{members}}}\n"))
+        .symbols;
     assert_eq!(s.len(), 100_001);
 }
 
