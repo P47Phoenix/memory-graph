@@ -370,6 +370,11 @@ fn proto_statement_forms() {
     // A field whose type starts with a reserved word is a field.
     let s = proto("message M { option.Type a = 1; reserved.R b = 2; }");
     assert_eq!(names(&s), ["M", "a", "b"]);
+    // A plain option is not a field; a type named like a keyword is.
+    let s = proto(
+        "message M { option x = 1; message message {} message m = 2; oneof o { enum e = 3; } }",
+    );
+    assert_eq!(names(&s), ["M", "message", "m", "o", "e"]);
     // An enum value may carry options; enum options and reserved ranges
     // are skipped.
     let s = proto(
@@ -416,6 +421,9 @@ fn proto_errors_give_tokens_only() {
         "extend { }",
         "{}",
         "\"x\";",
+        // Stray closers the grammar would step over.
+        "syntax = \"proto3\" );",
+        "message M { int32 a = 1 ); }",
     ] {
         assert!(errors(true, src), "{src}");
     }
@@ -739,6 +747,7 @@ fn graphql_errors_give_tokens_only() {
         "query Q",
         "fragment F { a }",
         "fragment F on { a }",
+        "fragment F of T { a }",
         "\"description\"",
         "\"description\" { a }",
         "Query { a }",
@@ -806,6 +815,64 @@ fn graphql_long_names_are_capped() {
 }
 
 // ------------------------------------------------------------------- Both
+
+/// The lexical checks on their own: the grammar would reject most of these
+/// inputs anyway, so the checks are tested directly.
+#[test]
+fn lexical_checks() {
+    use crate::core::{brackets_balanced, quote_closed};
+    for (text, open, closed) in [
+        ("\"abc\"", "\"", true),
+        ("\"\"", "\"", true),
+        ("\"abc", "\"", false),
+        ("\"", "\"", false),
+        ("\"a\\\"", "\"", false),
+        ("\"a\\\\\"", "\"", true),
+        ("\"\"\"a\"\"\"", "\"\"\"", true),
+        ("\"\"\"a\\\"\"\"\"", "\"\"\"", true),
+        ("\"\"\"a\"\"", "\"\"\"", false),
+        ("\"\"\"a\\\"\"\"", "\"\"\"", false),
+        ("\"\"\"", "\"\"\"", false),
+        ("'x'", "\"", true),
+    ] {
+        assert_eq!(quote_closed(text, open), closed, "{text}");
+    }
+    let lex = |proto: bool, src: &str| {
+        let opts = if proto {
+            PROTO_TOKENIZER
+        } else {
+            GRAPHQL_TOKENIZER
+        };
+        let tokens = graph_core::tokenizer::tokenize_with(src, opts);
+        let code = graph_core::scan::code_index(&tokens, &[TokenClass::Comment]);
+        assert_eq!(
+            brackets_balanced(&tokens, &code),
+            !src.contains("BAD-BRACKETS"),
+            "{src}"
+        );
+        if proto {
+            crate::proto::lexically_ok(&tokens, &code)
+        } else {
+            crate::graphql::lexically_ok(&tokens, &code)
+        }
+    };
+    for src in ["a { b ( c [ d ] ) } \"s\" /* c */", "", "\"\" 'x'"] {
+        assert!(lex(true, src) && lex(false, src), "{src}");
+    }
+    for src in [
+        "a \"open",
+        "a \"x\ny\"",
+        "a \"x\ry\"",
+        "a ) BAD-BRACKETS",
+        "( BAD-BRACKETS",
+        "{ ] BAD-BRACKETS",
+    ] {
+        assert!(!lex(true, src) && !lex(false, src), "{src}");
+    }
+    assert!(!lex(true, "a /* open"));
+    assert!(!lex(false, "a \"\"\" open"));
+    assert!(lex(false, "a \"\"\" x\ny \"\"\" /* not a comment"));
+}
 
 /// Pathological shapes stay linear: >= 1 MB each, well under 5 s.
 #[test]

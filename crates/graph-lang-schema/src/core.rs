@@ -98,21 +98,17 @@ pub(crate) fn brackets_balanced(tokens: &[TokenDecl], code: &[usize]) -> bool {
             "(" => stack.push(")"),
             "[" => stack.push("]"),
             "{" => stack.push("}"),
-            c @ (")" | "]" | "}") => {
-                if stack.pop() != Some(c) {
-                    return false;
-                }
-            }
+            c @ (")" | "]" | "}") if stack.pop() != Some(c) => return false,
             _ => {}
         }
     }
     stack.is_empty()
 }
 
-/// Whether a quoted literal `text` (opened by `q`, one character, or by
-/// `"""`) ends with its own closing quote: the tokenizer runs an
-/// unterminated one to the end of the input. Backslash escapes as in the
-/// tokenizer.
+/// Whether a quoted literal token `text` opened by `open` (`"` or `"""`) is
+/// closed: the tokenizer ends a literal at its first unescaped closing quote
+/// and runs an unterminated one to the end of the input, so it is closed
+/// when it holds such a quote. Backslash escapes as in the tokenizer.
 pub(crate) fn quote_closed(text: &str, open: &str) -> bool {
     let Some(body) = text.strip_prefix(open) else {
         return true;
@@ -124,7 +120,7 @@ pub(crate) fn quote_closed(text: &str, open: &str) -> bool {
         } else if ch == '\\' {
             esc = true;
         } else if body[p..].starts_with(open) {
-            return p + open.len() == body.len();
+            return true;
         }
     }
     false

@@ -51,10 +51,10 @@ pub(crate) fn extract(src: &str) -> Extraction {
 
 /// Balanced brackets, closed strings with no line break inside, closed
 /// block comments.
-fn lexically_ok(tokens: &[TokenDecl], code: &[usize]) -> bool {
+pub(crate) fn lexically_ok(tokens: &[TokenDecl], code: &[usize]) -> bool {
     let strings_ok = tokens.iter().all(|t| match t.class {
         TokenClass::Literal if t.text.starts_with('"') => {
-            !t.text.contains('\n') && quote_closed(&t.text, "\"")
+            !t.text.contains(['\n', '\r']) && quote_closed(&t.text, "\"")
         }
         TokenClass::Comment if t.text.starts_with("/*") => {
             t.text.len() >= 4 && t.text.ends_with("*/")

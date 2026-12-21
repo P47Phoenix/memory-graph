@@ -67,7 +67,7 @@ pub(crate) fn extract(src: &str) -> Extraction {
 }
 
 /// Balanced brackets; strings closed, and `"..."` strings on one line.
-fn lexically_ok(tokens: &[TokenDecl], code: &[usize]) -> bool {
+pub(crate) fn lexically_ok(tokens: &[TokenDecl], code: &[usize]) -> bool {
     let strings_ok = tokens.iter().all(|t| {
         if t.class != TokenClass::Literal || !t.text.starts_with('"') {
             return true;
@@ -385,9 +385,6 @@ impl Scanner<'_> {
             if need {
                 p += 1;
             }
-        }
-        if need && last.is_some() {
-            return None;
         }
         last
     }
