@@ -339,7 +339,7 @@ fn heredocs() {
         "print $out <<EOT;",
         "print {$fh} <<'EOT';",
     ] {
-        let src = format!("sub a {{\n  {open}\n{{ ' \" }} }}\nEOT\n}}\nsub b {{ 1 }}\n");
+        let src = format!("sub a {{\n  {open}\n{{ ' \"\nEOT\n}}\nsub b {{ 1 }}\n");
         let s = syms(&src);
         assert_eq!(names(&s), ["a", "b"], "{src}");
         assert_eq!(find(&s, "b").3, "sub b { 1 }", "{src}");
@@ -426,6 +426,9 @@ fn package_separator_quote() {
 fn formats() {
     let src = "format STDOUT =\n@<<<< \"} '\n$name\n.\nsub a {}\n";
     assert_eq!(n(src), ["a"]);
+    // After a statement on the same line.
+    let src = "foo(); format STDOUT =\n@<< { '\n.\nsub b {}\n";
+    assert_eq!(n(src), ["b"]);
     // After a sub's closing brace, and unnamed.
     let src = "sub a { 1 }\nformat =\n@<<< { \" '\n.\nsub b {}\n";
     assert_eq!(n(src), ["a", "b"]);

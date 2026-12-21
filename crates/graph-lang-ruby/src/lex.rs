@@ -91,7 +91,6 @@ pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool) {
         def_state: Def::None,
         pending: Vec::new(),
         no_regex_until: 0,
-        tmpl_no_regex_until: 0,
         no_pct_until: 0,
         pct_line_only: false,
         lines: None,
@@ -169,9 +168,6 @@ struct Lexer<'a> {
     pending: Vec<Heredoc>,
     /// No regex opens before this offset (one failed to close there).
     no_regex_until: usize,
-    /// Inside `#{}`: no regex before this offset (one that did not close
-    /// on its line), so a line of `/`s is scanned once.
-    tmpl_no_regex_until: usize,
     /// No percent literal opens before this offset.
     no_pct_until: usize,
     /// Percent literals must close on their line (one failed to close).
@@ -887,8 +883,10 @@ impl<'a> Lexer<'a> {
                 prev = c;
             }
             match c {
-                b'/' if b"(,={|&!~;".contains(&before) && j >= self.tmpl_no_regex_until => {
-                    // A regex, ending on its line; else a plain `/`.
+                b'/' if b"(,={|&!~;".contains(&before) => {
+                    // A regex, ending on its line; else a plain `/`. (A
+                    // failed attempt means no `/` follows on this line, so
+                    // none is tried there again: linear.)
                     let eol = self.eol(j).min(limit);
                     let mut k = j + 1;
                     let mut closed = None;
@@ -907,10 +905,7 @@ impl<'a> Lexer<'a> {
                             j = e;
                             prev = b'/';
                         }
-                        None => {
-                            self.tmpl_no_regex_until = eol;
-                            j += 1;
-                        }
+                        None => j += 1,
                     }
                 }
                 q @ (b'"' | b'`' | b'\'') => {

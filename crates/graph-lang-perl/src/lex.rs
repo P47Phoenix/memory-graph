@@ -640,7 +640,7 @@ impl<'a> Lexer<'a> {
                 return end;
             }
         }
-        if w == b"format" && !self.arrow && self.first_on_line(i) {
+        if w == b"format" && !self.arrow && matches!(self.last, Last::Start | Last::Op) {
             if let Some(end) = self.format(j) {
                 return end;
             }
@@ -905,21 +905,12 @@ impl<'a> Lexer<'a> {
         end
     }
 
-    /// Whether only spaces and tabs (and a BOM) precede `i` on its line.
-    fn first_on_line(&self, i: usize) -> bool {
-        let b = self.b;
-        let mut k = i;
-        while k > 0 && matches!(b[k - 1], b' ' | b'\t') {
-            k -= 1;
-        }
-        k == 0 || b[k - 1] == b'\n' || (k == 3 && b.starts_with("\u{feff}".as_bytes()))
-    }
-
-    /// `format [NAME] =` from `j` (after a `format` that is the first word
-    /// of its line) to the end of its line: emits the picture body through
-    /// its `.` line and returns its end (the header stays code). Only the
-    /// first word of a line is tried, and the header is read forward and
-    /// stops at the first byte that does not fit, so this is linear.
+    /// `format [NAME] =` from `j` (after a `format` at a statement start,
+    /// also after a block's `}`) to the end of its line: emits the picture
+    /// body through its `.` line and returns its end (the header stays
+    /// code). The header is read forward and stops at the first byte that
+    /// does not fit (`format x y`, `format => 1`), so a run of `format`
+    /// words that are not formats costs a few bytes each: linear.
     fn format(&mut self, j: usize) -> Option<usize> {
         let b = self.b;
         let n = b.len();
