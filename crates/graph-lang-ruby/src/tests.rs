@@ -1,0 +1,622 @@
+use super::*;
+use graph_core::{Span, SymbolKind, TokenClass};
+use proptest::prelude::*;
+
+/// (name, kind, lang_kind, source text of the span)
+type S = (String, SymbolKind, String, String);
+
+const SHAPES: &str = include_str!("../tests/fixtures/shapes.rb");
+
+fn run(src: &str) -> Extraction {
+    let out = RubyExtractor.extract(src);
+    check(src, &out);
+    out
+}
+
+fn syms(src: &str) -> Vec<S> {
+    let out = run(src);
+    assert!(!out.has_errors, "{src}");
+    out.symbols
+        .iter()
+        .map(|s| {
+            (
+                s.name.clone(),
+                s.kind,
+                s.lang_kind.clone().unwrap_or_default(),
+                src[s.span.start as usize..s.span.end as usize].to_string(),
+            )
+        })
+        .collect()
+}
+
+fn names(s: &[S]) -> Vec<&str> {
+    s.iter().map(|x| x.0.as_str()).collect()
+}
+
+fn find<'a>(s: &'a [S], name: &str) -> &'a S {
+    s.iter()
+        .find(|x| x.0 == name)
+        .unwrap_or_else(|| panic!("{name} not in {:?}", names(s)))
+}
+
+fn triples(s: &[S]) -> Vec<(&str, SymbolKind, &str)> {
+    s.iter()
+        .map(|x| (x.0.as_str(), x.1, x.2.as_str()))
+        .collect()
+}
+
+fn owner_of(src: &str, name: &str) -> Option<String> {
+    let out = run(src);
+    out.symbols
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("{name}"))
+        .owner
+        .clone()
+}
+
+fn errors(src: &str) -> bool {
+    run(src).has_errors
+}
+
+/// Line and column (1-based, Unicode scalars, BOM not counted) of every
+/// byte offset of `src`.
+fn line_cols(src: &str) -> Vec<(u32, u32)> {
+    let mut v = Vec::with_capacity(src.len() + 1);
+    let (mut line, mut col) = (1, 1);
+    for c in src.chars() {
+        for _ in 0..c.len_utf8() {
+            v.push((line, col));
+        }
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else if c != '\u{feff}' {
+            col += 1;
+        }
+    }
+    v.push((line, col));
+    v
+}
+
+/// Symbol spans checked to nest or be disjoint; each symbol's depth.
+fn nesting(spans: &[Span]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by_key(|&i| (spans[i].start, std::cmp::Reverse(spans[i].end)));
+    let mut open: Vec<u32> = Vec::new();
+    let mut depth = vec![0; spans.len()];
+    for i in order {
+        let sp = &spans[i];
+        while open.last().is_some_and(|&end| end <= sp.start) {
+            open.pop();
+        }
+        if let Some(&end) = open.last() {
+            assert!(
+                sp.end <= end,
+                "{sp:?} partially overlaps a symbol ending at {end}"
+            );
+        }
+        open.push(sp.end);
+        depth[i] = open.len();
+    }
+    depth
+}
+
+/// Exact token and symbol spans; tokens in order, disjoint and covering
+/// every character but whitespace; the tokens are exactly the lexer's
+/// (keywords aside); symbols in order, nested or disjoint, no token
+/// crossing a symbol boundary, lang_kinds from the closed set.
+fn check(src: &str, ex: &Extraction) {
+    let lc = line_cols(src);
+    let (plain, error) = lex::tokenize(src);
+    assert_eq!(error, ex.has_errors);
+    assert_eq!(plain.len(), ex.tokens.len(), "{src:?}");
+    for (a, b) in plain.iter().zip(&ex.tokens) {
+        assert_eq!((&a.text, a.span), (&b.text, b.span));
+        if a.class != b.class {
+            assert!(
+                a.class == TokenClass::Identifier && b.class == TokenClass::Keyword,
+                "{a:?} became {b:?}"
+            );
+        }
+    }
+    let mut prev_end = 0;
+    for t in &ex.tokens {
+        let (a, b) = (t.span.start as usize, t.span.end as usize);
+        assert!(a >= prev_end && a < b, "tokens overlap at {a} in {src:?}");
+        assert!(
+            src[prev_end..a]
+                .chars()
+                .all(|c| c.is_whitespace() || c == '\u{feff}'),
+            "{src:?}"
+        );
+        prev_end = b;
+        assert_eq!(src.get(a..b), Some(t.text.as_str()), "{src:?}");
+        assert_eq!(lc[a], (t.span.start_line, t.span.start_col));
+        assert_eq!(lc[b], (t.span.end_line, t.span.end_col));
+    }
+    assert!(src[prev_end..]
+        .chars()
+        .all(|c| c.is_whitespace() || c == '\u{feff}'));
+    if ex.has_errors {
+        assert!(ex.symbols.is_empty());
+    }
+    let spans: Vec<Span> = ex.symbols.iter().map(|s| s.span).collect();
+    let depth = nesting(&spans);
+    let crosses = |x: u32| {
+        let k = ex.tokens.partition_point(|t| t.span.end <= x);
+        ex.tokens.get(k).is_some_and(|t| t.span.start < x)
+    };
+    let mut last_start = 0;
+    for (s, d) in ex.symbols.iter().zip(depth) {
+        let sp = &s.span;
+        let (a, b) = (sp.start as usize, sp.end as usize);
+        assert!(a < b && src.get(a..b).is_some(), "{sp:?} in {src:?}");
+        assert!(sp.start >= last_start, "symbols out of order in {src:?}");
+        last_start = sp.start;
+        assert_eq!(lc[a], (sp.start_line, sp.start_col));
+        assert_eq!(lc[b], (sp.end_line, sp.end_col));
+        assert!(!s.name.is_empty());
+        assert_eq!(s.name.trim(), s.name);
+        let lk = s.lang_kind.as_deref().unwrap_or_default();
+        assert!(LANG_KINDS.contains(&lk), "lang_kind {lk:?} not in the set");
+        assert!(
+            !crosses(sp.start) && !crosses(sp.end),
+            "a token crosses {s:?} in {src:?}"
+        );
+        assert!(d <= 2 * MAX_DEPTH + 2, "{s:?} at depth {d}");
+        if let Some(o) = &s.owner {
+            assert!(!o.is_empty() && o.trim() == o);
+        }
+    }
+}
+
+#[test]
+fn fixture() {
+    let s = syms(SHAPES);
+    use SymbolKind::*;
+    assert_eq!(
+        triples(&s),
+        [
+            ("Shapes", Type, "module"),
+            ("VERSION", Constant, "constant"),
+            ("UNITS", Constant, "constant"),
+            ("Shape", Type, "class"),
+            ("name", Variable, "attr_reader"),
+            ("sides", Variable, "attr_reader"),
+            ("color", Variable, "attr_accessor"),
+            ("initialize", Method, "def"),
+            ("area", Method, "def"),
+            ("to_s", Method, "def"),
+            ("==", Method, "def"),
+            ("valid?", Method, "def"),
+            ("eql?", Method, "alias"),
+            ("label", Method, "alias_method"),
+            ("self", Other, "singleton class"),
+            ("build", Method, "def"),
+            ("registry", Method, "singleton def"),
+            ("Circle", Type, "class"),
+            ("initialize", Method, "def"),
+            ("area", Method, "def"),
+            ("describe", Method, "def"),
+            ("Point", Type, "Struct.new"),
+            ("distance", Method, "def"),
+            ("unit", Method, "singleton def"),
+            ("helper", Function, "def"),
+        ]
+    );
+    let shape = find(&s, "Shape");
+    assert!(shape.3.starts_with("class Shape\n") && shape.3.ends_with("\n  end"));
+    assert!(shape.3.contains("def self.registry"));
+    assert_eq!(find(&s, "area").3, "def area = 0");
+    assert!(find(&s, "describe").3.ends_with("TEXT\n    end"));
+    assert!(find(&s, "Shapes").3.ends_with("new(1)\n  end\nend"));
+    assert_eq!(owner_of(SHAPES, "unit").as_deref(), Some("Circle"));
+    assert_eq!(owner_of(SHAPES, "registry"), None);
+}
+
+/// Names of the symbols of `src`, in order.
+fn n(src: &str) -> Vec<String> {
+    syms(src).into_iter().map(|x| x.0).collect()
+}
+
+/// The symbol named `name` spans exactly `text` in `src`.
+fn span_is(src: &str, name: &str, text: &str) {
+    let s = syms(src);
+    assert_eq!(find(&s, name).3, text, "{src}");
+}
+
+#[test]
+fn kinds_and_names() {
+    use SymbolKind::*;
+    let s = syms("class Foo::Bar < Base; end\nmodule ::Top; end\n");
+    assert_eq!(
+        triples(&s),
+        [("Foo::Bar", Type, "class"), ("Top", Type, "module")]
+    );
+    let s = syms("class A\n  def x=(v); end\n  def []=(k, v); end\n  def <=>(o) = 0\n  def +@; end\n  def `(cmd); end\n  def %(x); end\n  def /(x); end\n  def <<(x); end\n  def call!; end\nend\n");
+    assert_eq!(
+        names(&s),
+        ["A", "x=", "[]=", "<=>", "+@", "`", "%", "/", "<<", "call!"]
+    );
+    // Top-level methods are functions; `def self.x` at file level too is a
+    // singleton method.
+    let s = syms("def top; end\ndef self.boot; end\n");
+    assert_eq!(
+        triples(&s),
+        [("top", Function, "def"), ("boot", Method, "singleton def")]
+    );
+    let s = syms("Pt = Data.define(:x)\nK = Class.new(StandardError)\nM = Module.new { def m; end }\n");
+    assert_eq!(
+        triples(&s),
+        [
+            ("Pt", Type, "Data.define"),
+            ("K", Type, "Class.new"),
+            ("M", Type, "Module.new"),
+            ("m", Method, "def"),
+        ]
+    );
+    let s = syms("class A\n  attr_writer :w\n  attr_reader 'r', \"q\"\n  attr_accessor(:a, :b)\nend\n");
+    assert_eq!(names(&s), ["A", "w", "r", "q", "a", "b"]);
+    assert_eq!(find(&s, "w").3, ":w");
+}
+
+#[test]
+fn modifiers_are_not_blocks() {
+    let src = "class A\n  def a\n    x = 1 if y\n    return unless z\n    puts(q) while busy?\n    begin\n      w\n    end until done\n    v = w rescue nil\n    k = [1] if j\n    m = :s unless n\n    save! if ok\n    t = \"s\" if u\n  end\n  def b; end\nend\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["A", "a", "b"]);
+    assert!(find(&s, "a").3.ends_with("t = \"s\" if u\n  end"));
+}
+
+#[test]
+fn statement_ifs_are_blocks() {
+    let src = "def a\n  if x\n    1\n  elsif y\n    2\n  else\n    3\n  end\n  v = if c then 1 else 2 end\n  w = (unless d then 4 end)\n  z = case e\n      when 1 then :a\n      end\n  while f do g end\n  until h\n    i\n  end\n  for k in l do m end\n  [1].each do |n| n end\n  x = y or if z then 1 end\nend\ndef b; end\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["a", "b"]);
+    assert_eq!(find(&s, "b").3, "def b; end");
+}
+
+#[test]
+fn end_in_literals_and_names() {
+    let src = "class A\n  def a\n    x.end\n    y&.end\n    self.class\n    h = { end: 1, if: 2, class: 3, do: 4 }\n    s = :end\n    t = :class\n    u = \"end\"\n    v = 'end'\n    w = %w[end do]\n    r = /end/\n    c = ?e\n    obj.begin\n    obj\n      .then { 1 }\n    Foo::class\n  end\n  def end; end\n  def begin; end\n  def self.class; end\nend\ndef after; end\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["A", "a", "end", "begin", "class", "after"]);
+    assert_eq!(find(&s, "after").3, "def after; end");
+}
+
+#[test]
+fn heredocs() {
+    // Several on one line, squiggly, dash, quoted, with `end` inside.
+    let src = "def a\n  foo(<<~ONE, <<-'TWO', <<\"THREE\")\n    end\n  ONE\n    def x; end\n    TWO\nend if\nTHREE\n  bar\nend\ndef b; end\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["a", "b"]);
+    let out = run(src);
+    let lits: Vec<&str> = out
+        .tokens
+        .iter()
+        .filter(|t| t.class == TokenClass::Literal)
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(
+        lits,
+        [
+            "<<~ONE",
+            "<<-'TWO'",
+            "<<\"THREE\"",
+            "end\n  ONE",
+            "def x; end\n    TWO",
+            "end if\nTHREE"
+        ]
+    );
+    // A method call after the opener, CRLF line ends.
+    let src = "x = <<~EOS.strip\r\n  end\r\n  EOS\r\ndef b; end\r\n";
+    assert_eq!(n(src), ["b"]);
+    // `x << y` and `class << self` are no heredocs; a bare `<<word` with no
+    // terminator line stays an operator.
+    assert_eq!(n("a << b\nclass << self\n  def z; end\nend\n"), ["self", "z"]);
+    assert_eq!(n("list <<item\ndef q; end\n"), ["q"]);
+    assert!(errors("x = <<~EOS\n  never closed\n"));
+    assert!(errors("x = <<-'EOS'\n"));
+    assert!(!errors("arr <<\"x\"\ndef q; end\n"));
+}
+
+#[test]
+fn interpolation_nests() {
+    let src = "def a\n  \"#{x.map { |y| \"#{y} end }\" }.join} \\\" end\"\n  %Q(#{\")\"} end)\n  `ls #{\"`\"}`\n  :\"sym #{'}'}\"\nend\ndef b; end\n";
+    assert_eq!(n(src), ["a", "b"]);
+    assert!(errors("x = \"#{ \"open }\""));
+    assert!(errors("x = \"#{ y \""));
+}
+
+#[test]
+fn percent_literals() {
+    let src = "def a\n  %w[a end (b)]\n  %i(x y)\n  %q{n {e} st}\n  %Q<a <b> c>\n  %r{a/b}i\n  %x(ls)\n  %s(sym)\n  %(bare #{1})\n  %|pipe end|\n  y = 10 % 3\n  z = x %w\nend\ndef b; end\n";
+    assert_eq!(n(src), ["a", "b"]);
+    // An unclosed percent literal backs off to code.
+    assert!(!errors("x = %w[a b\ndef q; end\n"));
+    assert_eq!(n("x = %w[a b\ndef q; end\n"), ["q"]);
+}
+
+#[test]
+fn regex_or_division() {
+    let src = "def a\n  x = y / 2 / z\n  w = list.split(/,\\/ end/)\n  v = s =~ /a[\\]/]b/\n  u = split /x end/\n  t = (a) / b\n  r = 4/2\nend\ndef b; end\n";
+    assert_eq!(n(src), ["a", "b"]);
+    // A regex never runs past its line.
+    assert_eq!(n("x = foo(/ end\ndef q; end\n"), ["q"]);
+}
+
+#[test]
+fn chars_symbols_and_globals() {
+    let src = "def a\n  c = ?\"\n  d = ?'\n  e = ?#\n  f = ?\\n\n  g = $' + $\" + $` + $1 + $-w\n  h = x ? y : z\n  i = [:+, :[]=, :<=>, :a?, :b!, :c=, :@iv, :$gv]\n  j = { a: 1, \"b\": 2 }\n  k = x ?y :z\nend\ndef b; end\n";
+    assert_eq!(n(src), ["a", "b"]);
+    let out = run("c = ?\" + $'");
+    assert!(out.tokens.iter().any(|t| t.text == "?\""));
+    assert!(out.tokens.iter().any(|t| t.text == "$'"));
+}
+
+#[test]
+fn comments_begin_end_and_data() {
+    let src = "=begin\nclass Nope; end\n=end\nclass A # end\n  def a; end # class B\nend\n__END__\nclass Data; end\n";
+    assert_eq!(n(src), ["A", "a"]);
+    assert!(errors("=begin\nnever ended\n"));
+    // `=begin` only at a line start; `=end` must be its own word.
+    assert_eq!(n("x =begin\ndef q; end\n"), ["q"]);
+    assert!(errors("=begin\n=ending\n"));
+}
+
+#[test]
+fn endless_and_setters() {
+    use SymbolKind::*;
+    span_is("def x = 1\n", "x", "def x = 1");
+    span_is("def y(a) = a + 1\n", "y", "def y(a) = a + 1");
+    span_is("def z(a) =\n  a\n", "z", "def z(a) =\n  a");
+    span_is("def self.w = 2\n", "w", "def self.w = 2");
+    span_is("def ==(o) = o.nil?\n", "==", "def ==(o) = o.nil?");
+    let s = syms("class A\n  def v=(x)\n    @v = x\n  end\n  def u = 3\n  def t\n  end\nend\n");
+    assert_eq!(
+        triples(&s),
+        [
+            ("A", Type, "class"),
+            ("v=", Method, "def"),
+            ("u", Method, "def"),
+            ("t", Method, "def"),
+        ]
+    );
+}
+
+#[test]
+fn one_liners_and_continuations() {
+    assert_eq!(n("class A; end\nclass B < A; def x; end; end\n"), ["A", "B", "x"]);
+    assert_eq!(n("module M; def self.f; end; end\n"), ["M", "f"]);
+    // A header continued on the next line.
+    let src = "class Foo <\n  Bar\n  def a; end\nend\ndef b; end\n";
+    assert_eq!(n(src), ["Foo", "a", "b"]);
+    let src = "def long(a,\n         b)\n  a\nend\ndef c; end\n";
+    span_is(src, "long", "def long(a,\n         b)\n  a\nend");
+}
+
+#[test]
+fn blocks_in_class_bodies_are_scanned() {
+    let src = "module Concern\n  included do\n    def inc; end\n  end\n  class_methods do\n    def cm; end\n  end\n  if RUBY_VERSION > \"3\"\n    def modern; end\n  end\nend\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["Concern", "inc", "cm", "modern"]);
+    assert_eq!(s[1].1, SymbolKind::Method);
+}
+
+#[test]
+fn indentation_resynchronizes() {
+    // A construct the matcher misreads (a modifier `if` after a keyword it
+    // does not know): the indentation still closes `a` at its own `end`.
+    let src = "class A\n  def a\n    foo = bar\n    baz if\n      qux\n  end\n\n  def b; end\nend\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["A", "a", "b"]);
+    assert!(find(&s, "a").3.ends_with("qux\n  end"));
+}
+
+#[test]
+fn missing_end() {
+    let s = syms("class A\n  def a\n    x\n\n  def b\n  end\nend\n");
+    // `a` lacks its `end`; `A` still holds `a` and `b`.
+    assert_eq!(names(&s), ["A", "a", "b"]);
+}
+
+#[test]
+fn constants() {
+    use SymbolKind::*;
+    let s = syms("A = 1\nB = [\n  1,\n  2\n]\nC ||= 3\nd = 4\nE == 5\nF = G = 6\nH::I = 7\n");
+    assert_eq!(
+        triples(&s),
+        [("A", Constant, "constant"), ("B", Constant, "constant"), ("F", Constant, "constant")]
+    );
+    assert_eq!(find(&s, "B").3, "B = [\n  1,\n  2\n]");
+}
+
+#[test]
+fn tricky_but_valid() {
+    let cases: &[(&str, &[&str])] = &[
+        ("def a; end", &["a"]),
+        ("def a() end", &["a"]),
+        ("def a(x, y = 1, *r, k:, o: 2, **kw, &b); end", &["a"]),
+        ("def a x, y\n  x\nend", &["a"]),
+        ("private def a\n  1\nend\ndef b; end", &["a", "b"]),
+        ("protected def a = 1\ndef b; end", &["a", "b"]),
+        ("class A\n  private\n  def a; end\nend", &["A", "a"]),
+        ("x = begin\n  1\nrescue\n  2\nensure\n  3\nend\ndef b; end", &["b"]),
+        ("def a\n  yield\nrescue Foo => e\n  e\nelse\n  1\nensure\n  2\nend\ndef b; end", &["a", "b"]),
+        ("loop do\n  break\nend\ndef b; end", &["b"]),
+        ("5.times { |i| i if i }\ndef b; end", &["b"]),
+        ("l = ->(x) do x end\ndef b; end", &["b"]),
+        ("l = lambda { |x| x }\ndef b; end", &["b"]),
+        ("a.each_with_object({}) do |x, h| h[x] = 1 end\ndef b; end", &["b"]),
+        ("case x\nin {a: Integer}\n  1\nin [1, *]\n  2\nend\ndef b; end", &["b"]),
+        ("puts [1, 2].map do |x| x end\ndef b; end", &["b"]),
+        ("x = y if z unless w\ndef b; end", &["b"]),
+        ("foo(if x then 1 else 2 end)\ndef b; end", &["b"]),
+        ("a = b ? c : d if e\ndef b; end", &["b"]),
+        ("v = obj.end if obj\ndef b; end", &["b"]),
+        ("h = { if: 1, unless: 2, while: 3 }\ndef b; end", &["b"]),
+        ("send(:define_method, :x) { 1 }\ndef b; end", &["b"]),
+        ("raise Err, \"x\" if y\ndef b; end", &["b"]),
+        ("x = [1, 2,\n  3] if y\ndef b; end", &["b"]),
+        ("q = defined?(x) ? 1 : 2\ndef b; end", &["b"]),
+        ("w = x.empty? ? 1 : 2\ndef b; end", &["b"]),
+        ("s = \"a\" \\\n  \"b\"\ndef b; end", &["b"]),
+        ("x = y \\\n  if z\ndef b; end", &["b"]),
+        ("BEGIN { 1 }\nEND { 2 }\ndef b; end", &["b"]),
+        ("t = Time.now.then { |n| n }\ndef b; end", &["b"]),
+        ("class A < Struct.new(:a, :b); end", &["A"]),
+        ("class A\n  class << self\n    attr_reader :reg\n  end\nend", &["A", "self", "reg"]),
+        ("module A::B::C\nend", &["A::B::C"]),
+        ("class Ünïcode\n  def ö; end\nend", &["Ünïcode", "ö"]),
+        ("def a; 'it''s'; end\ndef b; end", &["a", "b"]),
+        ("def a\n  x = %w(\n    one two\n  )\nend\ndef b; end", &["a", "b"]),
+        ("def a\n  /re #{x} end/x\nend\ndef b; end", &["a", "b"]),
+        ("def a\n  x = y /2\nend\ndef b; end", &["a", "b"]),
+        ("def a\n  x = 1 ? 2 : 3\nend\ndef b; end", &["a", "b"]),
+        ("def a(...) = b(...)\ndef c; end", &["a", "c"]),
+        ("def a(*) = b(*)\ndef c; end", &["a", "c"]),
+        ("while x\n  y\nend\ndef b; end", &["b"]),
+        ("until (x = gets) do y end\ndef b; end", &["b"]),
+        ("for i in 1..3\n  i\nend\ndef b; end", &["b"]),
+        ("x = 1 while y\ndef b; end", &["b"]),
+        ("undef foo\ndef b; end", &["b"]),
+        ("def a = puts \"end\"\ndef b; end", &["a", "b"]),
+        ("obj.class.name\ndef b; end", &["b"]),
+        ("klass.module_eval do\n  def inner; end\nend", &["inner"]),
+        ("$stderr.puts 'x' if $DEBUG\ndef b; end", &["b"]),
+        ("@a ||= begin\n  1\nend\ndef b; end", &["b"]),
+        ("@end = 1\n@class = 2\ndef b; end", &["b"]),
+        ("a = b do\n  c\nend.map { 1 }\ndef d; end", &["d"]),
+    ];
+    for (src, want) in cases {
+        assert_eq!(n(src), want.to_vec(), "{src}");
+    }
+}
+
+#[test]
+fn keywords_are_marked() {
+    let out = run("def end_it\n  x.end if self\n  h = { if: 1 }\nend");
+    let kw: Vec<&str> = out
+        .tokens
+        .iter()
+        .filter(|t| t.class == TokenClass::Keyword)
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(kw, ["def", "if", "self", "end"]);
+}
+
+#[test]
+fn deep_nesting_is_bounded() {
+    let deep = format!(
+        "{}{}",
+        "class A\n".repeat(300_000),
+        "end\n".repeat(300_000)
+    );
+    let h = std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || RubyExtractor.extract(&deep).symbols.len())
+        .unwrap();
+    assert_eq!(h.join().unwrap(), MAX_DEPTH);
+}
+
+/// Extracts `src` on its own thread and returns how long it took, failing
+/// after 20 s: a quadratic regression (minutes on 1 MB in a debug build)
+/// then fails in seconds instead of hanging the run.
+fn bounded(src: String) -> std::time::Duration {
+    let label: String = src.chars().take(24).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        RubyExtractor.extract(&src);
+        let _ = tx.send(t.elapsed());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap_or_else(|_| panic!("extraction took over 20 s: {label:?}"))
+}
+
+/// Pathological shapes stay linear: >= 1 MB each, well under 5 s.
+#[test]
+fn pathological_inputs_are_linear() {
+    let shapes = [
+        "{", "}", "(", ")", "[", "]", "\"", "'", "`", "\\", "#{", "\"#{", "%q{", "%w[", "%(", "%",
+        "x %(", "/", "x = /", "( /", "?", "?a", ":", ":a", "::", "<<", "<<~A", "x = <<~A ", "<<A\n",
+        "=begin\n", "=end\n", "#", "@", "@@", "$", "$'", "def ", "def x", "def x = ", "def /", "class ",
+        "class A\n", "module M\n", "end\n", "do ", "if ", "x if ", "while ", "while x do ", "begin ",
+        "A = ", "attr_reader :a, ", "alias ", "Struct.new(", "P = Struct.new do\n", "class << self\n",
+        "\u{a0}", "\r", "é", "\u{feff}", "\u{2028}", "\u{3000}", "\r\n",
+    ];
+    for shape in shapes {
+        let src = shape.repeat(1_048_576 / shape.len() + 1);
+        let took = bounded(src);
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{shape:?}: {took:?}"
+        );
+    }
+    let line = "class A; def f(a) = a; def g; x if y; end; end ".repeat(30_000);
+    let nested = format!(
+        "x = {}{}",
+        "\"#{ \"#{".repeat(100_000),
+        "}\" }\"".repeat(100_000)
+    );
+    let heredocs: String = (0..100_000).map(|i| format!("x(<<~A{i})\n")).collect();
+    let many_terms = format!("x = <<~A\n{}A\n", "  line\n".repeat(200_000));
+    let regexes = format!("x = {}\n", "( /".repeat(400_000));
+    let slashes = format!("split {}\n", "/a".repeat(800_000));
+    for src in [line, nested, heredocs, many_terms, regexes, slashes] {
+        assert!(bounded(src) < std::time::Duration::from_secs(5));
+    }
+    let members: String = (0..100_000)
+        .map(|i| format!("  def f{i}; end\n"))
+        .collect();
+    let s = RubyExtractor
+        .extract(&format!("class A\n{members}end\n"))
+        .symbols;
+    assert_eq!(s.len(), 100_001);
+}
+
+#[test]
+fn metadata() {
+    assert_eq!(RubyExtractor.language(), "ruby");
+    assert_eq!(RubyExtractor.extensions(), ["rb", "rake", "gemspec", "ru"]);
+    assert!(RubyExtractor.version().starts_with("ruby-scan-1+tok"));
+}
+
+/// Proptest cases: `PROPTEST_CASES` if set, else 512.
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+    /// Any input: exact spans, nested symbols, no panic.
+    #[test]
+    fn spans_match_source(src in "[a-zA-Z0-9{}()\\[\\]<>;=\"'`$#/*@!~|&%?^.,:\\\\\\- \t\n\rré名\u{feff}\u{a0}\u{3000}\u{2028}\u{85}]{0,200}") {
+        check(&src, &RubyExtractor.extract(&src));
+    }
+
+    /// Declaration soup.
+    #[test]
+    fn declaration_soup(parts in proptest::collection::vec(
+        "(class A |module M |class << self|def f|def self\\.g|def x = 1|def y\\(a\\) = a|def z=\\(v\\)|def ==\\(o\\)|end|end if x|if x|unless y| if z|while w do |do \\|x\\||begin|case v|when 1|A = 1|P = Struct\\.new\\(:a\\) do|attr_reader :a, :b|alias b a|<<~E|<<-'E'|E|=begin|=end|__END__|\"#\\{|\\}\"|%w\\[|%q\\{|\\]|\\}|/re/|x / y|\\?a|:sym|:\"s\"|\\$'|@iv|#c|\\\\|;|\\(|\\)|\u{a0}|\u{3000}|\u{feff}|\u{2028}|\u{85}|é|\r|\n|\t| )",
+        0..40,
+    )) {
+        let src: String = parts.concat();
+        check(&src, &RubyExtractor.extract(&src));
+    }
+
+    /// The fixture with random noise inserted keeps exact spans.
+    #[test]
+    fn fixture_mutations(at in 0usize..2000, noise in "[{}()\\[\\]<>;=\"'`$#/*@!|&%?.\\\\\t\n\r\u{feff}\u{a0}é:-]{0,4}") {
+        let mut src = SHAPES.to_string();
+        let mut at = at.min(src.len());
+        while !src.is_char_boundary(at) { at -= 1; }
+        src.insert_str(at, &noise);
+        check(&src, &RubyExtractor.extract(&src));
+    }
+}
