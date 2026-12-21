@@ -804,8 +804,10 @@ impl<'a> Lexer<'a> {
         if semis.get(s).is_some_and(|&s| s < close) {
             return None;
         }
+        // Flags: a few letters (bounded, as several attempts can share
+        // this `close`).
         let mut f = close + 1;
-        while f < b.len() && b[f].is_ascii_alphabetic() {
+        while f < b.len() && f <= close + 16 && b[f].is_ascii_alphabetic() {
             f += 1;
         }
         b[close + 1..f].contains(&b'x').then_some(close + 1)

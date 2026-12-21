@@ -292,7 +292,7 @@ fn braces_in_quotes_keep_blocks() {
 fn regex_or_division() {
     let src = "sub a {\n  my $x = $y / 2 / $z;\n  my @f = split /}/, $s;\n  return 1 if $s =~ /}/;\n  my $h = $t{a} / 3;\n  my $k = (1) / 2;\n  my $d = $u // 0;\n  grep { /}/ } @l;\n  my $m = time / 60;\n}\nsub b {}\n";
     assert_eq!(n(src), ["a", "b"]);
-    // A regex never runs past its line, so an unclosed one cannot swallow
+    // A regex without `x` never runs past its line, so an unclosed one cannot swallow
     // the file.
     assert_eq!(n("my $x = foo(/ }\nsub b {}\n"), ["b"]);
 }
@@ -646,7 +646,10 @@ fn pathological_inputs_are_linear() {
     let many_terms = format!("$x = <<~A;\n{}A\n", "  line\n".repeat(200_000));
     let regexes = format!("$x = {}\n", "( /".repeat(400_000));
     let quotes = format!("{}\n", "q{ ".repeat(400_000));
-    for src in [line, heredocs, many_terms, regexes, quotes] {
+    // Escaped slashes are not in the slash index, so their extended-regex
+    // attempts share one far `/`: its flags must not be rescanned each time.
+    let shared_close = format!("{}/{}", "\\/\n".repeat(2700), "a".repeat(1 << 20));
+    for src in [line, heredocs, many_terms, regexes, quotes, shared_close] {
         assert!(bounded(src) < std::time::Duration::from_secs(5));
     }
     let members: String = (0..100_000).map(|i| format!("sub f{i} {{ }}\n")).collect();
