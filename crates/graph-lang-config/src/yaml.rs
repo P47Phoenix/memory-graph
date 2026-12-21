@@ -187,6 +187,10 @@ impl Yaml<'_> {
     fn nodes(&mut self, ls: usize, mut p: usize, le: usize) -> usize {
         let b = self.b;
         let next = line_end(b, le) + 1;
+        // The column of the node owning a plain value on this line: the
+        // last `- ` here, else the line's indentation (a block scalar after
+        // `- |` runs while lines are indented past the dash, not the `|`).
+        let mut owner = (p - ls) as isize;
         loop {
             let col = p - ls;
             let c0 = b[p];
@@ -198,6 +202,7 @@ impl Yaml<'_> {
                     empty: true,
                     slot: None,
                 });
+                owner = col as isize;
                 p = skip_blank(b, p + 1, le);
             } else if (c0 == b'?' || c0 == b':') && ends_word(b, p + 1, le) {
                 // An explicit key or value: tokens only.
@@ -236,7 +241,7 @@ impl Yaml<'_> {
                 });
                 return nx;
             } else {
-                return self.value(p, le, col as isize).0;
+                return self.value(p, le, owner).0;
             }
             if p == le {
                 return next;

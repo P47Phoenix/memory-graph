@@ -259,6 +259,31 @@ fn yaml_block_scalars_are_not_keys() {
     assert_eq!(out.symbols.len(), 2);
 }
 
+/// A block scalar after `- ` runs while lines are indented past the dash
+/// (review of #432: the `|` column was used, so the body read as keys).
+#[test]
+fn yaml_block_scalars_in_sequences() {
+    for header in ["|", ">-", "&a |", "!tag |", "|2", "&a !t >"] {
+        let src = format!("- {header}\n  key: v\n  'quoted\n  \"dq\n  [open\n  {{open\n- x\n");
+        let out = YamlExtractor.extract(&src);
+        check(&src, &out);
+        assert!(!out.has_errors, "{src:?}");
+        assert!(out.symbols.is_empty(), "{src:?}: {:?}", out.symbols);
+    }
+    let src = "args:\n  - |\n    echo: hi\n    'quoted\n  - b\nnext: 1\n";
+    let s = syms(&YamlExtractor, src);
+    assert_eq!(names(&s), ["args", "next"]);
+    assert_eq!(
+        find(&s, "args").3,
+        "args:\n  - |\n    echo: hi\n    'quoted\n  - b"
+    );
+    // Nested items, and a key after the item's block scalar.
+    let src = "a:\n  - - >-\n      k: v\n      \"x\n    - y\n  - z: |\n      in: body\n    w: 1\n";
+    let s = syms(&YamlExtractor, src);
+    assert_eq!(names(&s), ["a", "z", "w"]);
+    assert_eq!(find(&s, "z").3, "z: |\n      in: body");
+}
+
 #[test]
 fn yaml_quoted_keys_values_and_flow() {
     let src = "\"on\": push\n'a b': 1\nmsg: \"x: y # no\" # yes\nlist: [a, \"b, c\", {d: e}]\nmulti: \"one\n  two\"\nafter: 1\n";
@@ -737,7 +762,11 @@ fn metadata() {
         assert_eq!(lang, wl);
         assert_eq!(exts, &we);
         assert!(
-            version.starts_with(&format!("{wl}-scan-1+tok")),
+            version.starts_with(&if wl == "ini" {
+                "ini-config-1+tok".to_string()
+            } else {
+                format!("{wl}-scan-1+tok")
+            }),
             "{version}"
         );
     }

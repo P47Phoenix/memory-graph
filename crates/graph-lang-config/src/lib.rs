@@ -49,9 +49,10 @@
 //! dropped; tokens are complete), and names are cut to [`MAX_NAME_CHARS`]
 //! characters, so a large data file stays bounded.
 //!
-//! Tokens: JSON and JSON5 keep the shared default tokenizer's tokens for
-//! the whole file (JSON5 with `'...'` strings), exactly what `.json` files
-//! had before. YAML, TOML and INI are tokenized here a piece at a time, so
+//! Tokens: JSON keeps the shared default tokenizer's tokens for the whole
+//! file, exactly what `.json` files had before; JSON5 uses it with `'...'`
+//! strings, so a `.json5` file's single-quoted strings become one literal
+//! each. YAML, TOML and INI are tokenized here a piece at a time, so
 //! no token crosses a line (except a TOML multi-line string or a YAML
 //! quoted scalar, which are one literal each) and no stray quote or `/*`
 //! in a value runs on through the file: comments (`#` in YAML and TOML,
@@ -63,7 +64,9 @@
 //! Errors (`has_errors`, tokens only): YAML on a tab in the indentation of
 //! a content line, an unterminated quoted scalar or an unclosed or
 //! mismatched flow collection; JSON on unbalanced brackets, an unterminated
-//! string or block comment, or (plain JSON) a line break inside a string;
+//! string or block comment, or (plain JSON) a line break inside a string
+//! (JSON5: a single-quoted string continued over a line break with `\`,
+//! which the shared tokenizer does not lex as one string);
 //! TOML on unbalanced brackets or an unterminated string. INI never sets
 //! it: any text is a valid INI file.
 use graph_core::scan::span_between;
@@ -208,7 +211,9 @@ impl Extractor for IniExtractor {
     }
 
     fn version(&self) -> String {
-        version("ini")
+        // Not `ini-scan`: examples/toy-extractor uses that for the same
+        // language, and switching between the two must re-extract.
+        format!("ini-config-1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {

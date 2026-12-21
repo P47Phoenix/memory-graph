@@ -1086,7 +1086,12 @@ fn single_quoted_len(rest: &str) -> usize {
             return p + 1;
         }
     }
-    rest.len()
+    // No line break: `line_len` still drops a final `\r`.
+    if rest.len() > 1 && rest.ends_with('\r') {
+        rest.len() - 1
+    } else {
+        rest.len()
+    }
 }
 
 /// A markup attribute value from `rest[from..]` (1 skips the opening quote):
@@ -2334,11 +2339,36 @@ mod tests {
     fn single_quoted_len_is_linear_and_unchanged() {
         for rest in [
             "'", "''", "'a'", "'a", "'a\nb'", "'a\r\nb", "'\r\n", "'\\'", "'\\\r\n", "'\\",
-            "'é\\é'", "'\r'", "'a\\'b'", "'\n",
+            "'é\\é'", "'\r'", "'a\\'b'", "'\n", "'\r", "'a\r", "'\\\r", "'raaa\r", "'\r\r",
+            "'\r\n\r",
         ] {
             assert_eq!(
                 single_quoted_len(rest),
                 quoted_len(&rest[..line_len(rest)], '\''),
+                "{rest:?}"
+            );
+        }
+        // Old against new over 1M deterministic random strings.
+        let alphabet = [
+            "'", "\\", "\r", "\n", "a", "é", "\u{3000}", "\u{2028}", "\u{85}", "\u{feff}", "\"",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut rest = String::new();
+        for _ in 0..1_000_000 {
+            rest.clear();
+            rest.push('\'');
+            for _ in 0..next() % 10 {
+                rest.push_str(alphabet[(next() % alphabet.len() as u64) as usize]);
+            }
+            assert_eq!(
+                single_quoted_len(&rest),
+                quoted_len(&rest[..line_len(&rest)], '\''),
                 "{rest:?}"
             );
         }

@@ -6,10 +6,10 @@ on top. Extractors are ordinary Rust crates that depend only on `graph-core`;
 nothing in the storage or query layers changes when you add one.
 
 A complete, tested example lives in [`examples/toy-extractor`](../examples/toy-extractor)
-(INI files: sections and keys, about 100 lines). The shipped INI extractor,`r
-`graph_lang_config::IniExtractor`, grew out of it (comments, continuation`r
-`lines, per-line tokens); both claim `ini` and `cfg`, so a registry holding`r
-`both uses the one registered last.
+(INI files: sections and keys, about 100 lines). The shipped INI extractor,
+`graph_lang_config::IniExtractor`, grew out of it (comments, continuation
+lines, per-line tokens); both claim `ini` and `cfg`, so a registry holding
+both uses the one registered last.
 
 ## The plugin API
 
