@@ -385,6 +385,10 @@ fn missing_end_spans_the_header() {
 fn tricky_but_valid() {
     // (source, expected names)
     let cases: &[(&str, &[&str])] = &[
+        (
+            "return {\n  up = function(c) end,\n  sub = { down = function() end },\n}\n",
+            &["up", "sub", "down"],
+        ),
         ("function f() end", &["f"]),
         ("function f(...) return ... end", &["f"]),
         ("local function f() end local function g() end", &["f", "g"]),
@@ -398,7 +402,7 @@ fn tricky_but_valid() {
         ("a = b == function() end", &[]),
         ("a.b.c = function() end", &["c"]),
         ("a = {}; b = {}", &["a", "b"]),
-        ("return { f = function() end }", &[]),
+        ("return { f = function() end }", &["f"]),
         ("M = { [1] = function() end, ['k'] = 2 }", &["M"]),
         (
             "M = { f = function() end; g = function() end }",

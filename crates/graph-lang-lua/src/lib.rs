@@ -11,7 +11,7 @@
 //! | `function f()`, `f = function()` | Function | `function` |
 //! | `function M.f()`, `M.f = function()` (`M` a table of the file) | Method | `function` |
 //! | `function M:f()` | Method | `function` |
-//! | a function field in a table constructor, `{ f = function() end }` | Method | `function` |
+//! | a function field in a table constructor, `{ f = function() end }`, also of a module returned as `return { ... }` | Method | `function` |
 //! | `local function f()`, `local f = function()` | Function | `local function` |
 //! | `M = {...}`, `local M = {...}`, `M.sub = {...}` outside functions | Type when it holds functions (fields or `function M.f`), else Variable | `table` |
 //!
@@ -29,9 +29,11 @@
 //! (unbalanced blocks) spans its header only. An unterminated string, long
 //! string or long comment sets `has_errors` and the file gets tokens only.
 //!
-//! Known limits: tables built in `return { ... }` and functions stored with
-//! a computed key (`M["f"] = function`) are not symbols; multiple assignment
-//! (`a, b = function() end, 1`) is skipped.
+//! Known limits: a table returned as `return { ... }` is not itself a
+//! symbol (its fields are); fields of a table passed as an argument
+//! (`setmetatable(t, { __index = function ... })`) and functions stored with
+//! a computed key (`M["f"] = function`, `{ ["/x"] = ... }`) are not symbols;
+//! multiple assignment (`a, b = function() end, 1`) is skipped.
 use graph_core::scan::{close_table, code_index, keyword_close_table, mark_keywords, span_between};
 use graph_core::tokenizer::{TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -214,6 +216,18 @@ impl Scanner<'_> {
             if t == "function" {
                 c = self.function_stmt(c, c, hi);
                 continue;
+            }
+            if top && t == "return" && c + 1 < hi && self.text(c + 1) == "{" {
+                // A module returned as a table constructor: its fields.
+                if let Some(close) = self.closes[c + 1].filter(|&x| x < hi) {
+                    if self.depth < MAX_DEPTH {
+                        self.depth += 1;
+                        self.fields(c + 2, close);
+                        self.depth -= 1;
+                    }
+                    c = close + 1;
+                    continue;
+                }
             }
             if (t == "local" || self.is_ident(c)) && self.stmt_start(c, lo) {
                 if let Some(next) = self.assignment(c, hi, top) {

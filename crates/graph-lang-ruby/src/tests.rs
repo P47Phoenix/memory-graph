@@ -341,6 +341,9 @@ fn percent_literals() {
     // An unclosed percent literal backs off to code.
     assert!(!errors("x = %w[a b\ndef q; end\n"));
     assert_eq!(n("x = %w[a b\ndef q; end\n"), ["q"]);
+    // ... without turning the later ones off.
+    let src = "x = %w[a b\ndef q\n  %w[end]\nend\ndef r; end\n";
+    assert_eq!(n(src), ["q", "r"]);
 }
 
 #[test]
@@ -449,6 +452,10 @@ fn constants() {
 fn tricky_but_valid() {
     let cases: &[(&str, &[&str])] = &[
         ("def a; end", &["a"]),
+        (
+            "def a\n  s.scan(/x/) { l << \"#{$`}::#{$'}#{$\"}\" }\nend\ndef b; end",
+            &["a", "b"],
+        ),
         ("def a() end", &["a"]),
         ("def a(x, y = 1, *r, k:, o: 2, **kw, &b); end", &["a"]),
         ("def a x, y\n  x\nend", &["a"]),

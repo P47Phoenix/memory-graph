@@ -697,7 +697,9 @@ impl<'a> Lexer<'a> {
         let limit = if self.pct_line_only { self.eol(d) } else { n };
         let (mut end, ok) = self.delimited(d + 1, open, close, interp, 0, limit, false);
         if !ok {
-            self.no_pct_until = limit;
+            // Not on this line again; on later lines only where it closes
+            // on its own line.
+            self.no_pct_until = self.eol(d);
             self.pct_line_only = true;
             self.op();
             return i + 1;
@@ -890,6 +892,8 @@ impl<'a> Lexer<'a> {
                     j += 1;
                 }
                 b'\\' => j += 2,
+                // `$``, `$'`, `$"`: globals, not quotes.
+                b'$' if matches!(b.get(j + 1), Some(b'`' | b'\'' | b'"')) => j += 2,
                 _ => j += 1,
             }
         }

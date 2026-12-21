@@ -10,7 +10,8 @@
 //!   (brackets nest; `s{...}{...}` and `tr[...][...]` take a second part
 //!   after optional whitespace), with their flags: one Literal;
 //! - a regex `/.../flags` where an operand is expected (never past the end
-//!   of its line): one Literal;
+//!   of its line, unless its flags hold `x` and it closes within
+//!   [`MAX_EXTENDED`] bytes): one Literal;
 //! - heredocs `<<"EOF"`, `<<'EOF'`, `<< "EOF"`, `<<~EOF`, `<<EOF`,
 //!   `<<\EOF`: the opener one Literal and its body (next line through the
 //!   terminator line) another; several on a line take the following bodies
@@ -20,8 +21,9 @@
 //! - variables `$x`, `@x`, `$Foo::x`, `$#x`, `$#`, `$_`, `$1`, `$^W` and
 //!   the punctuation variables (`$'`, `$"`, `$/`, `$;`, `$]`, `$$`, ...),
 //!   and `%x`, `&x`, `*x` where an operand is expected: one Identifier
-//!   (`$(`, `$)`, `${` and `$}` are never variables, so prototypes and
-//!   blocks keep their brackets);
+//!   (`$(` and `$)` only before an operator or a closing `;`, `,`, `)`,
+//!   `]` or `}`, and `${` and `$}` never, so prototypes and blocks keep
+//!   their brackets);
 //! - comments `# ...`, POD from a line starting `=word` through the line
 //!   starting `=cut` (or the end), and everything after a line `__END__` or
 //!   `__DATA__`: one Comment each;
@@ -60,6 +62,9 @@ const EXPR_WORDS: &[&[u8]] = &[
 /// Quote-like operators.
 const QUOTE_WORDS: &[&[u8]] = &[b"q", b"qq", b"qw", b"qx", b"m", b"qr", b"s", b"tr", b"y"];
 
+/// Bytes a `/.../x` regex may span past its first line.
+const MAX_EXTENDED: usize = 8192;
+
 /// Characters a prototype is made of.
 const PROTO: &[u8] = b"$@%&*;\\[]+_ \t";
 
@@ -82,6 +87,7 @@ pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool) {
         dead_quotes: [false; 3],
         lines: None,
         eol: (usize::MAX, 0),
+        slashes: None,
     };
     lx.run();
     (assemble(src, &lx.regions), lx.error)
@@ -140,6 +146,9 @@ struct Lexer<'a> {
     dead_quotes: [bool; 3],
     lines: Option<LineIndex<'a>>,
     eol: (usize, usize),
+    /// Unescaped `/` positions and line-final `;` positions, found on the
+    /// first extended regex.
+    slashes: Option<(Vec<usize>, Vec<usize>)>,
 }
 
 fn is_word_start(c: u8) -> bool {
@@ -502,6 +511,22 @@ impl<'a> Lexer<'a> {
                 }
             }
             Some(c) if b"&`'+!@/\\,;.<>]0_\"?|~=-:%".contains(c) => i + 2,
+            // `$)` / `$(` (effective / real group id) only where a term
+            // ends (`split " ", $);`, `$) == 0`), so `prototype($) {`
+            // keeps its bracket.
+            Some(b')' | b'(')
+                if {
+                    let k = i
+                        + 2
+                        + b[i + 2..]
+                            .iter()
+                            .take_while(|c| c.is_ascii_whitespace())
+                            .count();
+                    b.get(k).is_some_and(|c| b";,}?:=!<>.)]".contains(c))
+                } =>
+            {
+                i + 2
+            }
             _ => {
                 self.op();
                 return i + 1;
@@ -569,9 +594,13 @@ impl<'a> Lexer<'a> {
             && i > 0
             && b[i - 1] == b'-'
             && b.get(j).is_none_or(|c| c.is_ascii_whitespace());
+        // `\s` in a regex read as code (a regex this lexer did not see) is
+        // an escape, not `s///`.
+        let escaped = i > 0 && b[i - 1] == b'\\';
         if !self.arrow
             && !after_sub
             && !file_test
+            && !escaped
             && QUOTE_WORDS.contains(&w)
             && i >= self.no_quote_until
         {
@@ -626,7 +655,7 @@ impl<'a> Lexer<'a> {
         let open = *b.get(d)?;
         let bad = !open.is_ascii_graphic()
             || is_word(open)
-            || b",;)]}>".contains(&open)
+            || b";)]}>".contains(&open)
             || (open == b'=' && (spaced || matches!(b.get(d + 1), Some(b'>' | b'=' | b'~'))))
             || (open == b'#' && spaced)
             || (open == b'-' && b.get(d + 1) == Some(&b'>'));
@@ -651,7 +680,7 @@ impl<'a> Lexer<'a> {
                         if k < limit
                             && o.is_ascii_graphic()
                             && !is_word(o)
-                            && !b",;)]}>".contains(&o) =>
+                            && !b";)]}>".contains(&o) =>
                     {
                         let (e2, ok2) = self.delimited(k + 1, o, closer(o), limit);
                         end = e2;
@@ -666,7 +695,9 @@ impl<'a> Lexer<'a> {
             }
         }
         if !ok {
-            self.no_quote_until = limit;
+            // Not on this line again; on later lines only where it closes
+            // on its own line.
+            self.no_quote_until = self.eol(d);
             self.quote_line_only = true;
             return None;
         }
@@ -707,11 +738,21 @@ impl<'a> Lexer<'a> {
     fn slash(&mut self, i: usize) -> usize {
         let b = self.b;
         let n = b.len();
+        if b.get(i + 1) == Some(&b'/') && !self.strict() {
+            // `//` (defined-or) after a value.
+            self.op();
+            return i + 2;
+        }
         let allowed = (self.strict() || (self.command_arg(i + 1) && b.get(i + 1) != Some(&b'=')))
             && i >= self.no_regex_until;
         if allowed {
             let limit = self.eol(i);
-            let (mut end, ok) = self.delimited(i + 1, b'/', b'/', limit);
+            let (mut end, mut ok) = self.delimited(i + 1, b'/', b'/', limit);
+            if !ok {
+                if let Some(e) = self.extended_regex(i, limit) {
+                    (end, ok) = (e, true);
+                }
+            }
             if ok {
                 while end < n && b[end].is_ascii_alphabetic() {
                     end += 1;
@@ -724,6 +765,50 @@ impl<'a> Lexer<'a> {
         }
         self.op();
         i + 1
+    }
+
+    /// A `/.../x` regex from `i` that runs past its line (`limit`): its end
+    /// (before the flags) when the first unescaped `/` after `i` is on a
+    /// later line, within [`MAX_EXTENDED`] bytes, followed by flags holding
+    /// `x`, and no line in between ends with `;` (as statements do). The
+    /// slashes and line-final `;`s are found once per file, so each attempt
+    /// is two binary searches.
+    fn extended_regex(&mut self, i: usize, limit: usize) -> Option<usize> {
+        let b = self.b;
+        let (slashes, semis) = self.slashes.get_or_insert_with(|| {
+            let (mut v, mut semis) = (Vec::new(), Vec::new());
+            let mut escaped = false;
+            let mut last_semi = None;
+            for (k, &c) in b.iter().enumerate() {
+                if c == b'/' && !escaped {
+                    v.push(k);
+                }
+                escaped = c == b'\\' && !escaped;
+                match c {
+                    b';' => last_semi = Some(k),
+                    b'\n' => {
+                        semis.extend(last_semi.take());
+                    }
+                    c if c.is_ascii_whitespace() => {}
+                    _ => last_semi = None,
+                }
+            }
+            (v, semis)
+        });
+        let k = slashes.partition_point(|&s| s <= i);
+        let close = *slashes.get(k)?;
+        if close <= limit || close - i > MAX_EXTENDED {
+            return None;
+        }
+        let s = semis.partition_point(|&s| s <= i);
+        if semis.get(s).is_some_and(|&s| s < close) {
+            return None;
+        }
+        let mut f = close + 1;
+        while f < b.len() && b[f].is_ascii_alphabetic() {
+            f += 1;
+        }
+        b[close + 1..f].contains(&b'x').then_some(close + 1)
     }
 
     /// A heredoc opener at `i`, else `<<`.

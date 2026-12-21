@@ -354,6 +354,10 @@ fn unclosed_quotes_back_off() {
     assert_eq!(n("sub a { \" }\nsub b {}\n"), ["a", "b"]);
     assert!(!errors("my $x = q{open\nsub b {}\n"));
     assert_eq!(n("my $x = q{open\nsub b {}\n"), ["b"]);
+    // A quote-like that never closes does not turn the later ones off.
+    let src = "my $x = q{open\nsub b { $s =~ s/'/::/g; }\nsub c { 'x' }\n";
+    assert_eq!(n(src), ["b", "c"]);
+    assert!(literals(src).contains(&"s/'/::/g".to_string()));
 }
 
 #[test]
@@ -479,6 +483,26 @@ fn tricky_but_valid() {
             "sub a {\n  return\n    /}/ ? 1 : 0;\n}\nsub b {}",
             &["a", "b"],
         ),
+        (
+            "sub a {\n  $x =~ /^ \\s* (\\w+) # } y\n     \\s* $/x or return;\n}\nsub b {}",
+            &["a", "b"],
+        ),
+        (
+            "sub a {\r\n  return 1 if $x =~ /\r\n    \\s* '}' \r\n  /xms;\r\n}\r\nsub b {}",
+            &["a", "b"],
+        ),
+        ("sub a { my $r = qr/\\s+/; s/\\s+//; } sub b {}", &["a", "b"]),
+        (
+            "has m => sub { $ENV{M} // 16 };\nsub b { 1 }\nsub c { $x =~ s/a/b/x }\n",
+            &["b", "c"],
+        ),
+        ("sub a { $x //= 1; $y = $z // 2; } sub b {}", &["a", "b"]),
+        (
+            "sub a {\n  my ($e) = split \" \", $);\n  my ($r) = split \" \", $(;\n  return $e == $) ? 1 : 0;\n}\nsub b : prototype($) { 1 }\nsub c {}",
+            &["a", "b", "c"],
+        ),
+        ("sub a { $x =~ m,^(.*)\\.def$,si; } sub b {}", &["a", "b"]),
+        ("sub a {\n  if ($x) {\n    $ok = grep { 1 } split /\\s+/, $)\n  }\n}\nsub b {}", &["a", "b"]),
     ];
     for (src, want) in cases {
         assert_eq!(n(src), want.to_vec(), "{src}");
@@ -549,6 +573,9 @@ fn pathological_inputs_are_linear() {
         "x q ",
         "/",
         "( /",
+        "( /\n",
+        "/x ",
+        "( /\n/x\n",
         "<<",
         "<<\"A\"",
         "<<A ",
