@@ -103,5 +103,6 @@ openraft = { git = "https://github.com/P47Phoenix/openraft", rev = "ad4f6b33c191
 [profile.dev.package."*"]
 opt-level = 3
 
-# Never set `panic = "abort"` in any profile: `index` catches an extractor
-# panic and reports it as one failed file (#82, graph-cli `work`).
+# Never set `panic = "abort"` in any profile: the store catches an extractor
+# panic and reports it as one failed file (#82, #443: graph-store
+# `extract_checked`), which keeps a server's Raft apply alive too.
