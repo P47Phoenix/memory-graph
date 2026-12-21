@@ -377,7 +377,7 @@ fn extractor_panic_reads_the_same_embedded_and_through_a_server() {
         }
     }
     let (c, _) = remote();
-    let embedded = V2Store::open(&d.path().join("embedded.redb")).unwrap();
+    let embedded = V2Store::open(d.path().join("embedded.redb")).unwrap();
     assert_eq!(c.count_nodes(NodeKind::File).unwrap(), 38);
     assert_eq!(embedded.count_nodes(NodeKind::File).unwrap(), 38);
     assert!(c.file_tokens("o", "r", "f07.zig").unwrap().is_none());
