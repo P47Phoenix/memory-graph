@@ -1,0 +1,39 @@
+// proto2: required and optional fields, groups, extensions.
+syntax = "proto2";
+
+package legacy;
+
+option java_package = "com.example.legacy";
+
+message SearchResponse {
+  required int32 total = 1;
+  repeated group Result = 2 {
+    required string url = 3;
+    optional string title = 4 [default = "untitled; none"];
+    repeated string snippets = 5;
+  }
+  optional Status status = 6 [default = OK];
+  extensions 100 to 199;
+  extensions 1000 to max;
+
+  enum Status {
+    OK = 0;
+    FAILED = 1;
+  }
+
+  extend Options {
+    optional int32 weight = 101;
+  }
+}
+
+message Options {
+  extensions 100 to max;
+}
+
+extend google.protobuf.FieldOptions {
+  optional string legacy_name = 50001;
+}
+
+extend .google.protobuf.MessageOptions {
+  optional bool legacy = 50002;
+}

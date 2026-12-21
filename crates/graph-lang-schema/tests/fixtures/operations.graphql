@@ -1,0 +1,40 @@
+# Executable documents: named operations and fragments are symbols.
+query GetBook($id: ID!, $withAuthor: Boolean = false) {
+  book(id: $id) {
+    ...BookFields
+    author @include(if: $withAuthor) {
+      name
+    }
+  }
+}
+
+mutation AddBook($input: AddBookInput!) {
+  addBook(input: $input) {
+    id
+  }
+}
+
+subscription OnBook {
+  bookAdded {
+    ... on Book {
+      id
+    }
+  }
+}
+
+fragment BookFields on Book @noinline {
+  id
+  name
+  type: genre
+}
+
+# Anonymous operations are not symbols.
+{
+  books {
+    id
+  }
+}
+
+query {
+  __typename
+}

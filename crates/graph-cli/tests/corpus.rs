@@ -1034,10 +1034,13 @@ fn non_rust_corpus_token_streams_are_unchanged() {
 /// out the old pin matched exactly. Re-pinned again (hash only, same 7,386
 /// symbols) when the XML lang_kinds became a closed set (`element`, `item`,
 /// `target`, `import`, ... instead of the element or item type): the hash
-/// covers lang_kind.
+/// covers lang_kind. Re-pinned again for #438: GraphQL symbols, +106
+/// (conduit-api's `schema.graphqls`: 23 types, inputs and a union, the
+/// `schema` definition and 82 fields); with the `graphql` symbols filtered
+/// out the old pin matched exactly.
 #[test]
 fn non_aspx_corpus_symbols_are_unchanged() {
-    const EXPECTED: (usize, usize, u64) = (787, 7386, 1913866680595107548);
+    const EXPECTED: (usize, usize, u64) = (787, 7492, 10137135039221099295);
     let registry = shipped_registry();
     let (mut n, mut syms, mut h) = (0usize, 0usize, 0xcbf29ce484222325u64);
     for r in manifest()["repos"].as_array().unwrap() {

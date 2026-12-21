@@ -1,0 +1,73 @@
+# A small schema exercising the SDL.
+schema {
+  query: Query
+  mutation: Mutation
+}
+
+"""
+The root query.
+"""
+type Query {
+  "Look up a book."
+  book(id: ID!): Book
+  books(first: Int = 10, after: String, filter: BookFilter = {genre: FICTION}): [Book!]!
+  search(text: String!): [SearchResult]
+  type: String @deprecated(reason: "Use `kind`.")
+  input: String
+}
+
+type Mutation {
+  addBook(input: AddBookInput!): Book
+}
+
+interface Node {
+  id: ID!
+}
+
+interface Named implements Node {
+  id: ID!
+  name: String
+}
+
+type Book implements Node & Named @key(fields: "id") {
+  id: ID!
+  name: String
+  genre: Genre
+  author: Author
+}
+
+type Author implements Node, Named {
+  id: ID!
+  name: String
+}
+
+union SearchResult = | Book | Author
+
+enum Genre {
+  "Made up."
+  FICTION
+  NONFICTION @deprecated
+  POETRY
+}
+
+input BookFilter {
+  genre: Genre = FICTION
+  tags: [String!] = ["a", "b"]
+  minPages: Int = -1
+}
+
+input AddBookInput {
+  name: String!
+  genre: Genre
+}
+
+scalar DateTime @specifiedBy(url: "https://tools.ietf.org/html/rfc3339")
+
+"Marks a field as cached."
+directive @cached(ttl: Int = 60) repeatable on FIELD_DEFINITION | OBJECT
+
+extend type Book {
+  published: DateTime
+}
+
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.0")

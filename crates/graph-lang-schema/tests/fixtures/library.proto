@@ -1,0 +1,79 @@
+// A library service in the style of googleapis.
+syntax = "proto3";
+
+package example.library.v1;
+
+import "google/api/annotations.proto";
+import public "google/protobuf/empty.proto";
+import "google/protobuf/field_mask.proto";
+
+option java_multiple_files = true;
+option go_package = "example.com/library/v1;library";
+
+// The library service.
+service LibraryService {
+  option (google.api.default_host) = "library.example.com";
+
+  // Creates a shelf.
+  rpc CreateShelf(CreateShelfRequest) returns (Shelf) {
+    option (google.api.http) = {
+      post: "/v1/shelves"
+      body: "shelf"
+    };
+    option (google.api.method_signature) = "shelf";
+  }
+
+  rpc ListShelves(ListShelvesRequest) returns (ListShelvesResponse);
+
+  rpc WatchBooks(stream WatchRequest) returns (stream Book) {}
+}
+
+/* A shelf holds books. */
+message Shelf {
+  string name = 1 [(google.api.field_behavior) = IDENTIFIER];
+  string theme = 2;
+  repeated Book books = 3;
+  map<string, string> labels = 4;
+  reserved 5, 8 to 10;
+  reserved "old_theme";
+
+  message Location {
+    int32 floor = 1;
+    optional string room = 2;
+  }
+
+  Location location = 6;
+
+  oneof owner {
+    string person = 7;
+    string group_id = 11;
+  }
+}
+
+message Book {
+  enum Format {
+    option allow_alias = true;
+    FORMAT_UNSPECIFIED = 0;
+    HARDCOVER = 1;
+    PAPERBACK = 2 [deprecated = true];
+    SOFTCOVER = 2;
+  }
+  string name = 1;
+  Format format = 2;
+  .google.protobuf.FieldMask mask = 3;
+  // Keywords are fine as names.
+  string message = 4;
+  bool service = 5;
+  int64 option = 6;
+}
+
+message CreateShelfRequest { Shelf shelf = 1; }
+message ListShelvesRequest { int32 page_size = 1; string page_token = 2; }
+message ListShelvesResponse { repeated Shelf shelves = 1; string next_page_token = 2; }
+message WatchRequest {}
+
+enum Genre {
+  GENRE_UNSPECIFIED = 0;
+  FICTION = 1;
+  option = 2;
+}
