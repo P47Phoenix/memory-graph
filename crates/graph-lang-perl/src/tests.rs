@@ -329,8 +329,19 @@ fn named_variables_are_identifiers() {
         assert!(ids.contains(&name), "{name} in {ids:?}");
     }
     assert_eq!(ids.iter().filter(|&&t| t == "warray").count(), 3);
-    for sigil in ["$", "@", "%", "&", "#"] {
-        assert!(out.tokens.iter().any(|t| t.text == sigil), "{sigil}");
+    for (sigil, class) in [
+        ("$", TokenClass::Punctuation),
+        ("#", TokenClass::Punctuation),
+        ("@", TokenClass::Operator),
+        ("%", TokenClass::Operator),
+        ("&", TokenClass::Operator),
+    ] {
+        assert!(
+            out.tokens
+                .iter()
+                .any(|t| t.text == sigil && t.class == class),
+            "{sigil}"
+        );
     }
     // `$sub` and `@if` are no keywords, and no sub.
     assert!(out

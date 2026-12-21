@@ -7,3 +7,6 @@
 cc 3fc38bc9f38f5d300a0fd087c5bb2c350bf6973729af03f53242464bd5021f64 # shrinks to at = 730, noise = "<?\u{a0}"
 cc 52cf2835f3ae71451ba6a7d68de1983e8353834735fe2115e0e5f93d06711236 # shrinks to at = 731, noise = "$\u{a0}"
 cc 43a3dbe06ac5dbed472cf671c9cfe803ce74e8d07361f9e1283249a9774dd80a # shrinks to at = 731, noise = "$\u{a0}"
+cc b0f582054e227d84711c29e0e4b354a60a12f356294bc594df65ed1b62fb04d8 # shrinks to src = "\",#{`"
+cc 47c96bcd36da3eb61eab45e3e61f72dcd37041fa95871458cea414abc31d85ea # shrinks to parts = ["\"#{", "\"#{", "class A ", "class A ", "class A ", "class A "]
+cc b1ed53f59df05ec53f921d05d4058ed2f2534558abebedf3283a2baf0efba5e0 # shrinks to parts = ["A = 1", "class A ", "=begin", "]", "%w[", "\r", "def x = 1", "\t", "end if x"]

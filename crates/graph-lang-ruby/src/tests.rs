@@ -368,6 +368,8 @@ fn interpolation_is_code() {
         r##""#{name.gsub(/"/, '')}""##,
         r##""#{a.sub(/'/, '')} x""##,
         "\"#{x =~ /}/ ? 1 : 2}\"",
+        r##""#{ {a: 1}.map { "x" } }""##,
+        r##""#{/"/}""##,
         "\"#{a # a comment with \" and }\n      .b} x\"",
     ] {
         let src = format!("class A\n  def a\n    {body}\n  end\n  def b; end\nend\n");
@@ -377,6 +379,10 @@ fn interpolation_is_code() {
     }
     let src = "class Base\n  def condition(name = \"#{caller.first[/`.*'/]} condition\", &block)\n    1\n  end\n  def b; end\nend\n";
     assert_eq!(n(src), ["Base", "condition", "b"]);
+    // A failed interpolation leaves no trace on the code after its
+    // string: `/c/` is still a regex.
+    let out = run("x = \"#{ /[ \"; z = (/c/)\n");
+    assert!(out.tokens.iter().any(|t| t.text == "/c/"));
     // An interpolation that does not close is text: no error.
     let src = "def a\n  x = \"#{ y \"\nend\ndef b; end\n";
     assert!(!errors(src));
@@ -399,10 +405,12 @@ fn extended_regex() {
         .any(|t| t.text.starts_with("/\n") && t.text.ends_with("/x")));
     // Without the `x` flag, or when the body does not close there, it is no
     // regex.
+    let far = format!("x = (/\n{}/x)\n", "a\n".repeat(5_000));
     for src in [
         "x = [/\n  a\n/]\n",
         "x = (/[\n  a\n/x)\n",
         "x = (/\n  a;\n/x)\n",
+        far.as_str(),
     ] {
         let out = run(src);
         assert!(!out.has_errors, "{src}");
@@ -427,6 +435,19 @@ fn sigiled_names_are_identifiers() {
         assert!(out.tokens.iter().any(|t| t.text == whole), "{whole}");
     }
     assert!(!out.tokens.iter().any(|t| t.class == TokenClass::Keyword));
+    // The sigils are classed as the fallback tokenizer classes them.
+    for (sigil, class) in [
+        ("@", TokenClass::Operator),
+        ("$", TokenClass::Punctuation),
+        (":", TokenClass::Punctuation),
+    ] {
+        assert!(
+            out.tokens
+                .iter()
+                .any(|t| t.text == sigil && t.class == class),
+            "{sigil}"
+        );
+    }
     // The scanner still reads sigiled names whole: `:end`, `@end` are no
     // block words.
     let src = "class A\n  attr_reader :end, :class\n  alias_method :if?, :do\n  def a; @end = :def; end\nend\ndef b; end\n";

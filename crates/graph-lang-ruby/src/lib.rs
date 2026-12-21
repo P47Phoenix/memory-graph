@@ -766,8 +766,7 @@ impl Scanner<'_> {
                     let named = (t.class == TokenClass::Identifier
                         && t.text
                             .trim_start_matches(['@', '$'])
-                            .starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
-                        && !t.text.contains(char::is_whitespace))
+                            .starts_with(|ch: char| ch.is_alphabetic() || ch == '_'))
                         || (t.class == TokenClass::Keyword && t.text == "self");
                     if named {
                         let name = t.text.clone();
