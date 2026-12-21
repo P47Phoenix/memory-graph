@@ -1148,6 +1148,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-lang-build"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
 name = "graph-lang-c"
 version = "0.1.0"
 dependencies = [
@@ -1330,6 +1338,14 @@ version = "0.1.0"
 dependencies = [
  "graph-core",
  "graph-lang-javascript",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-xml"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
  "proptest",
 ]
 

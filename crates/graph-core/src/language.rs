@@ -4,7 +4,17 @@
 /// extension itself, and no extension gives `unknown`.
 pub fn detect_language(path: &str) -> String {
     let ext = extension(path).unwrap_or_default();
-    match ext.as_str() {
+    match builtin_language(&ext) {
+        Some(lang) => lang.to_string(),
+        None => ext,
+    }
+}
+
+/// The built-in extension table: the language of a lowercased extension, or
+/// `None` when the table does not map it (then the extension itself is the
+/// language name, and `""` is `unknown`).
+fn builtin_language(ext: &str) -> Option<&'static str> {
+    Some(match ext {
         "rs" => "rust",
         "py" => "python",
         "js" | "mjs" | "cjs" | "jsx" => "javascript",
@@ -19,20 +29,35 @@ pub fn detect_language(path: &str) -> String {
         "yml" => "yaml",
         "sh" | "bash" | "zsh" => "shell",
         "" => "unknown",
-        other => return other.to_string(),
+        _ => return None,
+    })
+}
+
+/// Language of a well-known file name (any case): `Makefile`, `GNUmakefile`,
+/// `Dockerfile`, `Containerfile`, and a Dockerfile or Containerfile with a
+/// suffix (`Dockerfile.dev`, `Containerfile.prod`) when that suffix is not
+/// an extension of the built-in table (`Dockerfile.rb` stays Ruby).
+fn well_known_name(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "makefile" | "gnumakefile" => return Some("make"),
+        "dockerfile" | "containerfile" => return Some("dockerfile"),
+        _ => {}
     }
-    .to_string()
+    let (base, _) = lower.split_once('.')?;
+    let ext = extension(&lower).unwrap_or_default();
+    (matches!(base, "dockerfile" | "containerfile")
+        && !ext.is_empty()
+        && builtin_language(&ext).is_none())
+    .then_some("dockerfile")
 }
 
 /// Detect a language from the path and, when the path is inconclusive, the
 /// content (a `#!` interpreter line). Never needs to be told the language.
 pub fn detect_language_from_content(path: &str, src: &str) -> String {
     let by_path = detect_language(path);
-    let name = file_name(path);
-    match name.to_ascii_lowercase().as_str() {
-        "makefile" | "gnumakefile" => return "make".into(),
-        "dockerfile" => return "dockerfile".into(),
-        _ => {}
+    if let Some(lang) = well_known_name(file_name(path)) {
+        return lang.into();
     }
     if by_path != "unknown" {
         return by_path;
@@ -153,6 +178,101 @@ mod tests {
         assert_eq!(d("Makefile", ""), "make");
         assert_eq!(d("a.rs", "#!/usr/bin/env python"), "rust"); // extension wins
         assert_eq!(d("plain", "hello"), "unknown");
+    }
+
+    #[test]
+    fn dockerfile_and_containerfile_names() {
+        let d = detect_language_from_content;
+        for p in [
+            "Dockerfile",
+            "x/dockerfile",
+            r"x\DOCKERFILE",
+            "Containerfile",
+            "Dockerfile.dev",
+            "build/Dockerfile.prod",
+            "Dockerfile.alpine.arm64",
+            "Containerfile.ci",
+            "dockerfile.j2",
+        ] {
+            assert_eq!(d(p, ""), "dockerfile", "{p}");
+        }
+        // A suffix the built-in table knows keeps its language; no suffix,
+        // or another base name, changes nothing.
+        assert_eq!(d("Dockerfile.rb", ""), "ruby");
+        assert_eq!(d("Dockerfile.sh", ""), "shell");
+        assert_eq!(d("Dockerfile.", ""), "unknown");
+        assert_eq!(d("Dockerfiles.dev", ""), "dev");
+        assert_eq!(d("my.Dockerfile.dev", ""), "dev");
+        assert_eq!(d("Makefile.am", ""), "am");
+        assert_eq!(d("Makefile.sh", ""), "shell");
+        // The free extension table is unchanged.
+        assert_eq!(detect_language("Dockerfile.dev"), "dev");
+        assert_eq!(detect_language("Containerfile"), "unknown");
+    }
+
+    /// `detect_language_from_content` before #435, frozen.
+    fn old_detect(path: &str, src: &str) -> String {
+        let by_path = detect_language(path);
+        match file_name(path).to_ascii_lowercase().as_str() {
+            "makefile" | "gnumakefile" => return "make".into(),
+            "dockerfile" => return "dockerfile".into(),
+            _ => {}
+        }
+        if by_path != "unknown" {
+            return by_path;
+        }
+        let first = src
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .next()
+            .unwrap_or("");
+        let Some(shebang) = first.strip_prefix("#!") else {
+            return by_path;
+        };
+        let mut parts = shebang.split_whitespace();
+        let mut prog = parts.next().unwrap_or("").rsplit('/').next().unwrap_or("");
+        if prog == "env" {
+            prog = parts.find(|a| !a.starts_with('-')).unwrap_or("");
+        }
+        let prog = prog.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        match prog {
+            "" => by_path,
+            "python" => "python".into(),
+            "node" | "nodejs" => "javascript".into(),
+            "bash" | "sh" | "zsh" | "dash" | "ksh" | "mksh" => "shell".into(),
+            "Rscript" => "r".into(),
+            other => other.to_string(),
+        }
+    }
+
+    /// The names #435 moves to `dockerfile`: exactly `Containerfile`, and
+    /// `Dockerfile.<x>` / `Containerfile.<x>` with `x` not in the table.
+    fn moved(path: &str) -> bool {
+        let lower = file_name(path).to_ascii_lowercase();
+        let ext = extension(path).unwrap_or_default();
+        lower == "containerfile"
+            || ((lower.starts_with("dockerfile.") || lower.starts_with("containerfile."))
+                && !ext.is_empty()
+                && builtin_language(&ext).is_none())
+    }
+
+    proptest::proptest! {
+        /// Every other path detects exactly as before #435.
+        #[test]
+        fn detection_unchanged_outside_the_moved_names(
+            dir in "([a-zA-Z.]{0,4}[/\\\\]){0,2}",
+            base in "(Dockerfile|dockerfile|Containerfile|CONTAINERFILE|Makefile|GNUmakefile|Dockerfiles|x|a\\.b|)",
+            suffix in "(\\.(rs|py|sh|rb|go|dev|prod|j2|txt|yml|c|h|)){0,2}[a-zé]{0,2}",
+            src in "(#!/usr/bin/env (python3|node|bash)\n)?[a-z ]{0,6}",
+        ) {
+            let path = format!("{dir}{base}{suffix}");
+            let new = detect_language_from_content(&path, &src);
+            if moved(&path) {
+                proptest::prop_assert_eq!(new, "dockerfile");
+            } else {
+                proptest::prop_assert_eq!(new, old_detect(&path, &src), "{}", path);
+            }
+        }
     }
 
     #[test]
