@@ -31,9 +31,11 @@
 //!   Punctuation.
 //!
 //! Where an operand is expected (at the start, after an operator, an
-//! opening bracket or a word such as `split`, `if`, `return`, `and`), `/`
-//! opens a regex and `<<` a heredoc; after a value (`$x / 2`, `1 << $n`)
-//! they are operators. A quote-like word is an operator only when it is not
+//! opening bracket, a block's `}` or a word such as `split`, `if`,
+//! `return`, `and`), `/` opens a regex and `<<` a heredoc; after a value
+//! (`$x / 2`, `1 << $n`, `$h{a} / 2`) they are operators, except a heredoc
+//! with no space before its id whose terminator line exists
+//! (`print $fh <<"EOT";`). A quote-like word is an operator only when it is not
 //! a method (`->s`), a sub name (`sub y`), a hash key (`y =>`, `$h{s}`) or
 //! a file test (`-s $f`).
 //!
@@ -80,6 +82,8 @@ pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool) {
         space: false,
         arrow: false,
         sub_next: false,
+        var_end: usize::MAX,
+        braces: Vec::new(),
         pending: Vec::new(),
         no_regex_until: 0,
         no_quote_until: 0,
@@ -138,6 +142,10 @@ struct Lexer<'a> {
     arrow: bool,
     /// The last word was `sub`: the next word is its name.
     sub_next: bool,
+    /// Where the last variable ends (a `{` there is a subscript).
+    var_end: usize,
+    /// Open braces: whether each is a subscript.
+    braces: Vec<bool>,
     pending: Vec<Heredoc>,
     no_regex_until: usize,
     no_quote_until: usize,
@@ -316,7 +324,27 @@ impl<'a> Lexer<'a> {
                     self.arrow = true;
                     i + 2
                 }
-                b')' | b']' | b'}' => {
+                b'{' => {
+                    // A subscript or dereference (`$h{a}`, `$x->{a}`,
+                    // `$a[0]{b}`, `${name}`) ends in a value; any other
+                    // brace is a block (or an anonymous hash), after which
+                    // a statement, so a term, may start.
+                    let subscript = self.arrow
+                        || (i > 0 && b"]}$@%&*".contains(&b[i - 1]))
+                        || (i > 0 && self.var_end == i);
+                    self.braces.push(subscript);
+                    self.op();
+                    i + 1
+                }
+                b'}' => {
+                    if self.braces.pop() == Some(false) {
+                        self.op();
+                    } else {
+                        self.value();
+                    }
+                    i + 1
+                }
+                b')' | b']' => {
                     self.value();
                     i + 1
                 }
@@ -533,11 +561,12 @@ impl<'a> Lexer<'a> {
             }
         };
         self.push(i, end, TokenClass::Identifier);
+        self.var_end = end;
         self.value();
         end
     }
 
-    /// End of a name with `::` (and `'`) package separators from `j`.
+    /// End of a name with `::` package separators from `j`.
     fn name_end(&self, mut j: usize) -> usize {
         let b = self.b;
         loop {
@@ -562,6 +591,7 @@ impl<'a> Lexer<'a> {
         if name && (always || self.strict()) {
             let end = self.name_end(i + 1);
             self.push(i, end, TokenClass::Identifier);
+            self.var_end = end;
             self.value();
             return end;
         }
@@ -610,7 +640,7 @@ impl<'a> Lexer<'a> {
                 return end;
             }
         }
-        if w == b"format" && !self.arrow && matches!(self.last, Last::Start | Last::Op) {
+        if w == b"format" && !self.arrow && self.first_on_line(i) {
             if let Some(end) = self.format(j) {
                 return end;
             }
@@ -818,10 +848,11 @@ impl<'a> Lexer<'a> {
         let b = self.b;
         let n = b.len();
         let strict = self.strict();
-        if !(strict || self.command_arg(i + 2)) {
-            self.op();
-            return i + 2;
-        }
+        // After a value (`print $fh <<"EOT";`, `print {$fh} <<EOT;`) a
+        // heredoc is taken only with no space before its id and only when
+        // its terminator line exists; otherwise `<<` is a shift (`1 << 3`,
+        // `$n << $m`) and never an error.
+        let after_value = !(strict || self.command_arg(i + 2));
         let mut j = i + 2;
         let indent = b.get(j) == Some(&b'~');
         if indent {
@@ -830,6 +861,10 @@ impl<'a> Lexer<'a> {
         let mut k = j;
         while k < n && (b[k] == b' ' || b[k] == b'\t') {
             k += 1;
+        }
+        if after_value && k > j {
+            self.op();
+            return i + 2;
         }
         let (id, end, quoted) = match b.get(k) {
             Some(&q) if q == b'"' || q == b'\'' || q == b'`' => {
@@ -870,25 +905,47 @@ impl<'a> Lexer<'a> {
         end
     }
 
-    /// `format NAME =` from `j` (after `format`) to the end of its line:
-    /// emits the picture body through its `.` line and returns its end
-    /// (the header stays code).
+    /// Whether only spaces and tabs (and a BOM) precede `i` on its line.
+    fn first_on_line(&self, i: usize) -> bool {
+        let b = self.b;
+        let mut k = i;
+        while k > 0 && matches!(b[k - 1], b' ' | b'\t') {
+            k -= 1;
+        }
+        k == 0 || b[k - 1] == b'\n' || (k == 3 && b.starts_with("\u{feff}".as_bytes()))
+    }
+
+    /// `format [NAME] =` from `j` (after a `format` that is the first word
+    /// of its line) to the end of its line: emits the picture body through
+    /// its `.` line and returns its end (the header stays code). Only the
+    /// first word of a line is tried, and the header is read forward and
+    /// stops at the first byte that does not fit, so this is linear.
     fn format(&mut self, j: usize) -> Option<usize> {
         let b = self.b;
         let n = b.len();
-        let e = self.eol(j);
-        let header = &b[j..e];
-        let t = header.iter().rposition(|c| !c.is_ascii_whitespace())?;
-        if header[t] != b'=' {
+        let blank = |k: &mut usize| {
+            while *k < n && matches!(b[*k], b' ' | b'\t') {
+                *k += 1;
+            }
+        };
+        let mut k = j;
+        blank(&mut k);
+        while k < n && (is_word(b[k]) || b[k] == b':') {
+            k += 1;
+        }
+        blank(&mut k);
+        if b.get(k) != Some(&b'=') {
             return None;
         }
-        let name = &header[..t];
-        let name_ok = name
-            .iter()
-            .all(|&c| is_word(c) || c == b':' || c.is_ascii_whitespace());
-        if !name_ok || e >= n {
+        k += 1;
+        blank(&mut k);
+        if b.get(k) == Some(&b'\r') {
+            k += 1;
+        }
+        if b.get(k) != Some(&b'\n') {
             return None;
         }
+        let e = k;
         // The picture lines through a line holding only `.`.
         let mut s = e + 1;
         loop {

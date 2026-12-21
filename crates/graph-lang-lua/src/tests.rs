@@ -465,8 +465,20 @@ fn keywords_are_marked() {
     assert_eq!(kw, ["local", "function", "return", "nil", "end"]);
     // A Lua 5.1 field named like a later keyword (`t.goto`, `t:goto()`)
     // is a name.
-    let out = run("t.goto = 1\nt:goto()\n");
-    assert!(out.tokens.iter().all(|t| t.class != TokenClass::Keyword));
+    let out = run("t.goto = 1\nt:goto()\nlocal goto = 1\ngoto(x)\nx = goto\n");
+    let kw: Vec<&str> = out
+        .tokens
+        .iter()
+        .filter(|t| t.class == TokenClass::Keyword)
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(kw, ["local"]);
+    // `goto label` is the statement.
+    let out = run("goto continue\n::continue::\n");
+    assert!(out
+        .tokens
+        .iter()
+        .any(|t| t.text == "goto" && t.class == TokenClass::Keyword));
 }
 
 #[test]

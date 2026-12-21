@@ -327,6 +327,34 @@ fn heredocs() {
 }
 
 #[test]
+fn regex_in_interpolation() {
+    // A regex holding a quote inside `#{}` is part of the string.
+    for src in [
+        "def a\n  \"#{name.gsub(/\"/, '')}\"\nend\ndef b; end\n",
+        "def a\n  \"#{a.sub(/'/, '')} x\"\nend\ndef b; end\n",
+        "def a\n  \"#{x =~ /}/ ? 1 : 2}\"\nend\ndef b; end\n",
+    ] {
+        assert!(!errors(src), "{src}");
+        assert_eq!(n(src), ["a", "b"], "{src}");
+    }
+    // Division inside `#{}` stays division.
+    let src = "def a\n  \"#{x / 2} and #{y / 3}\"\nend\ndef b; end\n";
+    assert!(!errors(src));
+    assert_eq!(n(src), ["a", "b"]);
+}
+
+#[test]
+fn p_is_a_name() {
+    // `p` as a local: `p / 2 + q / 3` divides.
+    let src = "def a\n  p = 4\n  x = p / 2 + q / 3\nend\ndef b; end\n";
+    assert!(run(src).tokens.iter().all(|t| t.text != "/ 2 + q /"));
+    assert_eq!(n(src), ["a", "b"]);
+    // `p /x/` still passes a regex.
+    let src = "def a\n  p /end/\nend\ndef b; end\n";
+    assert!(run(src).tokens.iter().any(|t| t.text == "/end/"));
+}
+
+#[test]
 fn interpolation_nests() {
     let src = "def a\n  \"#{x.map { |y| \"#{y} end }\" }.join} \\\" end\"\n  %Q(#{\")\"} end)\n  `ls #{\"`\"}`\n  :\"sym #{'}'}\"\nend\ndef b; end\n";
     assert_eq!(n(src), ["a", "b"]);
@@ -691,7 +719,19 @@ fn pathological_inputs_are_linear() {
     let many_terms = format!("x = <<~A\n{}A\n", "  line\n".repeat(200_000));
     let regexes = format!("x = {}\n", "( /".repeat(400_000));
     let slashes = format!("split {}\n", "/a".repeat(800_000));
-    for src in [line, nested, heredocs, many_terms, regexes, slashes] {
+    // Slashes inside one interpolation: each line is scanned once.
+    let tmpl_slashes = format!("x = \"#{{{}}}\"\n", "( /".repeat(400_000));
+    let tmpl_regexes = format!("x = \"#{{{}}}\"\n", "(/a/".repeat(250_000));
+    for src in [
+        line,
+        nested,
+        heredocs,
+        many_terms,
+        regexes,
+        slashes,
+        tmpl_slashes,
+        tmpl_regexes,
+    ] {
         assert!(bounded(src) < std::time::Duration::from_secs(5));
     }
     let members: String = (0..100_000).map(|i| format!("  def f{i}; end\n")).collect();

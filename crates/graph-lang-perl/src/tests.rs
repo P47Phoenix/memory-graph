@@ -332,6 +332,29 @@ fn heredocs() {
     // shift.
     assert!(errors("print <<\"EOF\";\nno end\n"));
     assert!(!errors("my $x = <<EOF;\nno end\n"));
+    // After a value (a filehandle), with its terminator: a heredoc whose
+    // unbalanced braces and quotes do not leak.
+    for open in [
+        "print $fh <<\"EOT\";",
+        "print $out <<EOT;",
+        "print {$fh} <<'EOT';",
+    ] {
+        let src = format!("sub a {{\n  {open}\n{{ ' \" }} }}\nEOT\n}}\nsub b {{ 1 }}\n");
+        let s = syms(&src);
+        assert_eq!(names(&s), ["a", "b"], "{src}");
+        assert_eq!(find(&s, "b").3, "sub b { 1 }", "{src}");
+        assert!(!errors(&src));
+    }
+    // ... but without a terminator, or with a space, it is a shift.
+    for src in [
+        "$x = $y <<EOT;\n",
+        "my $v = $n << $m;\n",
+        "my $v = 1 << 3;\n",
+        "$x = $y << \"EOT\";\nEOT\n",
+    ] {
+        assert!(!errors(src), "{src}");
+        assert!(!literals(src).iter().any(|l| l.starts_with("<<")), "{src}");
+    }
 }
 
 #[test]
@@ -368,6 +391,25 @@ fn escaped_quote_words_are_code() {
 }
 
 #[test]
+fn regex_after_a_block() {
+    // A statement-initial regex after a block's `}` is a regex; after a
+    // subscript's `}` a `/` divides.
+    let src = "sub a {\n  while (<>) { if (/a/) { 1 }  /b'c/ and print; }\n}\nsub b { 'x' }\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["a", "b"]);
+    assert_eq!(find(&s, "b").3, "sub b { 'x' }");
+    assert!(literals(src).contains(&"/b'c/".to_string()));
+    for div in [
+        "my $r = $h{a} / 2 / 3;",
+        "my $r = $x->{a} / 2 / 3;",
+        "my $r = $a[0]{b} / 2 / 3;",
+        "my $r = ${x} / 2 / 3;",
+    ] {
+        assert!(literals(div).iter().all(|l| l.len() == 1), "{div}");
+    }
+}
+
+#[test]
 fn package_separator_quote() {
     // `Foo'Bar` is `Foo::Bar` in old Perl; `isn't` in Test::More code.
     let out = run("Foo'Bar->new; isn't($a, $b, 'x');");
@@ -384,6 +426,15 @@ fn package_separator_quote() {
 fn formats() {
     let src = "format STDOUT =\n@<<<< \"} '\n$name\n.\nsub a {}\n";
     assert_eq!(n(src), ["a"]);
+    // After a sub's closing brace, and unnamed.
+    let src = "sub a { 1 }\nformat =\n@<<< { \" '\n.\nsub b {}\n";
+    assert_eq!(n(src), ["a", "b"]);
+    assert!(literals(src).contains(&"@<<< { \" '\n.".to_string()));
+    // Not a format: not the first word of its line, or no `=` at the end.
+    assert!(literals("$x->format =\n'a'\n").contains(&"'a'".to_string()));
+    assert!(literals("my %h = (format => 1);\n")
+        .iter()
+        .all(|l| l == "1"));
 }
 
 #[test]
@@ -646,10 +697,24 @@ fn pathological_inputs_are_linear() {
     let many_terms = format!("$x = <<~A;\n{}A\n", "  line\n".repeat(200_000));
     let regexes = format!("$x = {}\n", "( /".repeat(400_000));
     let quotes = format!("{}\n", "q{ ".repeat(400_000));
+    // `format` words that are not formats: tried once per line at most.
+    let formats_line = format!("{}=", ":format ".repeat(130_000));
+    let formats_spaces = format!("{}{}\n=\n", ";format".repeat(150_000), " ".repeat(1 << 20));
+    let format_lines = "format X =\n".repeat(100_000);
     // Escaped slashes are not in the slash index, so their extended-regex
     // attempts share one far `/`: its flags must not be rescanned each time.
     let shared_close = format!("{}/{}", "\\/\n".repeat(2700), "a".repeat(1 << 20));
-    for src in [line, heredocs, many_terms, regexes, quotes, shared_close] {
+    for src in [
+        line,
+        heredocs,
+        many_terms,
+        regexes,
+        quotes,
+        shared_close,
+        formats_line,
+        formats_spaces,
+        format_lines,
+    ] {
         assert!(bounded(src) < std::time::Duration::from_secs(5));
     }
     let members: String = (0..100_000).map(|i| format!("sub f{i} {{ }}\n")).collect();

@@ -21,7 +21,7 @@
 //! | `module` | Type | `module` |
 //! | `class` | Type | `class` |
 //! | `class << self` | Other | `singleton class` |
-//! | `def x` in a class, module or singleton class (Function at file level) | Method | `def` |
+//! | `def x` in a class, module, singleton class or `Struct.new` block (Function elsewhere: at file level, also in a file-level `describe ... do` block) | Method | `def` |
 //! | `def self.x`, `def Foo.x` | Method | `singleton def` |
 //! | `NAME = ...` | Constant | `constant` |
 //! | `Name = Struct.new(...)` / `Data.define` / `Class.new` / `Module.new` | Type | `Struct.new` / `Data.define` / `Class.new` / `Module.new` |

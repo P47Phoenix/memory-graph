@@ -111,7 +111,8 @@ EXT_LANG = {
     ".gd": "GDScript", ".cbl": "COBOL", ".cob": "COBOL", ".cpy": "COBOL", ".s": "assembly", ".asm": "assembly",
     ".html": "HTML", ".htm": "HTML", ".cshtml": "Razor", ".razor": "Razor", ".aspx": "ASP.NET",
     ".rpgle": "RPG", ".sqlrpgle": "RPG", ".rpg": "RPG", ".pl": "Perl", ".pm": "Perl",
-    ".swift": "Swift", ".dart": "Dart", ".rb": "Ruby", ".rake": "Ruby", ".lua": "Lua",
+    ".swift": "Swift", ".dart": "Dart", ".rb": "Ruby", ".rake": "Ruby",
+    ".gemspec": "Ruby", ".ru": "Ruby", ".lua": "Lua",
 }
 
 def entry(t):

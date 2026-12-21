@@ -45,11 +45,13 @@ use crate::RUBY_TOKENIZER;
 /// Deepest string-in-interpolation nesting lexed as one literal.
 pub const MAX_TEMPLATE_DEPTH: usize = 32;
 
-/// Keywords after which an operand is expected.
+/// Keywords after which an operand is expected. (`p`, often a local
+/// variable, is not one: like any method name, `p /x/` takes a regex and
+/// `p / 2` divides.)
 const EXPR_KEYWORDS: &[&[u8]] = &[
     b"if", b"unless", b"while", b"until", b"and", b"or", b"not", b"return", b"when", b"case",
     b"then", b"else", b"elsif", b"do", b"begin", b"in", b"yield", b"break", b"next", b"puts",
-    b"print", b"p", b"rescue", b"ensure",
+    b"print", b"rescue", b"ensure",
 ];
 
 /// Keywords that are values (an operator follows them).
@@ -89,6 +91,7 @@ pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool) {
         def_state: Def::None,
         pending: Vec::new(),
         no_regex_until: 0,
+        tmpl_no_regex_until: 0,
         no_pct_until: 0,
         pct_line_only: false,
         lines: None,
@@ -166,6 +169,9 @@ struct Lexer<'a> {
     pending: Vec<Heredoc>,
     /// No regex opens before this offset (one failed to close there).
     no_regex_until: usize,
+    /// Inside `#{}`: no regex before this offset (one that did not close
+    /// on its line), so a line of `/`s is scanned once.
+    tmpl_no_regex_until: usize,
     /// No percent literal opens before this offset.
     no_pct_until: usize,
     /// Percent literals must close on their line (one failed to close).
@@ -871,8 +877,42 @@ impl<'a> Lexer<'a> {
         }
         let b = self.b;
         let mut braces = 1usize;
+        // The last byte that is not a space: a `/` after `(`, `,`, `=`, an
+        // operator or the opening `{` starts a regex (`#{s.gsub(/"/, '')}`).
+        let mut prev = b'{';
         while j < limit {
-            match b[j] {
+            let c = b[j];
+            let before = prev;
+            if !c.is_ascii_whitespace() {
+                prev = c;
+            }
+            match c {
+                b'/' if b"(,={|&!~;".contains(&before) && j >= self.tmpl_no_regex_until => {
+                    // A regex, ending on its line; else a plain `/`.
+                    let eol = self.eol(j).min(limit);
+                    let mut k = j + 1;
+                    let mut closed = None;
+                    while k < eol {
+                        match b[k] {
+                            b'\\' => k += 2,
+                            b'/' => {
+                                closed = Some(k + 1);
+                                break;
+                            }
+                            _ => k += 1,
+                        }
+                    }
+                    match closed {
+                        Some(e) => {
+                            j = e;
+                            prev = b'/';
+                        }
+                        None => {
+                            self.tmpl_no_regex_until = eol;
+                            j += 1;
+                        }
+                    }
+                }
                 q @ (b'"' | b'`' | b'\'') => {
                     let (e, ok) = self.delimited(j + 1, q, q, q != b'\'', depth + 1, limit, false);
                     if !ok {

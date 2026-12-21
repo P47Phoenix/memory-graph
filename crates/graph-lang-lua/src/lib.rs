@@ -93,11 +93,23 @@ impl Extractor for LuaExtractor {
             symbols(&tokens)
         };
         // A reserved word right after `.` or `:` is a field name (invalid
-        // Lua, but tokens stay what they are).
+        // Lua, but tokens stay what they are). `goto` is a name in Lua 5.1
+        // and LuaJIT: a keyword only in `goto label` (a name follows on its
+        // line, then not `=`, `(`, `.`, `:`, `[`, `,`, `{` or a string on
+        // that line).
         mark_keywords(&mut tokens, KEYWORDS, |t, i| {
-            i > 0
+            let field = i > 0
                 && matches!(t[i - 1].text.as_str(), "." | ":")
-                && t[i - 1].span.end == t[i].span.start
+                && t[i - 1].span.end == t[i].span.start;
+            let goto_name = t[i].text == "goto"
+                && !(t.get(i + 1).is_some_and(|n| {
+                    n.class == TokenClass::Identifier && n.span.start_line == t[i].span.end_line
+                }) && t.get(i + 2).is_none_or(|a| {
+                    a.span.start_line != t[i + 1].span.end_line
+                        || (a.class != TokenClass::Literal
+                            && !matches!(a.text.as_str(), "=" | "(" | "." | ":" | "[" | "," | "{"))
+                }));
+            field || goto_name
         });
         Extraction {
             symbols,
