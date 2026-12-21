@@ -409,6 +409,12 @@ fn class_forms() {
     for src in [",;''A''A''", ",", ",;", "class A { , int x; }"] {
         run(src);
     }
+    // A switch expression or closure in an initializer list is not the
+    // body (found in the Dart SDK: the next constructor was swallowed).
+    let s = syms("class A {\n  new a(int o) : x = switch (o) {\n    1 => 2,\n    _ => 0,\n  },\n  y = 1 {\n    init();\n  }\n  new b() : f = (() { return 1; }), x = 0, y = 0;\n  A.c() : f = () { return 1; }, x = 0, y = 0 { go(); }\n  @override\n  int x, y;\n}");
+    assert_eq!(names(&s), ["A", "A.a", "A.b", "A.c", "x"]);
+    assert!(s[1].3.ends_with("init();\n  }"), "{}", s[1].3);
+    assert!(s[3].3.ends_with("{ go(); }"), "{}", s[3].3);
     // Statements without a type or modifier are not variables.
     assert_eq!(
         names(&syms("void f() {}\nfoo;\nbar = 1;\nint ok = 1;")),

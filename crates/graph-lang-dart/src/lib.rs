@@ -262,6 +262,25 @@ impl Scanner<'_> {
             || matches!(t.text.as_str(), ")" | "]" | "}" | ">")
     }
 
+    /// Whether the `{` at `c` in a constructor's initializer list opens
+    /// the body: it follows an operand, and its closing `}` is not followed
+    /// by `,`, `;`, `.`, `?` or an operator (a switch expression `switch (x)
+    /// { ... },`, a closure or a map literal inside an initializer).
+    fn init_body(&self, c: usize, hi: usize) -> bool {
+        if !self.ends_operand(c - 1) {
+            return false;
+        }
+        let Some(close) = self.close_of(c).filter(|&p| p < hi) else {
+            return true;
+        };
+        if close + 1 >= hi {
+            return true;
+        }
+        let after = self.tok(close + 1);
+        !(matches!(after.text.as_str(), "," | ";" | "." | "?")
+            || (after.class == TokenClass::Operator && after.text != "@"))
+    }
+
     fn header_end_scan(
         &self,
         start: usize,
@@ -321,7 +340,7 @@ impl Scanner<'_> {
                         at + 1,
                     ));
                 }
-                "{" if init && c > start && !self.ends_operand(c - 1) => {
+                "{" if init && c > start && !self.init_body(c, hi) => {
                     c = self.close_of(c).filter(|&p| p < hi)? + 1;
                 }
                 "{" => {
