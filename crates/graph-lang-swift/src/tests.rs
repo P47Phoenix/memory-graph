@@ -505,6 +505,8 @@ fn raw_string_edges() {
         "_ = ##\"\"\" foo # \"# \"##\nstruct S {}",
         "let a = \"x \\(#\"\"\"a\"#)\"\nstruct S {}",
         "let s = #\"a \\( b\"#\nstruct S {}",
+        // A backslash without the delimiter escapes nothing in a raw string.
+        "let s = #\"a\\\"#\nstruct S {}",
     ] {
         let out = run(src);
         assert!(!out.has_errors, "{src}");
