@@ -592,9 +592,9 @@ fn ini_setup_cfg_continuations() {
 /// give no keys from `host:port` words or code.
 #[test]
 fn ini_non_ini_cfg_shapes() {
-    let src = "global\n    maxconn 256\nfrontend http\n    bind *:80\n    server s1 10.0.0.1:8000 check\n\
+    let src = "global\n    maxconn 256\nfrontend http\n    bind *:80\n    server s1 web1.example:8000 check\n\
                if { $_ENDIAN == \"big\" } {\n   set _CPUTAPID 0x3ba00477\n}\n\
-               connect 1.2.3.4:27015\nbind \"w\" \"+forward\"\nalias x \"say a=b\"\n";
+               connect play.example:27015\nbind \"w\" \"+forward\"\nalias x \"say a=b\"\n";
     assert!(syms(&IniExtractor, src).is_empty());
     // Still keys: `key:value` with a blank, and a trailing `:`.
     let s = syms(&IniExtractor, "a: 1\nb:\nc:d\nurl = http://x:80\n");
