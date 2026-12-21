@@ -1298,6 +1298,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-lang-lua"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-perl"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
 name = "graph-lang-python"
 version = "0.1.0"
 dependencies = [
@@ -1315,6 +1331,14 @@ dependencies = [
 
 [[package]]
 name = "graph-lang-rpg"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-ruby"
 version = "0.1.0"
 dependencies = [
  "graph-core",
