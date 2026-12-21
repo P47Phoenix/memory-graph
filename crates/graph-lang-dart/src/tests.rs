@@ -404,6 +404,11 @@ fn class_forms() {
         "{}",
         s[1].3
     );
+    // A statement starting with `,` (found by proptest at 200,000 cases:
+    // the name end was taken before the statement's first token).
+    for src in [",;''A''A''", ",", ",;", "class A { , int x; }"] {
+        run(src);
+    }
     // Statements without a type or modifier are not variables.
     assert_eq!(
         names(&syms("void f() {}\nfoo;\nbar = 1;\nint ok = 1;")),

@@ -694,6 +694,10 @@ impl Scanner<'_> {
         if matches!(end, End::Block { .. } | End::Semi { arrow: true, .. }) {
             return;
         }
+        // A statement starting with `,` has nothing before its name end.
+        if name_end <= m {
+            return;
+        }
         let n = name_end - 1;
         if n < m
             || !self.is_ident(n)
