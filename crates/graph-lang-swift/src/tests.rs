@@ -712,6 +712,20 @@ fn depth_limit() {
     assert_eq!(h.join().unwrap(), MAX_DEPTH);
 }
 
+/// Extracts `src` on its own thread and returns how long it took, failing
+/// after 20 s: a quadratic regression (minutes on 1 MB in a debug build)
+/// then fails in seconds instead of hanging the run.
+fn bounded(src: String) -> std::time::Duration {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        SwiftExtractor.extract(&src);
+        let _ = tx.send(t.elapsed());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("extraction took over 20 s")
+}
+
 /// Pathological shapes stay linear: >= 1 MB each, well under 5 s.
 #[test]
 fn pathological_inputs_are_linear() {
@@ -771,9 +785,7 @@ fn pathological_inputs_are_linear() {
     ];
     for shape in shapes {
         let src = shape.repeat(1_048_576 / shape.len() + 1);
-        let t = std::time::Instant::now();
-        SwiftExtractor.extract(&src);
-        let took = t.elapsed();
+        let took = bounded(src);
         assert!(
             took < std::time::Duration::from_secs(5),
             "{shape:?}: {took:?}"
@@ -789,9 +801,7 @@ fn pathological_inputs_are_linear() {
     let attributes = format!("{}func f() {{}}", "@A ".repeat(200_000));
     let cases = format!("enum E {{ case {} }}", "a, ".repeat(200_000));
     for src in [line, nested, modifiers, attributes, cases] {
-        let t = std::time::Instant::now();
-        SwiftExtractor.extract(&src);
-        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        assert!(bounded(src) < std::time::Duration::from_secs(5));
     }
     let members: String = (0..100_000)
         .map(|i| format!("    func f{i}() {{}}\n"))

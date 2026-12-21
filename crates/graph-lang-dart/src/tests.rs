@@ -415,6 +415,23 @@ fn class_forms() {
     assert_eq!(names(&s), ["A", "A.a", "A.b", "A.c", "x"]);
     assert!(s[1].3.ends_with("init();\n  }"), "{}", s[1].3);
     assert!(s[3].3.ends_with("{ go(); }"), "{}", s[3].3);
+    // A map literal in a ternary (Dart SDK `_Invocation.method`) and a
+    // switch expression followed by an operator are not the body.
+    let s = syms("class C {\n  C(Map<int, int>? x)\n      : m = x == null\n          ? const <int, int>{}\n          : Map<int, int>.unmodifiable(x);\n  final Map<int, int> m;\n}");
+    assert_eq!(names(&s), ["C", "C", "m"]);
+    assert!(
+        s[1].3.ends_with("Map<int, int>.unmodifiable(x);"),
+        "{}",
+        s[1].3
+    );
+    let s = syms(
+        "class C { C(int a) : x = switch (a) { _ => 1 } + 1, y = 0; final int x, y; void f() {} }",
+    );
+    assert_eq!(names(&s), ["C", "C", "x", "f"]);
+    assert!(s[1].3.ends_with("y = 0;"), "{}", s[1].3);
+    // Known limit: a closure right before the body ends the span.
+    let s = syms("class C { C.l() : cb = () { return 1; } { body(); } final Function cb; }");
+    assert_eq!(s[1].3, "C.l() : cb = () { return 1; }");
     // Statements without a type or modifier are not variables.
     assert_eq!(
         names(&syms("void f() {}\nfoo;\nbar = 1;\nint ok = 1;")),
@@ -491,6 +508,22 @@ fn primary_constructor_fields() {
     assert_eq!(find(&s, "x").3, "final int x");
     assert_eq!(find(&s, "n").3, "required final String n");
     assert_eq!(find(&s, "Pair").2, "class");
+    // Commas inside type arguments, records, function types, defaults and
+    // annotation arguments do not end a parameter.
+    let s = syms("class P(final Map<String, int> m, var List<int> l);\nextension type E(Map<String, int> map) {}\nclass N(final Map<String, List<Map<int, String>>> n, final (int, String) r, final void Function(int a, int b) cb);\nclass D([final List<int> a = const [1, 2], final Map<int, int> b = const {1: 2}, final Map<int, int> c = const <int, int>{}]);\nclass Q(@A(1, 2) final int x, {required final Set<int> s, var int t = 0});");
+    assert_eq!(
+        names(&s),
+        ["P", "m", "l", "E", "map", "N", "n", "r", "cb", "D", "a", "b", "c", "Q", "x", "s", "t"]
+    );
+    assert_eq!(find(&s, "m").3, "final Map<String, int> m");
+    assert_eq!(find(&s, "map").3, "Map<String, int> map");
+    assert_eq!(
+        find(&s, "n").3,
+        "final Map<String, List<Map<int, String>>> n"
+    );
+    assert_eq!(find(&s, "cb").3, "final void Function(int a, int b) cb");
+    assert_eq!(find(&s, "b").3, "final Map<int, int> b");
+    assert_eq!(find(&s, "x").3, "@A(1, 2) final int x");
 }
 #[test]
 fn enums_extensions_and_typedefs() {
@@ -655,6 +688,20 @@ fn depth_limit() {
     assert_eq!(h.join().unwrap(), MAX_DEPTH);
 }
 
+/// Extracts `src` on its own thread and returns how long it took, failing
+/// after 20 s: a quadratic regression (minutes on 1 MB in a debug build)
+/// then fails in seconds instead of hanging the run.
+fn bounded(src: String) -> std::time::Duration {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        DartExtractor.extract(&src);
+        let _ = tx.send(t.elapsed());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("extraction took over 20 s")
+}
+
 /// Pathological shapes stay linear: >= 1 MB each, well under 5 s.
 #[test]
 fn pathological_inputs_are_linear() {
@@ -714,9 +761,7 @@ fn pathological_inputs_are_linear() {
     ];
     for shape in shapes {
         let src = shape.repeat(1_048_576 / shape.len() + 1);
-        let t = std::time::Instant::now();
-        DartExtractor.extract(&src);
-        let took = t.elapsed();
+        let took = bounded(src);
         assert!(
             took < std::time::Duration::from_secs(5),
             "{shape:?}: {took:?}"
@@ -732,9 +777,7 @@ fn pathological_inputs_are_linear() {
     let annotations = format!("{}void f() {{}}", "@a ".repeat(200_000));
     let values = format!("enum E {{ {} }}", "a, ".repeat(200_000));
     for src in [line, nested, modifiers, annotations, values] {
-        let t = std::time::Instant::now();
-        DartExtractor.extract(&src);
-        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        assert!(bounded(src) < std::time::Duration::from_secs(5));
     }
     let members: String = (0..100_000)
         .map(|i| format!("  void f{i}() {{}}\n"))

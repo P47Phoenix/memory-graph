@@ -37,7 +37,9 @@
 //! brackets do not set `has_errors` (the scanner resynchronizes one token
 //! later); an unterminated string, interpolation or comment does, and the
 //! file then gets tokens only. `import`, `export`, `part` and `library`
-//! directives are not symbols.
+//! directives are not symbols. Known limit: a closure that is the last
+//! initializer right before a constructor's body (`C() : cb = () { ... } {
+//! body(); }`) ends the constructor's span at the closure's `}`.
 use graph_core::scan::{code_close_table, code_index, mark_keywords, span_between};
 use graph_core::tokenizer::{TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -264,8 +266,9 @@ impl Scanner<'_> {
 
     /// Whether the `{` at `c` in a constructor's initializer list opens
     /// the body: it follows an operand, and its closing `}` is not followed
-    /// by `,`, `;`, `.`, `?` or an operator (a switch expression `switch (x)
-    /// { ... },`, a closure or a map literal inside an initializer).
+    /// by `,`, `;`, `.`, `?`, `:`, `)`, `]` or an operator (a switch
+    /// expression `switch (x) { ... },`, a closure or a map literal inside
+    /// an initializer).
     fn init_body(&self, c: usize, hi: usize) -> bool {
         if !self.ends_operand(c - 1) {
             return false;
@@ -277,7 +280,7 @@ impl Scanner<'_> {
             return true;
         }
         let after = self.tok(close + 1);
-        !(matches!(after.text.as_str(), "," | ";" | "." | "?")
+        !(matches!(after.text.as_str(), "," | ";" | "." | "?" | ":" | ")" | "]")
             || (after.class == TokenClass::Operator && after.text != "@"))
     }
 
@@ -563,25 +566,39 @@ impl Scanner<'_> {
         let mut name = None;
         let mut declares = all;
         let mut default = false;
+        // `<...>` type arguments: their commas do not end a parameter.
+        let mut angle = 0usize;
         let mut p = k + 1;
         while p <= close {
             let t = if p < close { self.text(p) } else { ")" };
-            match t {
-                "," | ")" | "}" | "]" | "{" | "[" => {
-                    if let Some(n) = name.filter(|_| declares) {
-                        let text = self.text(n).to_string();
-                        self.push(text, SymbolKind::Variable, "field", seg, n);
-                    }
-                    seg = p + 1;
-                    name = None;
-                    declares = all;
-                    default = false;
+            // A parameter ends at a `,` or `)`, and at the bracket opening
+            // or closing an optional or named section (`[...]`, `{...}`);
+            // brackets in a type or a default value are skipped as groups.
+            let section = matches!(t, "}" | "]") || (!default && matches!(t, "{" | "["));
+            if p == close || (angle == 0 && (t == "," || section)) {
+                if let Some(n) = name.filter(|_| declares) {
+                    let text = self.text(n).to_string();
+                    self.push(text, SymbolKind::Variable, "field", seg, n);
                 }
-                "(" => {
-                    // A function type's parameters or a default's call.
+                seg = p + 1;
+                name = None;
+                declares = all;
+                default = false;
+                angle = 0;
+                p += 1;
+                continue;
+            }
+            match t {
+                // A function type's parameters, a record type, annotation
+                // arguments or a bracket in a default value.
+                "(" | "[" | "{" => {
                     p = self.close_of(p).filter(|&x| x < close).unwrap_or(close - 1);
                 }
-                "=" => default = true,
+                "<" => angle += 1,
+                ">" if !(self.text(p - 1) == "=" && self.adjacent(p - 1, p)) => {
+                    angle = angle.saturating_sub(1)
+                }
+                "=" if angle == 0 => default = true,
                 "final" | "var" if !default => declares = true,
                 _ if !default && self.is_ident(p) => name = Some(p),
                 _ => {}
