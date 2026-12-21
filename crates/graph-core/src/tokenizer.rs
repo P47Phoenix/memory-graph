@@ -1070,7 +1070,28 @@ fn ident_len(rest: &str, markup: bool, hyphen: bool, prime: bool) -> usize {
 /// `'...'` with backslash escapes, ending at the closing quote or before the
 /// end of the line (`\n` or `\r\n`).
 fn single_quoted_len(rest: &str) -> usize {
-    quoted_len(&rest[..line_len(rest)], '\'')
+    // `quoted_len(&rest[..line_len(rest)], '\'')`, without looking for the
+    // line end first: a long line of closed `'...'` strings stays linear.
+    let b = rest.as_bytes();
+    let mut esc = false;
+    for (p, &c) in b.iter().enumerate().skip(1) {
+        if c == b'\n' {
+            return if p > 1 && b[p - 1] == b'\r' { p - 1 } else { p };
+        }
+        if esc {
+            esc = false;
+        } else if c == b'\\' {
+            esc = true;
+        } else if c == b'\'' {
+            return p + 1;
+        }
+    }
+    // No line break: `line_len` still drops a final `\r`.
+    if rest.len() > 1 && rest.ends_with('\r') {
+        rest.len() - 1
+    } else {
+        rest.len()
+    }
 }
 
 /// A markup attribute value from `rest[from..]` (1 skips the opening quote):
@@ -2310,6 +2331,52 @@ mod tests {
             .map(|t| t.text)
             .collect();
         assert_eq!(t, ["<%", "// c", "x", "%>", "a", "-", "b", "'q'"]);
+    }
+
+    /// #432: `'...'` strings no longer look for the line end first, with
+    /// the same result, so a long line of them is linear.
+    #[test]
+    fn single_quoted_len_is_linear_and_unchanged() {
+        for rest in [
+            "'", "''", "'a'", "'a", "'a\nb'", "'a\r\nb", "'\r\n", "'\\'", "'\\\r\n", "'\\",
+            "'é\\é'", "'\r'", "'a\\'b'", "'\n", "'\r", "'a\r", "'\\\r", "'raaa\r", "'\r\r",
+            "'\r\n\r",
+        ] {
+            assert_eq!(
+                single_quoted_len(rest),
+                quoted_len(&rest[..line_len(rest)], '\''),
+                "{rest:?}"
+            );
+        }
+        // Old against new over 1M deterministic random strings.
+        let alphabet = [
+            "'", "\\", "\r", "\n", "a", "é", "\u{3000}", "\u{2028}", "\u{85}", "\u{feff}", "\"",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut rest = String::new();
+        for _ in 0..1_000_000 {
+            rest.clear();
+            rest.push('\'');
+            for _ in 0..next() % 10 {
+                rest.push_str(alphabet[(next() % alphabet.len() as u64) as usize]);
+            }
+            assert_eq!(
+                single_quoted_len(&rest),
+                quoted_len(&rest[..line_len(&rest)], '\''),
+                "{rest:?}"
+            );
+        }
+        let src = "'".repeat(1_000_001);
+        let t = std::time::Instant::now();
+        let n = tokenize_with(&src, TokenizerOptions::JAVASCRIPT).len();
+        assert_eq!(n, 500_001);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

@@ -1020,10 +1020,14 @@ fn non_rust_corpus_token_streams_are_unchanged() {
 /// rules became symbols, +74 (72 `md` headings in the READMEs, LICENSE.md
 /// and UPSTREAM.md files, 2 `css` rules in conduit-ui's
 /// `home.component.css`); with the `md`, `rst`, `adoc`, `css` and `scss`
-/// symbols filtered out the old pin matched exactly.
+/// symbols filtered out the old pin matched exactly. Re-pinned again for
+/// #432: JSON and TOML keys and tables became symbols, +107 (conduit-ui's
+/// `package.json`, 55, and `angular.json`, 13; anyhow's `Cargo.toml`, 25,
+/// and `tests/crate/Cargo.toml`, 14); with the `yaml`, `json`, `json5`,
+/// `toml` and `ini` symbols filtered out the old pin matched exactly.
 #[test]
 fn non_aspx_corpus_symbols_are_unchanged() {
-    const EXPECTED: (usize, usize, u64) = (787, 7075, 5980196057275521908);
+    const EXPECTED: (usize, usize, u64) = (787, 7182, 13986163546623637190);
     let registry = shipped_registry();
     let (mut n, mut syms, mut h) = (0usize, 0usize, 0xcbf29ce484222325u64);
     for r in manifest()["repos"].as_array().unwrap() {

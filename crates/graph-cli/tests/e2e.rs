@@ -3941,6 +3941,135 @@ fn docs_and_styles_symbols() {
     assert_eq!(names(&["*", "--file", "guide.md"]).len(), 6);
 }
 
+/// Issue #432: YAML, JSON, TOML and INI keys, tables and sections are
+/// symbols, found by `symbols` with and without `--language`; `.yml` files
+/// are language `yaml`, `.jsonc` files `json` and `.cfg` files `ini`.
+#[test]
+fn config_and_data_symbols() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("repo");
+    let wf = root.join(".github/workflows");
+    std::fs::create_dir_all(&wf).unwrap();
+    let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../graph-lang-config/tests/fixtures");
+    std::fs::copy(fx.join("workflow.yml"), wf.join("ci.yml")).unwrap();
+    for f in [
+        "k8s.yaml",
+        "compose.yaml",
+        "package.json",
+        "Cargo.toml",
+        "pyproject.toml",
+        "setup.cfg",
+        "app.ini",
+    ] {
+        std::fs::copy(fx.join(f), root.join(f)).unwrap();
+    }
+    std::fs::copy(fx.join("tsconfig.json"), root.join("tsconfig.jsonc")).unwrap();
+    std::fs::write(root.join("app.json5"), "{bareKey: 'v'}\n").unwrap();
+    let db = d.path().join("g").to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        root.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    // (name, kind, lang_kind, language, file)
+    let rows = |args: &[&str]| -> Vec<[String; 5]> {
+        let mut a = vec!["--db", &db, "symbols", "--json"];
+        a.extend_from_slice(args);
+        let (ok, out, err) = run(&a);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                [
+                    s("name"),
+                    s("kind"),
+                    s("lang_kind"),
+                    s("language"),
+                    s("file"),
+                ]
+            })
+            .collect()
+    };
+    let has = |args: &[&str], name: &str, lk: &str, lang: &str| {
+        let hits = rows(args);
+        assert!(
+            hits.iter()
+                .any(|r| r[0] == name && r[2] == lk && r[3] == lang),
+            "{name}/{lk}/{lang} not in {hits:?} for {args:?}"
+        );
+    };
+    has(&["steps", "--language", "yaml"], "steps", "key", "yaml");
+    has(&["runs-on"], "runs-on", "key", "yaml");
+    has(
+        &["replicas", "--language", "yaml"],
+        "replicas",
+        "key",
+        "yaml",
+    );
+    has(&["depends_on"], "depends_on", "key", "yaml");
+    has(
+        &["@angular/core", "--language", "json"],
+        "@angular/core",
+        "key",
+        "json",
+    );
+    has(
+        &["compilerOptions", "--language", "json"],
+        "compilerOptions",
+        "key",
+        "json",
+    );
+    has(
+        &["bareKey", "--language", "json5"],
+        "bareKey",
+        "key",
+        "json5",
+    );
+    has(
+        &["dependencies", "--language", "toml"],
+        "dependencies",
+        "table",
+        "toml",
+    );
+    has(&["bin", "--language", "toml"], "bin", "array_table", "toml");
+    has(&["toml.workspace"], "toml.workspace", "key", "toml");
+    has(&["tool.ruff.lint"], "tool.ruff.lint", "table", "toml");
+    has(
+        &["install_requires", "--language", "ini"],
+        "install_requires",
+        "key",
+        "ini",
+    );
+    has(&["server", "--language", "ini"], "server", "section", "ini");
+    // Tables and sections are modules, keys variables.
+    let k = rows(&["package", "--language", "toml"]);
+    assert_eq!(k[0][1], "module", "{k:?}");
+    let k = rows(&["host", "--language", "ini"]);
+    assert_eq!(k[0][1], "variable", "{k:?}");
+    // The step keys under `jobs.build.steps` are past the depth cap.
+    assert!(rows(&["uses"]).is_empty());
+    // `.jsonc` is language `json`, `.cfg` is `ini`: the old names are gone.
+    for old in ["jsonc", "cfg"] {
+        let (ok, _, err) = run(&["--db", &db, "symbols", "*", "--language", old]);
+        assert!(
+            !ok && err.contains(&format!("no files of language `{old}`")),
+            "{err}"
+        );
+    }
+    assert!(rows(&["*", "--file", "tsconfig.jsonc"]).len() == 6);
+}
+
 /// Issue #426: `symbols` with an exact name also lists identifier tokens of
 /// languages without symbols, under their own heading (`token_matches` in
 /// --json), never as symbols; wildcards, `--kind`, `--offset` and
