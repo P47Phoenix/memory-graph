@@ -13,7 +13,7 @@ name = "memory-graph"
 path = "src/main.rs"
 
 [features]
-default = ["lang-rust", "lang-csharp", "lang-javascript", "lang-aspx", "lang-html", "lang-sql", "lang-shell", "lang-r", "lang-fsharp", "lang-haskell", "lang-elixir", "lang-gdscript", "lang-c", "lang-go", "lang-scala", "lang-cobol", "lang-rpg", "lang-asm", "lang-typescript", "lang-python", "lang-java", "lang-hcl", "lang-docs", "lang-css", "lang-config", "lang-xml", "lang-build"]
+default = ["lang-rust", "lang-csharp", "lang-javascript", "lang-aspx", "lang-html", "lang-sql", "lang-shell", "lang-r", "lang-fsharp", "lang-haskell", "lang-elixir", "lang-gdscript", "lang-c", "lang-go", "lang-scala", "lang-cobol", "lang-rpg", "lang-asm", "lang-typescript", "lang-python", "lang-java", "lang-hcl", "lang-docs", "lang-css", "lang-config", "lang-xml", "lang-build", "lang-schema"]
 lang-rust = ["dep:graph-lang-rust"]
 lang-csharp = ["dep:graph-lang-csharp"]
 lang-javascript = ["dep:graph-lang-javascript"]
@@ -40,6 +40,8 @@ lang-config = ["dep:graph-lang-config"]
 lang-xml = ["dep:graph-lang-xml"]
 # One feature for both Dockerfile and Makefile (one crate, one core).
 lang-build = ["dep:graph-lang-build"]
+# One feature for both Protobuf and GraphQL (one crate, one core).
+lang-schema = ["dep:graph-lang-schema"]
 # One feature for both the C and the C++ extractor (one crate, one scanner).
 lang-c = ["dep:graph-lang-c"]
 lang-go = ["dep:graph-lang-go"]
@@ -79,6 +81,7 @@ graph-lang-css = { path = "../graph-lang-css", optional = true }
 graph-lang-config = { path = "../graph-lang-config", optional = true }
 graph-lang-xml = { path = "../graph-lang-xml", optional = true }
 graph-lang-build = { path = "../graph-lang-build", optional = true }
+graph-lang-schema = { path = "../graph-lang-schema", optional = true }
 graph-lang-c = { path = "../graph-lang-c", optional = true }
 graph-lang-go = { path = "../graph-lang-go", optional = true }
 graph-lang-scala = { path = "../graph-lang-scala", optional = true }

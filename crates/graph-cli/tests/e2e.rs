@@ -4234,6 +4234,168 @@ fn xml_docker_and_make_symbols() {
     }
 }
 
+/// Issue #438: Protobuf and GraphQL symbols, found by `symbols` with and
+/// without `--language`; `.graphqls` and `.gql` files are language
+/// `graphql`; rpcs roll up to their service with `--grain class`; a
+/// text-format `.proto` gets tokens only.
+#[test]
+fn proto_and_graphql_symbols() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("repo");
+    std::fs::create_dir_all(root.join("api")).unwrap();
+    let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../graph-lang-schema/tests/fixtures");
+    for f in ["library.proto", "legacy.proto"] {
+        std::fs::copy(fx.join(f), root.join("api").join(f)).unwrap();
+    }
+    std::fs::copy(fx.join("schema.graphql"), root.join("schema.graphql")).unwrap();
+    std::fs::copy(fx.join("operations.graphql"), root.join("ops.gql")).unwrap();
+    std::fs::write(
+        root.join("extra.graphqls"),
+        "type ExtraType {\n  extraField: Int\n}\n",
+    )
+    .unwrap();
+    // Text format named `.proto`: tokens only, no symbols.
+    std::fs::write(
+        root.join("api/config.proto"),
+        "name: \"vgg\"\nlayer { type: \"Conv\" }\n",
+    )
+    .unwrap();
+    let db = d.path().join("g").to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        root.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    // (name, kind, lang_kind, language, file)
+    let rows = |args: &[&str]| -> Vec<[String; 5]> {
+        let mut a = vec!["--db", &db, "symbols", "--json"];
+        a.extend_from_slice(args);
+        let (ok, out, err) = run(&a);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                [
+                    s("name"),
+                    s("kind"),
+                    s("lang_kind"),
+                    s("language"),
+                    s("file"),
+                ]
+            })
+            .collect()
+    };
+    let has = |args: &[&str], name: &str, kind: &str, lk: &str, lang: &str| {
+        let hits = rows(args);
+        assert!(
+            hits.iter()
+                .any(|r| r[0] == name && r[1] == kind && r[2] == lk && r[3] == lang),
+            "{name}/{kind}/{lk}/{lang} not in {hits:?} for {args:?}"
+        );
+    };
+    has(
+        &["LibraryService", "--language", "proto"],
+        "LibraryService",
+        "type",
+        "service",
+        "proto",
+    );
+    has(&["CreateShelf"], "CreateShelf", "method", "rpc", "proto");
+    has(&["Shelf"], "Shelf", "type", "message", "proto");
+    has(&["labels"], "labels", "variable", "field", "proto");
+    has(
+        &["HARDCOVER"],
+        "HARDCOVER",
+        "constant",
+        "enum_value",
+        "proto",
+    );
+    has(&["owner"], "owner", "other", "oneof", "proto");
+    has(&["Result"], "Result", "variable", "group", "proto");
+    has(
+        &["example.library.v1"],
+        "example.library.v1",
+        "module",
+        "package",
+        "proto",
+    );
+    has(
+        &["Query", "--language", "graphql"],
+        "Query",
+        "type",
+        "type",
+        "graphql",
+    );
+    has(&["Genre"], "Genre", "type", "enum", "graphql");
+    has(&["cached"], "cached", "other", "directive", "graphql");
+    has(&["GetBook"], "GetBook", "function", "query", "graphql");
+    has(
+        &["BookFields"],
+        "BookFields",
+        "function",
+        "fragment",
+        "graphql",
+    );
+    has(&["ExtraType"], "ExtraType", "type", "type", "graphql");
+    has(
+        &["extraField"],
+        "extraField",
+        "variable",
+        "field",
+        "graphql",
+    );
+    // An rpc rolls up to its service, a field to its message.
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "search",
+        "ListShelvesResponse",
+        "--grain",
+        "class",
+        "--json",
+    ]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"LibraryService\""), "{out}");
+    // Renamed languages are gone; the text-format file has no symbols.
+    for old in ["graphqls", "gql"] {
+        let (ok, _, err) = run(&["--db", &db, "symbols", "*", "--language", old]);
+        assert!(
+            !ok && err.contains(&format!("no files of language `{old}`")),
+            "{old}: {err}"
+        );
+    }
+    assert!(rows(&["*", "--file", "api/config.proto"]).is_empty());
+    let (ok, out, _) = run(&["--db", &db, "describe", "--json"]);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let langs = &v["repos"][0]["languages"];
+    assert_eq!(langs["proto"]["files"], 3, "{langs}");
+    assert_eq!(langs["graphql"]["files"], 3, "{langs}");
+    // `describe` lists a closed set of symbol kinds for these languages.
+    for (lang, set) in [
+        ("proto", graph_lang_schema::PROTO_LANG_KINDS),
+        ("graphql", graph_lang_schema::GRAPHQL_LANG_KINDS),
+    ] {
+        let kinds = langs[lang]["symbol_kinds"].as_object().unwrap();
+        assert!(!kinds.is_empty());
+        for k in kinds.keys() {
+            let lk = k.split_once('/').map_or(k.as_str(), |(_, l)| l);
+            assert!(set.contains(&lk), "{lang}: {k}");
+        }
+    }
+}
+
 /// Issue #426: `symbols` with an exact name also lists identifier tokens of
 /// languages without symbols, under their own heading (`token_matches` in
 /// --json), never as symbols; wildcards, `--kind`, `--offset` and
