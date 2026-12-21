@@ -4181,7 +4181,7 @@ fn index_panic_batch(s: &dyn Store, repo: &str) -> Vec<String> {
             Err(e) => {
                 assert!([1, 3].contains(&i), "{i}: {e}");
                 assert_eq!(
-                    graph_store::extractor_panic_reason(e),
+                    graph_store::extractor_panic_reason(e, &batch[i].0),
                     Some(reason.as_str())
                 );
             }

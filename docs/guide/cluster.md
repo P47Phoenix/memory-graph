@@ -32,7 +32,7 @@ memory-graph serve --data-dir ./n1 --listen 127.0.0.1:7001   # later: a restart 
 
 ### A stopped Raft core
 
-A node's Raft core stops on an error it cannot get past: an I/O error in the store or the log (not a full disk, which stalls instead), or a panic in the apply outside an extractor (an extractor's panic fails only its file, see the [server guide](server.md#a-file-that-fails-on-the-server)). The node then answers `NOT_SERVING` on both health names, and `serve` shuts down and exits with code 1 (`the Raft core stopped: ...` on stderr) instead of lingering; restart it, and it replays its log from the store's marker.
+A node's Raft core stops on an error it cannot get past: an I/O error in the store or the log (not a full disk, which stalls instead), or a panic in the apply outside an extractor (an extractor's panic fails only its file, see the [server guide](server.md#a-file-that-fails-on-the-server)). The node then answers `NOT_SERVING` on both health names, and `serve` shuts down and exits with code 1 (`the Raft core stopped: ...` on stderr) instead of lingering; restart it, and it replays its log from the store's marker. Every node must run the same `memory-graph` build, release profile included (see [upgrades](server.md#upgrades-one-binary-version-per-cluster-during-writes)): an extractor's outcome on a file is the same on every node only then.
 
 ### Quorum loss
 

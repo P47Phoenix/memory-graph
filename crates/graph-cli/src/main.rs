@@ -2012,6 +2012,14 @@ fn run() -> Result<i32> {
                 format!("MEMORY_GRAPH_TESTING_STALL_WRITES_AFTER={v}: not a count")
             })?);
         }
+        // Test-only fault injection (serve_e2e, #443): the apply fails with
+        // an I/O error just before the entry at this log index, so the Raft
+        // core stops and `serve` must exit. Not a feature.
+        if let Ok(v) = std::env::var("MEMORY_GRAPH_TESTING_FAIL_BEFORE_APPLY") {
+            cfg.testing.fail_before_apply = Some(v.trim().parse().with_context(|| {
+                format!("MEMORY_GRAPH_TESTING_FAIL_BEFORE_APPLY={v}: not a log index")
+            })?);
+        }
         // Test-only (serve_e2e): act as if no leader were known, so a
         // linearizable read fails with NoLeader. Not a feature.
         if std::env::var_os("MEMORY_GRAPH_TESTING_WITHHOLD_LEADER").is_some() {

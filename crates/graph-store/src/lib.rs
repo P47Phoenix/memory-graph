@@ -106,28 +106,34 @@ const LEGACY_STRICT_ENCODING_SUFFIX: &str = "(strict encoding)";
 /// What follows the backquoted path in the per-file refusal of a file
 /// whose extractor panicked (issue #443): `` `path`: extractor panicked:
 /// <panic message> ``, a [`StoreError::Rejected`] in that file's slot.
-const EXTRACTOR_PANICKED: &str = "`: extractor panicked: ";
+const EXTRACTOR_PANICKED: &str = "extractor panicked: ";
 
 /// The per-file refusal of a file whose extractor panicked (#82, #443).
 /// Every write path that extracts (`index_batch`, `prepare`, the commit of
 /// a prepared file that changed since, a server's Raft apply) gives the
 /// same one, so `index --db` and `index --server` report the same failure.
 /// It is a `Rejected` with a fixed shape rather than a variant of its own,
-/// so it travels over the existing wire contract unchanged.
+/// so it travels over the existing wire contract unchanged. `path` is the
+/// normalized path the store keeps.
 pub fn extractor_panic_refusal(path: &str, message: &str) -> StoreError {
-    StoreError::Rejected(format!("`{path}{EXTRACTOR_PANICKED}{message}"))
+    StoreError::Rejected(format!("`{path}`: {EXTRACTOR_PANICKED}{message}"))
 }
 
-/// The reason of an [`extractor_panic_refusal`], `extractor panicked:
-/// <panic message>` (what `index` prints after the file's path), or `None`
-/// for any other error.
-pub fn extractor_panic_reason(e: &StoreError) -> Option<&str> {
+/// The reason of the [`extractor_panic_refusal`] of the file at `path`
+/// (normalized), `extractor panicked: <panic message>`, which `index`
+/// prints after the path; `None` for any other error, including the
+/// refusal of another file. Matching the exact `path` prefix, rather than
+/// searching the text, keeps a path that itself contains the marker from
+/// misparsing.
+pub fn extractor_panic_reason<'a>(e: &'a StoreError, path: &str) -> Option<&'a str> {
     let StoreError::Rejected(m) = e else {
         return None;
     };
-    let at = m.find(EXTRACTOR_PANICKED)?;
-    // Past the closing backquote and the `: ` after it.
-    m.starts_with('`').then(|| &m[at + 3..])
+    let rest = m
+        .strip_prefix('`')?
+        .strip_prefix(path)?
+        .strip_prefix("`: ")?;
+    rest.starts_with(EXTRACTOR_PANICKED).then_some(rest)
 }
 
 /// The message of a caught panic's payload (`panic!` with a literal or a

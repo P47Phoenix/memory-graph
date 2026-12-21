@@ -593,9 +593,16 @@ fn flush_batch(
             }
             // #82, #443: the store contains an extractor panic as this
             // file's refusal, the same from an embedded store and a server.
-            Err(e) if graph_store::extractor_panic_reason(&e).is_some() => {
-                let reason = graph_store::extractor_panic_reason(&e).unwrap_or_default();
-                t.failed.push((rel, reason.to_string()));
+            // The store names the file by its normalized path.
+            Err(e)
+                if graph_store::extractor_panic_reason(&e, &graph_core::normalize_path(&rel))
+                    .is_some() =>
+            {
+                let path = graph_core::normalize_path(&rel);
+                let reason = graph_store::extractor_panic_reason(&e, &path)
+                    .unwrap_or_default()
+                    .to_string();
+                t.failed.push((rel, reason));
             }
             Err(e) => return Err(e.into()),
         }

@@ -1140,7 +1140,7 @@ fn extractor_panic_fails_its_file(h: &Harness) {
     let panicked = |r: &Result<crate::IngestStats, StoreError>, path: &str| match r {
         Err(e) => {
             assert_eq!(
-                crate::extractor_panic_reason(e),
+                crate::extractor_panic_reason(e, path),
                 Some(reason.as_str()),
                 "{e}"
             );
@@ -1164,12 +1164,18 @@ fn extractor_panic_fails_its_file(h: &Harness) {
         bytes: b"PANIC now",
         ..Default::default()
     });
+    // A hostile path that contains the refusal's own marker.
+    files.push(BatchFile {
+        path: "x`: extractor panicked: y.panic",
+        bytes: b"PANIC too",
+        ..Default::default()
+    });
     let out = s.index_batch("o", "r", &files, d.clone()).unwrap();
-    assert_eq!(out.len(), 5, "one outcome per input, in order");
+    assert_eq!(out.len(), 6, "one outcome per input, in order");
     for i in [0, 2] {
         assert!(out[i].is_ok(), "{i}: {:?}", out[i]);
     }
-    for i in [1, 3, 4] {
+    for i in [1, 3, 4, 5] {
         panicked(&out[i], files[i].path);
     }
     // The same through prepare + commit, into another repo.
@@ -1207,7 +1213,10 @@ fn extractor_panic_fails_its_file(h: &Harness) {
     let e = s
         .index_bytes("o", "r", "solo.panic", b"x", None)
         .unwrap_err();
-    assert_eq!(crate::extractor_panic_reason(&e), Some(reason.as_str()));
+    assert_eq!(
+        crate::extractor_panic_reason(&e, "solo.panic"),
+        Some(reason.as_str())
+    );
     armed.store(false, std::sync::atomic::Ordering::SeqCst);
     let toks = s.file_tokens("o", "r", "a.panic").unwrap().unwrap();
     assert_eq!(toks[1].name, "CHANGED", "the commit-time failure kept it");

@@ -1163,20 +1163,21 @@ pub async fn start(
                     let m = rx.borrow_and_update();
                     let leads = m.state == openraft::ServerState::Leader
                         && m.current_leader == Some(raft_for_health.node_id);
-                    let stopped = m.running_state.as_ref().err().map(|e| e.to_string());
+                    // `Some(None)`: stopped normally (`Fatal::Stopped`).
+                    let stopped = m.running_state.is_err().then(|| core_stop_reason(&m));
                     (
                         raft_ready(&raft_for_health, &m, max_lag, silence),
                         leads,
                         stopped,
                     )
                 };
-                if let Some(why) = stopped {
+                if let Some(fault) = stopped {
                     // Issue #443: the Raft core stopped on an error (an
                     // I/O-class apply error, a failpoint): this node no
                     // longer applies or replicates, so neither name may
                     // answer SERVING. `serve` exits on it
                     // (`run_blocking_with`); a restart replays the log.
-                    if !shutdown.is_triggered() {
+                    if let (Some(why), false) = (fault, shutdown.is_triggered()) {
                         tracing::error!(error = %why, "raft core stopped; health is NOT_SERVING");
                     }
                     mark_not_serving(&reporter).await;
@@ -1880,51 +1881,65 @@ impl Running {
     /// answers `NOT_SERVING`), shut down gracefully and answer that error,
     /// so `serve` exits non-zero and a supervisor restarts it (a restart
     /// replays the log from the store's marker). A node shut down on
-    /// request ends as `wait` does.
+    /// request ends as `wait` does, and an error the server itself ended
+    /// with is answered as it is, never replaced by the core's.
     pub async fn wait_or_core_stop(self) -> Result<(), StoreError> {
-        let stopped = tokio::spawn(core_stopped(self.raft.raft.clone(), self.shutdown_handle()));
+        let shutdown = self.shutdown_handle();
+        let watcher = tokio::spawn(core_stopped(self.raft.raft.metrics(), shutdown.clone()));
         let r = self.wait().await;
-        match stopped.await {
-            Ok(Some(why)) => Err(StoreError::Storage(format!(
-                "the Raft core stopped: {why}; this node no longer applies or replicates \
-                 writes, so it shut down (a restart replays its log from the store's marker)"
-            ))),
-            _ => r,
-        }
+        // The server has ended: end the watcher too (it waits on the
+        // trigger), even when the Raft node's own shutdown timed out and
+        // its metrics never change again.
+        shutdown.trigger();
+        let stopped = watcher.await.ok().flatten();
+        merge_core_stop(r, stopped)
+    }
+}
+
+/// What `serve` ends with: the server's own error first, else the core's.
+fn merge_core_stop(r: Result<(), StoreError>, stopped: Option<String>) -> Result<(), StoreError> {
+    match (r, stopped) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Some(why)) => Err(StoreError::Storage(format!(
+            "the Raft core stopped: {why}; this node no longer applies or replicates \
+             writes, so it shut down (a restart replays its log from the store's marker)"
+        ))),
+        (Ok(()), None) => Ok(()),
+    }
+}
+
+/// Why the Raft core stopped on an error, if it did. `Fatal::Stopped` is
+/// openraft's normal stop (a shutdown, whoever asked for it), not a fault.
+fn core_stop_reason(
+    m: &openraft::RaftMetrics<crate::raft::NodeId, openraft::impls::BasicNode>,
+) -> Option<String> {
+    match &m.running_state {
+        Ok(()) | Err(openraft::error::Fatal::Stopped) => None,
+        Err(e) => Some(e.to_string()),
     }
 }
 
 /// Waits until the Raft core stops on an error, then triggers `shutdown`
-/// and answers the error; `None` once `shutdown` was triggered otherwise.
+/// and answers the error; `None` once `shutdown` was triggered otherwise,
+/// or once the metrics end without such an error.
 async fn core_stopped(
-    raft: openraft::Raft<crate::raft::TypeConfig>,
+    mut rx: tokio::sync::watch::Receiver<
+        openraft::RaftMetrics<crate::raft::NodeId, openraft::impls::BasicNode>,
+    >,
     shutdown: ShutdownHandle,
 ) -> Option<String> {
-    let mut rx = raft.metrics();
     loop {
         if shutdown.is_triggered() {
             return None;
         }
-        let why = rx
-            .borrow_and_update()
-            .running_state
-            .as_ref()
-            .err()
-            .map(|e| e.to_string());
+        let why = core_stop_reason(&rx.borrow_and_update());
         if let Some(why) = why {
             tracing::error!(error = %why, "raft core stopped; shutting down");
             shutdown.trigger();
             return Some(why);
         }
         tokio::select! {
-            r = rx.changed() => if r.is_err() {
-                if shutdown.is_triggered() {
-                    return None;
-                }
-                let why = "the Raft node ended".to_string();
-                shutdown.trigger();
-                return Some(why);
-            },
+            r = rx.changed() => if r.is_err() { return None },
             _ = shutdown.wait() => return None,
         }
     }
@@ -2030,6 +2045,75 @@ mod tests {
     use tonic_health::pb::health_server::Health;
     use tonic_health::pb::{health_check_response::ServingStatus as Pb, HealthCheckRequest};
     use tonic_health::server::{HealthReporter, HealthService};
+
+    type Metrics = openraft::RaftMetrics<crate::raft::NodeId, openraft::impls::BasicNode>;
+
+    fn metrics_with(state: Result<(), openraft::error::Fatal<crate::raft::NodeId>>) -> Metrics {
+        let mut m = Metrics::new_initial(1);
+        m.running_state = state;
+        m
+    }
+
+    fn storage_fatal() -> openraft::error::Fatal<crate::raft::NodeId> {
+        let e = std::io::Error::other("testing: apply failed");
+        openraft::error::Fatal::StorageError(
+            openraft::StorageIOError::write_state_machine(openraft::AnyError::new(&e)).into(),
+        )
+    }
+
+    /// Issue #443 (review): a core that stops on an error triggers the
+    /// shutdown and is answered; the core's normal stop (`Fatal::Stopped`,
+    /// what the server's own teardown leaves when it ends by itself with an
+    /// error) is not a fault, so it never replaces that error.
+    #[tokio::test]
+    async fn only_a_faulty_core_stop_is_reported() {
+        let (tx, rx) = tokio::sync::watch::channel(metrics_with(Ok(())));
+        let sd = ShutdownHandle::new();
+        let w = tokio::spawn(core_stopped(rx, sd.clone()));
+        tx.send(metrics_with(Err(openraft::error::Fatal::Stopped)))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!w.is_finished(), "a normal stop is not a fault");
+        assert!(!sd.is_triggered());
+        tx.send(metrics_with(Err(storage_fatal()))).unwrap();
+        let why = tokio::time::timeout(Duration::from_secs(10), w)
+            .await
+            .expect("answered")
+            .unwrap()
+            .expect("a fault");
+        assert!(why.contains("testing: apply failed"), "{why}");
+        assert!(sd.is_triggered(), "the fault shuts the node down");
+    }
+
+    /// Issue #443 (review): a watcher whose metrics never change again (the
+    /// Raft node's shutdown timed out, its sender is still alive) ends as
+    /// soon as the shutdown is triggered: `wait_or_core_stop` cannot hang.
+    #[tokio::test]
+    async fn the_watcher_ends_on_the_trigger_even_with_silent_metrics() {
+        let (_tx, rx) = tokio::sync::watch::channel(metrics_with(Ok(())));
+        let sd = ShutdownHandle::new();
+        let w = tokio::spawn(core_stopped(rx, sd.clone()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sd.trigger();
+        let r = tokio::time::timeout(Duration::from_secs(10), w)
+            .await
+            .expect("the watcher did not hang");
+        assert_eq!(r.unwrap(), None);
+    }
+
+    /// The server's own error wins over the core's; a core stop alone is
+    /// answered as one; neither is success.
+    #[test]
+    fn the_servers_own_error_is_kept() {
+        let own = || Err(StoreError::Storage("server: listener failed".into()));
+        let e = merge_core_stop(own(), Some("raft stopped".into())).unwrap_err();
+        assert_eq!(e.to_string(), "storage error: server: listener failed");
+        let e = merge_core_stop(own(), None).unwrap_err();
+        assert_eq!(e.to_string(), "storage error: server: listener failed");
+        let e = merge_core_stop(Ok(()), Some("disk".into())).unwrap_err();
+        assert!(e.to_string().contains("the Raft core stopped: disk"), "{e}");
+        assert!(merge_core_stop(Ok(()), None).is_ok());
+    }
 
     async fn status(svc: &HealthService, name: &str) -> i32 {
         svc.check(tonic::Request::new(HealthCheckRequest {

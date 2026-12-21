@@ -152,4 +152,39 @@ TEST_BINDS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check-tes
 for args in (["--self-test"], []):
     r = subprocess.run([sys.executable, TEST_BINDS, *args], cwd=ROOT, capture_output=True, text=True)
     assert r.returncode == 0, f"check-test-binds.py {' '.join(args)} failed:\n{r.stdout}{r.stderr}"
+# Unwinding (#82, #443): the store catches an extractor panic as one failed
+# file, which keeps a server's Raft apply alive. `panic = "abort"` in any
+# profile or build config, or `-C panic=abort` in any RUSTFLAGS we ship
+# with, would turn that file into a dead process (a dead cluster).
+import re
+
+def panic_abort_lines(text):
+    """The lines of `text` that set panic to abort, comments left out."""
+    out = []
+    for line in text.splitlines():
+        code = line.split("#", 1)[0]
+        if re.search(r'\bpanic\s*=\s*"abort"', code) or re.search(r"panic\s*=\s*abort", code):
+            out.append(line.strip())
+    return out
+
+assert panic_abort_lines('[profile.release]\npanic = "abort"\n')
+assert panic_abort_lines('RUSTFLAGS="-C panic=abort"')
+assert panic_abort_lines("export RUSTFLAGS='-Cpanic=abort -C strip=symbols'")
+assert not panic_abort_lines('# Never set `panic = "abort"` in any profile\n')
+assert not panic_abort_lines('[profile.release]\npanic = "unwind"\n')
+
+def shipped_build_files():
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [x for x in dirnames if x not in (".git", "target", "node_modules", "testdata")]
+        for f in filenames:
+            rel = os.path.relpath(os.path.join(dirpath, f), ROOT).replace(os.sep, "/")
+            if f == "Cargo.toml" or f == "Dockerfile" or (rel.startswith(".cargo/") and f.startswith("config")) \
+                    or (rel.startswith(".github/workflows/") and f.endswith((".yml", ".yaml"))):
+                yield rel
+
+found = []
+for rel in shipped_build_files():
+    text = open(os.path.join(ROOT, rel), encoding="utf-8", errors="replace").read()
+    found += [f"{rel}: {l}" for l in panic_abort_lines(text)]
+assert not found, "panic must unwind (#443); these set it to abort:\n" + "\n".join(found)
 print("gate tests passed")

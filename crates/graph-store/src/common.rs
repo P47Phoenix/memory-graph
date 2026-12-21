@@ -1271,7 +1271,7 @@ mod tests {
             panic!("not refused");
         };
         assert_eq!(
-            crate::extractor_panic_reason(&e),
+            crate::extractor_panic_reason(&e, "a.x"),
             Some("extractor panicked: testing: extractor panic")
         );
         assert_eq!(
@@ -1287,19 +1287,43 @@ mod tests {
         assert_eq!(crate::panic_message(&*p), "testing: store panic");
     }
 
+    /// Issue #443 (review): the reason is read for the file's own path
+    /// only, so a hostile path that contains the marker neither misparses
+    /// nor makes another error, or another file's refusal, look like one.
     #[test]
     fn extractor_panic_reasons_are_recognised_only_in_their_shape() {
-        let e = crate::extractor_panic_refusal("a/b`: c.x", "boom: x");
+        let hostile = "a/b`: extractor panicked: c.x";
+        let e = crate::extractor_panic_refusal(hostile, "boom: x");
         assert_eq!(
-            crate::extractor_panic_reason(&e),
+            crate::extractor_panic_reason(&e, hostile),
             Some("extractor panicked: boom: x")
         );
+        // (Asked for a prefix of the hostile path, the free-text message is
+        // ambiguous by construction; callers only ask for the path of the
+        // file the error belongs to, so that is never asked.)
+        let e = crate::extractor_panic_refusal("a.x", "m");
+        assert_eq!(
+            crate::extractor_panic_reason(&e, "a.x"),
+            Some("extractor panicked: m")
+        );
+        assert_eq!(
+            crate::extractor_panic_reason(&e, "b.x"),
+            None,
+            "another file"
+        );
         for other in [
+            // A refusal that names the path but is about something else.
+            StoreError::Rejected("`a.x`: is binary".into()),
             StoreError::Rejected("extractor panicked: x".into()),
-            StoreError::InvalidSpan("`a`: extractor panicked: x".into()),
-            StoreError::Storage("`a`: extractor panicked: x".into()),
+            StoreError::Rejected("`a.x` extractor panicked: x".into()),
+            StoreError::InvalidSpan("`a.x`: extractor panicked: x".into()),
+            StoreError::Storage("`a.x`: extractor panicked: x".into()),
         ] {
-            assert_eq!(crate::extractor_panic_reason(&other), None, "{other:?}");
+            assert_eq!(
+                crate::extractor_panic_reason(&other, "a.x"),
+                None,
+                "{other:?}"
+            );
         }
     }
 
