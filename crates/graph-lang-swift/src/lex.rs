@@ -8,7 +8,9 @@
 //! - an extended regex literal `#/.../#`: one Literal;
 //! - a block comment, which nests (`/* a /* b */ c */`): one Comment, and
 //!   a line comment `//`: one Comment;
-//! - a backticked name `` `default` ``: one Identifier.
+//! - a backticked name `` `default` ``: one Identifier, and so is an
+//!   identifier holding `$` (`$0`, `$binding`, `_$x`), which the shared
+//!   tokenizer would split at the `$`.
 //!
 //! Lexing is linear: interpolations nested more than
 //! [`MAX_INTERPOLATION_DEPTH`] deep fail, once one interpolation fails to
@@ -165,6 +167,12 @@ pub(crate) fn nested_comment(b: &[u8], i: usize) -> (usize, bool) {
     (b.len(), false)
 }
 
+/// A byte that can be part of an identifier (or of a non-ASCII character,
+/// which the shared tokenizer handles).
+fn ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
+}
+
 /// Whether `b[j..]` starts with `n` `#`.
 fn hashes(b: &[u8], j: usize, n: usize) -> bool {
     b.get(j..j + n).is_some_and(|h| h.iter().all(|&c| c == b'#'))
@@ -202,6 +210,18 @@ impl Lexer<'_> {
                     },
                     _ => return None,
                 }
+            }
+            c if (c.is_ascii_alphabetic() || c == b'_' || c == b'$')
+                && !(i > 0 && ident_byte(b[i - 1])) =>
+            {
+                // An identifier holding `$` (`$0`, `$binding`, `_$x`) is one
+                // token (the shared tokenizer would split it at the `$`).
+                let n = b[i..].iter().take_while(|&&c| ident_byte(c)).count();
+                let run = &b[i..i + n];
+                if !run.contains(&b'$') || run.iter().any(|&c| c >= 0x80) {
+                    return None;
+                }
+                (i + n, TokenClass::Identifier, true)
             }
             b'`' => match b[i + 1..]
                 .iter()

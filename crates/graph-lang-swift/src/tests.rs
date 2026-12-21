@@ -391,6 +391,27 @@ fn functions_and_properties() {
 }
 
 #[test]
+fn imports_and_dollar_names() {
+    // Scoped imports name a declaration kind but declare nothing.
+    let s = syms("import Foundation\n@testable import NIOCore\n@_exported import struct WinSDK.socklen_t\nimport let WinSDK.AF_INET; import func WinSDK.bind\nimport class A.B\nfunc f() {}");
+    assert_eq!(names(&s), ["f"]);
+    // `$` names are one token: projected values, closure shorthand,
+    // macro-generated names.
+    let s = syms("struct A {\n    func _$willModify() {}\n    var b: some View { Toggle(isOn: $isOn) { $0.x } }\n}");
+    assert_eq!(names(&s), ["A", "_$willModify", "b"]);
+    let out = run("let a = $isOn; let b = $0 + _$x$y; let c = é$x");
+    let ids: Vec<&str> = out
+        .tokens
+        .iter()
+        .filter(|t| t.class == TokenClass::Identifier)
+        .map(|t| t.text.as_str())
+        .collect();
+    // A name mixing `$` with non-ASCII letters is left to the shared
+    // tokenizer.
+    assert_eq!(ids, ["a", "$isOn", "b", "$0", "_$x$y", "c", "é", "x"]);
+}
+
+#[test]
 fn enum_cases() {
     let s = syms("enum E {\n    case a, b(Int), c(x: String = \"(\")\n    case d = 1, e\n    @available(*, deprecated) case f\n    indirect case g(E)\n    case h(\n        Int\n    )\n    func m() { switch self { case .a: break; default: break } }\n}");
     assert_eq!(names(&s), ["E", "a", "b", "c", "d", "e", "f", "g", "h", "m"]);

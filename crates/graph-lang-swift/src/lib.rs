@@ -317,6 +317,14 @@ impl Scanner<'_> {
                 c += 1;
                 continue;
             }
+            // `import struct M.T`, `@testable import M`: not declarations.
+            if self.text(c) == "import" {
+                c += 1;
+                while c < hi && !self.new_line(c) && self.text(c) != ";" {
+                    c += 1;
+                }
+                continue;
+            }
             if let Some(kw) = self.keyword_after_modifiers(c, hi) {
                 if ctx == Ctx::Type || self.text(kw) != "case" {
                     c = self.declaration(c, kw, hi, ctx) + 1;
