@@ -641,8 +641,10 @@ impl Scanner<'_> {
         if let Some(n) = params {
             let dotted = n >= m + 2 && self.text(n - 1) == "." && self.is_ident(n - 2);
             let base = if dotted { n - 2 } else { n };
+            // A constructor is named by its class (a `factory` too: Dart
+            // requires it), so the name decides.
             let ctor = match level {
-                Level::Type(owner) => self.text(base) == owner || factory,
+                Level::Type(owner) => self.text(base) == owner,
                 Level::File => false,
             };
             if ctor {

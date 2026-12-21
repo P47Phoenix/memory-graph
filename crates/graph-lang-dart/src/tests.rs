@@ -329,9 +329,21 @@ fn strings() {
     // An interpolation may span lines; comments inside it.
     let s = syms("var a = '${list.map((e) {\n  return e;\n})}';\nvar b = '${x /* ' { */ }';\nvar c = '${ y // '\n}';\nvar d = 1;");
     assert_eq!(names(&s), ["a", "b", "c", "d"]);
-    // An identifier ending in `r` before a quote is not a raw prefix.
+    // An identifier ending in `r` before a quote is not a raw prefix, even
+    // after a non-ASCII letter (which the identifier rule does not skip).
     let out = run("f(bar'x');");
     assert!(out.tokens.iter().any(|t| t.text == "bar"));
+    let out = run("f(ér'\\'');");
+    assert!(
+        out.tokens.iter().any(|t| t.text == "ér"),
+        "{:?}",
+        out.tokens
+    );
+    assert!(
+        out.tokens.iter().any(|t| t.text == "'\\''"),
+        "{:?}",
+        out.tokens
+    );
 }
 
 #[test]
