@@ -464,6 +464,65 @@ fn operators_and_top_level_statements() {
     );
 }
 
+/// A type or function header may continue on lines at its own column
+/// (`where`, `:`, `->`, `throws`, a `,` continuation): the body is still
+/// found. A declaration without a body still ends at its line.
+#[test]
+fn header_continues_on_the_declaration_column() {
+    for (src, want) in [
+        ("extension Array\nwhere Element: Equatable\n{ func f() {} }", &["Array", "f"][..]),
+        ("struct S<T>\n: P\n{ var x: Int }", &["S", "x"]),
+        ("extension TreeDictionary: Encodable\nwhere Key: Encodable, Value: Encodable\n{\n  func encode() {}\n}", &["TreeDictionary", "encode"]),
+        ("extension A\nwhere B: C,\nD: E {\n  func f() {}\n}", &["A", "f"]),
+        ("struct G<\nT: P\n> {\n  var y: Int\n}", &["G", "y"]),
+        ("class H: P &\nQ {\n  func m() {}\n}", &["H", "m"]),
+    ] {
+        let s = syms(src);
+        assert_eq!(names(&s), want, "{src}");
+        assert!(s[0].3.ends_with('}'), "{src}");
+    }
+    let s = syms("func g<T>(_ t: T)\nwhere T: P { body() }\nfunc h()\nasync throws\n-> Int {\n  1\n}\ninit(x: Int)\nrethrows {}\nlet z = 1");
+    assert_eq!(names(&s), ["g", "h", "init", "z"]);
+    assert_eq!(find(&s, "g").3, "func g<T>(_ t: T)\nwhere T: P { body() }");
+    assert_eq!(find(&s, "h").3, "func h()\nasync throws\n-> Int {\n  1\n}");
+    // Declarations without a body end at their line.
+    let s = syms("protocol P {\nfunc a()\nfunc b() async throws -> Int\nvar c: Int { get }\nassociatedtype D\ninit()\n}\nstruct E\nfunc f()\nlet z = 1");
+    assert_eq!(names(&s), ["P", "a", "b", "c", "D", "init", "E", "f", "z"]);
+    assert_eq!(find(&s, "a").3, "func a()");
+    assert_eq!(find(&s, "E").3, "struct E");
+}
+
+/// `"""` opens a multi-line string only at the end of its line; an
+/// interpolation in a raw string needs its delimiter.
+#[test]
+fn raw_string_edges() {
+    for src in [
+        "_ = #\"\"\"\"#\nstruct S {}",
+        "_ = #\"\"\"#\nstruct S {}",
+        "_ = ##\"\"\" foo # \"# \"##\nstruct S {}",
+        "let a = \"x \\(#\"\"\"a\"#)\"\nstruct S {}",
+        "let s = #\"a \\( b\"#\nstruct S {}",
+    ] {
+        let out = run(src);
+        assert!(!out.has_errors, "{src}");
+        assert!(out.symbols.iter().any(|s| s.name == "S"), "{src}");
+        let lits = out
+            .tokens
+            .iter()
+            .filter(|t| t.class == TokenClass::Literal)
+            .count();
+        assert_eq!(lits, 1, "{src}: {:?}", out.tokens);
+    }
+    let s = syms("let s = #\"a \\( b\"#\nstruct S {}");
+    assert_eq!(names(&s), ["s", "S"]);
+    // A multi-line opener may be followed by blanks.
+    let s = syms("let m = \"\"\"  \n  a \"\" b\n  \"\"\"\nstruct S {}");
+    assert_eq!(names(&s), ["m", "S"]);
+    // `nonisolated` is a modifier: the span starts at it.
+    let s = syms("actor A { nonisolated func f() {} }");
+    assert_eq!(find(&s, "f").3, "nonisolated func f() {}");
+}
+
 #[test]
 fn imports_and_dollar_names() {
     // Scoped imports name a declaration kind but declare nothing.

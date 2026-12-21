@@ -31,8 +31,11 @@
 //! A declaration's span starts at its first attribute or modifier and runs
 //! through the last token before a `;`, the enclosing closer, a line
 //! starting with `#` (`#if`, `#else`, `#endif`), or the next line that
-//! starts at or left of the declaration's first column outside brackets (a
-//! `{` on such a line still opens a type or function body). Bodies of
+//! starts at or left of the declaration's first column outside brackets.
+//! Until a type's or function's body opens, such a line that continues the
+//! header (a `{`, or a line starting with `:`, `where`, `,`, `>`, `&`,
+//! `->`, `throws`, `rethrows` or `async` or following one ending in `,`,
+//! `:`, `&`, `<`, `->` or `where`) does not end it. Bodies of
 //! functions, initializers, accessors and closures are not scanned (no
 //! local declarations). Declarations inside `#if` blocks are found as if
 //! the directives were not there. Bodies nested more than [`MAX_DEPTH`]
@@ -44,8 +47,8 @@
 //! Known limits: `var a = 1, b = 2` yields `a` only and tuple patterns
 //! (`let (a, b) = p`) are not symbols; a bare regex literal (`/a"b/`) is
 //! lexed as code, so a quote in it reads as an unterminated string; a
-//! declaration whose continuation lines are indented less than its first
-//! token ends early.
+//! declaration (other than a header continued as above) whose continuation
+//! lines start at or left of its first column ends early.
 use graph_core::scan::{code_close_table, code_index, mark_keywords, span_between};
 use graph_core::tokenizer::{TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -492,7 +495,7 @@ impl Scanner<'_> {
                 }
                 if self.new_line(k)
                     && self.tok(k).span.start_col <= col
-                    && !(block && t == "{" && !opened)
+                    && !(block && !opened && (t == "{" || self.continues_header(k, hi)))
                 {
                     break;
                 }
@@ -517,6 +520,25 @@ impl Scanner<'_> {
             last = k;
         }
         last
+    }
+
+    /// Whether the line starting at `k` continues the header of a type or
+    /// function whose body has not opened yet: it starts with `:`,
+    /// `where`, `,`, `>`, `&`, `->`, `throws`, `rethrows` or `async`, or the
+    /// line before ends with `,`, `:`, `&`, `<`, `->` or `where`. Any other
+    /// line ends the declaration, so a protocol requirement or a type
+    /// without a body never swallows the next declaration.
+    fn continues_header(&self, k: usize, hi: usize) -> bool {
+        let arrow = |a: usize| {
+            a > 0 && self.text(a) == ">" && self.text(a - 1) == "-" && self.adjacent(a - 1, a)
+        };
+        if matches!(self.text(k - 1), "," | ":" | "&" | "<" | "where") || arrow(k - 1) {
+            return true;
+        }
+        matches!(
+            self.text(k),
+            ":" | "where" | "," | ">" | "&" | "throws" | "rethrows" | "async"
+        ) || (self.text(k) == "-" && k + 1 < hi && arrow(k + 1))
     }
 
     fn push(&mut self, name: String, kind: SymbolKind, lang: &str, first: usize, last: usize) {

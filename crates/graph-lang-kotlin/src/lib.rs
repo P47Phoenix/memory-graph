@@ -32,7 +32,10 @@
 //! A declaration's span starts at its first annotation or modifier and runs
 //! through the last token before a `;`, the enclosing closer, or the next
 //! line that starts at or left of the declaration's first column outside
-//! brackets (a `{` on such a line still opens a class or function body).
+//! brackets. Until a class's or function's body opens, such a line that
+//! continues the header (a `{`, `constructor` with its modifiers, or a line
+//! starting with `:`, `where`, `,`, `>` or `->` or following one ending in
+//! `,`, `:`, `&`, `->` or `where`) does not end it.
 //! Bodies of functions, properties, `init` blocks and enum entries are not
 //! scanned (no local declarations, no lambdas or object expressions).
 //! Bodies nested more than [`MAX_DEPTH`] deep are not scanned (the outer
@@ -43,8 +46,8 @@
 //! Known limits: destructuring declarations (`val (a, b) = p`) are not
 //! symbols; `init` blocks, anonymous objects and lambdas are skipped; the
 //! primary constructor itself is not a symbol (its `val`/`var` parameters
-//! are); a declaration whose continuation lines are indented less than its
-//! first token ends early.
+//! are); a declaration (other than a header continued as above) whose
+//! continuation lines start at or left of its first column ends early.
 use graph_core::scan::{code_close_table, code_index, mark_keywords, span_between};
 use graph_core::tokenizer::{TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -430,7 +433,7 @@ impl Scanner<'_> {
                 }
                 if self.new_line(k)
                     && self.tok(k).span.start_col <= col
-                    && !(block && t == "{" && !opened)
+                    && !(block && !opened && (t == "{" || self.continues_header(k, hi)))
                 {
                     break;
                 }
@@ -455,6 +458,37 @@ impl Scanner<'_> {
             last = k;
         }
         last
+    }
+
+    /// Whether the line starting at `k` continues the header of a class or
+    /// function whose body has not opened yet: it starts with `:`,
+    /// `where`, `,`, `>` or `->`, the line before ends with `,`, `:`, `&`,
+    /// `->` or `where`, or it is a primary constructor (`@Inject internal
+    /// constructor(`). Any other line ends the declaration, so a class or
+    /// function without a body never swallows the next one.
+    fn continues_header(&self, k: usize, hi: usize) -> bool {
+        let arrow = |a: usize| {
+            a > 0 && self.text(a) == ">" && self.text(a - 1) == "-" && self.adjacent(a - 1, a)
+        };
+        if matches!(self.text(k - 1), "," | ":" | "&" | "where") || arrow(k - 1) {
+            return true;
+        }
+        if matches!(self.text(k), ":" | "where" | "," | ">")
+            || (self.text(k) == "-" && k + 1 < hi && arrow(k + 1))
+        {
+            return true;
+        }
+        let mut j = k;
+        while j < hi {
+            if self.text(j) == "constructor" {
+                return true;
+            }
+            match self.after_modifier(j, hi) {
+                Some(n) if n > j => j = n,
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn push(&mut self, sym: Sym, first: usize, last: usize) {

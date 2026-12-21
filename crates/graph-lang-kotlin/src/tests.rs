@@ -568,6 +568,42 @@ fn backticked_names_are_trimmed() {
     find(&syms(&src), "area of all");
 }
 
+/// A class or function header may continue on lines at its own column
+/// (`constructor`, `:`, `where`, `>`): the body is still found. A
+/// declaration without a body still ends at its line.
+#[test]
+fn header_continues_on_the_declaration_column() {
+    for (src, want) in [
+        ("class A\nconstructor(val x: Int) : B {\n    fun f() {}\n}", &["A", "x", "f"][..]),
+        ("public actual class DefaultPool<T : Any>\nactual constructor(private val capacity: Int) : ObjectPool<T> {\n    fun g() {}\n}", &["DefaultPool", "capacity", "g"]),
+        ("public value class R<out T>\n@PublishedApi internal constructor(val holder: Any?) {\n    val ok: Boolean get() = true\n}", &["R", "holder", "ok"]),
+        ("class C<\n    T : Any,\n    >\nconstructor(val t: T) {\n    fun h() {}\n}", &["C", "t", "h"]),
+        ("class C2<T : Any\n>(val t: T) {\n    fun h() {}\n}", &["C2", "t", "h"]),
+        ("class D :\nBase(),\nIface {\n    fun i() {}\n}", &["D", "i"]),
+        ("class E\n: Base() {\n    fun j() {}\n}", &["E", "j"]),
+        ("class F<T>\nwhere T : Any {\n    fun k() {}\n}", &["F", "k"]),
+    ] {
+        let s = syms(src);
+        assert_eq!(names(&s), want, "{src}");
+        assert!(s[0].3.ends_with('}'), "{src}");
+    }
+    let s =
+        syms("fun <T> f(t: T)\nwhere T : Any {\n    t\n}\nfun g(): Int\n-> Unit = {}\nval z = 1");
+    assert_eq!(
+        find(&s, "f").3,
+        "fun <T> f(t: T)\nwhere T : Any {\n    t\n}"
+    );
+    // Declarations without a body end at their line.
+    let s = syms("interface I {\n    fun a()\n    fun b(): Int\n    val c: Int\n}\nabstract class E\nclass F\nexpect fun g()\nval z = 1");
+    assert_eq!(names(&s), ["I", "a", "b", "c", "E", "F", "g", "z"]);
+    assert_eq!(find(&s, "a").3, "fun a()");
+    assert_eq!(find(&s, "F").3, "class F");
+    // A script line after a class without a body is not its header.
+    let s = syms("class G(val x: Int)\nprintln(G(1))\ntasks.register(\"x\") {\n    val inner = 1\n}\nval after = 2");
+    assert_eq!(names(&s), ["G", "x", "after"]);
+    assert_eq!(find(&s, "G").3, "class G(val x: Int)");
+}
+
 #[test]
 fn package_forms() {
     let s = syms("package a.b.c\n\nimport x.y.*\n\nfun f() {}");

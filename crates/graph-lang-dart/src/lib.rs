@@ -602,6 +602,31 @@ impl Scanner<'_> {
         if m >= head_end {
             return;
         }
+        // Constructors declared with the `new` / `factory` shorthand
+        // (`new(...)`, `const new.named(...)`, `factory(...)`,
+        // `factory.make(...)`): named by the class, as the long forms.
+        if let Level::Type(owner) = level {
+            let rest = if self.text(m) == "new" && self.is_ident(m) {
+                Some(m + 1)
+            } else if factory && matches!(self.text(m), "(" | ".") {
+                Some(m)
+            } else {
+                None
+            };
+            if let Some(mut r) = rest {
+                let mut name = owner.clone();
+                if r + 1 < head_end && self.text(r) == "." && self.is_ident(r + 1) {
+                    name.push('.');
+                    name.push_str(self.text(r + 1));
+                    r += 2;
+                }
+                if r < head_end && self.text(r) == "(" {
+                    let lang = if factory { "factory" } else { "constructor" };
+                    self.push(name, SymbolKind::Method, lang, start, last);
+                }
+                return;
+            }
+        }
         let in_type = matches!(level, Level::Type(_));
         let callable = if in_type {
             SymbolKind::Method

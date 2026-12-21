@@ -261,7 +261,14 @@ impl Lexer<'_> {
     /// runs to the end of input.
     fn string(&mut self, q: usize, n: usize, depth: usize) -> (usize, bool) {
         let b = self.b;
-        let multi = b[q..].starts_with(b"\"\"\"");
+        // `"""` opens a multi-line string only when the rest of its line is
+        // blank; otherwise (`#""""#`, `#"""a"#`) it is a one-line string
+        // whose content starts with quotes.
+        let multi = b[q..].starts_with(b"\"\"\"")
+            && b[q + 3..]
+                .iter()
+                .take_while(|&&c| c != b'\n')
+                .all(|&c| matches!(c, b' ' | b'\t' | b'\r'));
         let mut j = if multi { q + 3 } else { q + 1 };
         while j < b.len() {
             match b[j] {

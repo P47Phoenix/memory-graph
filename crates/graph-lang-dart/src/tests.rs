@@ -416,6 +416,35 @@ fn class_forms() {
     );
 }
 
+/// The `new` / `factory` constructor shorthand (declaring constructors, as
+/// used in the Dart SDK's analyzer) is named like the long forms.
+#[test]
+fn constructor_shorthand() {
+    use SymbolKind::*;
+    let s = syms("class A {\n  new(this.x);\n  const new.named() : x = 0;\n  factory(int x) => A(x);\n  factory.make() => A(1);\n  new._() : x = 1 { init(); }\n  final int x;\n}");
+    assert_eq!(
+        triples(&s),
+        [
+            ("A", Type, "class"),
+            ("A", Method, "constructor"),
+            ("A.named", Method, "constructor"),
+            ("A", Method, "factory"),
+            ("A.make", Method, "factory"),
+            ("A._", Method, "constructor"),
+            ("x", Variable, "field"),
+        ]
+    );
+    assert_eq!(find(&s, "A.named").3, "const new.named() : x = 0;");
+    // `late` is part of a field's declaration.
+    let s = syms("class B { late final int y; late var z = 1; }");
+    assert_eq!(names(&s), ["B", "y", "z"]);
+    assert_eq!(find(&s, "y").3, "late final int y;");
+    // Statements starting with `,` (proptest at 200,000 cases).
+    for src in [",;", "// c\n, x;", ",\n;", "class C { , int x; }"] {
+        run(src);
+    }
+}
+
 #[test]
 fn enums_extensions_and_typedefs() {
     let s = syms("enum E { a, b, c }\nenum F { x, y, }\nenum G { @deprecated p(1), q<int>.named(2); void m() {} }\nenum H { ; final int v = 1; }");
