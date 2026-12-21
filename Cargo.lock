@@ -1038,6 +1038,7 @@ dependencies = [
  "graph-core",
  "graph-lang-asm",
  "graph-lang-aspx",
+ "graph-lang-build",
  "graph-lang-c",
  "graph-lang-cobol",
  "graph-lang-config",
@@ -1061,6 +1062,7 @@ dependencies = [
  "graph-lang-shell",
  "graph-lang-sql",
  "graph-lang-typescript",
+ "graph-lang-xml",
  "graph-mcp",
  "graph-proto",
  "graph-server",
@@ -1144,6 +1146,14 @@ dependencies = [
  "graph-core",
  "graph-lang-csharp",
  "graph-lang-html",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-build"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
  "proptest",
 ]
 
@@ -1330,6 +1340,14 @@ version = "0.1.0"
 dependencies = [
  "graph-core",
  "graph-lang-javascript",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-xml"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
  "proptest",
 ]
 

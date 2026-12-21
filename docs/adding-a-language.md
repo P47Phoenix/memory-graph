@@ -31,9 +31,14 @@ These `graph-core` items are the stable surface for extractors:
   Claims are checked **before** the built-in extension table, so you can add a
   new language (`toy`) or take over an existing extension (`rs`). If two
   extractors claim the same extension or language, the one registered last
-  wins. Files whose extension nobody claims use the built-in table, well-known
-  file names (`Makefile`, `Dockerfile`) and the `#!` line; a claim beats all
-  three. An extension is what follows the file name's last dot, so a dotted
+  wins. Files whose extension nobody claims use well-known file names
+  (`Makefile` and `GNUmakefile` are `make`; `Dockerfile`, `Containerfile`, and
+  `Dockerfile.<x>` / `Containerfile.<x>` when `x` is neither in the built-in
+  table nor `dockerignore` or a documentation, data or script extension, see
+  [the languages guide](guide/languages.md), are `dockerfile`), then the built-in table, then the `#!` line; a
+  claim beats all three. A file detected by name goes to the extractor whose
+  `language()` is that name, so an extractor for `make` gets `Makefile`s
+  without claiming anything. An extension is what follows the file name's last dot, so a dotted
   claim such as `d.ts` is ignored and a dotfile such as `.ini` is never
   claimed.
 - `extract(src)` — returns tokens and symbols. It should never panic, and

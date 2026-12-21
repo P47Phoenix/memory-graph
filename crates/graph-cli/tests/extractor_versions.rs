@@ -41,6 +41,10 @@ fn bumped_extractor_versions_are_pinned() {
         ("json5", "json5-scan-1+tok"),
         ("toml", "toml-scan-1+tok"),
         ("ini", "ini-config-1+tok"),
+        // #435: XML, Dockerfile and Makefile symbols.
+        ("xml", "xml-scan-1+tok"),
+        ("dockerfile", "dockerfile-scan-1+tok"),
+        ("make", "make-scan-1+tok"),
         // `+deep1` (#245): Rust nested too deep for `syn` is tokens only.
         ("rust", "rust-syn-2+kw1+deep1+em1+sb1+tok"),
     ] {
