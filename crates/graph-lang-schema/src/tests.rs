@@ -379,6 +379,7 @@ fn proto_statement_forms() {
     // the statement.
     let s = proto("enum E { A = 0 [(o) = 'a;b']; B = 1; }");
     assert_eq!(names(&s), ["E", "A", "B"]);
+    assert_eq!(find(&s, "A").3, "A = 0 [(o) = 'a;b'];");
     // A type named like a keyword is a field type: `option x = 1;` has a
     // shape no option statement has.
     let s = proto(
