@@ -270,6 +270,8 @@ fn dockerfile_heredocs() {
     // A file-descriptor prefix and quoted delimiters still open heredocs.
     let s = docker("FROM a\nRUN 3<<-'A' <<B cat\n\tA\nENV NO=1\nB\nENV YES=1\n");
     assert_eq!(names(&s), ["a", "YES"]);
+    let s = docker("FROM a\nRUN cat 3<<A\nENV NO=1\nA\nENV YES=1\n");
+    assert_eq!(names(&s), ["a", "YES"]);
     // ONBUILD's instruction takes heredocs too; its body is not scanned.
     let s = docker("FROM a\nONBUILD RUN <<OB\nENV inonbuild=1\nOB\nENV after=1\n");
     assert_eq!(names(&s), ["a", "after"]);
