@@ -246,7 +246,8 @@ fn kinds_and_names() {
         triples(&s),
         [("top", Function, "def"), ("boot", Method, "singleton def")]
     );
-    let s = syms("Pt = Data.define(:x)\nK = Class.new(StandardError)\nM = Module.new { def m; end }\n");
+    let s =
+        syms("Pt = Data.define(:x)\nK = Class.new(StandardError)\nM = Module.new { def m; end }\n");
     assert_eq!(
         triples(&s),
         [
@@ -256,7 +257,8 @@ fn kinds_and_names() {
             ("m", Method, "def"),
         ]
     );
-    let s = syms("class A\n  attr_writer :w\n  attr_reader 'r', \"q\"\n  attr_accessor(:a, :b)\nend\n");
+    let s =
+        syms("class A\n  attr_writer :w\n  attr_reader 'r', \"q\"\n  attr_accessor(:a, :b)\nend\n");
     assert_eq!(names(&s), ["A", "w", "r", "q", "a", "b"]);
     assert_eq!(find(&s, "w").3, ":w");
 }
@@ -314,7 +316,10 @@ fn heredocs() {
     assert_eq!(n(src), ["b"]);
     // `x << y` and `class << self` are no heredocs; a bare `<<word` with no
     // terminator line stays an operator.
-    assert_eq!(n("a << b\nclass << self\n  def z; end\nend\n"), ["self", "z"]);
+    assert_eq!(
+        n("a << b\nclass << self\n  def z; end\nend\n"),
+        ["self", "z"]
+    );
     assert_eq!(n("list <<item\ndef q; end\n"), ["q"]);
     assert!(errors("x = <<~EOS\n  never closed\n"));
     assert!(errors("x = <<-'EOS'\n"));
@@ -387,7 +392,10 @@ fn endless_and_setters() {
 
 #[test]
 fn one_liners_and_continuations() {
-    assert_eq!(n("class A; end\nclass B < A; def x; end; end\n"), ["A", "B", "x"]);
+    assert_eq!(
+        n("class A; end\nclass B < A; def x; end; end\n"),
+        ["A", "B", "x"]
+    );
     assert_eq!(n("module M; def self.f; end; end\n"), ["M", "f"]);
     // A header continued on the next line.
     let src = "class Foo <\n  Bar\n  def a; end\nend\ndef b; end\n";
@@ -408,7 +416,8 @@ fn blocks_in_class_bodies_are_scanned() {
 fn indentation_resynchronizes() {
     // A construct the matcher misreads (a modifier `if` after a keyword it
     // does not know): the indentation still closes `a` at its own `end`.
-    let src = "class A\n  def a\n    foo = bar\n    baz if\n      qux\n  end\n\n  def b; end\nend\n";
+    let src =
+        "class A\n  def a\n    foo = bar\n    baz if\n      qux\n  end\n\n  def b; end\nend\n";
     let s = syms(src);
     assert_eq!(names(&s), ["A", "a", "b"]);
     assert!(find(&s, "a").3.ends_with("qux\n  end"));
@@ -427,7 +436,11 @@ fn constants() {
     let s = syms("A = 1\nB = [\n  1,\n  2\n]\nC ||= 3\nd = 4\nE == 5\nF = G = 6\nH::I = 7\n");
     assert_eq!(
         triples(&s),
-        [("A", Constant, "constant"), ("B", Constant, "constant"), ("F", Constant, "constant")]
+        [
+            ("A", Constant, "constant"),
+            ("B", Constant, "constant"),
+            ("F", Constant, "constant")
+        ]
     );
     assert_eq!(find(&s, "B").3, "B = [\n  1,\n  2\n]");
 }
@@ -442,14 +455,26 @@ fn tricky_but_valid() {
         ("private def a\n  1\nend\ndef b; end", &["a", "b"]),
         ("protected def a = 1\ndef b; end", &["a", "b"]),
         ("class A\n  private\n  def a; end\nend", &["A", "a"]),
-        ("x = begin\n  1\nrescue\n  2\nensure\n  3\nend\ndef b; end", &["b"]),
-        ("def a\n  yield\nrescue Foo => e\n  e\nelse\n  1\nensure\n  2\nend\ndef b; end", &["a", "b"]),
+        (
+            "x = begin\n  1\nrescue\n  2\nensure\n  3\nend\ndef b; end",
+            &["b"],
+        ),
+        (
+            "def a\n  yield\nrescue Foo => e\n  e\nelse\n  1\nensure\n  2\nend\ndef b; end",
+            &["a", "b"],
+        ),
         ("loop do\n  break\nend\ndef b; end", &["b"]),
         ("5.times { |i| i if i }\ndef b; end", &["b"]),
         ("l = ->(x) do x end\ndef b; end", &["b"]),
         ("l = lambda { |x| x }\ndef b; end", &["b"]),
-        ("a.each_with_object({}) do |x, h| h[x] = 1 end\ndef b; end", &["b"]),
-        ("case x\nin {a: Integer}\n  1\nin [1, *]\n  2\nend\ndef b; end", &["b"]),
+        (
+            "a.each_with_object({}) do |x, h| h[x] = 1 end\ndef b; end",
+            &["b"],
+        ),
+        (
+            "case x\nin {a: Integer}\n  1\nin [1, *]\n  2\nend\ndef b; end",
+            &["b"],
+        ),
         ("puts [1, 2].map do |x| x end\ndef b; end", &["b"]),
         ("x = y if z unless w\ndef b; end", &["b"]),
         ("foo(if x then 1 else 2 end)\ndef b; end", &["b"]),
@@ -466,11 +491,17 @@ fn tricky_but_valid() {
         ("BEGIN { 1 }\nEND { 2 }\ndef b; end", &["b"]),
         ("t = Time.now.then { |n| n }\ndef b; end", &["b"]),
         ("class A < Struct.new(:a, :b); end", &["A"]),
-        ("class A\n  class << self\n    attr_reader :reg\n  end\nend", &["A", "self", "reg"]),
+        (
+            "class A\n  class << self\n    attr_reader :reg\n  end\nend",
+            &["A", "self", "reg"],
+        ),
         ("module A::B::C\nend", &["A::B::C"]),
         ("class Ünïcode\n  def ö; end\nend", &["Ünïcode", "ö"]),
         ("def a; 'it''s'; end\ndef b; end", &["a", "b"]),
-        ("def a\n  x = %w(\n    one two\n  )\nend\ndef b; end", &["a", "b"]),
+        (
+            "def a\n  x = %w(\n    one two\n  )\nend\ndef b; end",
+            &["a", "b"],
+        ),
         ("def a\n  /re #{x} end/x\nend\ndef b; end", &["a", "b"]),
         ("def a\n  x = y /2\nend\ndef b; end", &["a", "b"]),
         ("def a\n  x = 1 ? 2 : 3\nend\ndef b; end", &["a", "b"]),
@@ -508,11 +539,7 @@ fn keywords_are_marked() {
 
 #[test]
 fn deep_nesting_is_bounded() {
-    let deep = format!(
-        "{}{}",
-        "class A\n".repeat(300_000),
-        "end\n".repeat(300_000)
-    );
+    let deep = format!("{}{}", "class A\n".repeat(300_000), "end\n".repeat(300_000));
     let h = std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || RubyExtractor.extract(&deep).symbols.len())
@@ -539,12 +566,69 @@ fn bounded(src: String) -> std::time::Duration {
 #[test]
 fn pathological_inputs_are_linear() {
     let shapes = [
-        "{", "}", "(", ")", "[", "]", "\"", "'", "`", "\\", "#{", "\"#{", "%q{", "%w[", "%(", "%",
-        "x %(", "/", "x = /", "( /", "?", "?a", ":", ":a", "::", "<<", "<<~A", "x = <<~A ", "<<A\n",
-        "=begin\n", "=end\n", "#", "@", "@@", "$", "$'", "def ", "def x", "def x = ", "def /", "class ",
-        "class A\n", "module M\n", "end\n", "do ", "if ", "x if ", "while ", "while x do ", "begin ",
-        "A = ", "attr_reader :a, ", "alias ", "Struct.new(", "P = Struct.new do\n", "class << self\n",
-        "\u{a0}", "\r", "é", "\u{feff}", "\u{2028}", "\u{3000}", "\r\n",
+        "{",
+        "}",
+        "(",
+        ")",
+        "[",
+        "]",
+        "\"",
+        "'",
+        "`",
+        "\\",
+        "#{",
+        "\"#{",
+        "%q{",
+        "%w[",
+        "%(",
+        "%",
+        "x %(",
+        "/",
+        "x = /",
+        "( /",
+        "?",
+        "?a",
+        ":",
+        ":a",
+        "::",
+        "<<",
+        "<<~A",
+        "x = <<~A ",
+        "<<A\n",
+        "=begin\n",
+        "=end\n",
+        "#",
+        "@",
+        "@@",
+        "$",
+        "$'",
+        "def ",
+        "def x",
+        "def x = ",
+        "def /",
+        "class ",
+        "class A\n",
+        "module M\n",
+        "end\n",
+        "do ",
+        "if ",
+        "x if ",
+        "while ",
+        "while x do ",
+        "begin ",
+        "A = ",
+        "attr_reader :a, ",
+        "alias ",
+        "Struct.new(",
+        "P = Struct.new do\n",
+        "class << self\n",
+        "\u{a0}",
+        "\r",
+        "é",
+        "\u{feff}",
+        "\u{2028}",
+        "\u{3000}",
+        "\r\n",
     ];
     for shape in shapes {
         let src = shape.repeat(1_048_576 / shape.len() + 1);
@@ -567,9 +651,7 @@ fn pathological_inputs_are_linear() {
     for src in [line, nested, heredocs, many_terms, regexes, slashes] {
         assert!(bounded(src) < std::time::Duration::from_secs(5));
     }
-    let members: String = (0..100_000)
-        .map(|i| format!("  def f{i}; end\n"))
-        .collect();
+    let members: String = (0..100_000).map(|i| format!("  def f{i}; end\n")).collect();
     let s = RubyExtractor
         .extract(&format!("class A\n{members}end\n"))
         .symbols;

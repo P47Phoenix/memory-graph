@@ -375,9 +375,7 @@ fn def_header(toks: &[TokenDecl], c: usize) -> Option<(usize, String, Option<Str
 /// `<=`, `>=` or `+=`-style compound).
 fn assign_at(toks: &[TokenDecl], k: usize) -> bool {
     toks.get(k).is_some_and(|t| t.text == "=")
-        && !(k > 0
-            && adjacent(toks, k - 1, k)
-            && toks[k - 1].class == TokenClass::Operator)
+        && !(k > 0 && adjacent(toks, k - 1, k) && toks[k - 1].class == TokenClass::Operator)
         && !(k + 1 < toks.len()
             && adjacent(toks, k, k + 1)
             && matches!(toks[k + 1].text.as_str(), "=" | "~" | ">"))
@@ -430,8 +428,18 @@ fn block_words(toks: &[TokenDecl], closes: &[Option<usize>]) -> Vec<Bw> {
         let word = t.text.as_str();
         if !matches!(
             word,
-            "end" | "class" | "module" | "def" | "case" | "begin" | "if" | "unless" | "while"
-                | "until" | "for" | "do"
+            "end"
+                | "class"
+                | "module"
+                | "def"
+                | "case"
+                | "begin"
+                | "if"
+                | "unless"
+                | "while"
+                | "until"
+                | "for"
+                | "do"
         ) || name_use(toks, c)
         {
             continue;
@@ -577,7 +585,15 @@ impl Scanner<'_> {
         self.toks[a].span.start_line == self.toks[b].span.start_line
     }
 
-    fn push(&mut self, name: String, kind: SymbolKind, lang: &str, first: usize, last: usize, owner: Option<String>) {
+    fn push(
+        &mut self,
+        name: String,
+        kind: SymbolKind,
+        lang: &str,
+        first: usize,
+        last: usize,
+        owner: Option<String>,
+    ) {
         self.out.push(SymbolDecl {
             name,
             kind,
@@ -633,7 +649,10 @@ impl Scanner<'_> {
     fn stmt_start(&self, c: usize, lo: usize) -> bool {
         c == lo
             || new_line(self.toks, c)
-            || matches!(self.text(c - 1), ";" | "{" | "then" | "else" | "do" | "begin")
+            || matches!(
+                self.text(c - 1),
+                ";" | "{" | "then" | "else" | "do" | "begin"
+            )
     }
 
     /// Declarations in code positions `[lo, hi)`.
@@ -674,7 +693,12 @@ impl Scanner<'_> {
             kw => {
                 let class = kw == "class";
                 // `class << obj`.
-                if class && c + 3 <= end && self.text(c + 1) == "<" && self.text(c + 2) == "<" && adjacent(self.toks, c + 1, c + 2) {
+                if class
+                    && c + 3 <= end
+                    && self.text(c + 1) == "<"
+                    && self.text(c + 2) == "<"
+                    && adjacent(self.toks, c + 1, c + 2)
+                {
                     let name = self.text(c + 3).to_string();
                     self.push(name, SymbolKind::Other, "singleton class", c, end, None);
                     self.body(c + 4, end, Ctx::Singleton);
@@ -708,7 +732,9 @@ impl Scanner<'_> {
         }
         while k <= end
             && matches!(self.toks[k].class, TokenClass::Identifier)
-            && self.toks[k].text.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && self.toks[k]
+                .text
+                .starts_with(|c: char| c.is_alphabetic() || c == '_')
             && self.toks[k].span.start_line == self.toks[k - 1].span.end_line
         {
             name.push_str(self.text(k));
@@ -783,7 +809,10 @@ impl Scanner<'_> {
             _ => {}
         }
         // `NAME = ...`, `Name = Struct.new(...) do ... end`.
-        if !word.starts_with(|ch: char| ch.is_ascii_uppercase()) || c + 1 >= hi || !assign_at(self.toks, c + 1) {
+        if !word.starts_with(|ch: char| ch.is_ascii_uppercase())
+            || c + 1 >= hi
+            || !assign_at(self.toks, c + 1)
+        {
             return None;
         }
         let v = c + 2;

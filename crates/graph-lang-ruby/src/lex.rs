@@ -364,7 +364,9 @@ impl<'a> Lexer<'a> {
             while j < n {
                 let s = j + 1;
                 let e = line_end(b, s);
-                if b[s..].starts_with(b"=end") && b.get(s + 4).is_none_or(|c| c.is_ascii_whitespace()) {
+                if b[s..].starts_with(b"=end")
+                    && b.get(s + 4).is_none_or(|c| c.is_ascii_whitespace())
+                {
                     let end = trim_end(b, s, e);
                     self.push(i, end, TokenClass::Comment);
                     return Some(end);
@@ -409,7 +411,11 @@ impl<'a> Lexer<'a> {
         for h in pending {
             match self.terminator(pos, &h) {
                 Some((term_end, line_end)) => {
-                    let start = pos + self.b[pos..term_end].iter().take_while(|c| c.is_ascii_whitespace()).count();
+                    let start = pos
+                        + self.b[pos..term_end]
+                            .iter()
+                            .take_while(|c| c.is_ascii_whitespace())
+                            .count();
                     self.push(start, term_end, TokenClass::Literal);
                     pos = (line_end + 1).min(n);
                     if line_end >= n {
@@ -418,7 +424,11 @@ impl<'a> Lexer<'a> {
                 }
                 None => {
                     self.error = true;
-                    let start = pos + self.b[pos..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+                    let start = pos
+                        + self.b[pos..]
+                            .iter()
+                            .take_while(|c| c.is_ascii_whitespace())
+                            .count();
                     self.push(start, trim_end(self.b, start, n), TokenClass::Literal);
                     return n;
                 }
@@ -445,7 +455,10 @@ impl<'a> Lexer<'a> {
                     end: e,
                 };
                 exact.entry(line).or_default().push(at);
-                let lead = line.iter().take_while(|&&c| c == b' ' || c == b'\t').count();
+                let lead = line
+                    .iter()
+                    .take_while(|&&c| c == b' ' || c == b'\t')
+                    .count();
                 trimmed.entry(&line[lead..]).or_default().push(at);
                 if e >= b.len() {
                     break;
@@ -463,7 +476,11 @@ impl<'a> Lexer<'a> {
         let id = &b[h.id.0..h.id.1];
         let indent = h.indent;
         let idx = self.line_index();
-        let starts = if indent { idx.trimmed.get(id)? } else { idx.exact.get(id)? };
+        let starts = if indent {
+            idx.trimmed.get(id)?
+        } else {
+            idx.exact.get(id)?
+        };
         let k = starts.partition_point(|l| l.start < pos);
         let l = starts.get(k)?;
         Some((l.content_end, l.end))
@@ -497,7 +514,11 @@ impl<'a> Lexer<'a> {
     /// `@ivar`, `@@cvar`, or an `@` operator.
     fn sigil_var(&mut self, i: usize) -> usize {
         let b = self.b;
-        let k = if b.get(i + 1) == Some(&b'@') { i + 2 } else { i + 1 };
+        let k = if b.get(i + 1) == Some(&b'@') {
+            i + 2
+        } else {
+            i + 1
+        };
         if b.get(k).is_some_and(|&c| is_word_start(c)) {
             let mut j = k;
             while j < b.len() && is_word(b[j]) {
@@ -555,7 +576,12 @@ impl<'a> Lexer<'a> {
                             .filter(|&p| b[i + p] == b'}')
                             .map(|p| i + p + 1)
                     }
-                    Some(b'u') if b.len() >= i + 7 && b[i + 3..i + 7].iter().all(u8::is_ascii_hexdigit) => Some(i + 7),
+                    Some(b'u')
+                        if b.len() >= i + 7
+                            && b[i + 3..i + 7].iter().all(u8::is_ascii_hexdigit) =>
+                    {
+                        Some(i + 7)
+                    }
                     Some(&c) if c != b'\n' && c != b'\r' => Some(i + 2 + char_len(c)),
                     _ => None,
                 },
@@ -602,9 +628,7 @@ impl<'a> Lexer<'a> {
                     if j > k {
                         match b.get(j) {
                             Some(b'?' | b'!') if b.get(j + 1) != Some(&b'=') => j += 1,
-                            Some(b'=')
-                                if !matches!(b.get(j + 1), Some(b'=' | b'~' | b'>')) =>
-                            {
+                            Some(b'=') if !matches!(b.get(j + 1), Some(b'=' | b'~' | b'>')) => {
                                 j += 1
                             }
                             _ => {}
@@ -622,7 +646,10 @@ impl<'a> Lexer<'a> {
                     return end;
                 }
                 Some(_) => {
-                    if let Some(name) = OPERATOR_NAMES.iter().find(|o| b[i + 1..].starts_with(o.as_bytes())) {
+                    if let Some(name) = OPERATOR_NAMES
+                        .iter()
+                        .find(|o| b[i + 1..].starts_with(o.as_bytes()))
+                    {
                         let end = i + 1 + name.len();
                         self.push(i, end, TokenClass::Literal);
                         self.value();
@@ -649,7 +676,9 @@ impl<'a> Lexer<'a> {
         }
         let delim_ok = |c: u8| c.is_ascii_graphic() && !c.is_ascii_alphanumeric();
         let (kind, d) = match b.get(i + 1) {
-            Some(&k) if b"qQwWiIrsx".contains(&k) && b.get(i + 2).is_some_and(|&c| delim_ok(c)) => (k, i + 2),
+            Some(&k) if b"qQwWiIrsx".contains(&k) && b.get(i + 2).is_some_and(|&c| delim_ok(c)) => {
+                (k, i + 2)
+            }
             Some(&c) if delim_ok(c) && c != b'=' => (b'Q', i + 1),
             _ => {
                 self.op();
