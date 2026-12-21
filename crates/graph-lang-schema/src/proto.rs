@@ -89,6 +89,8 @@ const WORDS: &[&str] = &[
     "reserved",
     "extensions",
     "rpc",
+    "export",
+    "local",
 ];
 
 impl Scanner<'_> {
@@ -245,7 +247,7 @@ impl Scanner<'_> {
                     return self.fail();
                 };
                 self.kw(c);
-                if kw == "import" && matches!(self.at(c + 1, hi), "public" | "weak") {
+                if kw == "import" && matches!(self.at(c + 1, hi), "public" | "weak" | "option") {
                     self.kw(c + 1);
                 }
                 end + 1
@@ -258,24 +260,46 @@ impl Scanner<'_> {
                 }
                 _ => self.fail(),
             },
-            kw @ ("message" | "enum" | "service") => {
-                let Some(open) = self.named_block(c, hi) else {
-                    return self.fail();
-                };
-                self.kw(c);
-                let name = self.at(c + 1, hi).to_string();
-                let (kind, ctx) = match kw {
-                    "message" => ("message", Ctx::Message),
-                    "enum" => ("enum", Ctx::Enum),
-                    _ => ("service", Ctx::Service),
-                };
-                self.decl(c, open, hi, name, SymbolKind::Type, kind, ctx, level, depth)
-            }
+            "message" | "enum" | "service" | "export" | "local" => self
+                .named_decl(c, hi, &["message", "enum", "service"], level, depth)
+                .unwrap_or_else(|| self.fail()),
             "extend" => self
                 .extend(c, hi, level, depth)
                 .unwrap_or_else(|| self.fail()),
             _ => self.fail(),
         }
+    }
+
+    /// `[export | local] message|enum|service|oneof NAME { ... }` at `c`
+    /// (the edition 2024 visibility word only before `message` and
+    /// `enum`), when its keyword is in `allowed`.
+    fn named_decl(
+        &mut self,
+        c: usize,
+        hi: usize,
+        allowed: &[&str],
+        level: usize,
+        depth: usize,
+    ) -> Option<usize> {
+        let vis = matches!(self.word(c, hi), "export" | "local");
+        let k = if vis { c + 1 } else { c };
+        let kw = self.word(k, hi);
+        if !allowed.contains(&kw) || (vis && !matches!(kw, "message" | "enum")) {
+            return None;
+        }
+        let open = self.named_block(k, hi)?;
+        let (kind, lk, ctx) = match kw {
+            "message" => (SymbolKind::Type, "message", Ctx::Message),
+            "enum" => (SymbolKind::Type, "enum", Ctx::Enum),
+            "service" => (SymbolKind::Type, "service", Ctx::Service),
+            _ => (SymbolKind::Other, "oneof", Ctx::Message),
+        };
+        if vis {
+            self.kw(c);
+        }
+        self.kw(k);
+        let name = self.at(k + 1, hi).to_string();
+        Some(self.decl(c, open, hi, name, kind, lk, ctx, level, depth))
     }
 
     /// `extend Type.Name { fields }`.
@@ -304,16 +328,10 @@ impl Scanner<'_> {
         }
         if self.c.ident(c, hi) {
             match self.word(c, hi) {
-                kw @ ("message" | "enum" | "oneof") => {
-                    if let Some(open) = self.named_block(c, hi) {
-                        self.kw(c);
-                        let name = self.at(c + 1, hi).to_string();
-                        let (kind, lk, ctx) = match kw {
-                            "message" => (SymbolKind::Type, "message", Ctx::Message),
-                            "enum" => (SymbolKind::Type, "enum", Ctx::Enum),
-                            _ => (SymbolKind::Other, "oneof", Ctx::Message),
-                        };
-                        return self.decl(c, open, hi, name, kind, lk, ctx, level, depth);
+                "message" | "enum" | "oneof" | "export" | "local" => {
+                    let allowed = &["message", "enum", "oneof"];
+                    if let Some(next) = self.named_decl(c, hi, allowed, level, depth) {
+                        return next;
                     }
                 }
                 "extend" => {

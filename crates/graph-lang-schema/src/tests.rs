@@ -379,6 +379,16 @@ fn proto_statement_forms() {
     // A service with stray statements keeps its rpcs.
     let s = proto("service S { stream Old (A) returns (B); rpc Bad; rpc R(A) returns (B); }");
     assert_eq!(names(&s), ["S", "R"]);
+    // Edition 2024 visibility words; option imports.
+    let s = proto("edition = \"2024\";\nimport option \"o.proto\";\nlocal message A { export enum E { X = 0; } }\nexport message B {}\n");
+    assert_eq!(names(&s), ["A", "E", "X", "B"]);
+    assert!(find(&s, "A").3.starts_with("local message A {"));
+    assert_eq!(find(&s, "B").3, "export message B {}");
+    // Only before `message` and `enum`; `local` alone is a field type.
+    assert!(errors(true, "local service S {}"));
+    assert!(errors(true, "export extend T {}"));
+    let s = proto("message M { local Foo f = 1; export oneof o { int32 a = 1; } }");
+    assert_eq!(names(&s), ["M", "f"]);
     // An unrecognized block in a message does not swallow later fields.
     let s = proto("message M { weird thing { int32 a = 1; } int32 b = 2; }");
     assert_eq!(names(&s), ["M", "b"]);

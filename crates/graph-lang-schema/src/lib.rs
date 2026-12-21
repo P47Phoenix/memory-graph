@@ -25,7 +25,8 @@
 //! | proto2 `[label] group G = N { ... }` | Variable | `group` | `G` |
 //! | `extend T { ... }` | Other | `extend` | `T` as written (`google.protobuf.FieldOptions`) |
 //!
-//! `lang_kind` is one of the closed set [`PROTO_LANG_KINDS`]. A service is
+//! Edition 2024 `export` / `local` before `message` or `enum` belongs to the
+//! declaration. `lang_kind` is one of the closed set [`PROTO_LANG_KINDS`]. A service is
 //! a `Type` (as Go and Java interfaces are), so `--grain class` rolls an
 //! rpc up to its service. Spans run from the keyword (or a field's label or
 //! type) through the closing `}` or `;`; comments before a declaration are
@@ -46,7 +47,9 @@
 //! `;`, and anything at the top level other than `syntax`, `edition`,
 //! `package`, `import`, `option`, `message`, `enum`, `service`, `extend` or
 //! `;`, so a text-format file named `.proto` (`name: "x" layer { ... }`)
-//! gets no symbols. Tokens are exactly the default tokenizer's.
+//! gets no symbols. Tokens are exactly the default tokenizer's, so a
+//! single-quoted string (`'a;b'`) is several tokens, and a `;` or bracket
+//! in it can end a statement early or flag `has_errors`.
 //!
 //! # GraphQL
 //!
