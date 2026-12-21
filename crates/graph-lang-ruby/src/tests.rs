@@ -108,7 +108,7 @@ fn nesting(spans: &[Span]) -> Vec<usize> {
 /// crossing a symbol boundary, lang_kinds from the closed set.
 fn check(src: &str, ex: &Extraction) {
     let lc = line_cols(src);
-    let (plain, error) = lex::tokenize(src);
+    let (plain, error, _) = lex::tokenize(src);
     assert_eq!(error, ex.has_errors);
     assert_eq!(plain.len(), ex.tokens.len(), "{src:?}");
     for (a, b) in plain.iter().zip(&ex.tokens) {
@@ -355,11 +355,126 @@ fn p_is_a_name() {
 }
 
 #[test]
+fn interpolation_is_code() {
+    // Regexes, percent and char literals and comments inside `#{}` may
+    // hold quotes and braces; the string stays one literal.
+    for body in [
+        r##""'#{s.gsub(/['\\]/) { |c| "\\#{c}" }}'""##,
+        r##""#{s[/'/]} x""##,
+        r##""#{s[/"/]} x""##,
+        "\"#{s.gsub(/`/, \"\")} x\"",
+        r##""#{s.gsub(%r{'}, "")} x""##,
+        r##""#{s == ?' ? 1 : 2} x""##,
+        r##""#{name.gsub(/"/, '')}""##,
+        r##""#{a.sub(/'/, '')} x""##,
+        "\"#{x =~ /}/ ? 1 : 2}\"",
+        "\"#{a # a comment with \" and }\n      .b} x\"",
+    ] {
+        let src = format!("class A\n  def a\n    {body}\n  end\n  def b; end\nend\n");
+        assert!(!errors(&src), "{src}");
+        assert_eq!(n(&src), ["A", "a", "b"], "{src}");
+        assert!(run(&src).tokens.iter().any(|t| t.text == body), "{src}");
+    }
+    let src = "class Base\n  def condition(name = \"#{caller.first[/`.*'/]} condition\", &block)\n    1\n  end\n  def b; end\nend\n";
+    assert_eq!(n(src), ["Base", "condition", "b"]);
+    // An interpolation that does not close is text: no error.
+    let src = "def a\n  x = \"#{ y \"\nend\ndef b; end\n";
+    assert!(!errors(src));
+    assert_eq!(n(src), ["a", "b"]);
+}
+
+#[test]
+fn extended_regex() {
+    let src = "class Fmt\n  FLAG = /[ #0+-]/.freeze\n  SEQUENCE = /\n      % (?<flags>#{FLAG}*)\n      (?:\n        (?: #{FLAG}? x\n          | y\n        ) z\n      )\n  /x.freeze\n\n  def first; 1; end\n\n  def second\n    2\n  end\nend\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["Fmt", "FLAG", "SEQUENCE", "first", "second"]);
+    let seq = &find(&s, "SEQUENCE").3;
+    assert!(
+        seq.starts_with("SEQUENCE = /\n") && seq.ends_with("/x.freeze"),
+        "{seq}"
+    );
+    assert!(run(src)
+        .tokens
+        .iter()
+        .any(|t| t.text.starts_with("/\n") && t.text.ends_with("/x")));
+    // Without the `x` flag, or when the body does not close there, it is no
+    // regex.
+    for src in [
+        "x = [/\n  a\n/]\n",
+        "x = (/[\n  a\n/x)\n",
+        "x = (/\n  a;\n/x)\n",
+    ] {
+        let out = run(src);
+        assert!(!out.has_errors, "{src}");
+        assert!(out.tokens.iter().all(|t| !t.text.contains('\n')), "{src}");
+    }
+}
+
+#[test]
+fn sigiled_names_are_identifiers() {
+    let src = "x = :wstatus\n@wcount += $wglobal\n@@wclass\ny = :end?\nz = :\"a b\"\nw = $1 + $' + $-w + $~\n";
+    let out = run(src);
+    let ids: Vec<&str> = out
+        .tokens
+        .iter()
+        .filter(|t| t.class == TokenClass::Identifier)
+        .map(|t| t.text.as_str())
+        .collect();
+    for name in ["wstatus", "wcount", "wglobal", "wclass", "end"] {
+        assert!(ids.contains(&name), "{name} in {ids:?}");
+    }
+    for whole in [":\"a b\"", "$1", "$'", "$-w", "$~"] {
+        assert!(out.tokens.iter().any(|t| t.text == whole), "{whole}");
+    }
+    assert!(!out.tokens.iter().any(|t| t.class == TokenClass::Keyword));
+    // The scanner still reads sigiled names whole: `:end`, `@end` are no
+    // block words.
+    let src = "class A\n  attr_reader :end, :class\n  alias_method :if?, :do\n  def a; @end = :def; end\nend\ndef b; end\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["A", "end", "class", "if?", "a", "b"]);
+    assert_eq!(find(&s, "end").3, ":end");
+    // A sigil before a non-name character is no name.
+    let src = "class <<$\u{a0}self\nend\n";
+    assert!(run(src).symbols.iter().all(|s| s.name.trim() == s.name));
+}
+
+#[test]
+fn constants_and_endless_spans() {
+    let src = "class ::TopLevel\n  X ||= 5\n  C = lambda do |x|\n    x\n  end\n  def d = begin\n    1\n  end\n  def e; end\nend\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["TopLevel", "X", "C", "d", "e"]);
+    assert_eq!(find(&s, "C").3, "C = lambda do |x|\n    x\n  end");
+    assert_eq!(find(&s, "d").3, "def d = begin\n    1\n  end");
+    assert_eq!(find(&s, "X").1, SymbolKind::Constant);
+}
+
+#[test]
+fn review_shapes() {
+    let s = syms("class V\n  def /(o); self / o; end\n  def b; end\nend\n");
+    assert_eq!(names(&s), ["V", "/", "b"]);
+    assert_eq!(find(&s, "/").3, "def /(o); self / o; end");
+    let src = "class B\ndef a\nx = empty? if y\nsave! unless z\nend\ndef b; end\nend\ndef c; end\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["B", "a", "b", "c"]);
+    assert_eq!(
+        find(&s, "a").3,
+        "def a\nx = empty? if y\nsave! unless z\nend"
+    );
+    assert_eq!(find(&s, "c").1, SymbolKind::Function);
+    let src = "class M\n  def m(s) = \"#{s =~ /\\}/ ? \"a\" : 2} z\"\n  def b; end\nend\n";
+    assert_eq!(n(src), ["M", "m", "b"]);
+    let src = "class R\n  def a(s)\n    return / it's/ if s\n  end\n  def b; end\nend\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["R", "a", "b"]);
+    assert_eq!(find(&s, "b").3, "def b; end");
+}
+
+#[test]
 fn interpolation_nests() {
     let src = "def a\n  \"#{x.map { |y| \"#{y} end }\" }.join} \\\" end\"\n  %Q(#{\")\"} end)\n  `ls #{\"`\"}`\n  :\"sym #{'}'}\"\nend\ndef b; end\n";
     assert_eq!(n(src), ["a", "b"]);
     assert!(errors("x = \"#{ \"open }\""));
-    assert!(errors("x = \"#{ y \""));
+    assert!(!errors("x = \"#{ y \""));
 }
 
 /// Blocks matched on one line, where indentation cannot help: modifiers,
@@ -504,6 +619,7 @@ fn constants() {
         [
             ("A", Constant, "constant"),
             ("B", Constant, "constant"),
+            ("C", Constant, "constant"),
             ("F", Constant, "constant")
         ]
     );
@@ -722,6 +838,18 @@ fn pathological_inputs_are_linear() {
     // Slashes inside one interpolation: each line is scanned once.
     let tmpl_slashes = format!("x = \"#{{{}}}\"\n", "( /".repeat(400_000));
     let tmpl_regexes = format!("x = \"#{{{}}}\"\n", "(/a/".repeat(250_000));
+    // Interpolations: unclosed ones, deep ones, and ones full of literals.
+    let tmpl_open = "\"#{ (/ %( ".repeat(100_000);
+    let tmpl_deep = "\"#{\"#{".repeat(16).repeat(20_000);
+    let tmpl_code = format!(
+        "x = \"#{{{}}}\"\n",
+        "a ? b : ?' + %q{'} + /'/ ".repeat(40_000)
+    );
+    // Multi-line regexes: unclosed, closing on the next line, failing in
+    // a class.
+    let ext_open = "x = /\n".repeat(200_000);
+    let ext_close = "x = /\n/x\n".repeat(150_000);
+    let ext_class = "x = (/[\n/x)\n".repeat(120_000);
     for src in [
         line,
         nested,
@@ -731,6 +859,12 @@ fn pathological_inputs_are_linear() {
         slashes,
         tmpl_slashes,
         tmpl_regexes,
+        tmpl_open,
+        tmpl_deep,
+        tmpl_code,
+        ext_open,
+        ext_close,
+        ext_class,
     ] {
         assert!(bounded(src) < std::time::Duration::from_secs(5));
     }

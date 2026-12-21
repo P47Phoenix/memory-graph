@@ -77,9 +77,16 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "<=", ">=", "+", "-", "*", "/", "%", "<", ">", "!", "~", "&", "|", "^", "`",
 ];
 
-/// Ruby tokens and whether a form was left unterminated.
-pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool) {
+/// A sigiled name as the scanner reads it: its byte range (`$x`, `@x`,
+/// `:name?`) and the class of the one token it was before its sigil and
+/// name became separate tokens.
+pub type Fused = (usize, usize, TokenClass);
+
+/// Ruby tokens, whether a form was left unterminated, and the sigiled
+/// names (in order).
+pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool, Vec<Fused>) {
     let mut lx = Lexer {
+        src,
         b: src.as_bytes(),
         regions: Vec::new(),
         error: false,
@@ -95,9 +102,13 @@ pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool) {
         pct_line_only: false,
         lines: None,
         eol: (usize::MAX, 0),
+        depth: 0,
+        limit: src.len(),
+        fused: Vec::new(),
+        slashes: None,
     };
     lx.run();
-    (assemble(src, &lx.regions), lx.error)
+    (assemble(src, &lx.regions), lx.error, lx.fused)
 }
 
 /// The previous lexeme, as far as the operand rules need it.
@@ -152,6 +163,7 @@ struct LineAt {
 }
 
 struct Lexer<'a> {
+    src: &'a str,
     b: &'a [u8],
     regions: Vec<(usize, usize, TokenClass)>,
     error: bool,
@@ -176,15 +188,36 @@ struct Lexer<'a> {
     /// The line end last computed and the earliest offset known to lie on
     /// that line, so scans to the end of one long line are not repeated.
     eol: (usize, usize),
+    /// Interpolation nesting of the code being lexed (0 at top level).
+    depth: usize,
+    /// Where the code being lexed ends (the input end at top level; inside
+    /// an interpolation, the end of the literal holding it).
+    limit: usize,
+    fused: Vec<Fused>,
+    /// Unescaped `/` offsets and line-final `;` offsets, found on the first
+    /// multi-line regex attempt.
+    slashes: Option<(Vec<usize>, Vec<usize>)>,
 }
 
-fn is_word_start(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_' || c >= 0x80
+/// Lexer state saved around an interpolation.
+struct Saved {
+    last: Last,
+    last_word: (usize, usize),
+    space: bool,
+    cont: bool,
+    def_state: Def,
+    pending: Vec<Heredoc>,
+    regions: usize,
+    fused: usize,
+    error: bool,
+    no_regex_until: usize,
+    no_pct_until: usize,
+    pct_line_only: bool,
+    limit: usize,
 }
 
-fn is_word(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
-}
+/// Bytes a `/.../x` regex may span past its first line.
+const MAX_EXTENDED: usize = 8192;
 
 /// End (exclusive) of the line holding `i`: its `\n`, or the input end.
 fn line_end(b: &[u8], i: usize) -> usize {
@@ -213,6 +246,53 @@ fn char_len(c: u8) -> usize {
 }
 
 impl<'a> Lexer<'a> {
+    /// Byte length of the name character at `i` (a letter, digit or `_`,
+    /// Unicode letters and digits included), 0 for anything else.
+    fn wl(&self, i: usize) -> usize {
+        match self.b.get(i) {
+            Some(&c) if c < 0x80 => usize::from(c.is_ascii_alphanumeric() || c == b'_'),
+            Some(_) => self
+                .src
+                .get(i..)
+                .and_then(|s| s.chars().next())
+                .filter(|c| c.is_alphanumeric())
+                .map_or(0, char::len_utf8),
+            None => 0,
+        }
+    }
+
+    /// Like [`Self::wl`], but 0 for a digit: a character a name starts with.
+    fn ws(&self, i: usize) -> usize {
+        if self.b.get(i).is_some_and(u8::is_ascii_digit) {
+            0
+        } else {
+            self.wl(i)
+        }
+    }
+
+    /// End of the name starting at `j`.
+    fn name_end(&self, mut j: usize) -> usize {
+        while let l @ 1.. = self.wl(j) {
+            j += l;
+        }
+        j
+    }
+
+    /// A sigiled name: each sigil byte in `a..k` is its own token (as the
+    /// shared tokenizer makes them), the name `k..end` is left to it, and
+    /// the whole is recorded for the scanner as one token of `class`.
+    fn sigiled(&mut self, a: usize, k: usize, end: usize, class: TokenClass) {
+        for j in a..k {
+            let c = if b"@%&*".contains(&self.b[j]) {
+                TokenClass::Operator
+            } else {
+                TokenClass::Punctuation
+            };
+            self.push(j, j + 1, c);
+        }
+        self.fused.push((a, end, class));
+    }
+
     /// [`line_end`] of `i`, cached for the line.
     fn eol(&mut self, i: usize) -> usize {
         let (from, to) = self.eol;
@@ -284,74 +364,81 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
             }
-            let c = b[i];
-            i = match c {
-                b'\n' => self.newline(i),
-                b' ' | b'\t' | b'\r' | 0x0b | 0x0c => {
-                    self.space = true;
-                    i + 1
-                }
-                b'#' => {
-                    let end = trim_end(b, i, line_end(b, i));
-                    self.push(i, end, TokenClass::Comment);
-                    end
-                }
-                b'"' | b'\'' | b'`' => {
-                    if c == b'`' && self.def_name() {
-                        self.push(i, i + 1, TokenClass::Punctuation);
-                        self.def_state = Def::None;
-                        self.op();
-                        i + 1
-                    } else {
-                        let (end, ok) = self.delimited(i + 1, c, c, c != b'\'', 0, n, false);
-                        self.error |= !ok;
-                        self.push(i, end, TokenClass::Literal);
-                        self.value();
-                        end
-                    }
-                }
-                b'@' => self.sigil_var(i),
-                b'$' => self.global(i),
-                b'?' => self.question(i),
-                b':' => self.colon(i),
-                b'%' => self.percent(i),
-                b'/' => self.slash(i),
-                b'<' if b.get(i + 1) == Some(&b'<') => self.heredoc(i),
-                b'\\' => {
-                    if b[i + 1..].starts_with(b"\n") || b[i + 1..].starts_with(b"\r\n") {
-                        self.cont = true;
-                    }
-                    self.op();
-                    i + 1
-                }
-                b')' | b']' | b'}' => {
-                    self.value();
-                    i + 1
-                }
-                b'.' => {
-                    if self.def_state == Def::Name {
-                        self.def_state = Def::Dot;
-                    } else {
-                        self.def_state = Def::None;
-                    }
-                    self.op();
-                    i + 1
-                }
-                c if is_word_start(c) || c.is_ascii_digit() => self.word(i),
-                _ => {
-                    // An operator character (a method name after `def`).
-                    if self.def_name() {
-                        self.def_state = Def::None;
-                    }
-                    self.op();
-                    i + 1
-                }
-            };
+            i = self.step(i);
         }
         // Heredocs opened on the last line have no body.
         if !self.pending.is_empty() {
             self.error = true;
             self.pending.clear();
+        }
+    }
+
+    /// One lexeme (or space) at `i`; returns where the next one starts.
+    fn step(&mut self, i: usize) -> usize {
+        let b = self.b;
+        let c = b[i];
+        match c {
+            b'\n' => self.newline(i),
+            b' ' | b'\t' | b'\r' | 0x0b | 0x0c => {
+                self.space = true;
+                i + 1
+            }
+            b'#' => {
+                let end = trim_end(b, i, line_end(b, i).min(self.limit));
+                self.push(i, end, TokenClass::Comment);
+                end.max(i + 1)
+            }
+            b'"' | b'\'' | b'`' => {
+                if c == b'`' && self.def_name() {
+                    self.push(i, i + 1, TokenClass::Punctuation);
+                    self.def_state = Def::None;
+                    self.op();
+                    i + 1
+                } else {
+                    let (end, ok) =
+                        self.delimited(i + 1, c, c, c != b'\'', self.depth, self.limit, false);
+                    self.error |= !ok;
+                    self.push(i, end, TokenClass::Literal);
+                    self.value();
+                    end
+                }
+            }
+            b'@' => self.sigil_var(i),
+            b'$' => self.global(i),
+            b'?' => self.question(i),
+            b':' => self.colon(i),
+            b'%' => self.percent(i),
+            b'/' => self.slash(i),
+            b'<' if b.get(i + 1) == Some(&b'<') => self.heredoc(i),
+            b'\\' => {
+                if b[i + 1..].starts_with(b"\n") || b[i + 1..].starts_with(b"\r\n") {
+                    self.cont = true;
+                }
+                self.op();
+                i + 1
+            }
+            b')' | b']' | b'}' => {
+                self.value();
+                i + 1
+            }
+            b'.' => {
+                if self.def_state == Def::Name {
+                    self.def_state = Def::Dot;
+                } else {
+                    self.def_state = Def::None;
+                }
+                self.op();
+                i + 1
+            }
+            _ if self.wl(i) > 0 => self.word(i),
+            _ => {
+                // An operator character (a method name after `def`).
+                if self.def_name() {
+                    self.def_state = Def::None;
+                }
+                self.op();
+                i + 1
+            }
         }
     }
 
@@ -490,10 +577,7 @@ impl<'a> Lexer<'a> {
 
     fn word(&mut self, i: usize) -> usize {
         let b = self.b;
-        let mut j = i;
-        while j < b.len() && is_word(b[j]) {
-            j += 1;
-        }
+        let mut j = self.name_end(i);
         let digit = b[i].is_ascii_digit();
         // A `?` or `!` suffix (`empty?`, `save!`), not `!=`.
         if !digit && matches!(b.get(j), Some(b'?' | b'!')) && b.get(j + 1) != Some(&b'=') {
@@ -521,12 +605,9 @@ impl<'a> Lexer<'a> {
         } else {
             i + 1
         };
-        if b.get(k).is_some_and(|&c| is_word_start(c)) {
-            let mut j = k;
-            while j < b.len() && is_word(b[j]) {
-                j += 1;
-            }
-            self.push(i, j, TokenClass::Identifier);
+        if self.ws(k) > 0 {
+            let j = self.name_end(k);
+            self.sigiled(i, k, j, TokenClass::Identifier);
             self.value();
             return j;
         }
@@ -537,14 +618,13 @@ impl<'a> Lexer<'a> {
     /// `$name`, `$1`, `$-w`, `$'` and the other punctuation globals.
     fn global(&mut self, i: usize) -> usize {
         let b = self.b;
+        if self.ws(i + 1) > 0 {
+            let j = self.name_end(i + 1);
+            self.sigiled(i, i + 1, j, TokenClass::Identifier);
+            self.value();
+            return j;
+        }
         let end = match b.get(i + 1) {
-            Some(&c) if is_word_start(c) => {
-                let mut j = i + 1;
-                while j < b.len() && is_word(b[j]) {
-                    j += 1;
-                }
-                j
-            }
             Some(c) if c.is_ascii_digit() => {
                 let mut j = i + 1;
                 while j < b.len() && b[j].is_ascii_digit() {
@@ -552,7 +632,12 @@ impl<'a> Lexer<'a> {
                 }
                 j
             }
-            Some(b'-') if b.get(i + 2).is_some_and(|&c| is_word(c) && c < 0x80) => i + 3,
+            Some(b'-')
+                if b.get(i + 2)
+                    .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_') =>
+            {
+                i + 3
+            }
             Some(c) if b"!@&`'+~=/\\,;.<>_*$?:\"0".contains(c) => i + 2,
             _ => {
                 self.op();
@@ -590,7 +675,7 @@ impl<'a> Lexer<'a> {
                 Some(&c) if !c.is_ascii_whitespace() => {
                     let e = i + 1 + char_len(c);
                     // `?ab` is not a char literal.
-                    (!(is_word(c) && b.get(e).is_some_and(|&d| is_word(d)))).then_some(e)
+                    (!(self.wl(i + 1) > 0 && self.wl(e) > 0)).then_some(e)
                 }
                 _ => None,
             };
@@ -618,16 +703,14 @@ impl<'a> Lexer<'a> {
         let glued = !self.space && matches!(self.last, Last::Value | Last::Word { .. });
         if !glued && !self.def_name() {
             match b.get(i + 1) {
-                Some(&c) if is_word_start(c) || c == b'@' || c == b'$' => {
+                Some(&c) if self.ws(i + 1) > 0 || c == b'@' || c == b'$' => {
                     let mut j = i + 1;
                     while j < n && matches!(b[j], b'@' | b'$') && j < i + 3 {
                         j += 1;
                     }
                     let k = j;
-                    while j < n && is_word(b[j]) {
-                        j += 1;
-                    }
-                    if j > k {
+                    if self.ws(k) > 0 {
+                        j = self.name_end(k);
                         match b.get(j) {
                             Some(b'?' | b'!') if b.get(j + 1) != Some(&b'=') => j += 1,
                             Some(b'=') if !matches!(b.get(j + 1), Some(b'=' | b'~' | b'>')) => {
@@ -635,13 +718,14 @@ impl<'a> Lexer<'a> {
                             }
                             _ => {}
                         }
-                        self.push(i, j, TokenClass::Literal);
+                        self.sigiled(i, k, j, TokenClass::Literal);
                         self.value();
                         return j;
                     }
                 }
                 Some(&q) if q == b'"' || q == b'\'' => {
-                    let (end, ok) = self.delimited(i + 2, q, q, q == b'"', 0, n, false);
+                    let (end, ok) =
+                        self.delimited(i + 2, q, q, q == b'"', self.depth, self.limit, false);
                     self.error |= !ok;
                     self.push(i, end, TokenClass::Literal);
                     self.value();
@@ -696,8 +780,12 @@ impl<'a> Lexer<'a> {
             c => c,
         };
         let interp = b"QWIrx".contains(&kind);
-        let limit = if self.pct_line_only { self.eol(d) } else { n };
-        let (mut end, ok) = self.delimited(d + 1, open, close, interp, 0, limit, false);
+        let limit = if self.pct_line_only {
+            self.eol(d).min(self.limit)
+        } else {
+            self.limit
+        };
+        let (mut end, ok) = self.delimited(d + 1, open, close, interp, self.depth, limit, false);
         if !ok {
             // Not on this line again; on later lines only where it closes
             // on its own line.
@@ -724,8 +812,14 @@ impl<'a> Lexer<'a> {
             && !self.def_name()
             && i >= self.no_regex_until;
         if allowed {
-            let limit = self.eol(i);
-            let (mut end, ok) = self.delimited(i + 1, b'/', b'/', true, 0, limit, true);
+            let limit = self.eol(i).min(self.limit);
+            let (mut end, mut ok) =
+                self.delimited(i + 1, b'/', b'/', true, self.depth, limit, true);
+            if !ok {
+                if let Some(e) = self.extended_regex(i, limit) {
+                    (end, ok) = (e, true);
+                }
+            }
             if ok {
                 while end < n && b[end].is_ascii_alphabetic() {
                     end += 1;
@@ -743,6 +837,54 @@ impl<'a> Lexer<'a> {
         i + 1
     }
 
+    /// A `/.../x` regex from `i` that runs past its line (`limit`): its end
+    /// (before the flags) when the first unescaped `/` after `i` is on a
+    /// later line, within [`MAX_EXTENDED`] bytes, followed by flags holding
+    /// `x`, no line in between ends with `;`, and the body (with its
+    /// `#{...}` and `[...]`) closes exactly there. The slashes and
+    /// line-final `;`s are found once per file; the body checked runs only
+    /// to the next `/`, which an attempt from any later `/` cannot reach
+    /// back over, so all attempts together are linear.
+    fn extended_regex(&mut self, i: usize, limit: usize) -> Option<usize> {
+        let b = self.b;
+        let (slashes, semis) = self.slashes.get_or_insert_with(|| {
+            let (mut v, mut semis) = (Vec::new(), Vec::new());
+            let mut escaped = false;
+            let mut last_semi = None;
+            for (k, &c) in b.iter().enumerate() {
+                if c == b'/' && !escaped {
+                    v.push(k);
+                }
+                escaped = c == b'\\' && !escaped;
+                match c {
+                    b';' => last_semi = Some(k),
+                    b'\n' => semis.extend(last_semi.take()),
+                    c if c.is_ascii_whitespace() => {}
+                    _ => last_semi = None,
+                }
+            }
+            (v, semis)
+        });
+        let k = slashes.partition_point(|&s| s <= i);
+        let close = *slashes.get(k)?;
+        if close <= limit || close - i > MAX_EXTENDED || close >= self.limit {
+            return None;
+        }
+        let s = semis.partition_point(|&s| s <= i);
+        if semis.get(s).is_some_and(|&s| s < close) {
+            return None;
+        }
+        let mut f = close + 1;
+        while f < b.len() && f <= close + 16 && b[f].is_ascii_alphabetic() {
+            f += 1;
+        }
+        if !b[close + 1..f].contains(&b'x') {
+            return None;
+        }
+        let (end, ok) = self.delimited(i + 1, b'/', b'/', true, self.depth, close + 1, true);
+        (ok && end == close + 1).then_some(end)
+    }
+
     /// A heredoc opener at `i` (`b[i..]` starts with `<<`), else `<<`.
     fn heredoc(&mut self, i: usize) -> usize {
         let b = self.b;
@@ -751,7 +893,8 @@ impl<'a> Lexer<'a> {
         let after_class = self.last_word.1 > self.last_word.0
             && &b[self.last_word.0..self.last_word.1] == b"class"
             && matches!(self.last, Last::Word { .. });
-        if self.def_name() || after_class || !(strict || self.command_arg(i + 2)) {
+        if self.def_name() || after_class || self.depth > 0 || !(strict || self.command_arg(i + 2))
+        {
             if self.def_name() {
                 self.def_state = Def::None;
             }
@@ -776,11 +919,8 @@ impl<'a> Lexer<'a> {
                     }
                 }
             }
-            Some(&c) if is_word_start(c) => {
-                let mut k = j;
-                while k < n && is_word(b[k]) {
-                    k += 1;
-                }
+            Some(_) if self.ws(j) > 0 => {
+                let k = self.name_end(j);
                 ((j, k), k, false)
             }
             _ => {
@@ -830,8 +970,8 @@ impl<'a> Lexer<'a> {
                 match self.template(j + 2, depth, limit) {
                     Some(e) => j = e,
                     None => {
+                        // Not closed: the `#{` is text from here on.
                         self.off = true;
-                        self.error = true;
                         j += 2;
                     }
                 }
@@ -866,73 +1006,76 @@ impl<'a> Lexer<'a> {
 
     /// End (after the `}`) of the interpolation whose code starts at `j`,
     /// or `None` if it does not close before `limit` (or is nested too
-    /// deep).
+    /// deep). Its code is lexed as code is at top level (strings, regexes,
+    /// percent and char literals, comments, nested interpolations), and
+    /// what it emits is dropped: the literal holding it is one token.
     fn template(&mut self, mut j: usize, depth: usize, limit: usize) -> Option<usize> {
         if depth >= MAX_TEMPLATE_DEPTH {
             return None;
         }
+        let saved = Saved {
+            last: self.last,
+            last_word: self.last_word,
+            space: self.space,
+            cont: self.cont,
+            def_state: self.def_state,
+            pending: std::mem::take(&mut self.pending),
+            regions: self.regions.len(),
+            fused: self.fused.len(),
+            error: self.error,
+            no_regex_until: self.no_regex_until,
+            no_pct_until: self.no_pct_until,
+            pct_line_only: self.pct_line_only,
+            limit: self.limit,
+        };
+        let outer_depth = self.depth;
+        self.depth = depth + 1;
+        self.limit = limit;
+        self.last = Last::Op;
+        self.space = false;
+        self.cont = false;
+        self.def_state = Def::None;
         let b = self.b;
-        let mut braces = 1usize;
-        // The last byte that is not a space: a `/` after `(`, `,`, `=`, an
-        // operator or the opening `{` starts a regex (`#{s.gsub(/"/, '')}`).
-        let mut prev = b'{';
+        let mut braces = 0usize;
+        let mut end = None;
         while j < limit {
-            let c = b[j];
-            let before = prev;
-            if !c.is_ascii_whitespace() {
-                prev = c;
-            }
-            match c {
-                b'/' if b"(,={|&!~;".contains(&before) => {
-                    // A regex, ending on its line; else a plain `/`. (A
-                    // failed attempt means no `/` follows on this line, so
-                    // none is tried there again: linear.)
-                    let eol = self.eol(j).min(limit);
-                    let mut k = j + 1;
-                    let mut closed = None;
-                    while k < eol {
-                        match b[k] {
-                            b'\\' => k += 2,
-                            b'/' => {
-                                closed = Some(k + 1);
-                                break;
-                            }
-                            _ => k += 1,
-                        }
-                    }
-                    match closed {
-                        Some(e) => {
-                            j = e;
-                            prev = b'/';
-                        }
-                        None => j += 1,
-                    }
-                }
-                q @ (b'"' | b'`' | b'\'') => {
-                    let (e, ok) = self.delimited(j + 1, q, q, q != b'\'', depth + 1, limit, false);
-                    if !ok {
-                        return None;
-                    }
-                    j = e;
-                }
+            match b[j] {
                 b'{' => {
                     braces += 1;
+                    self.op();
                     j += 1;
+                }
+                b'}' if braces == 0 => {
+                    end = Some(j + 1);
+                    break;
                 }
                 b'}' => {
                     braces -= 1;
-                    if braces == 0 {
-                        return Some(j + 1);
-                    }
+                    self.value();
                     j += 1;
                 }
-                b'\\' => j += 2,
-                // `$``, `$'`, `$"`: globals, not quotes.
-                b'$' if matches!(b.get(j + 1), Some(b'`' | b'\'' | b'"')) => j += 2,
-                _ => j += 1,
+                _ => j = self.step(j),
             }
         }
-        None
+        self.depth = outer_depth;
+        self.limit = saved.limit;
+        self.last = saved.last;
+        self.last_word = saved.last_word;
+        self.space = saved.space;
+        self.cont = saved.cont;
+        self.def_state = saved.def_state;
+        self.pending = saved.pending;
+        self.regions.truncate(saved.regions);
+        self.fused.truncate(saved.fused);
+        self.error = saved.error;
+        if end.is_none() {
+            // The bytes scanned are read again as text and code: forget
+            // what the attempt learnt about them.
+            self.no_regex_until = saved.no_regex_until;
+            self.no_pct_until = saved.no_pct_until;
+            self.pct_line_only = saved.pct_line_only;
+        }
+        end
     }
 }
 

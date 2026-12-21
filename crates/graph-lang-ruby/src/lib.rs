@@ -155,16 +155,17 @@ impl Extractor for RubyExtractor {
     }
 
     fn extract(&self, source: &str) -> Extraction {
-        let (mut tokens, has_errors) = lex::tokenize(source);
+        let (mut tokens, has_errors, fused) = lex::tokenize(source);
         let symbols = if has_errors {
             Vec::new()
         } else {
-            symbols(&tokens)
+            symbols(&tokens, &fused)
         };
         let code = code_index(&tokens, &[TokenClass::Comment]);
-        let mut name_like = vec![false; tokens.len()];
+        // A name after its sigil (`:end`, `@class`) is no keyword.
+        let mut name_like = sigiled(&tokens, &fused);
         for (k, &i) in code.iter().enumerate() {
-            name_like[i] = k > 0 && {
+            name_like[i] |= k > 0 && {
                 let p = &tokens[code[k - 1]];
                 p.text == "." || p.text == "def"
             } || label(&tokens, &code, k);
@@ -176,6 +177,64 @@ impl Extractor for RubyExtractor {
             has_errors,
         }
     }
+}
+
+/// For every token, whether it is the name (or suffix) of a sigiled name:
+/// it starts inside one of `fused`, after its first byte.
+fn sigiled(tokens: &[TokenDecl], fused: &[lex::Fused]) -> Vec<bool> {
+    let mut f = 0;
+    tokens
+        .iter()
+        .map(|t| {
+            let s = t.span.start as usize;
+            while f < fused.len() && fused[f].1 <= s {
+                f += 1;
+            }
+            fused.get(f).is_some_and(|r| r.0 < s)
+        })
+        .collect()
+}
+
+/// The code tokens (`code`) with each sigiled name in `fused` merged back
+/// into one token of its recorded class (`@x`, `$x`, `:name?`), so the
+/// scanner reads them whole; its span covers whole output tokens.
+fn fuse(tokens: &[TokenDecl], code: &[usize], fused: &[lex::Fused]) -> Vec<TokenDecl> {
+    let mut out = Vec::with_capacity(code.len());
+    let mut f = 0;
+    let mut k = 0;
+    while k < code.len() {
+        let t = &tokens[code[k]];
+        let s = t.span.start as usize;
+        while f < fused.len() && fused[f].0 < s {
+            f += 1;
+        }
+        match fused.get(f) {
+            Some(&(a, e, class)) if a == s => {
+                let mut j = k + 1;
+                let mut text = t.text.clone();
+                while j < code.len()
+                    && tokens[code[j]].span.end as usize <= e
+                    && tokens[code[j - 1]].span.end == tokens[code[j]].span.start
+                {
+                    text.push_str(&tokens[code[j]].text);
+                    j += 1;
+                }
+                let last = &tokens[code[j - 1]].span;
+                out.push(TokenDecl {
+                    text,
+                    class,
+                    span: span_between(&t.span, last),
+                });
+                f += 1;
+                k = j;
+            }
+            _ => {
+                out.push(t.clone());
+                k += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Whether code position `k` is a label key (`if:`, `end: 1`): a `:`
@@ -204,10 +263,11 @@ enum Bw {
     Endless,
 }
 
-/// Symbols in Ruby tokens (as produced by [`lex::tokenize`]).
-pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
+/// Symbols in Ruby tokens and sigiled names (as produced by
+/// [`lex::tokenize`]).
+pub fn symbols(tokens: &[TokenDecl], fused: &[lex::Fused]) -> Vec<SymbolDecl> {
     let code = code_index(tokens, &[TokenClass::Comment]);
-    let toks: Vec<TokenDecl> = code.iter().map(|&i| tokens[i].clone()).collect();
+    let toks = fuse(tokens, &code, fused);
     let n = toks.len();
     let closes = close_table(&toks);
     let kinds = block_words(&toks, &closes);
@@ -666,6 +726,7 @@ impl Scanner<'_> {
                 }
                 Bw::Endless => {
                     let end = self.stmt(c, hi);
+                    let end = self.through_blocks(c, end, hi);
                     self.def(c, end, ctx);
                     c = end + 1;
                     continue;
@@ -702,7 +763,11 @@ impl Scanner<'_> {
                     // Named by its object when that is a name (`self`, `obj`,
                     // `@x`, `Foo`); any other expression gives no symbol.
                     let t = &self.toks[c + 3];
-                    let named = t.class == TokenClass::Identifier
+                    let named = (t.class == TokenClass::Identifier
+                        && t.text
+                            .trim_start_matches(['@', '$'])
+                            .starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
+                        && !t.text.contains(char::is_whitespace))
                         || (t.class == TokenClass::Keyword && t.text == "self");
                     if named {
                         let name = t.text.clone();
@@ -816,13 +881,20 @@ impl Scanner<'_> {
             _ => {}
         }
         // `NAME = ...`, `Name = Struct.new(...) do ... end`.
-        if !word.starts_with(|ch: char| ch.is_ascii_uppercase())
-            || c + 1 >= hi
-            || !assign_at(self.toks, c + 1)
-        {
+        if !word.starts_with(|ch: char| ch.is_ascii_uppercase()) || c + 1 >= hi {
             return None;
         }
-        let v = c + 2;
+        // `X = ...`, or `X ||= ...`.
+        let or_assign = c + 3 < hi
+            && self.text(c + 1) == "|"
+            && self.text(c + 2) == "|"
+            && self.text(c + 3) == "="
+            && adjacent(self.toks, c + 1, c + 2)
+            && adjacent(self.toks, c + 2, c + 3);
+        if !assign_at(self.toks, c + 1) && !or_assign {
+            return None;
+        }
+        let v = if or_assign { c + 4 } else { c + 2 };
         if v + 2 < hi && self.text(v + 1) == "." {
             let lang = match (self.text(v), self.text(v + 2)) {
                 ("Struct", "new") => Some("Struct.new"),
@@ -855,8 +927,25 @@ impl Scanner<'_> {
                 return Some(last + 1);
             }
         }
+        let end = self.through_blocks(c, end, hi);
         self.push(word, SymbolKind::Constant, "constant", c, end, None);
         Some(end + 1)
+    }
+
+    /// `end` (a statement's last position) moved past the `end` of any
+    /// block opened in the statement and closed after it (`C = lambda do
+    /// ... end`, `def d = begin ... end`), not to `hi` or beyond.
+    fn through_blocks(&self, c: usize, mut end: usize, hi: usize) -> usize {
+        let mut k = c + 1;
+        while k <= end {
+            if self.kinds[k] == Bw::Open {
+                if let Some(e) = self.blocks[k].filter(|&e| e > end && e < hi) {
+                    end = e;
+                }
+            }
+            k += 1;
+        }
+        end
     }
 }
 
