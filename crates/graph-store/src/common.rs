@@ -1329,11 +1329,12 @@ mod tests {
             reason("any"),
             "extractor panicked: (non-string panic payload)"
         );
-        let hostile = "a\nb\r\x1b[31mred\u{202e}c\td";
+        let hostile = "a\nb\r\x1b[31mred\u{202e}c\td\u{200e}\u{200f}\u{61c}e\\u{a}";
         let r1 = reason(hostile);
         assert_eq!(
             r1,
-            "extractor panicked: a\\u{a}b\\u{d}\\u{1b}[31mred\\u{202e}c\\u{9}d"
+            "extractor panicked: a\\u{a}b\\u{d}\\u{1b}[31mred\\u{202e}c\\u{9}d\
+             \\u{200e}\\u{200f}\\u{61c}e\\\\u{a}"
         );
         assert!(!r1.chars().any(char::is_control), "{r1:?}");
         assert_eq!(reason(hostile), r1, "deterministic");

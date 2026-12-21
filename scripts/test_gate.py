@@ -173,14 +173,27 @@ assert panic_abort_lines("export RUSTFLAGS='-Cpanic=abort -C strip=symbols'")
 assert not panic_abort_lines('# Never set `panic = "abort"` in any profile\n')
 assert not panic_abort_lines('[profile.release]\npanic = "unwind"\n')
 
-def shipped_build_files():
-    for dirpath, dirnames, filenames in os.walk(ROOT):
-        dirnames[:] = [x for x in dirnames if x not in (".git", "target", "node_modules", "testdata")]
+# Directories never shipped from: other checkouts (`.claude/worktrees/*`
+# holds whole copies of the repo, on other branches), build output and
+# vendored test inputs.
+SKIPPED_DIRS = (".git", ".claude", "target", "node_modules", "testdata")
+
+def shipped_build_files(root=ROOT):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [x for x in dirnames if x not in SKIPPED_DIRS]
         for f in filenames:
-            rel = os.path.relpath(os.path.join(dirpath, f), ROOT).replace(os.sep, "/")
+            rel = os.path.relpath(os.path.join(dirpath, f), root).replace(os.sep, "/")
             if f == "Cargo.toml" or f == "Dockerfile" or (rel.startswith(".cargo/") and f.startswith("config")) \
                     or (rel.startswith(".github/workflows/") and f.endswith((".yml", ".yaml"))):
                 yield rel
+
+with tempfile.TemporaryDirectory() as t:
+    for rel in ("Cargo.toml", "crates/a/Cargo.toml", ".claude/worktrees/w/Cargo.toml",
+                "target/debug/build/x/Cargo.toml", ".cargo/config.toml", ".github/workflows/ci.yml"):
+        os.makedirs(os.path.dirname(os.path.join(t, rel)) or t, exist_ok=True)
+        open(os.path.join(t, rel), "w").close()
+    assert sorted(shipped_build_files(t)) == [".cargo/config.toml", ".github/workflows/ci.yml",
+                                              "Cargo.toml", "crates/a/Cargo.toml"], sorted(shipped_build_files(t))
 
 found = []
 for rel in shipped_build_files():

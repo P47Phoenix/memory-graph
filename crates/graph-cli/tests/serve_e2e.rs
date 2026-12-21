@@ -1903,4 +1903,8 @@ fn serve_exits_1_when_its_raft_core_stops() {
     let err = lines.join("\n");
     assert!(err.contains("the Raft core stopped"), "{err}");
     assert!(err.contains("failpoint"), "{err}");
+    assert!(
+        err.contains("test-only fault injection is on (MEMORY_GRAPH_TESTING_FAIL_BEFORE_APPLY)"),
+        "{err}"
+    );
 }

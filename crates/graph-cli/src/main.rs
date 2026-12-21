@@ -2005,6 +2005,17 @@ fn run() -> Result<i32> {
             cfg.backup = Some(b);
         }
         cfg.sysinfo = Some(std::sync::Arc::new(server_sysinfo));
+        // The test-only hooks below inject faults: say so if one is set.
+        let hooks: Vec<String> = std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter(|k| k.starts_with("MEMORY_GRAPH_TESTING_"))
+            .collect();
+        if !hooks.is_empty() {
+            eprintln!(
+                "warning: test-only fault injection is on ({}); never set these outside tests",
+                hooks.join(", ")
+            );
+        }
         // Test-only fault injection (serve_e2e): park writes after N
         // proposals so a test can kill the server mid-run. Not a feature.
         if let Ok(v) = std::env::var("MEMORY_GRAPH_TESTING_STALL_WRITES_AFTER") {

@@ -140,17 +140,19 @@ pub fn extractor_panic_reason<'a>(e: &'a StoreError, path: &str) -> Option<&'a s
 /// (`std::panic::panic_any(7)`), so the refusal never ends empty.
 pub const NON_STRING_PANIC: &str = "(non-string panic payload)";
 
-/// At most this many characters of a panic message are kept; a longer one
-/// ends in `...`.
+/// At most this many characters of a panic message are kept (before
+/// escaping); a longer one ends in `...`.
 const PANIC_MESSAGE_MAX_CHARS: usize = 512;
 
 /// The message of a caught panic's payload (`panic!` with a literal or a
 /// formatted string), or [`NON_STRING_PANIC`] for any other payload. It is
-/// made safe to print on one terminal line: control characters (newlines,
-/// ANSI escapes) and bidirectional overrides become `\u{..}` escapes, and
-/// it is cut at [`PANIC_MESSAGE_MAX_CHARS`] characters. A pure function of
-/// the payload, so every replica of a Raft apply, and `index --db` and
-/// `index --server`, give the same text (issue #443).
+/// made safe to print on one terminal line: its first
+/// [`PANIC_MESSAGE_MAX_CHARS`] characters are kept, then escaped (control
+/// characters such as newlines and ANSI escapes, and bidirectional
+/// controls, become `\u{..}`, and a backslash becomes `\\`). A pure
+/// function of the payload, so the same panic reads the same everywhere;
+/// it is not guaranteed identical across nodes, whose payloads can differ
+/// (it is reported and logged, never stored; issue #443).
 pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     let raw = payload
         .downcast_ref::<String>()
@@ -169,8 +171,14 @@ fn printable_panic_text(s: &str) -> String {
             out.push_str("...");
             break;
         }
-        let bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-        if c.is_control() || bidi {
+        let bidi = matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        );
+        if c == '\\' {
+            // So a literal `\u{a}` in a message never reads as an escape.
+            out.push_str("\\\\");
+        } else if c.is_control() || bidi {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);

@@ -1919,9 +1919,16 @@ fn core_stop_reason(
     }
 }
 
+/// Why the Raft core stopped when its metrics ended without a reason: the
+/// core task itself panicked (an openraft assertion, or a panic in the log
+/// store or network code it awaits) and dropped the sender.
+const CORE_ENDED_UNREPORTED: &str = "the Raft core ended without reporting why (panicked)";
+
 /// Waits until the Raft core stops on an error, then triggers `shutdown`
 /// and answers the error; `None` once `shutdown` was triggered otherwise,
-/// or once the metrics end without such an error.
+/// or once the core stopped normally (`Fatal::Stopped`). Metrics that end
+/// without that normal stop, and without a shutdown, are a core that
+/// panicked: that is answered as a stop too.
 async fn core_stopped(
     mut rx: tokio::sync::watch::Receiver<
         openraft::RaftMetrics<crate::raft::NodeId, openraft::impls::BasicNode>,
@@ -1932,14 +1939,25 @@ async fn core_stopped(
         if shutdown.is_triggered() {
             return None;
         }
-        let why = core_stop_reason(&rx.borrow_and_update());
+        let (why, stopped_normally) = {
+            let m = rx.borrow_and_update();
+            let stopped_normally = matches!(m.running_state, Err(openraft::error::Fatal::Stopped));
+            (core_stop_reason(&m), stopped_normally)
+        };
         if let Some(why) = why {
             tracing::error!(error = %why, "raft core stopped; shutting down");
             shutdown.trigger();
             return Some(why);
         }
         tokio::select! {
-            r = rx.changed() => if r.is_err() { return None },
+            r = rx.changed() => if r.is_err() {
+                if stopped_normally || shutdown.is_triggered() {
+                    return None;
+                }
+                tracing::error!(error = CORE_ENDED_UNREPORTED, "raft core stopped; shutting down");
+                shutdown.trigger();
+                return Some(CORE_ENDED_UNREPORTED.to_string());
+            },
             _ = shutdown.wait() => return None,
         }
     }
@@ -2083,6 +2101,40 @@ mod tests {
             .expect("a fault");
         assert!(why.contains("testing: apply failed"), "{why}");
         assert!(sd.is_triggered(), "the fault shuts the node down");
+    }
+
+    /// Issue #443 (re-review): a core task that panics drops its metrics
+    /// sender with the state still `Ok`; that is a stop, which shuts the
+    /// node down, not a quiet end that leaves `serve` running. A core that
+    /// stopped normally first (`Fatal::Stopped`, then the sender dropped)
+    /// is not one.
+    #[tokio::test]
+    async fn a_core_that_ends_without_a_reason_is_a_stop() {
+        let (tx, rx) = tokio::sync::watch::channel(metrics_with(Ok(())));
+        let sd = ShutdownHandle::new();
+        let w = tokio::spawn(core_stopped(rx, sd.clone()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(tx);
+        let why = tokio::time::timeout(Duration::from_secs(10), w)
+            .await
+            .expect("answered")
+            .unwrap()
+            .expect("a stop");
+        assert_eq!(why, CORE_ENDED_UNREPORTED);
+        assert!(sd.is_triggered(), "the node shuts down");
+
+        let (tx, rx) = tokio::sync::watch::channel(metrics_with(Ok(())));
+        let sd = ShutdownHandle::new();
+        let w = tokio::spawn(core_stopped(rx, sd.clone()));
+        tx.send(metrics_with(Err(openraft::error::Fatal::Stopped)))
+            .unwrap();
+        drop(tx);
+        let r = tokio::time::timeout(Duration::from_secs(10), w)
+            .await
+            .expect("answered")
+            .unwrap();
+        assert_eq!(r, None, "a normal stop is not a fault");
+        assert!(!sd.is_triggered());
     }
 
     /// Issue #443 (review): a watcher whose metrics never change again (the
