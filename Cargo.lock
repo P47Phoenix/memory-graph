@@ -1199,6 +1199,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-lang-dart"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
 name = "graph-lang-docs"
 version = "0.1.0"
 dependencies = [
@@ -1279,6 +1287,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-lang-kotlin"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
 name = "graph-lang-python"
 version = "0.1.0"
 dependencies = [
@@ -1337,6 +1353,14 @@ dependencies = [
 
 [[package]]
 name = "graph-lang-sql"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-swift"
 version = "0.1.0"
 dependencies = [
  "graph-core",
