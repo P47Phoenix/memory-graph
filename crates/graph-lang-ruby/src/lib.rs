@@ -927,8 +927,10 @@ impl Scanner<'_> {
                 return Some(last + 1);
             }
         }
-        let end = self.through_blocks(c, end, hi);
-        self.push(word, SymbolKind::Constant, "constant", c, end, None);
+        // The span runs through a block in the value; what the block holds
+        // is still scanned (`Test = proc do def x ... end end`).
+        let last = self.through_blocks(c, end, hi);
+        self.push(word, SymbolKind::Constant, "constant", c, last, None);
         Some(end + 1)
     }
 

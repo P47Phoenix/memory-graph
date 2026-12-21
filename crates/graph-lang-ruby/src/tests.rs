@@ -446,6 +446,19 @@ fn constants_and_endless_spans() {
     assert_eq!(find(&s, "C").3, "C = lambda do |x|\n    x\n  end");
     assert_eq!(find(&s, "d").3, "def d = begin\n    1\n  end");
     assert_eq!(find(&s, "X").1, SymbolKind::Constant);
+    // Declarations inside such a block are still found.
+    let src = "T = proc do\n  def setup\n    1\n  end\nend\nclass A\n  B = lambda do\n    def m; end\n  end\nend\n";
+    let s = syms(src);
+    assert_eq!(
+        triples(&s),
+        [
+            ("T", SymbolKind::Constant, "constant"),
+            ("setup", SymbolKind::Function, "def"),
+            ("A", SymbolKind::Type, "class"),
+            ("B", SymbolKind::Constant, "constant"),
+            ("m", SymbolKind::Method, "def"),
+        ]
+    );
 }
 
 #[test]
