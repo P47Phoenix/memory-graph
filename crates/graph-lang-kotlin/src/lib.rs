@@ -417,7 +417,10 @@ impl Scanner<'_> {
         );
         let mut depth = 0usize;
         let mut last = kw;
+        // A `{` or `=` was seen outside brackets; the first `{` before any
+        // `=` opens the body, and the declaration ends where it closes.
         let mut opened = false;
+        let mut body = false;
         for k in kw + 1..hi {
             let t = self.text(k);
             if depth == 0 {
@@ -431,6 +434,7 @@ impl Scanner<'_> {
                     break;
                 }
                 if matches!(t, "{" | "=") {
+                    body = block && t == "{" && !opened;
                     opened = true;
                 }
             }
@@ -441,6 +445,9 @@ impl Scanner<'_> {
                         break;
                     }
                     depth -= 1;
+                    if depth == 0 && body && t == "}" {
+                        return k;
+                    }
                 }
                 _ => {}
             }

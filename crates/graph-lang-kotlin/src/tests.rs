@@ -522,9 +522,9 @@ fn bom_crlf_unicode_and_odd_whitespace() {
     let src = "\u{feff}package p\r\n\r\nclass Ünï(val é: Int) {\r\n\u{a0}fun ä() = 1\u{3000}\r\n\u{a0}val b\u{2028}= 2\u{85}\r}\r\nfun 名前() {}\r\nval z = 1\r";
     let s = syms(src);
     assert_eq!(names(&s), ["p", "Ünï", "é", "ä", "b", "名前", "z"]);
-    // Lines end at `\n` only: after a CR-only line end the declaration
-    // goes on.
-    assert_eq!(names(&syms("fun f() {}\rval z = 1\r")), ["f"]);
+    // Lines end at `\n` only, but a body's closing brace ends a function.
+    assert_eq!(names(&syms("fun f() {}\rval z = 1\r")), ["f", "z"]);
+    assert_eq!(names(&syms("val y = 1\rval z = 1\r")), ["y"]);
     assert_eq!(find(&s, "ä").3, "fun ä() = 1");
     for src in ["\u{feff}class A", "class\u{feff}A", "class A\u{feff}{}", "fun f() {}\r"] {
         let s = syms(src);
