@@ -161,6 +161,9 @@ enum Ctx {
     Coordinate,
 }
 
+/// An attribute: the byte ranges of its name and of its value.
+type Attr = ((usize, usize), (usize, usize));
+
 struct Frame {
     /// The element name's byte range.
     name: (usize, usize),
@@ -369,7 +372,7 @@ impl<'a> Scanner<'a> {
         let b = self.b;
         let ns = lt + 1;
         let ne = name_end(b, ns);
-        let mut attrs: Vec<((usize, usize), (usize, usize))> = Vec::new();
+        let mut attrs: Vec<Attr> = Vec::new();
         let mut i = ne;
         let mut close: Option<(usize, bool)> = None;
         while i < b.len() {
@@ -534,7 +537,7 @@ impl<'a> Scanner<'a> {
         &self,
         dialect: Dialect,
         name: (usize, usize),
-        attrs: &[((usize, usize), (usize, usize))],
+        attrs: &[Attr],
         parent: &Ctx,
     ) -> (Option<Class>, Ctx) {
         let src = self.src;
@@ -631,7 +634,7 @@ impl<'a> Scanner<'a> {
 }
 
 /// The value of the identifying attribute with the best priority, if any.
-fn identifying<'s>(src: &'s str, attrs: &[((usize, usize), (usize, usize))]) -> Option<&'s str> {
+fn identifying<'s>(src: &'s str, attrs: &[Attr]) -> Option<&'s str> {
     let mut best: Option<(usize, &str)> = None;
     for &(n, v) in attrs {
         let full = &src[n.0..n.1];

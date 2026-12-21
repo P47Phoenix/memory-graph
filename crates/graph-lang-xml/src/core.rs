@@ -36,9 +36,8 @@ pub(crate) fn clean_name(name: &str) -> String {
             break;
         }
     }
-    match out.char_indices().nth(MAX_NAME_CHARS) {
-        Some((i, _)) => out.truncate(i),
-        None => {}
+    if let Some((i, _)) = out.char_indices().nth(MAX_NAME_CHARS) {
+        out.truncate(i);
     }
     out.truncate(out.trim_end().len());
     out

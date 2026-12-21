@@ -232,18 +232,22 @@ fn dockerfile_escape_directive_and_continuations() {
     let src = "# escape=`\nFROM mcr.microsoft.com/windows AS win\nENV A=1 `\n    B=2\nRUN dir c:\\ \nENV C=3\n";
     let s = docker(src);
     assert_eq!(names(&s), ["win", "A", "B", "C"]);
-    // After the first instruction, `# escape=` is a comment.
-    let s = docker("FROM a\n# escape=`\nENV A=1 `\nENV B=2\n");
-    assert_eq!(names(&s), ["a", "A", "B"]);
+    // After the first instruction, `# escape=` is a comment: `\` still
+    // continues the RUN line, so `ARG X` is part of it.
+    let s = docker("FROM a\n# escape=`\nRUN dir c:\\\nARG X\n");
+    assert_eq!(names(&s), ["a"]);
     // A blank line ends the directive section.
-    let s = docker("\n# escape=`\nENV A=1 `\nENV B=2\n");
-    assert_eq!(names(&s), ["A", "B"]);
+    let s = docker("\n# escape=`\nRUN dir c:\\\nARG X\n");
+    assert!(s.is_empty());
     // Default `\`: comment and blank lines inside a continuation.
     let s = docker("ENV A=1 \\\n# note\n\n    B=2\nENV C=3\n");
     assert_eq!(names(&s), ["A", "B", "C"]);
     // An unknown directive is a comment and ends the directives.
-    let s = docker("# foo=bar\n# escape=`\nENV A=1 `\nENV B=2\n");
-    assert_eq!(names(&s), ["A", "B"]);
+    let s = docker("# foo=bar\n# escape=`\nRUN dir c:\\\nARG X\n");
+    assert!(s.is_empty());
+    // `syntax` and `check` directives keep the section open.
+    let s = docker("# syntax=x\n# check=y\n# escape=`\nRUN dir c:\\\nARG X\n");
+    assert_eq!(names(&s), ["X"]);
 }
 
 #[test]

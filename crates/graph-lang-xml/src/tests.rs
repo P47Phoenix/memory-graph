@@ -209,6 +209,9 @@ fn maven_fixture() {
     );
     assert!(find(&s, "org.mybatis:mybatis").3.ends_with("</dependency>"));
     assert_eq!(find(&s, "core").3, "<module>core</module>");
+    // Text with markup inside (a comment, CDATA, a child) names nothing.
+    let s = syms("<project><modules><module>a<!-- c --></module><module><![CDATA[b]]></module><module><x/>c</module><module> clean </module></modules></project>");
+    assert_eq!(names(&s), ["clean"]);
 }
 
 #[test]
@@ -328,6 +331,19 @@ fn errors_give_tokens_only() {
         assert!(!errors(src), "{src}");
     }
     assert!(!errors("<a>1 < 2 &lt; 3</a>"));
+    // A quoted value cut off by a `<` does not swallow the next tag: `<b`
+    // starts a tag of its own.
+    let src = "<a id=\"x <b c=\"y\"/></a>";
+    let out = XmlExtractor.extract(src);
+    check(src, &out);
+    assert!(out.has_errors);
+    let b = out
+        .tokens
+        .iter()
+        .position(|t| t.text == "b")
+        .expect("a `b` token");
+    assert_eq!(out.tokens[b - 1].text, "<");
+    assert!(out.tokens.iter().all(|t| !t.text.contains("<b")));
 }
 
 #[test]
