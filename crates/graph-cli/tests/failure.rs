@@ -257,6 +257,137 @@ fn extractor_panic_fails_one_file_for_any_jobs() {
     }
 }
 
+/// `index` of `dir` into whatever `open` opens (with `remote` for a
+/// `--server` run, whose `db` is empty), in text or JSON mode.
+fn run_into(
+    db: &Path,
+    dir: &Path,
+    json: bool,
+    remote: Option<graph_cli::progress::RemoteBoard>,
+    open: impl FnOnce(&Path) -> anyhow::Result<Box<dyn Store>>,
+) -> (anyhow::Result<()>, String) {
+    let mut out = Vec::new();
+    let r = index_dir(
+        DirOpts {
+            db,
+            org: "o",
+            repo: "r",
+            dir,
+            json,
+            max_file_size: Some(1 << 20),
+            prune: false,
+            force: false,
+            reindex: false,
+            jobs: 4,
+            progress: Some(false),
+            memory: None,
+            deterministic: false,
+            stats: false,
+            trace: None,
+            disk_probe: None,
+            min_free_disk: graph_cli::diskinfo::MinFree::Default,
+            disk_check: true,
+            chunk_bytes: graph_cli::DEFAULT_CHUNK_BYTES,
+            remote,
+            encoding: None,
+            strict_encoding: false,
+            compact: false,
+            page_cache_bytes: 0,
+            revision: None,
+            extractors_hash: None,
+        },
+        open,
+        &mut out,
+    );
+    (r.map(|_| ()), String::from_utf8(out).unwrap())
+}
+
+/// Issue #443: `index --server` reports a file whose extractor panics as
+/// `index --db` does: the same `failed:` line, counts and JSON, the same
+/// nonzero end, and the same stored files; the server's Raft apply contains
+/// the panic and keeps running.
+#[test]
+fn extractor_panic_reads_the_same_embedded_and_through_a_server() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("src");
+    std::fs::create_dir(&dir).unwrap();
+    for i in 0..40 {
+        let body = if i == 7 || i == 30 { "panic" } else { "fine" };
+        std::fs::write(dir.join(format!("f{i:02}.zig")), body).unwrap();
+    }
+    let server = graph_server::testing::TestServer::start(
+        &d.path().join("served.redb"),
+        vec![Box::new(Fake)],
+    );
+    let remote = || {
+        let c =
+            graph_client::RemoteStore::connect(graph_client::ClientConfig::new(server.endpoint()))
+                .unwrap();
+        let board = graph_cli::progress::RemoteBoard::new(
+            &server.endpoint(),
+            c.hello().leader_id,
+            c.applied_index(),
+            c.forwarded_to_leader(),
+        );
+        (c, board)
+    };
+    // The summary line without its timing.
+    let lines = |text: &str| -> Vec<String> {
+        text.lines()
+            .map(|l| l.split(" elapsed=").next().unwrap().to_string())
+            .collect()
+    };
+    for json in [false, true] {
+        // One store each side, so the second run (unchanged files) agrees too.
+        let db = d.path().join("embedded.redb");
+        let (er, etext) = run_into(&db, &dir, json, None, open);
+        let (c, board) = remote();
+        let (sr, stext) = run_into(Path::new(""), &dir, json, Some(board), move |_| {
+            Ok(Box::new(c) as Box<dyn Store>)
+        });
+        let (ee, se) = (
+            format!("{:#}", er.unwrap_err()),
+            format!("{:#}", sr.unwrap_err()),
+        );
+        assert!(ee.contains("2 file(s) failed"), "{ee}");
+        assert_eq!(ee, se);
+        if json {
+            let v = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap();
+            let (ev, sv) = (v(&etext), v(&stext));
+            assert_eq!(ev["failed"], 2, "{ev}");
+            assert_eq!(ev["failed_files"], sv["failed_files"], "{ev}\n{sv}");
+            for k in ["files", "failed", "symbols", "tokens", "skipped"] {
+                assert_eq!(ev[k], sv[k], "{k}: {ev}\n{sv}");
+            }
+        } else {
+            for want in [
+                "  failed: f07.zig: extractor panicked: extractor panics",
+                "  failed: f30.zig: extractor panicked: extractor panics",
+            ] {
+                assert!(etext.contains(want), "{etext}");
+                assert!(stext.contains(want), "{stext}");
+            }
+            let pick = |t: &str| -> Vec<String> {
+                lines(t)
+                    .into_iter()
+                    .filter(|l| l.starts_with("indexed ") || l.contains("failed"))
+                    .collect()
+            };
+            assert_eq!(pick(&etext), pick(&stext));
+        }
+    }
+    let (c, _) = remote();
+    let embedded = V2Store::open(&d.path().join("embedded.redb")).unwrap();
+    assert_eq!(c.count_nodes(NodeKind::File).unwrap(), 38);
+    assert_eq!(embedded.count_nodes(NodeKind::File).unwrap(), 38);
+    assert!(c.file_tokens("o", "r", "f07.zig").unwrap().is_none());
+    let raft = &server.running().unwrap().raft;
+    assert!(
+        raft.metrics().running_state.is_ok(),
+        "the Raft core runs on"
+    );
+}
+
 fn run_mem(
     db: &Path,
     dir: &Path,

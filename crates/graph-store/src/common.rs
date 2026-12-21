@@ -381,13 +381,35 @@ fn strict_refusal(path: &str, encoding: &'static Encoding) -> StoreError {
 /// span; when the tokens are invalid too, the file is rejected. An
 /// extractor that degraded the file itself (#245, see
 /// [`graph_core::Extractor::extract_noted`]) is reported the same way.
+///
+/// An extractor that panics fails only its file (issue #443, as `index`
+/// did since #82): the panic is caught around the extractor call alone, and
+/// the file gets [`crate::extractor_panic_refusal`] in its slot. Nothing
+/// else is caught: a panic in decoding, the fingerprint pre-check, the
+/// layout or the commit still propagates. Every write path extracts here
+/// (prepare, `index_batch`, and the commit of a file that changed since it
+/// was prepared), so a server's Raft apply contains it the same way, and
+/// every replica and every replay of an entry reaches the same outcome.
+/// That rests on one assumption: an extractor's panic, like its output, is
+/// a pure function of the source and the extractor version. An extractor
+/// that keeps state across calls (a poisoned lock, a cache) could break it,
+/// and so could running out of stack or memory, which aborts the process
+/// and cannot be caught; this needs unwinding (never `panic = "abort"`).
 pub(crate) fn extract_checked(
     registry: &Registry,
     path: &str,
     lang: &str,
     src: &str,
 ) -> (Prepared, Option<String>) {
-    let (ex, note) = registry.extract_noted(lang, src);
+    let (ex, note) = match extract_contained(registry, lang, src) {
+        Ok(r) => r,
+        Err(msg) => {
+            return (
+                Prepared::Rejected(crate::extractor_panic_refusal(path, &msg)),
+                None,
+            )
+        }
+    };
     let Err(StoreError::InvalidSpan(why)) = validate_spans(&ex) else {
         let warning = note.map(|n| {
             format!(
@@ -414,6 +436,27 @@ pub(crate) fn extract_checked(
         registry.version(lang)
     );
     (Prepared::Extracted(tokens_only), Some(warning))
+}
+
+/// Off only in tests ([`crate::testing_contain_extractor_panics`]).
+pub(crate) static CONTAIN_EXTRACTOR_PANICS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// `registry.extract_noted`, with a panic in it caught and returned as its
+/// message (see [`extract_checked`]). The registry and source are only
+/// read, so nothing of this side is left half-changed by the unwind.
+fn extract_contained(
+    registry: &Registry,
+    lang: &str,
+    src: &str,
+) -> std::result::Result<(Extraction, Option<String>), String> {
+    if !CONTAIN_EXTRACTOR_PANICS.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(registry.extract_noted(lang, src));
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.extract_noted(lang, src)
+    }))
+    .map_err(|p| crate::panic_message(&*p))
 }
 
 /// The committing half, inside the caller's write transaction: re-run the

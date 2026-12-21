@@ -1159,12 +1159,29 @@ pub async fn start(
                 if shutdown.is_triggered() {
                     return;
                 }
-                let (ready, leads) = {
+                let (ready, leads, stopped) = {
                     let m = rx.borrow_and_update();
                     let leads = m.state == openraft::ServerState::Leader
                         && m.current_leader == Some(raft_for_health.node_id);
-                    (raft_ready(&raft_for_health, &m, max_lag, silence), leads)
+                    let stopped = m.running_state.as_ref().err().map(|e| e.to_string());
+                    (
+                        raft_ready(&raft_for_health, &m, max_lag, silence),
+                        leads,
+                        stopped,
+                    )
                 };
+                if let Some(why) = stopped {
+                    // Issue #443: the Raft core stopped on an error (an
+                    // I/O-class apply error, a failpoint): this node no
+                    // longer applies or replicates, so neither name may
+                    // answer SERVING. `serve` exits on it
+                    // (`run_blocking_with`); a restart replays the log.
+                    if !shutdown.is_triggered() {
+                        tracing::error!(error = %why, "raft core stopped; health is NOT_SERVING");
+                    }
+                    mark_not_serving(&reporter).await;
+                    return;
+                }
                 // Only a change is reported: tonic-health notifies every
                 // watcher on each update, even an unchanged one (issue
                 // #205: an idle server must not wake for nothing).
@@ -1194,7 +1211,12 @@ pub async fn start(
                 // the timer (the `withhold_leader` test hook's leader is
                 // not ready for as long as it leads: no timer either).
                 tokio::select! {
-                    r = rx.changed() => if r.is_err() { return },
+                    r = rx.changed() => if r.is_err() {
+                        // The Raft node is gone (a shutdown, or its core
+                        // ended): never leave SERVING behind.
+                        mark_not_serving(&reporter).await;
+                        return;
+                    },
                     _ = raft_for_health.obs.leader_commit_changed() => {}
                     _ = shutdown.wait() => {}
                     // The leader's silence, and a backstop for a change
@@ -1848,8 +1870,64 @@ pub fn run_blocking_with(
             tracing::info!("signal received; shutting down");
             handle.trigger();
         });
-        running.wait().await
+        running.wait_or_core_stop().await
     })
+}
+
+impl Running {
+    /// [`wait`](Self::wait), and if the Raft core stops on an error first
+    /// (issue #443: it no longer applies or replicates, and health already
+    /// answers `NOT_SERVING`), shut down gracefully and answer that error,
+    /// so `serve` exits non-zero and a supervisor restarts it (a restart
+    /// replays the log from the store's marker). A node shut down on
+    /// request ends as `wait` does.
+    pub async fn wait_or_core_stop(self) -> Result<(), StoreError> {
+        let stopped = tokio::spawn(core_stopped(self.raft.raft.clone(), self.shutdown_handle()));
+        let r = self.wait().await;
+        match stopped.await {
+            Ok(Some(why)) => Err(StoreError::Storage(format!(
+                "the Raft core stopped: {why}; this node no longer applies or replicates \
+                 writes, so it shut down (a restart replays its log from the store's marker)"
+            ))),
+            _ => r,
+        }
+    }
+}
+
+/// Waits until the Raft core stops on an error, then triggers `shutdown`
+/// and answers the error; `None` once `shutdown` was triggered otherwise.
+async fn core_stopped(
+    raft: openraft::Raft<crate::raft::TypeConfig>,
+    shutdown: ShutdownHandle,
+) -> Option<String> {
+    let mut rx = raft.metrics();
+    loop {
+        if shutdown.is_triggered() {
+            return None;
+        }
+        let why = rx
+            .borrow_and_update()
+            .running_state
+            .as_ref()
+            .err()
+            .map(|e| e.to_string());
+        if let Some(why) = why {
+            tracing::error!(error = %why, "raft core stopped; shutting down");
+            shutdown.trigger();
+            return Some(why);
+        }
+        tokio::select! {
+            r = rx.changed() => if r.is_err() {
+                if shutdown.is_triggered() {
+                    return None;
+                }
+                let why = "the Raft node ended".to_string();
+                shutdown.trigger();
+                return Some(why);
+            },
+            _ = shutdown.wait() => return None,
+        }
+    }
 }
 
 /// The multi-thread runtime [`run_blocking`] serves on: `worker_threads`

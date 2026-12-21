@@ -193,6 +193,27 @@ fn remote_matches_embedded_for_degraded_files() {
     conformance::run_invalid_symbol_span_differential(&*embedded, &remote);
 }
 
+/// #443: a file whose extractor panics fails alone through a server (its
+/// Raft apply contains the panic) exactly as in an embedded store: the
+/// same per-file refusal and the same answers; the server keeps running.
+#[test]
+fn remote_matches_embedded_for_an_extractor_panic() {
+    let d = tempfile::tempdir().unwrap();
+    let ex = conformance::panicking_extractors;
+    let embedded = open_store(&d.path().join("e.redb"), ex()).unwrap();
+    let server = TestServer::start(&d.path().join("s.redb"), ex());
+    let remote = connect(&server);
+    conformance::run_extractor_panic_differential(&*embedded, &remote);
+    let raft = &server.running().unwrap().raft;
+    assert!(
+        raft.metrics().running_state.is_ok(),
+        "the Raft core runs on"
+    );
+    remote
+        .index_bytes("o", "r", "after.panic", b"still writable", None)
+        .unwrap();
+}
+
 /// #120: a Windows client sends `\` paths to a server; the server's answers
 /// equal an embedded index of the same tree with `/` paths (no
 /// `dir\.gitignore` read as language `gitignore` on a Linux host).

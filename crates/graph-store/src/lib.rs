@@ -103,6 +103,53 @@ pub fn is_strict_encoding_refusal(e: &StoreError) -> bool {
 /// for one release only.
 const LEGACY_STRICT_ENCODING_SUFFIX: &str = "(strict encoding)";
 
+/// What follows the backquoted path in the per-file refusal of a file
+/// whose extractor panicked (issue #443): `` `path`: extractor panicked:
+/// <panic message> ``, a [`StoreError::Rejected`] in that file's slot.
+const EXTRACTOR_PANICKED: &str = "`: extractor panicked: ";
+
+/// The per-file refusal of a file whose extractor panicked (#82, #443).
+/// Every write path that extracts (`index_batch`, `prepare`, the commit of
+/// a prepared file that changed since, a server's Raft apply) gives the
+/// same one, so `index --db` and `index --server` report the same failure.
+/// It is a `Rejected` with a fixed shape rather than a variant of its own,
+/// so it travels over the existing wire contract unchanged.
+pub fn extractor_panic_refusal(path: &str, message: &str) -> StoreError {
+    StoreError::Rejected(format!("`{path}{EXTRACTOR_PANICKED}{message}"))
+}
+
+/// The reason of an [`extractor_panic_refusal`], `extractor panicked:
+/// <panic message>` (what `index` prints after the file's path), or `None`
+/// for any other error.
+pub fn extractor_panic_reason(e: &StoreError) -> Option<&str> {
+    let StoreError::Rejected(m) = e else {
+        return None;
+    };
+    let at = m.find(EXTRACTOR_PANICKED)?;
+    // Past the closing backquote and the `: ` after it.
+    m.starts_with('`').then(|| &m[at + 3..])
+}
+
+/// The message of a caught panic's payload (`panic!` with a literal or a
+/// formatted string), or empty for any other payload.
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+/// Testing only, not a supported API: whether an extractor panic is
+/// contained as a per-file refusal (`true`, always in production). A test
+/// turns it off to build what an older binary left behind (issue #443: a
+/// Raft log whose committed entry panics on apply). Process-wide, so a test
+/// that turns it off runs in a test binary of its own.
+#[doc(hidden)]
+pub fn testing_contain_extractor_panics(on: bool) {
+    common::CONTAIN_EXTRACTOR_PANICS.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("database is locked by another process: {0}")]
