@@ -197,6 +197,10 @@ pub(crate) fn extract(src: &str) -> Extraction {
                     continue;
                 }
                 let mut slots = Vec::new();
+                // The first target spans the rule; the others (`a b: c`)
+                // span their own names, nested in it, so a recipe hit rolls
+                // up to one rule rather than a chain of equal spans.
+                let mut names = first;
                 let range = out.range(&mut cursor, ca, end);
                 if let Some((f, _)) = range {
                     for (a, e) in words_in(b, &code, ca, colon) {
@@ -209,7 +213,12 @@ pub(crate) fn extract(src: &str) -> Extraction {
                         } else {
                             "rule"
                         };
-                        slots.push(out.open(name, SymbolKind::Function, lk, f, 1));
+                        if slots.is_empty() {
+                            slots.push(out.open(name, SymbolKind::Function, lk, f, 1));
+                        } else if let Some((nf, nl)) = out.range(&mut names, a, e) {
+                            let slot = out.open(name, SymbolKind::Function, lk, nf, 1);
+                            out.close_at(slot, Some(nl));
+                        }
                     }
                 }
                 rule = Some(Rule {

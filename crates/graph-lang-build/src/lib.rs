@@ -27,8 +27,9 @@
 //! Spans: a stage runs from its `FROM` to the last token before the next
 //! `FROM` (its instructions nest in it); an `ARG` / `ENV` / `LABEL` pair
 //! from the key through its value. A rule runs from its first target
-//! through its last recipe line (all the targets of `a b: c` share that
-//! span); an assignment from its name through the end of its value; a
+//! through its last recipe line (in `a b: c`, `a` spans the rule and `b`
+//! only its name, nested in `a`, so a recipe hit rolls up to one rule); an
+//! assignment from its name through the end of its value; a
 //! `define` through its `endef`.
 //!
 //! Dockerfile: instructions (any case) are recognized at the start of a

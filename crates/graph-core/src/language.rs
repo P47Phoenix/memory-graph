@@ -210,9 +210,32 @@ mod tests {
         assert_eq!(detect_language("Containerfile"), "unknown");
     }
 
+    /// `detect_language` before #435, frozen (the extension table inline).
+    fn old_detect_language(path: &str) -> String {
+        let ext = extension(path).unwrap_or_default();
+        match ext.as_str() {
+            "rs" => "rust",
+            "py" => "python",
+            "js" | "mjs" | "cjs" | "jsx" => "javascript",
+            "ts" | "tsx" => "typescript",
+            "go" => "go",
+            "c" | "h" => "c",
+            "cc" | "cpp" | "hpp" => "cpp",
+            "java" => "java",
+            "rb" => "ruby",
+            "cs" => "csharp",
+            "kt" | "kts" => "kotlin",
+            "yml" => "yaml",
+            "sh" | "bash" | "zsh" => "shell",
+            "" => "unknown",
+            other => return other.to_string(),
+        }
+        .to_string()
+    }
+
     /// `detect_language_from_content` before #435, frozen.
     fn old_detect(path: &str, src: &str) -> String {
-        let by_path = detect_language(path);
+        let by_path = old_detect_language(path);
         match file_name(path).to_ascii_lowercase().as_str() {
             "makefile" | "gnumakefile" => return "make".into(),
             "dockerfile" => return "dockerfile".into(),
@@ -266,6 +289,7 @@ mod tests {
             src in "(#!/usr/bin/env (python3|node|bash)\n)?[a-z ]{0,6}",
         ) {
             let path = format!("{dir}{base}{suffix}");
+            proptest::prop_assert_eq!(detect_language(&path), old_detect_language(&path));
             let new = detect_language_from_content(&path, &src);
             if moved(&path) {
                 proptest::prop_assert_eq!(new, "dockerfile");

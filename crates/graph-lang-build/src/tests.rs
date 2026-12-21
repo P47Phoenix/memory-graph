@@ -378,7 +378,9 @@ fn makefile_assignment_operators() {
 fn makefile_rules_and_targets() {
     let s = make("a b c: d\n\tcmd\n");
     assert_eq!(names(&s), ["a", "b", "c"]);
-    assert!(s.iter().all(|x| x.3 == "a b c: d\n\tcmd"));
+    // The first target spans the rule, the others just their names.
+    assert_eq!(s[0].3, "a b c: d\n\tcmd");
+    assert_eq!((s[1].3.as_str(), s[2].3.as_str()), ("b", "c"));
     // Static pattern, double colon, grouped targets, order-only, `;`.
     let s = make("$(OBJS): %.o: %.c\n\tcc\nx:: y\ng1 g2 &: src\nt: | dir ; @echo hi\n");
     assert_eq!(names(&s), ["$(OBJS)", "x", "g1", "g2", "t"]);
