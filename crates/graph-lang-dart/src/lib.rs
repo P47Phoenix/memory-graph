@@ -572,9 +572,10 @@ impl Scanner<'_> {
         while p <= close {
             let t = if p < close { self.text(p) } else { ")" };
             // A parameter ends at a `,` or `)`, and at the bracket opening
-            // or closing an optional or named section (`[...]`, `{...}`);
-            // brackets in a type or a default value are skipped as groups.
-            let section = matches!(t, "}" | "]") || (!default && matches!(t, "{" | "["));
+            // or closing an optional or named section (`[...]`, `{...}`),
+            // outside type arguments (a section bracket in a default value
+            // ends it too, which reads the default's contents as no field).
+            let section = matches!(t, "{" | "[" | "}" | "]");
             if p == close || (angle == 0 && (t == "," || section)) {
                 if let Some(n) = name.filter(|_| declares) {
                     let text = self.text(n).to_string();
@@ -584,7 +585,6 @@ impl Scanner<'_> {
                 name = None;
                 declares = all;
                 default = false;
-                angle = 0;
                 p += 1;
                 continue;
             }
@@ -594,7 +594,10 @@ impl Scanner<'_> {
                 "(" | "[" | "{" => {
                     p = self.close_of(p).filter(|&x| x < close).unwrap_or(close - 1);
                 }
-                "<" => angle += 1,
+                // Before a default value only: a comma that splits a default
+                // (`const <int, int>{}`, `a < b`) ends no declared name, since
+                // the name comes before the `=`.
+                "<" if !default => angle += 1,
                 ">" if !(self.text(p - 1) == "=" && self.adjacent(p - 1, p)) => {
                     angle = angle.saturating_sub(1)
                 }

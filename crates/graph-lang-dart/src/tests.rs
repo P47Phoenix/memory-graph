@@ -524,6 +524,10 @@ fn primary_constructor_fields() {
     assert_eq!(find(&s, "cb").3, "final void Function(int a, int b) cb");
     assert_eq!(find(&s, "b").3, "final Map<int, int> b");
     assert_eq!(find(&s, "x").3, "@A(1, 2) final int x");
+    // A comma after a nested closing `>`; a comparison in a default value.
+    let s = syms("class R(final Map<List<int>, String> m, final int k);\nclass S([final bool a = x < y, final int b = 0]);");
+    assert_eq!(names(&s), ["R", "m", "k", "S", "a", "b"]);
+    assert_eq!(find(&s, "m").3, "final Map<List<int>, String> m");
 }
 #[test]
 fn enums_extensions_and_typedefs() {
