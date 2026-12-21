@@ -56,13 +56,13 @@
 //! | Definition | `SymbolKind` | `lang_kind` | name |
 //! |---|---|---|---|
 //! | `type T`, `interface I`, `input In`, `enum E`, `union U`, `scalar S` | Type | `type`, `interface`, `input`, `enum`, `union`, `scalar` | the name |
-//! | `extend type T` (and `extend interface` / `input` / `enum` / `union` / `scalar`) | Type | `extend` | the name |
-//! | `schema { ... }` / `extend schema` | Other | `schema` / `extend` | `schema` |
+//! | `extend type T` (and `extend interface` / `input` / `enum` / `union` / `scalar`) | Type | `extend_type`, `extend_interface`, `extend_input`, `extend_enum`, `extend_union`, `extend_scalar` | the name |
+//! | `schema { ... }` / `extend schema` | Other | `schema` / `extend_schema` | `schema` |
 //! | `directive @d(...) on ...` | Other | `directive` | `d` |
 //! | each field of a type, interface or input (with or without arguments) | Variable | `field` | the field name |
 //! | each enum value | Constant | `enum_value` | the value |
 //! | `query Q`, `mutation M`, `subscription S` | Function | `query`, `mutation`, `subscription` | the operation name |
-//! | `fragment F on T` | Function | `fragment` | `F` |
+//! | `fragment F on T` (also with experimental fragment arguments, `fragment F($v: Int) on T`) | Function | `fragment` | `F` |
 //!
 //! `lang_kind` is one of the closed set [`GRAPHQL_LANG_KINDS`]. Anonymous
 //! operations (`{ ... }`, `query { ... }`) are not symbols, and selection
@@ -88,14 +88,15 @@
 //!
 //! # Caps
 //!
-//! Symbols are kept by rank, each rank in document order: declarations at
-//! levels 1 and 2 (messages, enums, services, rpcs, oneofs, the package;
-//! GraphQL types and operations) up to [`MAX_SYMBOLS`] per file, then
-//! fields and enum values at levels 1 and 2 while the file has fewer than
-//! [`MAX_SYMBOLS`], then everything deeper (the fields of a nested message)
-//! only while it has fewer than [`MAX_DEEP_SYMBOLS`]. So a file with tens
-//! of thousands of fields keeps all its messages, services and types, and
-//! no symbol is kept without the symbols around it. Declaration bodies
+//! At most [`MAX_SYMBOLS`] (20,000) symbols per file, above the largest
+//! real schemas measured (about 16,000 in googleapis' `compute.proto`):
+//! first every declaration (messages, enums, services, rpcs, oneofs,
+//! groups, extends, the package; GraphQL definitions and operations), then
+//! fields and enum values at any depth, each in document order. So a file
+//! over the cap keeps all its declarations before it drops a field, and no
+//! symbol is kept without the declarations around it. There is no
+//! separate budget for deeper levels: the fields of a nested message and
+//! the values of a nested enum count like any other. Declaration bodies
 //! nested deeper than [`MAX_DEPTH`] are not scanned. Names are cut to
 //! [`MAX_NAME_CHARS`] characters.
 use graph_core::tokenizer::TOKENIZER_VERSION;
@@ -105,7 +106,7 @@ mod core;
 mod graphql;
 mod proto;
 
-pub use crate::core::{MAX_DEEP_SYMBOLS, MAX_DEPTH, MAX_NAME_CHARS, MAX_SYMBOLS};
+pub use crate::core::{MAX_DEPTH, MAX_NAME_CHARS, MAX_SYMBOLS};
 pub use crate::graphql::GRAPHQL_TOKENIZER;
 pub use crate::proto::PROTO_TOKENIZER;
 
@@ -131,7 +132,13 @@ pub const GRAPHQL_LANG_KINDS: &[&str] = &[
     "enum",
     "union",
     "scalar",
-    "extend",
+    "extend_type",
+    "extend_interface",
+    "extend_input",
+    "extend_enum",
+    "extend_union",
+    "extend_scalar",
+    "extend_schema",
     "schema",
     "directive",
     "field",

@@ -109,7 +109,6 @@ impl Scanner<'_> {
         lang_kind: &'static str,
         first: usize,
         last: usize,
-        level: usize,
         leaf: bool,
     ) {
         let name = cap(&self.c.tok(name).text);
@@ -119,7 +118,6 @@ impl Scanner<'_> {
             lang_kind,
             first: self.c.code[first],
             last: self.c.code[last],
-            level,
             leaf,
         });
     }
@@ -184,24 +182,32 @@ impl Scanner<'_> {
                 "mutation" => "mutation",
                 _ => "subscription",
             };
-            self.push(n, SymbolKind::Function, lk, c, close, 1, false);
+            self.push(n, SymbolKind::Function, lk, c, close, false);
         }
         Some(close + 1)
     }
 
-    /// `fragment Name on Type [@dirs] { ... }`.
+    /// `fragment Name [($vars)] on Type [@dirs] { ... }` (the variables
+    /// are the experimental fragment arguments).
     fn fragment(&mut self, c: usize, hi: usize) -> Option<usize> {
-        if !self.ident(c + 1, hi) || self.at(c + 2, hi) != "on" || !self.ident(c + 3, hi) {
+        if !self.ident(c + 1, hi) {
             return None;
         }
-        let p = self.directives(c + 4, hi)?.0;
+        let mut on = c + 2;
+        if self.at(on, hi) == "(" {
+            on = self.c.close(on, hi)? + 1;
+        }
+        if self.at(on, hi) != "on" || !self.ident(on + 1, hi) {
+            return None;
+        }
+        let p = self.directives(on + 2, hi)?.0;
         if self.at(p, hi) != "{" {
             return None;
         }
         let close = self.c.close(p, hi)?;
         self.kw(c);
-        self.kw(c + 2);
-        self.push(c + 1, SymbolKind::Function, "fragment", c, close, 1, false);
+        self.kw(on);
+        self.push(c + 1, SymbolKind::Function, "fragment", c, close, false);
         Some(close + 1)
     }
 
@@ -240,12 +246,31 @@ impl Scanner<'_> {
     fn value(&self, p: usize, hi: usize) -> Option<usize> {
         match self.at(p, hi) {
             "[" | "{" => self.c.close(p, hi),
-            "-" if self.c.int(p + 1, hi) => Some(p + 1),
+            "-" if self.c.int(p + 1, hi) => Some(self.number(p + 1, hi)),
+            _ if self.c.int(p, hi) => Some(self.number(p, hi)),
             "$" if self.ident(p + 1, hi) => Some(p + 1),
             _ if self.ident(p, hi) || p < hi && self.c.tok(p).class == TokenClass::Literal => {
                 Some(p)
             }
             _ => None,
+        }
+    }
+
+    /// The last token of the number starting with the numeric literal at
+    /// `p`: the tokenizer splits an exponent's sign (`0.5e-3` is `0.5e`,
+    /// `-`, `3`), so a `+` / `-` right after a literal ending in `e` / `E`
+    /// and the digits right after it belong to the number.
+    fn number(&self, p: usize, hi: usize) -> usize {
+        let adjacent = |a: usize, b: usize| self.c.tok(a).span.end == self.c.tok(b).span.start;
+        if self.at(p, hi).ends_with(['e', 'E'])
+            && matches!(self.at(p + 1, hi), "+" | "-")
+            && self.c.int(p + 2, hi)
+            && adjacent(p, p + 1)
+            && adjacent(p + 1, p + 2)
+        {
+            p + 2
+        } else {
+            p
         }
     }
 
@@ -270,7 +295,21 @@ impl Scanner<'_> {
             return None;
         }
         let word = self.at(k, hi).to_string();
-        let lk_of = |own: &'static str| if extend { "extend" } else { own };
+        // An extension's lang_kind says what it extends.
+        let lk_of = |own: &'static str| -> &'static str {
+            if !extend {
+                return own;
+            }
+            match own {
+                "schema" => "extend_schema",
+                "scalar" => "extend_scalar",
+                "type" => "extend_type",
+                "interface" => "extend_interface",
+                "input" => "extend_input",
+                "enum" => "extend_enum",
+                _ => "extend_union",
+            }
+        };
         let (last, name, kind, lk) = match word.as_str() {
             "schema" => {
                 let (p, dirs) = self.directives(k + 1, hi)?;
@@ -318,7 +357,7 @@ impl Scanner<'_> {
                 };
                 let symbol = self.cands.len();
                 // The definition's own symbol comes first; its fields follow.
-                self.push(k + 1, SymbolKind::Type, lk_of(lk), c, last, 1, false);
+                self.push(k + 1, SymbolKind::Type, lk_of(lk), c, last, false);
                 if self.at(p, hi) == "{" {
                     let close = self.c.close(p, hi)?;
                     if word == "enum" {
@@ -366,7 +405,7 @@ impl Scanner<'_> {
             _ => return None,
         };
         self.kw(k);
-        self.push(name, kind, lk, c, last, 1, false);
+        self.push(name, kind, lk, c, last, false);
         Some(last + 1)
     }
 
@@ -428,7 +467,7 @@ impl Scanner<'_> {
             }
             let (_, dirs) = self.directives(last + 1, hi)?;
             let last = dirs.unwrap_or(last);
-            self.push(p, SymbolKind::Variable, "field", p, last, 2, true);
+            self.push(p, SymbolKind::Variable, "field", p, last, true);
             p = last + 1;
         }
         Some(())
@@ -446,7 +485,7 @@ impl Scanner<'_> {
             }
             let (_, dirs) = self.directives(p + 1, hi)?;
             let last = dirs.unwrap_or(p);
-            self.push(p, SymbolKind::Constant, "enum_value", p, last, 2, true);
+            self.push(p, SymbolKind::Constant, "enum_value", p, last, true);
             p = last + 1;
         }
         Some(())

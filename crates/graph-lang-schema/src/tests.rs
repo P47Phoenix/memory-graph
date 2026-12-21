@@ -164,14 +164,6 @@ fn check(proto: bool, src: &str, ex: &Extraction) {
     } else {
         GRAPHQL_LANG_KINDS
     };
-    let deep = depth.iter().filter(|&&d| d >= 3).count();
-    if deep > 0 {
-        assert!(
-            ex.symbols.len() <= MAX_DEEP_SYMBOLS,
-            "{} symbols",
-            ex.symbols.len()
-        );
-    }
     let mut last_start = 0;
     for (s, d) in ex.symbols.iter().zip(depth) {
         let sp = &s.span;
@@ -370,11 +362,20 @@ fn proto_statement_forms() {
     // A field whose type starts with a reserved word is a field.
     let s = proto("message M { option.Type a = 1; reserved.R b = 2; }");
     assert_eq!(names(&s), ["M", "a", "b"]);
-    // A plain option is not a field; a type named like a keyword is.
+    // A type named like a keyword is a field type: `option x = 1;` has a
+    // shape no option statement has.
     let s = proto(
-        "message M { option x = 1; message message {} message m = 2; oneof o { enum e = 3; } }",
+        "message M { option x = 1; reserved y = 2 [deprecated = true]; extensions z = 3; option deprecated = true; option (o) = 4; option q = 5 6; message message {} message m = 2; oneof o { enum e = 3; } }",
     );
-    assert_eq!(names(&s), ["M", "message", "m", "o", "e"]);
+    assert_eq!(names(&s), ["M", "x", "y", "z", "message", "m", "o", "e"]);
+    let out = ProtoExtractor.extract("message M { option deprecated = true; option x = 1; }");
+    let opts: Vec<_> = out
+        .tokens
+        .iter()
+        .filter(|t| t.text == "option")
+        .map(|t| t.class)
+        .collect();
+    assert_eq!(opts, [TokenClass::Keyword, TokenClass::Identifier]);
     // An enum value may carry options; enum options and reserved ranges
     // are skipped.
     let s = proto(
@@ -464,6 +465,19 @@ fn proto_bom_crlf_unicode_and_odd_whitespace() {
     assert_eq!(find(&s, "é").3, "string é = 1;");
     // A lone trailing `\r`, CR-only line ends.
     assert_eq!(names(&proto("message M {}\r")), ["M"]);
+    // A BOM is whitespace to the tokenizer: never part of a span or name.
+    for src in [
+        "\u{feff}message M {}",
+        "message\u{feff}M {}",
+        "message M\u{feff}{}",
+    ] {
+        let s = proto(src);
+        assert_eq!(names(&s), ["M"], "{src:?}");
+        assert!(!s[0].3.starts_with('\u{feff}'));
+    }
+    let s = gql("\u{feff}type\u{feff}T\u{feff}{ \u{feff}a: Int }");
+    assert_eq!(names(&s), ["T", "a"]);
+    assert!(s.iter().all(|x| !x.3.starts_with('\u{feff}')));
     assert_eq!(names(&proto("message M {\rint32 a = 1;\r}")), ["M", "a"]);
 }
 
@@ -490,47 +504,66 @@ fn proto_depth_limit() {
 
 #[test]
 fn proto_caps_keep_declarations() {
-    // 6,000 fields in the first message: the messages, enum, service and
-    // rpcs after it are kept, fields stop at the cap.
-    let fields: String = (0..6_000)
-        .map(|i| format!("  int32 f{i} = {};\n", i + 1))
+    // 16,000 symbols (the size of the largest real schemas): everything,
+    // nested enum values included.
+    let src: String = (0..1_000)
+        .map(|i| {
+            let fields: String = (0..9)
+                .map(|j| format!("int32 f{i}_{j} = {};", j + 1))
+                .collect();
+            format!("message M{i} {{ enum E {{ A = 0; B = 1; C = 2; D = 3; F = 4; }} {fields} }}\n")
+        })
         .collect();
-    let src = format!(
-        "message Big {{\n{fields}}}\nmessage Late {{ int32 x = 1; }}\nenum E {{ A = 0; }}\nservice S {{ rpc R(A) returns (B); }}\n"
-    );
+    let s = proto(&src);
+    assert_eq!(s.len(), 16_000);
+    assert_eq!(s.iter().filter(|x| x.2 == "enum_value").count(), 5_000);
+    // 30,000 symbols: every message is kept, then fields in document order
+    // up to MAX_SYMBOLS.
+    let src: String = (0..2_000)
+        .map(|i| {
+            let fields: String = (0..14)
+                .map(|j| format!("int32 f{i}_{j} = {};", j + 1))
+                .collect();
+            format!("message M{i} {{ {fields} }}\n")
+        })
+        .collect();
     let s = proto(&src);
     assert_eq!(s.len(), MAX_SYMBOLS);
-    for n in ["Big", "Late", "E", "S", "R"] {
+    assert_eq!(s.iter().filter(|x| x.2 == "message").count(), 2_000);
+    assert!(names(&s).contains(&"f0_0"));
+    assert!(!names(&s).contains(&"f1999_13"));
+    let fields = MAX_SYMBOLS - 2_000;
+    assert!(names(&s).contains(&format!("f{}_{}", (fields - 1) / 14, (fields - 1) % 14).as_str()));
+    // A late service and its rpcs survive a giant first message.
+    let big: String = (0..MAX_SYMBOLS + 10)
+        .map(|i| format!("int32 f{i} = {};\n", i + 1))
+        .collect();
+    let s = proto(&format!(
+        "message Big {{\n{big}}}\nmessage Late {{ int32 x = 1; }}\nservice S {{ rpc R(A) returns (B); }}\n"
+    ));
+    assert_eq!(s.len(), MAX_SYMBOLS);
+    for n in ["Big", "Late", "S", "R"] {
         find(&s, n);
     }
-    // The cap takes fields in document order.
-    assert!(names(&s).contains(&"f0"));
-    assert!(!names(&s).contains(&"f5999"));
-    // Deep fields (level 3) only below MAX_DEEP_SYMBOLS.
-    let nested: String = (0..1_500)
-        .map(|i| format!("message O{i} {{ message I {{ int32 a = 1; int32 b = 2; }} }}\n"))
+    assert!(!names(&s).contains(&"x"));
+    // Declarations alone over the cap: the first MAX_SYMBOLS.
+    let many: String = (0..MAX_SYMBOLS + 100)
+        .map(|i| format!("message M{i} {{}}\n"))
         .collect();
-    let s = proto(&nested);
-    let deep = s.iter().filter(|x| x.0 == "a" || x.0 == "b").count();
-    assert_eq!((s.len(), deep), (3_000, 0));
-    let nested: String = (0..600)
-        .map(|i| format!("message O{i} {{ message I {{ int32 a = 1; int32 b = 2; }} }}\n"))
-        .collect();
-    let s = proto(&nested);
-    let deep = s.iter().filter(|x| x.0 == "a" || x.0 == "b").count();
-    assert_eq!(
-        (s.len(), deep),
-        (MAX_DEEP_SYMBOLS, MAX_DEEP_SYMBOLS - 1_200)
-    );
-    // Deep fields come in document order.
-    assert_eq!(s.iter().position(|x| x.0 == "a"), Some(2));
-    // 6,000 messages: the first MAX_SYMBOLS.
-    let many: String = (0..6_000).map(|i| format!("message M{i} {{}}\n")).collect();
     let s = proto(&many);
     assert_eq!(s.len(), MAX_SYMBOLS);
     assert_eq!(s.last().unwrap().0, format!("M{}", MAX_SYMBOLS - 1));
+    // Declarations nested in a oneof or group come before any field.
+    let fields: String = (0..MAX_SYMBOLS)
+        .map(|i| format!("int32 f{i} = {};", i + 1))
+        .collect();
+    let s = proto(&format!(
+        "message A {{ {fields} }} message B {{ oneof o {{ int32 a = 1; }} optional group G = 2 {{ message N {{}} }} }}"
+    ));
+    for n in ["B", "o", "G", "N"] {
+        find(&s, n);
+    }
 }
-
 #[test]
 fn proto_long_names_are_capped() {
     let long = "é".repeat(MAX_NAME_CHARS + 10);
@@ -601,9 +634,9 @@ fn graphql_schema_fixture() {
             ("genre", Variable, "field"),
             ("DateTime", Type, "scalar"),
             ("cached", Other, "directive"),
-            ("Book", Type, "extend"),
+            ("Book", Type, "extend_type"),
             ("published", Variable, "field"),
-            ("schema", Other, "extend"),
+            ("schema", Other, "extend_schema"),
         ]
     );
     let q = &find(&s, "Query").3;
@@ -632,7 +665,7 @@ fn graphql_schema_fixture() {
         find(&s, "cached").3,
         "directive @cached(ttl: Int = 60) repeatable on FIELD_DEFINITION | OBJECT"
     );
-    let ext = s.iter().find(|x| x.2 == "extend" && x.0 == "Book").unwrap();
+    let ext = s.iter().find(|x| x.2 == "extend_type").unwrap();
     assert!(ext.3.starts_with("extend type Book {"));
     assert_eq!(
         s.last().unwrap().3,
@@ -701,10 +734,39 @@ fn graphql_definition_forms() {
     // Extensions of every kind; directives without parentheses.
     let s = gql("extend scalar S @a\nextend union U = X\nextend enum E { V }\nextend input In { f: Int }\nextend interface I @b @c(d: 1)\nextend type T implements I");
     assert_eq!(names(&s), ["S", "U", "E", "V", "In", "f", "I", "T"]);
-    assert!(s
+    let kinds: Vec<&str> = s
         .iter()
         .filter(|x| x.1 == SymbolKind::Type)
-        .all(|x| x.2 == "extend"));
+        .map(|x| x.2.as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "extend_scalar",
+            "extend_union",
+            "extend_enum",
+            "extend_input",
+            "extend_interface",
+            "extend_type"
+        ]
+    );
+    // Numbers with exponents (split by the tokenizer at the sign) as input,
+    // argument and variable defaults.
+    let s = gql("input I { a: Float = 0.5e-3 b: Float = -0.5e-3 c: Float = 1.5E+3 d: Float = 1e10 e: Float = -1.5 f: Int = -0 g: [Float] = [1e-3, -2E+4] }\ntype T { f(x: Float = 0.5e-3, y: Float = -1.5E+3): Int g: Int }\nquery Q($v: Float = -0.5e-3, $w: Float = 1.5E+3) { a }");
+    assert_eq!(
+        names(&s),
+        ["I", "a", "b", "c", "d", "e", "f", "g", "T", "f", "g", "Q"]
+    );
+    assert_eq!(find(&s, "b").3, "b: Float = -0.5e-3");
+    assert_eq!(find(&s, "c").3, "c: Float = 1.5E+3");
+    // A sign that does not continue a number is not taken.
+    assert!(errors(false, "input I { a: Float = 1e -3 }"));
+    assert!(errors(false, "input I { a: Float = 1e- 3 }"));
+    assert!(errors(false, "input I { a: Int = 1 -3 }"));
+    // Experimental fragment arguments.
+    let s = gql("fragment F($n: Int = 1) on T @d { a }");
+    assert_eq!(names(&s), ["F"]);
+    assert!(errors(false, "fragment F($n: Int) { a }"));
     // A union without members, a directive without arguments.
     let s = gql("union U @d\ndirective @x on QUERY\nunion V");
     assert_eq!(names(&s), ["U", "x", "V"]);
@@ -794,19 +856,29 @@ fn graphql_bom_crlf_unicode_and_odd_whitespace() {
 
 #[test]
 fn graphql_caps_keep_types() {
-    let fields: String = (0..6_000).map(|i| format!("  f{i}: Int\n")).collect();
-    let src = format!(
-        "type Big {{\n{fields}}}\ntype Late {{ x: Int }}\nenum E {{ A }}\nquery Q {{ a }}\n"
-    );
+    // 16,000 symbols: everything.
+    let src: String = (0..1_000)
+        .map(|i| {
+            let fields: String = (0..10).map(|j| format!("f{i}_{j}: Int ")).collect();
+            format!("type T{i} {{ {fields} }}\nenum E{i} {{ A B C D }}\n")
+        })
+        .collect();
     let s = gql(&src);
+    assert_eq!(s.len(), 16_000);
+    // 30,000 symbols: every type, then fields in document order.
+    let src: String = (0..2_000)
+        .map(|i| {
+            let fields: String = (0..14).map(|j| format!("f{i}_{j}: Int ")).collect();
+            format!("type T{i} {{ {fields} }}\n")
+        })
+        .collect();
+    let s = gql(&format!("{src}query Q {{ a }}\n"));
     assert_eq!(s.len(), MAX_SYMBOLS);
-    for n in ["Big", "Late", "E", "Q"] {
-        find(&s, n);
-    }
-    assert!(names(&s).contains(&"f0"));
-    assert!(!names(&s).contains(&"f5999"));
+    assert_eq!(s.iter().filter(|x| x.2 == "type").count(), 2_000);
+    find(&s, "Q");
+    assert!(names(&s).contains(&"f0_0"));
+    assert!(!names(&s).contains(&"f1999_13"));
 }
-
 #[test]
 fn graphql_long_names_are_capped() {
     let long = "a".repeat(MAX_NAME_CHARS + 10);
@@ -979,6 +1051,9 @@ fn metadata() {
         ["graphql", "graphqls", "gql"]
     );
     assert!(GraphqlExtractor.version().starts_with("graphql-scan-1+tok"));
+    // The cap is a decision (sized above the largest real schemas, about
+    // 16,000 symbols), not just a bound: changing it changes what is kept.
+    assert_eq!(MAX_SYMBOLS, 20_000);
 }
 
 #[test]
@@ -1023,11 +1098,31 @@ proptest! {
     /// GraphQL definition soup.
     #[test]
     fn graphql_soup(parts in proptest::collection::vec(
-        "(type T \\{|type é implements A & B \\{|\\}|a: Int|b\\(x: Int = 1\\): \\[T!\\]!|interface I \\{|input In \\{|enum E \\{|V|union U = A \\| B|scalar S|directive @d on FIELD|schema \\{|query: Q|extend type T|query Q \\{|mutation \\{|fragment F on T \\{|\\.\\.\\.F|@d\\(r: \"x\"\\)|\"desc\"|\"\"\"doc\"\"\"|\"\"\"|\"|#c|,|\\{|\\(|\\)|\\$v|\u{a0}|\u{3000}|\u{feff}|\u{2028}|\u{85}|é|\r|\n|\t| )",
+        "(type T \\{|type é implements A & B \\{|\\}|a: Int|b\\(x: Int = 1\\): \\[T!\\]!|interface I \\{|input In \\{|enum E \\{|V|union U = A \\| B|scalar S|directive @d on FIELD|schema \\{|query: Q|extend type T|query Q \\{|mutation \\{|fragment F on T \\{|fragment F\\(\\$a: Int = 1\\) on T \\{|extend input I \\{|c: Float = 0\\.5e-3|d: Float = -1\\.5E\\+3|= 1e|-|\\+|\\.\\.\\.F|@d\\(r: \"x\"\\)|\"desc\"|\"\"\"doc\"\"\"|\"\"\"|\"|#c|,|\\{|\\(|\\)|\\$v|\u{a0}|\u{3000}|\u{feff}|\u{2028}|\u{85}|é|\r|\n|\t| )",
         0..40,
     )) {
         let src: String = parts.concat();
         check(false, &src, &GraphqlExtractor.extract(&src));
+    }
+
+    /// Every GraphQL number form is one default value.
+    #[test]
+    fn graphql_numbers_are_values(
+        neg in proptest::bool::ANY,
+        int in "(0|[1-9][0-9]{0,5})",
+        frac in proptest::option::of("[0-9]{1,4}"),
+        exp in proptest::option::of("[eE][+-]?[0-9]{1,3}"),
+    ) {
+        let num = format!(
+            "{}{int}{}{}",
+            if neg { "-" } else { "" },
+            frac.map(|f| format!(".{f}")).unwrap_or_default(),
+            exp.unwrap_or_default()
+        );
+        let src = format!("input I {{ a: Float = {num} b: Int }}\ntype T {{ f(x: Float = {num}): Int }}\nquery Q($v: Float = {num}) {{ a }}");
+        let s = gql(&src);
+        prop_assert_eq!(names(&s), ["I", "a", "b", "T", "f", "Q"]);
+        prop_assert_eq!(&find(&s, "a").3, &format!("a: Float = {num}"));
     }
 
     /// Fixtures with random noise inserted keep exact spans.

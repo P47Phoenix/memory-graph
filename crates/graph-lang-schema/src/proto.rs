@@ -32,7 +32,7 @@ pub(crate) fn extract(src: &str) -> Extraction {
         err: false,
     };
     let hi = s.c.len();
-    s.body(0, hi, Ctx::Top, 1, 0);
+    s.body(0, hi, Ctx::Top, 0);
     let Scanner {
         cands,
         keywords,
@@ -119,7 +119,6 @@ impl Scanner<'_> {
         lang_kind: &'static str,
         first: usize,
         last: usize,
-        level: usize,
         leaf: bool,
     ) {
         self.cands.push(Cand {
@@ -128,7 +127,6 @@ impl Scanner<'_> {
             lang_kind,
             first: self.c.code[first],
             last: self.c.code[last],
-            level,
             leaf,
         });
     }
@@ -139,14 +137,14 @@ impl Scanner<'_> {
     }
 
     /// The statements of a body (or the file) in code positions `lo..hi`.
-    fn body(&mut self, lo: usize, hi: usize, ctx: Ctx, level: usize, depth: usize) {
+    fn body(&mut self, lo: usize, hi: usize, ctx: Ctx, depth: usize) {
         let mut c = lo;
         while c < hi && !self.err {
             let next = match ctx {
-                Ctx::Top => self.top(c, hi, level, depth),
-                Ctx::Message => self.message_stmt(c, hi, level, depth),
-                Ctx::Enum => self.enum_stmt(c, hi, level),
-                Ctx::Service => self.service_stmt(c, hi, level),
+                Ctx::Top => self.top(c, hi, depth),
+                Ctx::Message => self.message_stmt(c, hi, depth),
+                Ctx::Enum => self.enum_stmt(c, hi),
+                Ctx::Service => self.service_stmt(c, hi),
             };
             debug_assert!(self.err || next > c);
             c = next;
@@ -220,20 +218,19 @@ impl Scanner<'_> {
         kind: SymbolKind,
         lang_kind: &'static str,
         ctx: Ctx,
-        level: usize,
         depth: usize,
     ) -> usize {
         let Some(close) = self.c.close(open, hi) else {
             return self.fail();
         };
-        self.push(name, kind, lang_kind, c, close, level, false);
+        self.push(name, kind, lang_kind, c, close, false);
         if depth + 1 < MAX_DEPTH {
-            self.body(open + 1, close, ctx, level + 1, depth + 1);
+            self.body(open + 1, close, ctx, depth + 1);
         }
         close + 1
     }
 
-    fn top(&mut self, c: usize, hi: usize, level: usize, depth: usize) -> usize {
+    fn top(&mut self, c: usize, hi: usize, depth: usize) -> usize {
         if !self.c.ident(c, hi) {
             return if self.at(c, hi) == ";" {
                 c + 1
@@ -255,17 +252,15 @@ impl Scanner<'_> {
             "package" => match self.dotted(c + 1, hi) {
                 Some((name, e)) if self.at(e, hi) == ";" => {
                     self.kw(c);
-                    self.push(name, SymbolKind::Module, "package", c, e, level, false);
+                    self.push(name, SymbolKind::Module, "package", c, e, false);
                     e + 1
                 }
                 _ => self.fail(),
             },
             "message" | "enum" | "service" | "export" | "local" => self
-                .named_decl(c, hi, &["message", "enum", "service"], level, depth)
+                .named_decl(c, hi, &["message", "enum", "service"], depth)
                 .unwrap_or_else(|| self.fail()),
-            "extend" => self
-                .extend(c, hi, level, depth)
-                .unwrap_or_else(|| self.fail()),
+            "extend" => self.extend(c, hi, depth).unwrap_or_else(|| self.fail()),
             _ => self.fail(),
         }
     }
@@ -273,14 +268,7 @@ impl Scanner<'_> {
     /// `[export | local] message|enum|service|oneof NAME { ... }` at `c`
     /// (the edition 2024 visibility word only before `message` and
     /// `enum`), when its keyword is in `allowed`.
-    fn named_decl(
-        &mut self,
-        c: usize,
-        hi: usize,
-        allowed: &[&str],
-        level: usize,
-        depth: usize,
-    ) -> Option<usize> {
+    fn named_decl(&mut self, c: usize, hi: usize, allowed: &[&str], depth: usize) -> Option<usize> {
         let vis = matches!(self.word(c, hi), "export" | "local");
         let k = if vis { c + 1 } else { c };
         let kw = self.word(k, hi);
@@ -299,11 +287,11 @@ impl Scanner<'_> {
         }
         self.kw(k);
         let name = self.at(k + 1, hi).to_string();
-        Some(self.decl(c, open, hi, name, kind, lk, ctx, level, depth))
+        Some(self.decl(c, open, hi, name, kind, lk, ctx, depth))
     }
 
     /// `extend Type.Name { fields }`.
-    fn extend(&mut self, c: usize, hi: usize, level: usize, depth: usize) -> Option<usize> {
+    fn extend(&mut self, c: usize, hi: usize, depth: usize) -> Option<usize> {
         let (name, open) = self.dotted(c + 1, hi)?;
         if self.at(open, hi) != "{" {
             return None;
@@ -317,12 +305,11 @@ impl Scanner<'_> {
             SymbolKind::Other,
             "extend",
             Ctx::Message,
-            level,
             depth,
         ))
     }
 
-    fn message_stmt(&mut self, c: usize, hi: usize, level: usize, depth: usize) -> usize {
+    fn message_stmt(&mut self, c: usize, hi: usize, depth: usize) -> usize {
         if self.at(c, hi) == ";" {
             return c + 1;
         }
@@ -330,17 +317,18 @@ impl Scanner<'_> {
             match self.word(c, hi) {
                 "message" | "enum" | "oneof" | "export" | "local" => {
                     let allowed = &["message", "enum", "oneof"];
-                    if let Some(next) = self.named_decl(c, hi, allowed, level, depth) {
+                    if let Some(next) = self.named_decl(c, hi, allowed, depth) {
                         return next;
                     }
                 }
                 "extend" => {
-                    if let Some(next) = self.extend(c, hi, level, depth) {
+                    if let Some(next) = self.extend(c, hi, depth) {
                         return next;
                     }
                 }
                 "option" | "reserved" | "extensions"
-                    if !matches!(self.at(c + 1, hi), "=" | ".") =>
+                    if !matches!(self.at(c + 1, hi), "=" | ".")
+                        && !self.keyword_typed_field(c, hi) =>
                 {
                     let Some(end) = self.semi(c + 1, hi) else {
                         return self.fail();
@@ -350,7 +338,7 @@ impl Scanner<'_> {
                 }
                 _ => {}
             }
-            if let Some(next) = self.group(c, hi, level, depth) {
+            if let Some(next) = self.group(c, hi, depth) {
                 return next;
             }
         }
@@ -358,13 +346,24 @@ impl Scanner<'_> {
             return self.fail();
         };
         if self.at(end, hi) == ";" {
-            self.field(c, end, level);
+            self.field(c, end);
         }
         end + 1
     }
 
+    /// `option x = 1;` (also `reserved` / `extensions`) is a field whose type
+    /// is named like the keyword: no built-in message option takes an
+    /// integer (custom ones are written `option (name) = ...`), and
+    /// `reserved` / `extensions` never take `name = N`.
+    fn keyword_typed_field(&self, c: usize, hi: usize) -> bool {
+        self.c.ident(c + 1, hi)
+            && self.at(c + 2, hi) == "="
+            && self.c.int(c + 3, hi)
+            && matches!(self.at(c + 4, hi), ";" | "[")
+    }
+
     /// proto2 `[label] group Name = N [options] { fields }`.
-    fn group(&mut self, c: usize, hi: usize, level: usize, depth: usize) -> Option<usize> {
+    fn group(&mut self, c: usize, hi: usize, depth: usize) -> Option<usize> {
         let label = LABELS.contains(&self.at(c, hi));
         let g = if label { c + 1 } else { c };
         if self.at(g, hi) != "group" || !self.c.ident(g + 1, hi) || self.at(g + 2, hi) != "=" {
@@ -393,14 +392,13 @@ impl Scanner<'_> {
             SymbolKind::Variable,
             "group",
             Ctx::Message,
-            level,
             depth,
         ))
     }
 
     /// A field `[label] Type name = N [options];` (or `map<K, V> name =
     /// N;`) in `c..=end` (`end` is its `;`): a symbol when it has that shape.
-    fn field(&mut self, c: usize, end: usize, level: usize) {
+    fn field(&mut self, c: usize, end: usize) {
         let mut eq = c;
         while eq < end && self.at(eq, end) != "=" {
             match self.at(eq, end) {
@@ -420,10 +418,10 @@ impl Scanner<'_> {
             self.kw(ty);
         }
         let name = self.at(eq - 1, end).to_string();
-        self.push(name, SymbolKind::Variable, "field", c, end, level, true);
+        self.push(name, SymbolKind::Variable, "field", c, end, true);
     }
 
-    fn enum_stmt(&mut self, c: usize, hi: usize, level: usize) -> usize {
+    fn enum_stmt(&mut self, c: usize, hi: usize) -> usize {
         if self.at(c, hi) == ";" {
             return c + 1;
         }
@@ -433,15 +431,7 @@ impl Scanner<'_> {
                 return self.fail();
             };
             let name = self.at(c, hi).to_string();
-            self.push(
-                name,
-                SymbolKind::Constant,
-                "enum_value",
-                c,
-                end,
-                level,
-                true,
-            );
+            self.push(name, SymbolKind::Constant, "enum_value", c, end, true);
             return end + 1;
         }
         if matches!(w, "option" | "reserved") && self.at(c + 1, hi) != "." {
@@ -457,7 +447,7 @@ impl Scanner<'_> {
         }
     }
 
-    fn service_stmt(&mut self, c: usize, hi: usize, level: usize) -> usize {
+    fn service_stmt(&mut self, c: usize, hi: usize) -> usize {
         if self.at(c, hi) == ";" {
             return c + 1;
         }
@@ -465,7 +455,7 @@ impl Scanner<'_> {
         if w == "rpc" {
             if let Some(end) = self.rpc(c, hi) {
                 let name = self.at(c + 1, hi).to_string();
-                self.push(name, SymbolKind::Method, "rpc", c, end, level, false);
+                self.push(name, SymbolKind::Method, "rpc", c, end, false);
                 return end + 1;
             }
         }

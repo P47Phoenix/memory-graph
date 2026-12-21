@@ -4,12 +4,17 @@
 use graph_core::scan::{code_close_table, span_between};
 use graph_core::{Extraction, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
 
-/// Most symbols kept per file.
-pub const MAX_SYMBOLS: usize = 5_000;
-
-/// Symbols at level 3 and deeper are kept only while a file has fewer
-/// symbols than this.
-pub const MAX_DEEP_SYMBOLS: usize = 2_000;
+/// Most symbols kept per file. Schema files are declarations a person
+/// wrote, not data: the largest real ones measured have about 16,000
+/// symbols (googleapis' `compute/v1/compute.proto`: 16,076), and GitHub's,
+/// Saleor's and Artsy's public GraphQL schemas 10,000 to 14,000, so the cap
+/// sits above them and only bounds adversarial or generated input. There
+/// is no separate budget for deeper levels (the config and XML crates keep
+/// level 3 only below 2,000): in a schema a deeper symbol is a field of a
+/// nested message or a value of a nested enum, as useful as a top-level
+/// one, and the rank order in [`keep`] already keeps every declaration
+/// before any field.
+pub const MAX_SYMBOLS: usize = 20_000;
 
 /// Longest symbol name kept, in characters.
 pub const MAX_NAME_CHARS: usize = 256;
@@ -134,43 +139,22 @@ pub(crate) struct Cand {
     /// First and last token (indices into the tokens, not code positions).
     pub first: usize,
     pub last: usize,
-    /// 1 for a symbol inside no other symbol.
-    pub level: usize,
     /// A field or value (no body of declarations).
     pub leaf: bool,
 }
 
-impl Cand {
-    /// Declarations at levels 1 and 2 first, then fields and values at
-    /// levels 1 and 2, then everything deeper.
-    fn rank(&self) -> usize {
-        if self.level >= 3 {
-            2
-        } else if self.leaf {
-            1
-        } else {
-            0
-        }
-    }
-}
-
-/// Which candidates are kept: rank by rank ([`Cand::rank`]), each in
-/// document order, ranks 0 and 1 while fewer than [`MAX_SYMBOLS`] are kept
-/// and rank 2 while fewer than [`MAX_DEEP_SYMBOLS`]. So declarations (Protobuf
-/// messages, services and rpcs; GraphQL types and operations) survive a
-/// file with tens of thousands of fields, and a symbol is never kept
-/// without the symbols enclosing it.
+/// Which candidates are kept, at most [`MAX_SYMBOLS`]: first every
+/// declaration (Protobuf messages, enums, services, rpcs, oneofs, groups,
+/// extends, the package; GraphQL definitions and operations), then fields
+/// and enum values, each group in document order. So a file over the cap
+/// keeps all its declarations before it drops a field, and a symbol is
+/// never kept without the declarations enclosing it.
 pub(crate) fn keep(cands: &[Cand]) -> Vec<bool> {
     let mut keep = vec![false; cands.len()];
     let mut total = 0;
-    for rank in 0..3 {
-        let limit = if rank == 2 {
-            MAX_DEEP_SYMBOLS
-        } else {
-            MAX_SYMBOLS
-        };
+    for leaves in [false, true] {
         for (i, c) in cands.iter().enumerate() {
-            if c.rank() == rank && total < limit && !c.name.is_empty() {
+            if c.leaf == leaves && total < MAX_SYMBOLS && !c.name.is_empty() {
                 keep[i] = true;
                 total += 1;
             }
