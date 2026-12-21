@@ -98,8 +98,12 @@ pub struct IniExtractor;
 /// Deepest YAML / JSON key level that is a symbol (a top-level key is 1).
 pub const MAX_DEPTH: usize = 3;
 
-/// Most symbols kept per file.
-pub const MAX_SYMBOLS: usize = 5_000;
+/// Most symbols kept per file. Config files have far fewer (the largest
+/// config file in the #432 sweep, a CI workflow, had 273; the most in any
+/// file under 50 KB was 767, an npm test fixture); data files such as
+/// npm registry mocks and `package-lock.json` would otherwise add thousands
+/// of `version` / `integrity` keys each and slow indexing down.
+pub const MAX_SYMBOLS: usize = 1_000;
 
 /// Longest symbol name kept, in characters.
 pub const MAX_NAME_CHARS: usize = 256;

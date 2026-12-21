@@ -1,13 +1,15 @@
 //! INI: a line scanner. `[section]` headers, `key = value` / `key: value`
 //! entries (the first `=`, or `:` followed by a blank or the line end,
-//! splits them; a key holding `{ } ( ) $ " ' * < > ;` or a backtick is not
-//! one, so code and other config syntax in a non-INI `.cfg` give no
-//! symbols), full-line `;` and `#`
+//! splits them; a key is one or two words without `{ } ( ) [ ] $ " ' * < >
+//! ; & / :`, a backtick or a tab, and a header has nothing but a comment
+//! after its `]`, so code and other config syntax in a non-INI `.cfg`, such
+//! as HAProxy directives or OpenOCD Tcl, give no symbols), full-line `;` and `#`
 //! comments (one Comment token each; a `;` or `#` after a value is part of
 //! the value, as in Python's `configparser`). A line indented further than
 //! the key before it continues that key's value (`setup.cfg`'s
 //! `install_requires =` lists), so it is part of the key's span and never a
-//! key itself; keys indented under a header (git-config style) are keys.
+//! key itself; keys indented under a header (git-config style) are keys,
+//! but an indented line before the first header is not.
 //! Lines that are neither are tokens only. Each line is tokenized on its
 //! own.
 use crate::{line_end, trim_cr, Out, PLAIN_TOKENIZER as PLAIN};
@@ -19,6 +21,7 @@ pub(crate) fn extract(src: &str) -> Extraction {
     let mut section: Option<usize> = None;
     // The open key: (symbol slot, indentation in bytes).
     let mut key: Option<(Option<usize>, usize)> = None;
+    let mut seen_header = false;
     let mut ls = if src.starts_with('\u{feff}') { 3 } else { 0 };
     while ls < b.len() {
         let nl = line_end(b, ls);
@@ -55,7 +58,17 @@ pub(crate) fn extract(src: &str) -> Extraction {
             .then(|| b[c + 1..le].iter().position(|&x| x == b']'))
             .flatten()
             .map(|r| c + 1 + r);
-        if let Some(r) = close.filter(|&r| r > c + 1) {
+        let header = close.filter(|&r| {
+            r > c + 1 && !b[c + 1..r].contains(&b'[') && {
+                let mut q = r + 1;
+                while q < le && (b[q] == b' ' || b[q] == b'\t') {
+                    q += 1;
+                }
+                q == le || b[q] == b';' || b[q] == b'#'
+            }
+        });
+        if let Some(r) = header {
+            seen_header = true;
             out.close(section);
             let first = out.tokens.len();
             out.chunk(c, r + 1, PLAIN);
@@ -64,7 +77,10 @@ pub(crate) fn extract(src: &str) -> Extraction {
         } else {
             let first = out.tokens.len();
             out.chunk(c, le, PLAIN);
-            if let Some(s) = separator(b, c, le).filter(|&s| plain_key(&b[c..s])) {
+            // An indented line before any header is not a key: the indented
+            // directives of HAProxy and similar `.cfg` files.
+            let may_key = indent == 0 || seen_header;
+            if let Some(s) = separator(b, c, le).filter(|&s| may_key && plain_key(&b[c..s])) {
                 let slot = out.open(&src[c..s], SymbolKind::Variable, "key", first);
                 key = Some((slot, indent));
             }
@@ -87,15 +103,43 @@ fn separator(b: &[u8], c: usize, le: usize) -> Option<usize> {
     })
 }
 
-/// Whether the text before a separator looks like an INI key: not empty,
-/// and none of the characters that mark code or other config syntax
-/// (`if { $x == 1 }` in a Tcl `.cfg`, `bind *:80` in HAProxy).
+/// Whether the text before a separator looks like an INI key: one or two
+/// words (spaces and tabs around it trimmed), none of them holding the
+/// characters that mark code or other config syntax (`if { $x == 1 }` and
+/// `[info exists X] &&` in a Tcl `.cfg`, `bind *:80` or `server s1
+/// 127.0.0.1` in HAProxy), and no tab inside.
 fn plain_key(key: &[u8]) -> bool {
-    key.iter().any(|c| !c.is_ascii_whitespace())
+    let mut a = 0;
+    let mut e = key.len();
+    while a < e && (key[a] == b' ' || key[a] == b'\t') {
+        a += 1;
+    }
+    while e > a && (key[e - 1] == b' ' || key[e - 1] == b'\t') {
+        e -= 1;
+    }
+    let key = &key[a..e];
+    let words = key.split(|&c| c == b' ').filter(|w| !w.is_empty()).count();
+    (1..=2).contains(&words)
         && !key.iter().any(|c| {
             matches!(
                 c,
-                b'{' | b'}' | b'(' | b')' | b'$' | b'"' | b'\'' | b'*' | b'<' | b'>' | b';' | b'`'
+                b'{' | b'}'
+                    | b'('
+                    | b')'
+                    | b'['
+                    | b']'
+                    | b'$'
+                    | b'"'
+                    | b'\''
+                    | b'*'
+                    | b'<'
+                    | b'>'
+                    | b';'
+                    | b'&'
+                    | b'/'
+                    | b':'
+                    | b'`'
+                    | b'\t'
             )
         })
 }

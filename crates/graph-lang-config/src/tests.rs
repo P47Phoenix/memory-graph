@@ -462,6 +462,18 @@ fn json_errors_give_tokens_only() {
     }
 }
 
+/// A string ending in an escaped quote is unterminated (mutation test of
+/// `closed`).
+#[test]
+fn json_escaped_closing_quote_is_an_error() {
+    let src = "{\"a\": 1}\n\"x\\\"";
+    let out = JsonExtractor.extract(src);
+    check(src, &out);
+    assert!(out.has_errors);
+    assert!(out.symbols.is_empty());
+    assert!(!JsonExtractor.extract("{\"a\": \"x\\\\\"}").has_errors);
+}
+
 #[test]
 fn json5_bare_keys_and_single_quotes() {
     let src = "// c\n{name: 'x', 'quoted': {inner: 1,}, list: [1, 2,],}\n";
@@ -539,6 +551,17 @@ fn toml_pyproject_fixture() {
             "quoted key"
         ]
     );
+}
+
+/// An escaped quote inside `"""` does not close it (mutation test of
+/// `multi_line_end`).
+#[test]
+fn toml_multi_line_string_escapes() {
+    let src = "k = \"\"\"x\\\"\"\"\ny = 1\n\"\"\"\n";
+    let out = TomlExtractor.extract(src);
+    check(src, &out);
+    assert!(!out.has_errors);
+    assert_eq!(names(&syms(&TomlExtractor, src)), ["k"]);
 }
 
 #[test]
@@ -624,6 +647,37 @@ fn ini_non_ini_cfg_shapes() {
     // Still keys: `key:value` with a blank, and a trailing `:`.
     let s = syms(&IniExtractor, "a: 1\nb:\nc:d\nurl = http://x:80\n");
     assert_eq!(names(&s), ["a", "b", "url"]);
+}
+
+/// QA of #432 on haproxy and openocd: indented directives before any
+/// header, `[cmd ...] code` lines and multi-word or code-like keys are not
+/// symbols; git-style indented keys under a header still are.
+#[test]
+fn ini_haproxy_and_tcl_cfg_give_no_symbols() {
+    let haproxy = "listen p\n    bind :8000\n    server s1 127.0.0.1:8001 weight=10\n    \
+                   capture cookie toto len=10\n    http-request add-header\tX-request mode=1\n    \
+                   redirect location / code 302 clear-cookie SEEN=\n    tcp-check connect addr 0.0.0.1 port=1\n";
+    assert!(syms(&IniExtractor, haproxy).is_empty());
+    let tcl = "[target current] configure -event x {\n  if {[info exists A]\n    && [info exists B] } { set y = 1 }\n}\n\
+               [info exists CORELIST_S1] = 1\n[[target current] cget -x]\n";
+    assert!(
+        syms(&IniExtractor, tcl).is_empty(),
+        "{:?}",
+        syms(&IniExtractor, tcl)
+    );
+    // Legitimate shapes survive.
+    let git = "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://example.org/r.git\n";
+    assert_eq!(
+        names(&syms(&IniExtractor, git)),
+        ["core", "bare", "remote \"origin\"", "url"]
+    );
+    let s = syms(
+        &IniExtractor,
+        "[a] ; c\nSome Key = 1\nthree word key = 2\nk\t= tab before\n",
+    );
+    assert_eq!(names(&s), ["a", "Some Key", "k"]);
+    // A header followed by code is not a header.
+    assert!(syms(&IniExtractor, "[x] y\n").is_empty());
 }
 
 #[test]
