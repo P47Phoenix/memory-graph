@@ -433,11 +433,17 @@ impl Scanner<'_> {
                 }
                 if self.new_line(k)
                     && self.tok(k).span.start_col <= col
-                    && !(block && !opened && (t == "{" || self.continues_header(k, hi)))
+                    && !(block && !opened && (t == "{" || self.continues_header(kw, k, hi)))
                 {
                     break;
                 }
-                if matches!(t, "{" | "=") {
+                // An assignment `=`, not part of `==`, `!=`, `<=` or `>=`
+                // (`where Failure == Never`).
+                let assign = t == "="
+                    && !(self.adjacent(k - 1, k)
+                        && matches!(self.text(k - 1), "=" | "!" | "<" | ">"))
+                    && !(k + 1 < hi && self.adjacent(k, k + 1) && self.text(k + 1) == "=");
+                if t == "{" || assign {
                     body = block && t == "{" && !opened;
                     opened = true;
                 }
@@ -464,9 +470,9 @@ impl Scanner<'_> {
     /// function whose body has not opened yet: it starts with `:`,
     /// `where`, `,`, `>` or `->`, the line before ends with `,`, `:`, `&`,
     /// `->` or `where`, or it is a primary constructor (`@Inject internal
-    /// constructor(`). Any other line ends the declaration, so a class or
+    /// constructor(`) after a `class` header. Any other line ends the declaration, so a class or
     /// function without a body never swallows the next one.
-    fn continues_header(&self, k: usize, hi: usize) -> bool {
+    fn continues_header(&self, kw: usize, k: usize, hi: usize) -> bool {
         let arrow = |a: usize| {
             a > 0 && self.text(a) == ">" && self.text(a - 1) == "-" && self.adjacent(a - 1, a)
         };
@@ -477,6 +483,11 @@ impl Scanner<'_> {
             || (self.text(k) == "-" && k + 1 < hi && arrow(k + 1))
         {
             return true;
+        }
+        // Only a class has a primary constructor: after a function or a
+        // secondary constructor, a `constructor` line is the next one.
+        if self.text(kw) != "class" {
+            return false;
         }
         let mut j = k;
         while j < hi {

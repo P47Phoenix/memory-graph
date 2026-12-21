@@ -593,6 +593,10 @@ fn header_continues_on_the_declaration_column() {
         find(&s, "f").3,
         "fun <T> f(t: T)\nwhere T : Any {\n    t\n}"
     );
+    // Consecutive secondary constructors stay separate.
+    let s = syms("class P(val a: Int) {\n    constructor() : this(0)\n    constructor(s: String) : this(s.length)\n}");
+    assert_eq!(names(&s), ["P", "a", "P", "P"]);
+    assert_eq!(s[2].3, "constructor() : this(0)");
     // Declarations without a body end at their line.
     let s = syms("interface I {\n    fun a()\n    fun b(): Int\n    val c: Int\n}\nabstract class E\nclass F\nexpect fun g()\nval z = 1");
     assert_eq!(names(&s), ["I", "a", "b", "c", "E", "F", "g", "z"]);

@@ -499,7 +499,13 @@ impl Scanner<'_> {
                 {
                     break;
                 }
-                if matches!(t, "{" | "=") {
+                // An assignment `=`, not part of `==`, `!=`, `<=` or `>=`
+                // (`where Failure == Never`).
+                let assign = t == "="
+                    && !(self.adjacent(k - 1, k)
+                        && matches!(self.text(k - 1), "=" | "!" | "<" | ">"))
+                    && !(k + 1 < hi && self.adjacent(k, k + 1) && self.text(k + 1) == "=");
+                if t == "{" || assign {
                     body = block && t == "{" && !opened;
                     opened = true;
                 }

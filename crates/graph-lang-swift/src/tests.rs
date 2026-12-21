@@ -476,6 +476,9 @@ fn header_continues_on_the_declaration_column() {
         ("extension A\nwhere B: C,\nD: E {\n  func f() {}\n}", &["A", "f"]),
         ("struct G<\nT: P\n> {\n  var y: Int\n}", &["G", "y"]),
         ("class H: P &\nQ {\n  func m() {}\n}", &["H", "m"]),
+        // `==` in a `where` clause is no assignment: the Allman body opens.
+        ("extension Container\nwhere\n  Self: ~Copyable,\n  BorrowingIterator == ContainerIterator<Self>\n{\n  func n() {}\n}", &["Container", "n"]),
+        ("public protocol Container<Element>:\n  Iterable, ~Copyable\n  where Element: ~Copyable, Failure == Never\n{\n  associatedtype E\n}", &["Container", "E"]),
     ] {
         let s = syms(src);
         assert_eq!(names(&s), want, "{src}");
