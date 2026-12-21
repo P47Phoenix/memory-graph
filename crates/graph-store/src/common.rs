@@ -1241,6 +1241,68 @@ mod tests {
         }
     }
 
+    /// Language `vboom`: panics on every source.
+    struct Boom;
+    impl Extractor for Boom {
+        fn language(&self) -> &str {
+            "vboom"
+        }
+        fn extract(&self, _: &str) -> Extraction {
+            panic!("testing: extractor panic")
+        }
+    }
+
+    /// Issue #443: only the extractor call is contained. An extractor's
+    /// panic is its file's refusal; a panic elsewhere in `prepare_file`
+    /// (here the fingerprint pre-check, which reads the store) propagates.
+    #[test]
+    fn only_an_extractor_panic_is_contained() {
+        let mut r = Registry::default();
+        r.register(Box::new(Boom));
+        let f = BatchFile {
+            path: "a.x",
+            bytes: b"text",
+            language: Some("vboom"),
+            ..Default::default()
+        };
+        let opts = IndexOptions::default();
+        let p = prepare_file(&r, "o", "r", &f, &opts, |_, _, _| Ok(false)).unwrap();
+        let Prepared::Rejected(e) = p.work else {
+            panic!("not refused");
+        };
+        assert_eq!(
+            crate::extractor_panic_reason(&e),
+            Some("extractor panicked: testing: extractor panic")
+        );
+        assert_eq!(
+            e.to_string(),
+            "rejected: `a.x`: extractor panicked: testing: extractor panic"
+        );
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prepare_file(&r, "o", "r", &f, &opts, |_, _, _| {
+                panic!("testing: store panic")
+            })
+        }));
+        let p = caught.err().expect("a store-side panic propagates");
+        assert_eq!(crate::panic_message(&*p), "testing: store panic");
+    }
+
+    #[test]
+    fn extractor_panic_reasons_are_recognised_only_in_their_shape() {
+        let e = crate::extractor_panic_refusal("a/b`: c.x", "boom: x");
+        assert_eq!(
+            crate::extractor_panic_reason(&e),
+            Some("extractor panicked: boom: x")
+        );
+        for other in [
+            StoreError::Rejected("extractor panicked: x".into()),
+            StoreError::InvalidSpan("`a`: extractor panicked: x".into()),
+            StoreError::Storage("`a`: extractor panicked: x".into()),
+        ] {
+            assert_eq!(crate::extractor_panic_reason(&other), None, "{other:?}");
+        }
+    }
+
     #[test]
     fn fallback_and_rust_versions_are_distinct() {
         let mut r = Registry::default();
