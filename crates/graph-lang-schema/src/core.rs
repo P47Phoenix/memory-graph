@@ -154,7 +154,7 @@ pub(crate) fn keep(cands: &[Cand]) -> Vec<bool> {
     let mut total = 0;
     for leaves in [false, true] {
         for (i, c) in cands.iter().enumerate() {
-            if c.leaf == leaves && total < MAX_SYMBOLS && !c.name.is_empty() {
+            if c.leaf == leaves && total < MAX_SYMBOLS {
                 keep[i] = true;
                 total += 1;
             }

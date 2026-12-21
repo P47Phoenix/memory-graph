@@ -95,7 +95,8 @@
 //! fields and enum values at any depth, each in document order. So a file
 //! over the cap keeps all its declarations before it drops a field, and no
 //! symbol is kept without the declarations around it. There is no
-//! separate budget for deeper levels: the fields of a nested message and
+//! separate budget for deeper levels: the fields of a nested message, the
+//! members of a oneof and
 //! the values of a nested enum count like any other. Declaration bodies
 //! nested deeper than [`MAX_DEPTH`] are not scanned. Names are cut to
 //! [`MAX_NAME_CHARS`] characters.

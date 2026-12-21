@@ -428,13 +428,9 @@ impl Scanner<'_> {
         last
     }
 
-    /// `query: Query` entries of a `schema { ... }` body in `lo..hi`.
+    /// `query: Query` entries of a `schema { ... }` body in `lo..hi` (the spec has no descriptions there).
     fn schema_body(&self, mut p: usize, hi: usize) -> Option<()> {
         while p < hi {
-            if self.c.string(p, hi) {
-                p += 1;
-                continue;
-            }
             if !self.ident(p, hi) || self.at(p + 1, hi) != ":" || !self.ident(p + 2, hi) {
                 return None;
             }

@@ -362,6 +362,23 @@ fn proto_statement_forms() {
     // A field whose type starts with a reserved word is a field.
     let s = proto("message M { option.Type a = 1; reserved.R b = 2; }");
     assert_eq!(names(&s), ["M", "a", "b"]);
+    // `repeated message x` is a field whose type is named `message`.
+    let s = proto("message M { message message {} repeated message x = 1; optional enum y = 2; }");
+    assert_eq!(
+        s.iter()
+            .map(|x| (x.0.as_str(), x.2.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("M", "message"),
+            ("message", "message"),
+            ("x", "field"),
+            ("y", "field")
+        ]
+    );
+    // A `;` in a single-quoted option value inside `[...]` does not end
+    // the statement.
+    let s = proto("enum E { A = 0 [(o) = 'a;b']; B = 1; }");
+    assert_eq!(names(&s), ["E", "A", "B"]);
     // A type named like a keyword is a field type: `option x = 1;` has a
     // shape no option statement has.
     let s = proto(
@@ -553,6 +570,41 @@ fn proto_caps_keep_declarations() {
     let s = proto(&many);
     assert_eq!(s.len(), MAX_SYMBOLS);
     assert_eq!(s.last().unwrap().0, format!("M{}", MAX_SYMBOLS - 1));
+    // Fields in document order whatever their depth: a nested message's
+    // declaration is kept, its field after a big message's fields is not.
+    let fields: String = (0..MAX_SYMBOLS)
+        .map(|i| format!("int32 f{i} = {};", i + 1))
+        .collect();
+    let s = proto(&format!(
+        "message A {{ {fields} }} message B {{ message C {{ int32 deep = 1; }} }}"
+    ));
+    for n in ["A", "B", "C", "f0"] {
+        find(&s, n);
+    }
+    assert!(!names(&s).contains(&"deep"));
+    let s = proto(&format!(
+        "message B {{ message C {{ int32 deep = 1; }} }} message A {{ {fields} }}"
+    ));
+    find(&s, "deep");
+    assert!(!names(&s).contains(&format!("f{}", MAX_SYMBOLS - 1).as_str()));
+    // Enum values are values, not declarations: a late message survives.
+    let values: String = (0..MAX_SYMBOLS + 10)
+        .map(|i| format!("V{i} = {i};"))
+        .collect();
+    let s = proto(&format!("enum E {{ {values} }} message Late {{}}"));
+    assert_eq!(s.len(), MAX_SYMBOLS);
+    find(&s, "Late");
+    // A oneof member is a field of its message, not a deeper symbol: in a
+    // file with many symbols it is kept like the plain field next to it.
+    let many: String = (0..3_000)
+        .map(|i| format!("message M{i} {{ int32 a = 1; }}\n"))
+        .collect();
+    let s = proto(&format!(
+        "{many}message Small {{ int32 plain = 1; oneof choice {{ int32 opt_a = 2; }} }}"
+    ));
+    for n in ["plain", "choice", "opt_a"] {
+        find(&s, n);
+    }
     // Declarations nested in a oneof or group come before any field.
     let fields: String = (0..MAX_SYMBOLS)
         .map(|i| format!("int32 f{i} = {};", i + 1))
@@ -806,6 +858,8 @@ fn graphql_errors_give_tokens_only() {
         "extend directive @d on QUERY",
         "extend schema",
         "schema { query }",
+        // The spec has no description before a root operation type.
+        "schema { \"d\" query: Q }",
         "query Q",
         "fragment F { a }",
         "fragment F on { a }",
@@ -878,6 +932,11 @@ fn graphql_caps_keep_types() {
     find(&s, "Q");
     assert!(names(&s).contains(&"f0_0"));
     assert!(!names(&s).contains(&"f1999_13"));
+    // Enum values over the cap: a late type survives.
+    let values: String = (0..MAX_SYMBOLS + 10).map(|i| format!("V{i} ")).collect();
+    let s = gql(&format!("enum E {{ {values} }} type Late {{ a: Int }}"));
+    assert_eq!(s.len(), MAX_SYMBOLS);
+    find(&s, "Late");
 }
 #[test]
 fn graphql_long_names_are_capped() {
