@@ -18,6 +18,8 @@ const MODIFIERS: &[&str] = &["export", "override", "private", "unexport"];
 struct Rule {
     slots: Vec<Option<usize>>,
     last: Option<usize>,
+    /// Conditional nesting depth where the rule started.
+    depth: usize,
 }
 
 impl Rule {
@@ -33,6 +35,8 @@ pub(crate) fn extract(src: &str) -> Extraction {
     let mut out = Out::new(src);
     let mut prefix = b'\t';
     let mut rule: Option<Rule> = None;
+    // Depth of `ifeq` / `ifdef` / ... nesting.
+    let mut cond = 0usize;
     // An open `define`: (symbol, nesting depth).
     let mut define: Option<(Option<usize>, usize)> = None;
     // A BOM is not part of the first line's text (nor a column).
@@ -142,14 +146,28 @@ pub(crate) fn extract(src: &str) -> Extraction {
         }
         if CONDITIONALS.contains(&word) {
             // Conditionals neither nest symbols nor end a rule.
+            match word {
+                "else" => {}
+                "endif" => cond = cond.saturating_sub(1),
+                _ => cond += 1,
+            }
             continue;
-        }
-        // Anything else ends the open rule.
-        if let Some(r) = rule.take() {
-            r.close(&mut out);
         }
         let mut cursor = first;
         let body = skip_modifiers(b, ca, ce);
+        // Another rule ends the open rule; so does any other line, unless it
+        // sits in a conditional opened inside the rule (its recipe may go
+        // on after the `endif`).
+        let starts_rule = !tab_led
+            && body == ca
+            && matches!(find_op(b, &code, body), Some(Op::Colon(c)) if !target_specific(b, &code, c));
+        if let Some(r) = rule.take() {
+            if starts_rule || cond <= r.depth {
+                r.close(&mut out);
+            } else {
+                rule = Some(r);
+            }
+        }
         let w = first_word(b, body, ce);
         match &src[w.0..w.1] {
             "define" => {
@@ -224,6 +242,7 @@ pub(crate) fn extract(src: &str) -> Extraction {
                 rule = Some(Rule {
                     slots,
                     last: range.map(|r| r.1),
+                    depth: cond,
                 });
             }
             _ => {}
@@ -375,6 +394,15 @@ fn find_op(b: &[u8], code: &[(usize, usize)], from: usize) -> Option<Op> {
                     return Some(Op::Assign(s));
                 }
                 b':' => {
+                    // A drive letter (`C:\x`, `C:/x`) is part of a word.
+                    let drive = i > a
+                        && b[i - 1].is_ascii_alphabetic()
+                        && (i - 1 == a || matches!(b[i - 2], b' ' | b'\t'))
+                        && matches!(b.get(i + 1), Some(b'\\' | b'/'));
+                    if drive {
+                        i += 1;
+                        continue;
+                    }
                     let mut k = i;
                     while k < e && b[k] == b':' && k - i < 3 {
                         k += 1;

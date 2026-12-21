@@ -33,8 +33,9 @@ These `graph-core` items are the stable surface for extractors:
   extractors claim the same extension or language, the one registered last
   wins. Files whose extension nobody claims use well-known file names
   (`Makefile` and `GNUmakefile` are `make`; `Dockerfile`, `Containerfile`, and
-  `Dockerfile.<x>` / `Containerfile.<x>` when `x` is not in the built-in
-  table, are `dockerfile`), then the built-in table, then the `#!` line; a
+  `Dockerfile.<x>` / `Containerfile.<x>` when `x` is neither in the built-in
+  table nor `dockerignore` or a documentation, data or script extension, see
+  [the languages guide](guide/languages.md), are `dockerfile`), then the built-in table, then the `#!` line; a
   claim beats all three. A file detected by name goes to the extractor whose
   `language()` is that name, so an extractor for `make` gets `Makefile`s
   without claiming anything. An extension is what follows the file name's last dot, so a dotted

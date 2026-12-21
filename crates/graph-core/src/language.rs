@@ -35,8 +35,10 @@ fn builtin_language(ext: &str) -> Option<&'static str> {
 
 /// Language of a well-known file name (any case): `Makefile`, `GNUmakefile`,
 /// `Dockerfile`, `Containerfile`, and a Dockerfile or Containerfile with a
-/// suffix (`Dockerfile.dev`, `Containerfile.prod`) when that suffix is not
-/// an extension of the built-in table (`Dockerfile.rb` stays Ruby).
+/// suffix (`Dockerfile.dev`, `Containerfile.prod`) when that suffix is
+/// neither an extension of the built-in table (`Dockerfile.rb` stays Ruby)
+/// nor in [`NOT_DOCKERFILE_SUFFIXES`] (`Dockerfile.dockerignore`,
+/// `Dockerfile.md`, `Dockerfile.ps1` keep their extension as language).
 fn well_known_name(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
@@ -48,9 +50,45 @@ fn well_known_name(name: &str) -> Option<&'static str> {
     let ext = extension(&lower).unwrap_or_default();
     (matches!(base, "dockerfile" | "containerfile")
         && !ext.is_empty()
-        && builtin_language(&ext).is_none())
+        && builtin_language(&ext).is_none()
+        && !NOT_DOCKERFILE_SUFFIXES.contains(&ext.as_str()))
     .then_some("dockerfile")
 }
+
+/// Final suffixes that keep `Dockerfile.<x>` / `Containerfile.<x>` out of
+/// `dockerfile`: BuildKit's per-Dockerfile ignore file, and documentation,
+/// data, script and markup formats a file next to a Dockerfile is often
+/// written in. Other suffixes (`.dev`, `.prod`, `.txt`, `.bak`, `.orig`,
+/// `.j2`, `.erb`, `.tmpl`, `.in`, ...) are taken as Dockerfile variants.
+const NOT_DOCKERFILE_SUFFIXES: &[&str] = &[
+    "dockerignore",
+    "md",
+    "markdown",
+    "mdx",
+    "rst",
+    "adoc",
+    "asciidoc",
+    "html",
+    "htm",
+    "json",
+    "jsonc",
+    "json5",
+    "yaml",
+    "toml",
+    "ini",
+    "cfg",
+    "xml",
+    "ps1",
+    "psm1",
+    "bat",
+    "cmd",
+    "patch",
+    "diff",
+    "sig",
+    "asc",
+    "sha256",
+    "lock",
+];
 
 /// Detect a language from the path and, when the path is inconclusive, the
 /// content (a `#!` interpreter line). Never needs to be told the language.
@@ -199,6 +237,23 @@ mod tests {
         // A suffix the built-in table knows keeps its language; no suffix,
         // or another base name, changes nothing.
         assert_eq!(d("Dockerfile.rb", ""), "ruby");
+        // BuildKit ignore files and documentation, data and script formats
+        // keep their extension as language, whatever extractors are built.
+        assert_eq!(d("Dockerfile.dockerignore", ""), "dockerignore");
+        assert_eq!(d("app/Containerfile.dockerignore", ""), "dockerignore");
+        assert_eq!(d("Dockerfile.md", ""), "md");
+        assert_eq!(d("Dockerfile.ps1", ""), "ps1");
+        assert_eq!(d("Dockerfile.json", ""), "json");
+        for p in [
+            "Dockerfile.txt",
+            "Dockerfile.bak",
+            "Dockerfile.orig",
+            "Dockerfile.erb",
+            "Dockerfile.tmpl",
+            "Dockerfile.in",
+        ] {
+            assert_eq!(d(p, ""), "dockerfile", "{p}");
+        }
         assert_eq!(d("Dockerfile.sh", ""), "shell");
         assert_eq!(d("Dockerfile.", ""), "unknown");
         assert_eq!(d("Dockerfiles.dev", ""), "dev");
@@ -268,15 +323,17 @@ mod tests {
         }
     }
 
-    /// The names #435 moves to `dockerfile`: exactly `Containerfile`, and
-    /// `Dockerfile.<x>` / `Containerfile.<x>` with `x` not in the table.
+    /// The names #435 moves to `dockerfile`, written out independently of
+    /// the implementation for the suffixes the proptest generates: exactly
+    /// `Containerfile`, and `Dockerfile.<x>` / `Containerfile.<x>` whose last
+    /// suffix is one of these.
     fn moved(path: &str) -> bool {
+        const MOVED: &[&str] = &["dev", "prod", "j2", "txt", "bak", "in", "zz"];
         let lower = file_name(path).to_ascii_lowercase();
-        let ext = extension(path).unwrap_or_default();
+        let last = lower.rsplit('.').next().unwrap_or("");
         lower == "containerfile"
             || ((lower.starts_with("dockerfile.") || lower.starts_with("containerfile."))
-                && !ext.is_empty()
-                && builtin_language(&ext).is_none())
+                && MOVED.contains(&last))
     }
 
     proptest::proptest! {
@@ -285,7 +342,7 @@ mod tests {
         fn detection_unchanged_outside_the_moved_names(
             dir in "([a-zA-Z.]{0,4}[/\\\\]){0,2}",
             base in "(Dockerfile|dockerfile|Containerfile|CONTAINERFILE|Makefile|GNUmakefile|Dockerfiles|x|a\\.b|)",
-            suffix in "(\\.(rs|py|sh|rb|go|dev|prod|j2|txt|yml|c|h|)){0,2}[a-zé]{0,2}",
+            suffix in "(\\.(rs|py|sh|rb|go|dev|prod|j2|txt|yml|c|h|md|ps1|dockerignore|json|bak|in|zz|RS|Dev)){0,2}",
             src in "(#!/usr/bin/env (python3|node|bash)\n)?[a-z ]{0,6}",
         ) {
             let path = format!("{dir}{base}{suffix}");

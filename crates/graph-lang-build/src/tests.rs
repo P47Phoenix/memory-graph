@@ -261,6 +261,18 @@ fn dockerfile_heredocs() {
     // Only RUN, COPY and ADD take heredocs.
     let s = docker("FROM a\nENV E=<<EOF\nARG Z\n");
     assert_eq!(names(&s), ["a", "E", "Z"]);
+    // `<<` inside a quoted word, after other text, or in arithmetic opens
+    // nothing: later stages and ENVs are kept (BuildKit's rule).
+    let s = docker("FROM a\nRUN echo \"not a heredoc <<EOF here\"\nFROM build\nARG AFTER=1\n");
+    assert_eq!(names(&s), ["a", "build", "AFTER"]);
+    let s = docker("FROM a\nRUN echo \"$((1<<SHIFT))\" $((1<<2)) a<<b '<<X'\nENV E1=1\nENV E2=2\n");
+    assert_eq!(names(&s), ["a", "E1", "E2"]);
+    // A file-descriptor prefix and quoted delimiters still open heredocs.
+    let s = docker("FROM a\nRUN 3<<-'A' <<B cat\n\tA\nENV NO=1\nB\nENV YES=1\n");
+    assert_eq!(names(&s), ["a", "YES"]);
+    // ONBUILD's instruction takes heredocs too; its body is not scanned.
+    let s = docker("FROM a\nONBUILD RUN <<OB\nENV inonbuild=1\nOB\nENV after=1\n");
+    assert_eq!(names(&s), ["a", "after"]);
     // Unterminated: the body runs to the end.
     let s = docker("FROM a\nRUN <<EOF\nARG Z\n");
     assert_eq!(names(&s), ["a"]);
@@ -390,6 +402,9 @@ fn makefile_rules_and_targets() {
     assert_eq!(names(&s), [".c.o"]);
     // Target-specific variables are not rules.
     assert!(make("t: CFLAGS += -g\nt: export V := 1\n").is_empty());
+    // A drive letter is part of the target.
+    let s = make("C:\\out\\app.exe: main.c\n\tcl main.c\nD:/x/y: z\n");
+    assert_eq!(names(&s), ["C:\\out\\app.exe", "D:/x/y"]);
     // `$(...)` hides colons and equals.
     let s = make("$(call f,a:b) x: y\n${D}/out: in\n");
     assert_eq!(names(&s), ["$(call f,a:b)", "x", "${D}/out"]);
@@ -408,6 +423,22 @@ fn makefile_recipe_context() {
         find(&s, "all").3,
         "all:\n\techo 1\n\n# note\nifdef X\n\techo 2\nendif\n\techo 3"
     );
+    // A non-recipe line in a conditional opened inside the rule does not end
+    // it: the tab-led lines after `endif` are still its recipe.
+    let src = "all:\n\techo 1\nifdef X\nV = 1\nendif\n\tFOO=bar cmd\nw = 2\n";
+    let s = make(src);
+    assert_eq!(names(&s), ["all", "V", "w"]);
+    assert_eq!(
+        find(&s, "all").3,
+        "all:\n\techo 1\nifdef X\nV = 1\nendif\n\tFOO=bar cmd"
+    );
+    // A new rule in the conditional does end it.
+    let s = make("a:\n\techo\nifdef X\nb:\nendif\n\tFOO=1\n");
+    assert_eq!(names(&s), ["a", "b"]);
+    assert_eq!(find(&s, "a").3, "a:\n\techo");
+    // A line at the rule's own depth ends it, as before.
+    let s = make("ifdef X\na:\n\techo\nV = 1\n\tW = 2\nendif\n");
+    assert_eq!(names(&s), ["a", "V", "W"]);
     // A recipe line continued with `\`, even onto a line without a tab.
     let s = make("all:\n\techo 1 \\\nx: y\nz = 1\n");
     assert_eq!(names(&s), ["all", "z"]);

@@ -2,7 +2,7 @@
 //!
 //! | Extractor | language | files |
 //! |---|---|---|
-//! | [`DockerfileExtractor`] | `dockerfile` | `Dockerfile`, `Containerfile`, `Dockerfile.<x>` / `Containerfile.<x>` (`x` not in the built-in extension table), extensions `dockerfile`, `containerfile` |
+//! | [`DockerfileExtractor`] | `dockerfile` | `Dockerfile`, `Containerfile`, `Dockerfile.<x>` / `Containerfile.<x>` (`x` neither in the built-in extension table nor `dockerignore` or a documentation, data or script extension), extensions `dockerfile`, `containerfile` |
 //! | [`MakeExtractor`] | `make` | `Makefile`, `makefile`, `GNUmakefile`, extensions `mk`, `mak` |
 //!
 //! The file names come from `graph_core`'s well-known-name table; the
@@ -36,15 +36,19 @@
 //! logical line only: continuation lines (ending in the escape character,
 //! `\` or the `` ` `` set by a `# escape=` directive before the first
 //! instruction), comment and blank lines inside a continuation, and heredoc
-//! bodies (`RUN <<EOF`, `<<-EOF`, quoted delimiters, several per line) are
-//! part of the instruction. A `#` after an instruction word is text.
+//! bodies are part of the instruction. Heredocs follow BuildKit: `RUN`,
+//! `COPY` and `ADD` (also after `ONBUILD`), opened by a shell word of the
+//! form optional digits, `<<`, optional `-`, delimiter (`<<EOF`, `<<-EOF`,
+//! `<<"EOF"`, several per line; not `"x <<EOF"` or `$((1<<2))`). A `#` after an instruction word is text.
 //! `FROM` flags (`--platform=...`) are skipped. `EXPOSE`, `CMD` and the
 //! other instructions are tokens only. Never flags `has_errors`.
 //!
 //! Makefile: a line starting with the recipe prefix (a tab, or the
 //! `.RECIPEPREFIX` character) after a rule is recipe text, never a symbol;
 //! blank lines, comment lines and conditionals (`ifeq` ... `endif`) keep
-//! the rule open, any other line ends it. A tab-led line outside a rule is
+//! the rule open, any other line ends it unless it sits in a conditional
+//! opened inside the rule (a new rule always ends it). A drive letter
+//! (`C:\out: x`) is part of a target. A tab-led line outside a rule is
 //! read as a variable or directive, never as a rule. Conditionals do not
 //! nest symbols. `$(...)` and `${...}` are skipped when looking for the `:`
 //! or `=` (`$(SRC:.c=.o)`), a `#` not escaped by `\` starts a comment

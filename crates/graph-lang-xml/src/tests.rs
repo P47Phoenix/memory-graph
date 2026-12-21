@@ -209,20 +209,25 @@ fn maven_fixture() {
     );
     assert!(find(&s, "org.mybatis:mybatis").3.ends_with("</dependency>"));
     assert_eq!(find(&s, "core").3, "<module>core</module>");
-    // Text with markup inside (a comment, CDATA, a child) names nothing.
-    let s = syms("<project><modules><module>a<!-- c --></module><module><![CDATA[b]]></module><module><x/>c</module><module> clean </module></modules></project>");
-    assert_eq!(names(&s), ["clean"]);
+    // Comments and processing instructions in a name's text are left out,
+    // CDATA gives its content; a child element gives no name.
+    let s = syms("<project><modules><module>a<!-- c --></module><module><![CDATA[b]]></module><module><x/>c</module><module> clean<?p?> </module></modules></project>");
+    assert_eq!(names(&s), ["a", "b", "clean"]);
+    let s = syms("<project><dependencies><dependency><groupId>g</groupId><artifactId><!-- c -->z</artifactId></dependency></dependencies></project>");
+    assert_eq!(names(&s), ["g:z"]);
+    let s = syms("<plist><dict><key><![CDATA[x]]></key><string>1</string></dict></plist>");
+    assert_eq!(names(&s), ["x"]);
 }
 
 #[test]
 fn ant_targets() {
-    let src = "<project name=\"app\" default=\"jar\">\n  <target name=\"compile\">\n    <javac srcdir=\"src\"/>\n  </target>\n  <target name=\"jar\" depends=\"compile\"/>\n</project>\n";
+    let src = "<project name=\"app\" default=\"jar\">\n  <property name=\"src.dir\" value=\"src\"/>\n  <target name=\"compile\">\n    <javac srcdir=\"src\"/>\n  </target>\n  <target name=\"jar\" depends=\"compile\"/>\n</project>\n";
     let s = syms(src);
     use SymbolKind::*;
     assert_eq!(
         triples(&s),
         [
-            ("app", Other, "project"),
+            ("src.dir", Variable, "property"),
             ("compile", Function, "target"),
             ("jar", Function, "target"),
         ]

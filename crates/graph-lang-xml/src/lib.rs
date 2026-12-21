@@ -24,6 +24,12 @@
 //! | Maven `module` | yes | Other | `module` | its text |
 //! | Maven a child of `properties` | yes | Variable | `property` | the element name |
 //! | Ant (root `project`) `target name=` | yes | Function | `target` | the name |
+//! | Ant `property name=` | yes | Variable | `property` | the name |
+//!
+//! The root `project` of a Maven or Ant file is no symbol (it takes no
+//! level). Names read from element text (`groupId`, `artifactId`, `module`,
+//! plist `key`) leave out comments and processing instructions and take a
+//! CDATA section's content; an element with a child element gives none.
 //! | property list (root `plist`) `key` | yes | Variable | `key` | its text |
 //!
 //! Identifying attributes, by priority: `id` (any prefix: `android:id`,
@@ -250,12 +256,10 @@ impl<'a> Scanner<'a> {
                 self.errors = true;
                 b.len()
             });
-            self.child();
             self.out.lit(lt, e, TokenClass::Comment);
             return e;
         }
         if rest.starts_with(b"<![CDATA[") {
-            self.child();
             let open = lt + 9;
             self.out.lit(lt, open, TokenClass::Punctuation);
             match find(b, open, b"]]>") {
@@ -284,7 +288,6 @@ impl<'a> Scanner<'a> {
                     b.len()
                 }
             };
-            self.child();
             self.out.piece(lt, e, MARKUP_TOKENIZER);
             return e;
         }
@@ -453,7 +456,8 @@ impl<'a> Scanner<'a> {
         });
         let parent_level = self.stack.last().map_or(0, |f| f.level);
         let parent_ctx = self.stack.last().map_or(Ctx::None, |f| f.ctx.clone());
-        let (class, ctx) = self.classify(dialect, name, &attrs, &parent_ctx);
+        let root = self.stack.is_empty();
+        let (class, ctx) = self.classify(dialect, name, &attrs, &parent_ctx, root);
         let mut level = parent_level;
         let slot = class.and_then(|c| {
             level = parent_level + 1;
@@ -479,7 +483,7 @@ impl<'a> Scanner<'a> {
         e
     }
 
-    /// Marks the open element as having child markup.
+    /// Marks the open element as having a child element.
     fn child(&mut self) {
         if let Some(f) = self.stack.last_mut() {
             f.has_child = true;
@@ -495,15 +499,15 @@ impl<'a> Scanner<'a> {
 
     /// Closes `f`, whose end tag starts at `end_lt` and ends at token `last`.
     fn close_frame(&mut self, f: Frame, end_lt: usize, last: usize) {
-        let text = || -> Option<&str> {
+        let text = || -> Option<String> {
             if f.has_child || end_lt < f.content || end_lt - f.content > MAX_TEXT_NAME {
                 return None;
             }
-            Some(&self.src[f.content..end_lt])
+            Some(element_text(&self.src[f.content..end_lt]))
         };
         match &f.ctx {
             Ctx::TextName => {
-                let t = text().unwrap_or_default().to_string();
+                let t = text().unwrap_or_default();
                 self.out.rename(f.slot, &t);
             }
             Ctx::Coordinate => {
@@ -539,6 +543,7 @@ impl<'a> Scanner<'a> {
         name: (usize, usize),
         attrs: &[Attr],
         parent: &Ctx,
+        root: bool,
     ) -> (Option<Class>, Ctx) {
         let src = self.src;
         let tag = &src[name.0..name.1];
@@ -584,6 +589,10 @@ impl<'a> Scanner<'a> {
                 }
             }
             Dialect::Project => {
+                // The root (Maven's or Ant's `project`) is no symbol.
+                if root {
+                    return (None, Ctx::None);
+                }
                 if *parent == Ctx::MavenProperties {
                     return (
                         Some(make(tag, SymbolKind::Variable, "property", true)),
@@ -607,6 +616,14 @@ impl<'a> Scanner<'a> {
                         return (Some(deferred(SymbolKind::Other, tag)), Ctx::TextName);
                     }
                     "properties" => return (None, Ctx::MavenProperties),
+                    "property" => {
+                        if let Some(v) = attr("name") {
+                            return (
+                                Some(make(v, SymbolKind::Variable, "property", true)),
+                                Ctx::None,
+                            );
+                        }
+                    }
                     "target" => {
                         if let Some(v) = attr("name") {
                             return (Some(make(v, SymbolKind::Function, tag, true)), Ctx::None);
@@ -670,6 +687,31 @@ fn identifying<'s>(src: &'s str, attrs: &[Attr]) -> Option<&'s str> {
         }
     }
     best.map(|(_, v)| v)
+}
+
+/// The text of an element with no child elements: comments and processing
+/// instructions left out, CDATA sections as their content.
+fn element_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(p) = rest.find('<') {
+        out.push_str(&rest[..p]);
+        let r = &rest[p..];
+        let (skip, keep) = if r.starts_with("<!--") {
+            (r.find("-->").map_or(r.len(), |q| q + 3), "")
+        } else if let Some(body) = r.strip_prefix("<![CDATA[") {
+            let q = body.find("]]>").unwrap_or(body.len());
+            ((9 + q + 3).min(r.len()), &body[..q])
+        } else if r.starts_with("<?") {
+            (r.find("?>").map_or(r.len(), |q| q + 2), "")
+        } else {
+            (1, "<")
+        };
+        out.push_str(keep);
+        rest = &r[skip..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// End of the name starting at `i`: the first blank, `=`, `>`, `/`, `<`,

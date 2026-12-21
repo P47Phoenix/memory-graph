@@ -153,9 +153,15 @@ pub(crate) fn extract(src: &str) -> Extraction {
             }
             _ => {}
         }
-        if matches!(keyword.as_str(), "RUN" | "COPY" | "ADD") {
-            for (delim, strip_tabs) in heredocs(b, &segs) {
-                i = heredoc_body(&mut out, b, i, &src[delim.0..delim.1], strip_tabs);
+        // Heredocs: RUN, COPY and ADD, also as ONBUILD's instruction (as in
+        // BuildKit's `heredocDirectives` / `heredocCompoundDirectives`).
+        let (inner, from) = match (keyword.as_str(), words.get(1)) {
+            ("ONBUILD", Some(&(a, e))) => (src[a..e].to_ascii_uppercase(), 2),
+            _ => (keyword.clone(), 1),
+        };
+        if matches!(inner.as_str(), "RUN" | "COPY" | "ADD") {
+            for (delim, strip_tabs) in heredocs(src, &words[from.min(words.len())..]) {
+                i = heredoc_body(&mut out, b, i, &delim, strip_tabs);
             }
         }
     }
@@ -246,43 +252,35 @@ fn words(b: &[u8], segs: &[(usize, usize)], escape: u8) -> Vec<(usize, usize)> {
     out
 }
 
-/// Heredoc openers in an instruction, in order: (delimiter byte range,
-/// `<<-`). `<<EOF`, `<<-EOF`, `<<"EOF"`, `<<'EOF'`; the delimiter is a
-/// name (`[A-Za-z_][A-Za-z0-9_]*`), so `1<<2` is not one.
-fn heredocs(b: &[u8], segs: &[(usize, usize)]) -> Vec<((usize, usize), bool)> {
+/// Heredoc openers among an instruction's words, in order: (delimiter,
+/// `<<-`). BuildKit's rule (`reHeredoc` in its Dockerfile parser): a shell
+/// word, quotes kept, matching `^(\d*)<<(-?)\s*([^<]*)$` with a non-empty
+/// rest that is one word; the delimiter is the rest without its quotes. So
+/// `<<EOF`, `2<<EOF`, `<<-EOF`, `<<"EOF"` and `<<'EOF'` open heredocs, and
+/// `"x <<EOF"`, `$((1<<2))`, `a<<b` and `<<<` do not.
+fn heredocs(src: &str, words: &[(usize, usize)]) -> Vec<(String, bool)> {
+    let b = src.as_bytes();
     let mut found = Vec::new();
-    for &(a, e) in segs {
-        let mut i = a;
-        while i + 2 < e {
-            if b[i] != b'<' || b[i + 1] != b'<' || (i > a && b[i - 1] == b'<') {
-                i += 1;
-                continue;
-            }
-            let mut j = i + 2;
-            let dash = j < e && b[j] == b'-';
-            if dash {
-                j += 1;
-            }
-            let quote = if j < e && (b[j] == b'"' || b[j] == b'\'') {
-                j += 1;
-                b[j - 1]
-            } else {
-                0
-            };
-            let ns = j;
-            if j < e && (b[j].is_ascii_alphabetic() || b[j] == b'_') {
-                j += 1;
-                while j < e && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
-                    j += 1;
-                }
-            }
-            let ok = j > ns && j - ns <= MAX_DELIMITER && (quote == 0 || (j < e && b[j] == quote));
-            if ok {
-                found.push(((ns, j), dash));
-                i = j;
-            } else {
-                i += 2;
-            }
+    for &(a, e) in words {
+        let mut j = a;
+        while j < e && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if !b[j..e].starts_with(b"<<") {
+            continue;
+        }
+        j += 2;
+        let dash = j < e && b[j] == b'-';
+        if dash {
+            j += 1;
+        }
+        let rest = &src[j..e];
+        if rest.is_empty() || rest.contains('<') {
+            continue;
+        }
+        let name: String = rest.chars().filter(|&c| c != '"' && c != '\'').collect();
+        if !name.is_empty() && name.len() <= MAX_DELIMITER {
+            found.push((name, dash));
         }
     }
     found
