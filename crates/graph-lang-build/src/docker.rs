@@ -276,9 +276,7 @@ fn heredocs(b: &[u8], segs: &[(usize, usize)]) -> Vec<((usize, usize), bool)> {
                     j += 1;
                 }
             }
-            let ok = j > ns
-                && j - ns <= MAX_DELIMITER
-                && (quote == 0 || (j < e && b[j] == quote));
+            let ok = j > ns && j - ns <= MAX_DELIMITER && (quote == 0 || (j < e && b[j] == quote));
             if ok {
                 found.push(((ns, j), dash));
                 i = j;

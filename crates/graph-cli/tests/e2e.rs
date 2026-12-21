@@ -4070,6 +4070,159 @@ fn config_and_data_symbols() {
     assert!(rows(&["*", "--file", "tsconfig.jsonc"]).len() == 6);
 }
 
+/// Issue #435: XML (MSBuild, Maven, Android, XAML), Dockerfile and Makefile
+/// symbols, found by `symbols` with and without `--language`; `.csproj`,
+/// `.xaml` and `.plist` files are language `xml`, `Dockerfile.dev` and
+/// `Containerfile` are `dockerfile`, `.mk` files are `make`.
+#[test]
+fn xml_docker_and_make_symbols() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("repo");
+    std::fs::create_dir_all(root.join("res")).unwrap();
+    let xml =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../graph-lang-xml/tests/fixtures");
+    for f in ["Sample.csproj", "pom.xml", "MainWindow.xaml", "Info.plist"] {
+        std::fs::copy(xml.join(f), root.join(f)).unwrap();
+    }
+    std::fs::copy(xml.join("strings.xml"), root.join("res/strings.xml")).unwrap();
+    let build =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../graph-lang-build/tests/fixtures");
+    std::fs::copy(build.join("Dockerfile"), root.join("Dockerfile")).unwrap();
+    std::fs::copy(build.join("Makefile"), root.join("Makefile")).unwrap();
+    std::fs::write(
+        root.join("Dockerfile.dev"),
+        "FROM node:20 AS dev\nARG PORT=3000\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("Containerfile"), "FROM fedora AS base\n").unwrap();
+    std::fs::write(
+        root.join("rules.mk"),
+        "CFLAGS_EXTRA := -g\nrules_mk_target: x\n",
+    )
+    .unwrap();
+    // Not XML: tokens only, no symbols, no error.
+    std::fs::write(root.join("legacy.config"), "[main]\nkey = value\n").unwrap();
+    let db = d.path().join("g").to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        root.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    // (name, kind, lang_kind, language, file)
+    let rows = |args: &[&str]| -> Vec<[String; 5]> {
+        let mut a = vec!["--db", &db, "symbols", "--json"];
+        a.extend_from_slice(args);
+        let (ok, out, err) = run(&a);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                [
+                    s("name"),
+                    s("kind"),
+                    s("lang_kind"),
+                    s("language"),
+                    s("file"),
+                ]
+            })
+            .collect()
+    };
+    let has = |args: &[&str], name: &str, kind: &str, lk: &str, lang: &str| {
+        let hits = rows(args);
+        assert!(
+            hits.iter()
+                .any(|r| r[0] == name && r[1] == kind && r[2] == lk && r[3] == lang),
+            "{name}/{kind}/{lk}/{lang} not in {hits:?} for {args:?}"
+        );
+    };
+    has(
+        &["Stamp", "--language", "xml"],
+        "Stamp",
+        "function",
+        "Target",
+        "xml",
+    );
+    has(
+        &["TargetFramework"],
+        "TargetFramework",
+        "variable",
+        "property",
+        "xml",
+    );
+    has(
+        &["Newtonsoft.Json"],
+        "Newtonsoft.Json",
+        "other",
+        "PackageReference",
+        "xml",
+    );
+    has(
+        &["org.mybatis:mybatis"],
+        "org.mybatis:mybatis",
+        "other",
+        "dependency",
+        "xml",
+    );
+    has(&["OkButton"], "OkButton", "other", "Button", "xml");
+    has(&["app_name"], "app_name", "other", "string", "xml");
+    has(&["CFBundleName"], "CFBundleName", "variable", "key", "xml");
+    has(
+        &["build", "--language", "dockerfile"],
+        "build",
+        "module",
+        "stage",
+        "dockerfile",
+    );
+    has(&["GOFLAGS"], "GOFLAGS", "variable", "env", "dockerfile");
+    has(&["dev"], "dev", "module", "stage", "dockerfile");
+    has(&["PORT"], "PORT", "variable", "arg", "dockerfile");
+    has(&["base"], "base", "module", "stage", "dockerfile");
+    has(
+        &["app", "--language", "make"],
+        "app",
+        "function",
+        "rule",
+        "make",
+    );
+    has(&["CFLAGS"], "CFLAGS", "variable", "variable", "make");
+    has(
+        &["rules_mk_target"],
+        "rules_mk_target",
+        "function",
+        "rule",
+        "make",
+    );
+    // A make rule is a callable: `--kind function` finds it.
+    let fns = rows(&["clean", "--kind", "function"]);
+    assert!(fns.iter().any(|r| r[3] == "make"), "{fns:?}");
+    // Renamed languages are gone; the non-XML `.config` has no symbols.
+    for old in ["csproj", "xaml", "plist", "dev", "mk"] {
+        let (ok, _, err) = run(&["--db", &db, "symbols", "*", "--language", old]);
+        assert!(
+            !ok && err.contains(&format!("no files of language `{old}`")),
+            "{old}: {err}"
+        );
+    }
+    assert!(rows(&["*", "--file", "legacy.config"]).is_empty());
+    let (ok, out, _) = run(&["--db", &db, "describe", "--json"]);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let langs = &v["repos"][0]["languages"];
+    assert_eq!(langs["dockerfile"]["files"], 3, "{langs}");
+    assert_eq!(langs["make"]["files"], 2, "{langs}");
+    assert_eq!(langs["xml"]["files"], 6, "{langs}");
+}
+
 /// Issue #426: `symbols` with an exact name also lists identifier tokens of
 /// languages without symbols, under their own heading (`token_matches` in
 /// --json), never as symbols; wildcards, `--kind`, `--offset` and

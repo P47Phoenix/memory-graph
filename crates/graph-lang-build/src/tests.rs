@@ -46,10 +46,15 @@ fn find<'a>(s: &'a [Sym], name: &str) -> &'a Sym {
         .unwrap_or_else(|| panic!("{name} not in {:?}", names(s)))
 }
 
-/// Line and column (1-based, Unicode scalars, BOM not counted) of byte `at`.
-fn line_col(src: &str, at: usize) -> (u32, u32) {
+/// Line and column (1-based, Unicode scalars, BOM not counted) of every
+/// byte offset of `src` (offsets inside a character repeat its start's).
+fn line_cols(src: &str) -> Vec<(u32, u32)> {
+    let mut v = Vec::with_capacity(src.len() + 1);
     let (mut line, mut col) = (1, 1);
-    for c in src[..at].chars() {
+    for c in src.chars() {
+        for _ in 0..c.len_utf8() {
+            v.push((line, col));
+        }
         if c == '\n' {
             line += 1;
             col = 1;
@@ -57,13 +62,40 @@ fn line_col(src: &str, at: usize) -> (u32, u32) {
             col += 1;
         }
     }
-    (line, col)
+    v.push((line, col));
+    v
+}
+
+/// Symbol spans sorted outermost first, checked to nest or be disjoint;
+/// returns each symbol's nesting depth (1 = inside no other symbol).
+fn nesting(spans: &[graph_core::Span]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by_key(|&i| (spans[i].start, std::cmp::Reverse(spans[i].end)));
+    let mut open: Vec<u32> = Vec::new();
+    let mut depth = vec![0; spans.len()];
+    for i in order {
+        let sp = &spans[i];
+        while open.last().is_some_and(|&end| end <= sp.start) {
+            open.pop();
+        }
+        if let Some(&end) = open.last() {
+            assert!(
+                sp.end <= end,
+                "{sp:?} partially overlaps a symbol ending at {end}"
+            );
+        }
+        open.push(sp.end);
+        depth[i] = open.len();
+    }
+    depth
 }
 
 /// Exact token and symbol spans, tokens in order and disjoint and covering
 /// every character but whitespace, symbols nested or disjoint, no token
-/// crossing a symbol boundary.
+/// crossing a symbol boundary. Linear-ish, so large inputs can
+/// be checked too.
 fn check(src: &str, ex: &Extraction) {
+    let lc = line_cols(src);
     let mut prev_end = 0;
     for t in &ex.tokens {
         let (a, b) = (t.span.start as usize, t.span.end as usize);
@@ -76,8 +108,8 @@ fn check(src: &str, ex: &Extraction) {
         prev_end = b;
         assert_eq!(src.get(a..b), Some(t.text.as_str()), "{src:?}");
         assert!(!t.text.is_empty());
-        assert_eq!(line_col(src, a), (t.span.start_line, t.span.start_col));
-        assert_eq!(line_col(src, b), (t.span.end_line, t.span.end_col));
+        assert_eq!(lc[a], (t.span.start_line, t.span.start_col));
+        assert_eq!(lc[b], (t.span.end_line, t.span.end_col));
     }
     let tail = &src[prev_end..];
     assert!(
@@ -86,27 +118,26 @@ fn check(src: &str, ex: &Extraction) {
     );
     assert!(!ex.has_errors);
     assert!(ex.symbols.len() <= MAX_SYMBOLS);
-    for s in &ex.symbols {
+    let spans: Vec<graph_core::Span> = ex.symbols.iter().map(|s| s.span).collect();
+    let depth = nesting(&spans);
+    // A token crosses position `x` when it starts before and ends after it.
+    let crosses = |x: u32| {
+        let k = ex.tokens.partition_point(|t| t.span.end <= x);
+        ex.tokens.get(k).is_some_and(|t| t.span.start < x)
+    };
+    for (s, d) in ex.symbols.iter().zip(depth) {
         let sp = &s.span;
         let (a, b) = (sp.start as usize, sp.end as usize);
         assert!(a < b && src.get(a..b).is_some(), "{sp:?} in {src:?}");
-        assert_eq!(line_col(src, a), (sp.start_line, sp.start_col));
-        assert_eq!(line_col(src, b), (sp.end_line, sp.end_col));
+        assert_eq!(lc[a], (sp.start_line, sp.start_col));
+        assert_eq!(lc[b], (sp.end_line, sp.end_col));
         assert!(!s.name.is_empty() && s.name.chars().count() <= MAX_NAME_CHARS);
         assert_eq!(s.name.trim(), s.name);
-        for o in &ex.symbols {
-            let o = &o.span;
-            let disjoint = sp.end <= o.start || o.end <= sp.start;
-            let nested = (sp.start <= o.start && o.end <= sp.end)
-                || (o.start <= sp.start && sp.end <= o.end);
-            assert!(disjoint || nested, "{sp:?} {o:?} in {src:?}");
-        }
-        for t in &ex.tokens {
-            let t = &t.span;
-            let inside = sp.start <= t.start && t.end <= sp.end;
-            let outside = t.end <= sp.start || sp.end <= t.start;
-            assert!(inside || outside, "token {t:?} crosses {sp:?} in {src:?}");
-        }
+        assert!(
+            !crosses(sp.start) && !crosses(sp.end),
+            "a token crosses {s:?} in {src:?}"
+        );
+        let _ = d;
     }
 }
 
@@ -172,7 +203,8 @@ fn dockerfile_fixture() {
 
 #[test]
 fn dockerfile_stage_names_and_flags() {
-    let s = docker("from ubuntu:22.04\nFROM --platform=linux/amd64 node:20 as web\nFROM scratch AS\n");
+    let s =
+        docker("from ubuntu:22.04\nFROM --platform=linux/amd64 node:20 as web\nFROM scratch AS\n");
     assert_eq!(names(&s), ["ubuntu:22.04", "web", "scratch"]);
     assert_eq!(s[0].3, "from ubuntu:22.04");
     assert_eq!(s[1].3, "FROM --platform=linux/amd64 node:20 as web");
@@ -292,7 +324,10 @@ fn makefile_fixture() {
             ("local.mk", Other, "include"),
         ]
     );
-    assert_eq!(find(&s, "CFLAGS").3, "CFLAGS := -O2 -Wall \\\n          -Wextra");
+    assert_eq!(
+        find(&s, "CFLAGS").3,
+        "CFLAGS := -O2 -Wall \\\n          -Wextra"
+    );
     assert_eq!(find(&s, "OBJ").3, "OBJ = $(SRC:.c=.o)");
     assert_eq!(find(&s, "PREFIX").3, "PREFIX ::= /usr/local");
     assert_eq!(find(&s, "all").3, "all: app");
@@ -301,7 +336,9 @@ fn makefile_fixture() {
         "app: $(OBJ) | build\n\t$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)\n\t@echo \"Built: $@\""
     );
     // A `#` in a recipe is shell text, not a make comment.
-    assert!(find(&s, "install").3.ends_with("$(PREFIX)/bin/app # copy it"));
+    assert!(find(&s, "install")
+        .3
+        .ends_with("$(PREFIX)/bin/app # copy it"));
     assert!(find(&s, "HELP_TEXT").3.ends_with("endef"));
     // The define body is not scanned: `targets:` is no rule.
     assert!(!names(&s).contains(&"targets"));
@@ -393,7 +430,8 @@ fn makefile_comments_and_continuations() {
 
 #[test]
 fn makefile_define_blocks() {
-    let s = make("define F =\n$(1): x\ndefine G\nendef\nendef\nafter: x\noverride define H\nendef\n");
+    let s =
+        make("define F =\n$(1): x\ndefine G\nendef\nendef\nafter: x\noverride define H\nendef\n");
     assert_eq!(names(&s), ["F", "after", "H"]);
     assert!(find(&s, "F").3.ends_with("endef\nendef"));
     // Unterminated define: runs to the end.
@@ -428,7 +466,9 @@ fn makefile_look_alikes_give_no_junk() {
 
 #[test]
 fn symbol_caps() {
-    let src: String = (0..MAX_SYMBOLS + 50).map(|i| format!("v{i} = 1\n")).collect();
+    let src: String = (0..MAX_SYMBOLS + 50)
+        .map(|i| format!("v{i} = 1\n"))
+        .collect();
     let s = MakeExtractor.extract(&src);
     check(&src, &s);
     assert_eq!(s.symbols.len(), MAX_SYMBOLS);
@@ -448,7 +488,10 @@ fn symbol_caps() {
 fn long_names_are_capped() {
     let long = "é".repeat(MAX_NAME_CHARS + 10);
     for (ex, src) in [
-        (&DockerfileExtractor as &dyn Extractor, format!("ARG {long}\n")),
+        (
+            &DockerfileExtractor as &dyn Extractor,
+            format!("ARG {long}\n"),
+        ),
         (&MakeExtractor, format!("{long} = 1\n")),
     ] {
         let s = syms(ex, &src);
@@ -460,9 +503,37 @@ fn long_names_are_capped() {
 #[test]
 fn pathological_inputs_are_linear() {
     let shapes = [
-        "\"", "'", "\\", "\\\n", "`\n", "$(", "${", "(", ":", "=", ":=", "#", "<<", "<<EOF ",
-        "<<-\"E\" ", "\t", " ", "\n", "\r", "a: \\\n", "\ta\\\n", "define x\n", "endef\n",
-        "FROM a\n", "ARG a=1 ", "ENV a ", "LABEL \"", "RUN <<A\n", "a:\n\t", "ifeq\n", "\u{a0}",
+        "\"",
+        "'",
+        "\\",
+        "\\\n",
+        "`\n",
+        "$(",
+        "${",
+        "(",
+        ":",
+        "=",
+        ":=",
+        "#",
+        "<<",
+        "<<EOF ",
+        "<<-\"E\" ",
+        "\t",
+        " ",
+        "\n",
+        "\r",
+        "a: \\\n",
+        "\ta\\\n",
+        "define x\n",
+        "endef\n",
+        "FROM a\n",
+        "ARG a=1 ",
+        "ENV a ",
+        "LABEL \"",
+        "RUN <<A\n",
+        "a:\n\t",
+        "ifeq\n",
+        "\u{a0}",
     ];
     for shape in shapes {
         let src = shape.repeat(1_048_576 / shape.len() + 1);

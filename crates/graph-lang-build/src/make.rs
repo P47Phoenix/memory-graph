@@ -5,8 +5,8 @@ use graph_core::{Extraction, SymbolKind, TokenClass};
 
 /// Directive words, classed `keyword` when they lead a line.
 const DIRECTIVES: &[&str] = &[
-    "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "define", "endef", "include",
-    "-include", "sinclude", "export", "unexport", "override", "private", "vpath", "undefine",
+    "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "define", "endef", "include", "-include",
+    "sinclude", "export", "unexport", "override", "private", "vpath", "undefine",
 ];
 
 const CONDITIONALS: &[&str] = &["ifeq", "ifneq", "ifdef", "ifndef", "else", "endif"];
@@ -398,7 +398,9 @@ fn target_specific(b: &[u8], code: &[(usize, usize)], colon: usize) -> bool {
 fn special(name: &str) -> bool {
     name.len() > 1
         && name.starts_with('.')
-        && name[1..].bytes().all(|c| c.is_ascii_uppercase() || c == b'_')
+        && name[1..]
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c == b'_')
 }
 
 /// The `.RECIPEPREFIX` set by the value after the operator at `op`: its

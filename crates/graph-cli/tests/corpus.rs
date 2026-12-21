@@ -1025,9 +1025,16 @@ fn non_rust_corpus_token_streams_are_unchanged() {
 /// `package.json`, 55, and `angular.json`, 13; anyhow's `Cargo.toml`, 25,
 /// and `tests/crate/Cargo.toml`, 14); with the `yaml`, `json`, `json5`,
 /// `toml` and `ini` symbols filtered out the old pin matched exactly.
+/// Re-pinned again for #435: XML, Makefile (and Dockerfile) symbols, +204
+/// (the four `.csproj` files, 119: properties, package and project
+/// references, compile items; conduit-data-access's eleven MyBatis mapper
+/// `.xml` files, 60: `resultMap` / `select` / ... ids; hellosilicon's two
+/// `makefile`s, 25; the two `web.config` files have no identifying
+/// attributes); with the `xml`, `dockerfile` and `make` symbols filtered
+/// out the old pin matched exactly.
 #[test]
 fn non_aspx_corpus_symbols_are_unchanged() {
-    const EXPECTED: (usize, usize, u64) = (787, 7182, 13986163546623637190);
+    const EXPECTED: (usize, usize, u64) = (787, 7386, 9743341877108268040);
     let registry = shipped_registry();
     let (mut n, mut syms, mut h) = (0usize, 0usize, 0xcbf29ce484222325u64);
     for r in manifest()["repos"].as_array().unwrap() {
