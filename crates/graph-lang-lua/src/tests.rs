@@ -463,6 +463,10 @@ fn keywords_are_marked() {
         .map(|t| t.text.as_str())
         .collect();
     assert_eq!(kw, ["local", "function", "return", "nil", "end"]);
+    // A Lua 5.1 field named like a later keyword (`t.goto`, `t:goto()`)
+    // is a name.
+    let out = run("t.goto = 1\nt:goto()\n");
+    assert!(out.tokens.iter().all(|t| t.class != TokenClass::Keyword));
 }
 
 #[test]

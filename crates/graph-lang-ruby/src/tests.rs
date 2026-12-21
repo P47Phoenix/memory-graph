@@ -334,6 +334,39 @@ fn interpolation_nests() {
     assert!(errors("x = \"#{ y \""));
 }
 
+/// Blocks matched on one line, where indentation cannot help: modifiers,
+/// endless defs and `while ... do` must not open a block.
+#[test]
+fn one_line_blocks() {
+    let src = "class A; def x; y if z; w unless v; end; def u = 1; def t; while q do r; end; end; end; def b; end\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["A", "x", "u", "t", "b"]);
+    assert_eq!(
+        find(&s, "A").3,
+        "class A; def x; y if z; w unless v; end; def u = 1; def t; while q do r; end; end; end"
+    );
+    assert_eq!(find(&s, "t").3, "def t; while q do r; end; end");
+    // A regex that does not close does not stop later regexes.
+    let src = "x = foo(/ end\ndef r; s =~ / end /; end; def q; end\n";
+    assert_eq!(find(&syms(src), "r").3, "def r; s =~ / end /; end");
+}
+
+/// When the keyword count goes wrong (an unclosed `%w[` backs off to code,
+/// exposing an `end`), the `end` at the declaration's column wins; and
+/// a stack match on the declaration's line or column wins over a dedent.
+#[test]
+fn indentation_settles_ends() {
+    let src = "class A\n  X = %w[a end\n  def b\n    1\n  end\nend\nclass C; end\n";
+    let s = syms(src);
+    // (`def b` is lost inside the constant's unclosed `[`.)
+    assert_eq!(names(&s), ["A", "X", "C"]);
+    assert!(
+        find(&s, "A").3.ends_with("  end\nend"),
+        "{:?}",
+        find(&s, "A").3
+    );
+}
+
 #[test]
 fn percent_literals() {
     let src = "def a\n  %w[a end (b)]\n  %i(x y)\n  %q{n {e} st}\n  %Q<a <b> c>\n  %r{a/b}i\n  %x(ls)\n  %s(sym)\n  %(bare #{1})\n  %|pipe end|\n  y = 10 % 3\n  z = x %w\nend\ndef b; end\n";
@@ -344,6 +377,7 @@ fn percent_literals() {
     // ... without turning the later ones off.
     let src = "x = %w[a b\ndef q\n  %w[end]\nend\ndef r; end\n";
     assert_eq!(n(src), ["q", "r"]);
+    assert!(run(src).tokens.iter().any(|t| t.text == "%w[end]"));
 }
 
 #[test]

@@ -361,6 +361,13 @@ fn unclosed_quotes_back_off() {
 }
 
 #[test]
+fn escaped_quote_words_are_code() {
+    // `\s` outside a regex (one this lexer did not see) is no `s///`.
+    assert!(literals("print \\s+a+b+;").is_empty());
+    assert_eq!(literals("print s+a+b+;"), ["s+a+b+"]);
+}
+
+#[test]
 fn package_separator_quote() {
     // `Foo'Bar` is `Foo::Bar` in old Perl; `isn't` in Test::More code.
     let out = run("Foo'Bar->new; isn't($a, $b, 'x');");
@@ -497,6 +504,17 @@ fn tricky_but_valid() {
             &["b", "c"],
         ),
         ("sub a { $x //= 1; $y = $z // 2; } sub b {}", &["a", "b"]),
+        // Without the `//` rule the second `/` would open an extended
+        // regex through `/x`, swallowing the `(`.
+        (
+            "sub a {\n  return $x // f(\n    split /x/, $s);\n}\nsub b {}\n",
+            &["a", "b"],
+        ),
+        // A `/.../x` regex over lines with a `{` in it.
+        (
+            "sub a {\n  $x =~ /^ \\{ (\\w+)\n     \\s* $/x or return;\n}\nsub b {}",
+            &["a", "b"],
+        ),
         (
             "sub a {\n  my ($e) = split \" \", $);\n  my ($r) = split \" \", $(;\n  return $e == $) ? 1 : 0;\n}\nsub b : prototype($) { 1 }\nsub c {}",
             &["a", "b", "c"],
