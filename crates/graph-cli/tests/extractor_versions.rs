@@ -52,6 +52,10 @@ fn bumped_extractor_versions_are_pinned() {
         ("kotlin", "kotlin-scan-1+tok"),
         ("swift", "swift-scan-1+tok"),
         ("dart", "dart-scan-1+tok"),
+        // #446: Ruby, Lua and Perl symbols.
+        ("ruby", "ruby-scan-1+tok"),
+        ("lua", "lua-scan-1+tok"),
+        ("perl", "perl-scan-1+tok"),
         // `+deep1` (#245): Rust nested too deep for `syn` is tokens only.
         ("rust", "rust-syn-2+kw1+deep1+em1+sb1+tok"),
     ] {
