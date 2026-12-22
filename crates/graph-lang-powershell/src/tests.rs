@@ -1152,6 +1152,9 @@ fn a_type_spans_from_its_attributes() {
     let s = syms("function f { [Flags()] enum E { X } }\nif ($x) {[A()] class K { } }");
     assert_eq!(find(&s, "E").3, "[Flags()] enum E { X }");
     assert_eq!(find(&s, "K").3, "[A()] class K { }");
+    // Brackets that cross the block: the opener is outside it.
+    let s = syms("\n[A( { )] class K { } }");
+    assert_eq!(find(&s, "K").3, "class K { }");
 }
 
 proptest! {
