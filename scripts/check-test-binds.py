@@ -78,6 +78,10 @@ ALLOWED = {
         "a doc comment and `connectable` tests: wildcard -> loopback rewriting, no socket",
     ),
     "crates/graph-cli/tests/deploy_manifests.rs": (1, "reads the deploy manifests' flags"),
+    "crates/graph-lang-groovy/src/tests.rs": (
+        6,
+        "Groovy source in extractor tests: `[:]` is the empty map literal, no socket",
+    ),
     "crates/graph-server/src/join.rs": (4, "`next_target` tests compare peer address strings"),
     "crates/graph-server/src/mcp/mod.rs": (3, "`check_bind` unit test: the pure guard, no socket"),
     "crates/graph-server/src/paths.rs": (
