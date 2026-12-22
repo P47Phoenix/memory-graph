@@ -297,9 +297,11 @@ impl<'a> Lexer<'a> {
             }
         }
         let j = j.max(i + 1);
-        // `$` is a letter in a Groovy name; the shared tokenizer would
-        // split the name at it.
-        if j > i + 1 && !b[i].is_ascii_digit() && b[i..j].contains(&b'$') {
+        // `$` is a letter in a Groovy name (and a name by itself, but
+        // not before `{`: `${name}` in a template file); the shared
+        // tokenizer would split the name at it.
+        let template = j == i + 1 && b.get(j) == Some(&b'{');
+        if !template && !b[i].is_ascii_digit() && b[i..j].contains(&b'$') {
             self.push(i, j, TokenClass::Identifier);
         }
         self.operand = OPERAND_KEYWORDS.contains(&&b[i..j]);

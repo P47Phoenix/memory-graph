@@ -493,6 +493,8 @@ impl Scanner<'_> {
         if let Ctx::Type(name, TypeKind::Enum) = ctx {
             c = self.enum_constants(lo, hi, name);
         }
+        // The members start here, whatever ended the constants.
+        let lo = c;
         let tasks = self.gradle && !matches!(ctx, Ctx::Type(..));
         while c < hi {
             if c >= self.skip_until && self.candidate(c, lo) {

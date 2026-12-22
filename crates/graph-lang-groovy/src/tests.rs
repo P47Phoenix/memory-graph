@@ -397,6 +397,9 @@ fn types() {
         n("def trait = 1\ndef record = [:]\nprintln Foo.class\nclass\n"),
         ["trait", "record"]
     );
+    // The name is on the keyword's line; a package has no modifiers.
+    assert!(n("class\nFoo { }\n").is_empty());
+    assert!(n("final package a.b\n").is_empty());
     // A class without a body, or with a header that is none, is no symbol.
     assert!(n("class Foo\nclass = 3\nclass Bar + 1 {}\n").is_empty());
 }
@@ -553,6 +556,19 @@ fn enums() {
     );
     assert_eq!(s[5].2, "constructor");
     assert_eq!(find(&s, "EARTH").3, "EARTH");
+    // A constructor is no constant, even first in the body or after a
+    // trailing comma.
+    let s = syms("enum E { E(int x) { } }\nenum F {\n  A,\n  F() { }\n}\n");
+    assert_eq!(
+        triples(&s),
+        [
+            ("E", SymbolKind::Type, "enum"),
+            ("E", SymbolKind::Method, "constructor"),
+            ("F", SymbolKind::Type, "enum"),
+            ("A", SymbolKind::Constant, "enum_constant"),
+            ("F", SymbolKind::Method, "constructor"),
+        ]
+    );
 }
 
 #[test]
@@ -674,6 +690,8 @@ fn dollar_slashy() {
         ["$/ a / b $/ $$ ${x + \"}\"} ' \" \n } /$", "1"]
     );
     assert_eq!(n(src), ["a", "b"]);
+    // `$/` and `$$` are escapes.
+    assert_eq!(literals("x = $/ a $/$ b $$ /$\n"), ["$/ a $/$ b $$ /$"]);
     // Unclosed, or after a value: plain tokens.
     assert_eq!(literals("x = $/ open\ny = 'a'\n"), ["'a'"]);
     assert_eq!(literals("x = a $/ b /$ 'c'\n"), ["'c'"]);
@@ -832,6 +850,7 @@ fn tricky_but_valid() {
         ("class A { final x = 1, y = 2 }", &["A", "x"]),
         ("class Ünï { def größe }", &["Ünï", "größe"]),
         ("class A { def $dollar; def _under }", &["A", "$dollar", "_under"]),
+        ("class P { Navigator $(String s) { find(s) } def $ = 1; def a$b }", &["P", "$", "$", "a$b"]),
         ("class A {\n  def \"spock style: adds #a and #b\"() {\n    expect:\n    a + b == c\n    where:\n    a | b || c\n    1 | 2 || 3\n  }\n}", &["A", "spock style: adds #a and #b"]),
         ("class A {\n  void 'test \\'quoted\\' name'() { }\n}", &["A", "test \\'quoted\\' name"]),
         ("class A extends spock.lang.Specification {\n  def setup() { }\n  def cleanupSpec() { }\n}", &["A", "setup", "cleanupSpec"]),
@@ -882,6 +901,13 @@ fn look_alikes_give_no_junk() {
     let jenkins = "pipeline {\n    agent any\n    environment {\n        FOO = 'bar'\n    }\n    stages {\n        stage('Build') {\n            steps {\n                sh 'make'\n                script {\n                    def x = readFile 'a'\n                    String y = x\n                }\n            }\n        }\n    }\n    post { always { echo \"done ${env.FOO}\" } }\n}\n";
     for gradle in [false, true] {
         let out = run_with(jenkins, gradle);
+        assert!(!out.has_errors);
+        assert!(out.symbols.is_empty(), "{:?}", out.symbols);
+    }
+    // A source template: `${name}` is no name.
+    let template = "package ${packageName}\n\nclass ${className} extends Base {\n    def index() { }\n    void \"test ${x}\"() { }\n}\n";
+    for gradle in [false, true] {
+        let out = run_with(template, gradle);
         assert!(!out.has_errors);
         assert!(out.symbols.is_empty(), "{:?}", out.symbols);
     }
@@ -999,6 +1025,8 @@ fn pathological_shapes() -> Vec<String> {
         "( /",
         "= /a",
         "( /\n",
+        "\\/",
+        "= /\\/",
         "/*",
         "/* ",
         "*/",
