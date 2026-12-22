@@ -247,7 +247,15 @@ fn keyword(text: &str) -> Kw {
 struct View<'a> {
     src: &'a str,
     /// Indices of the code tokens: no comments, nothing outside the tags.
+    /// A name is one position: adjacent identifier tokens and tokens of
+    /// characters outside ASCII, every one of which is a name character in
+    /// PHP (`TwigTestTokenParser_§` is two tokens and one name). This is
+    /// the first token of each position.
     code: Vec<usize>,
+    /// Per code position: its last token.
+    last: Vec<usize>,
+    /// Per code position: it is a name (or a keyword), not a variable's.
+    word: Vec<bool>,
     /// Per code position: its keyword, if it can be one.
     kw: Vec<Kw>,
     /// Per code position: for the `$` of a named variable, the byte offset
@@ -266,6 +274,10 @@ impl<'a> View<'a> {
         outside: &[(usize, usize)],
     ) -> Self {
         let mut code: Vec<usize> = Vec::with_capacity(tokens.len());
+        let mut last: Vec<usize> = Vec::with_capacity(tokens.len());
+        let mut word: Vec<bool> = Vec::with_capacity(tokens.len());
+        // Per code position: it is made of name tokens.
+        let mut runs: Vec<bool> = Vec::with_capacity(tokens.len());
         let mut kw = Vec::with_capacity(tokens.len());
         let mut var_end = Vec::with_capacity(tokens.len());
         let mut plain = vec![false; tokens.len()];
@@ -286,6 +298,28 @@ impl<'a> View<'a> {
                 v += 1;
             }
             let var = vars.get(v).filter(|r| r.0 <= s);
+            let namey = t.class == TokenClass::Identifier
+                || !matches!(t.class, TokenClass::Literal | TokenClass::Comment)
+                    && !t.text.is_empty()
+                    && !t.text.chars().any(|c| c.is_ascii());
+            // The next token of the name before it.
+            if let (true, Some(true), Some(&l)) = (namey, runs.last(), last.last()) {
+                if tokens[l].span.end == t.span.start {
+                    for flag in plain
+                        .iter_mut()
+                        .take(i + 1)
+                        .skip(code.last().map_or(i, |&f| f))
+                    {
+                        *flag = true;
+                    }
+                    if let (Some(k), Some(e)) = (kw.last_mut(), last.last_mut()) {
+                        *k = Kw::None;
+                        *e = i;
+                    }
+                    continue;
+                }
+            }
+            runs.push(namey);
             // `->name`, `?->name`, `::name`: the two tokens before it.
             let member = code.len() >= 2 && {
                 let a = &tokens[code[code.len() - 2]];
@@ -293,9 +327,12 @@ impl<'a> View<'a> {
                 a.span.end == b.span.start
                     && matches!((a.text.as_str(), b.text.as_str()), ("-", ">") | (":", ":"))
             };
-            let word = t.class == TokenClass::Identifier && var.is_none() && !member;
-            plain[i] = !word;
-            kw.push(if word { keyword(&t.text) } else { Kw::None });
+            let is_word = t.class == TokenClass::Identifier && var.is_none() && !member;
+            plain[i] = !is_word;
+            kw.push(if is_word { keyword(&t.text) } else { Kw::None });
+            // A name may start with a character outside ASCII (`©`).
+            word.push(namey && var.is_none());
+            last.push(i);
             var_end.push(match var {
                 Some(r) if r.0 == s => r.1,
                 _ => 0,
@@ -310,8 +347,8 @@ impl<'a> View<'a> {
             if t.text != "\\" || t.class == TokenClass::Literal {
                 continue;
             }
-            if let Some(&p) = c.checked_sub(1).and_then(|p| code.get(p)) {
-                if tokens[p].span.end == t.span.start {
+            if let Some((&p, &e)) = c.checked_sub(1).and_then(|p| code.get(p).zip(last.get(p))) {
+                if tokens[e].span.end == t.span.start {
                     kw[c - 1] = Kw::None;
                     if !tokens[p].text.eq_ignore_ascii_case("namespace") {
                         plain[p] = true;
@@ -328,6 +365,8 @@ impl<'a> View<'a> {
         View {
             src,
             code,
+            last,
+            word,
             kw,
             var_end,
             plain,
@@ -400,8 +439,21 @@ impl<'a> Scanner<'a> {
         &self.tokens[self.view.code[c]]
     }
 
+    /// The last token of position `c` (the same as [`Self::tok`] but for
+    /// a name of several tokens).
+    fn last_tok(&self, c: usize) -> &'a TokenDecl {
+        &self.tokens[self.view.last[c]]
+    }
+
     fn text(&self, c: usize) -> &'a str {
-        &self.tok(c).text
+        let (first, last) = (self.tok(c), self.last_tok(c));
+        if self.view.code[c] == self.view.last[c] {
+            return &first.text;
+        }
+        self.view
+            .src
+            .get(first.span.start as usize..last.span.end as usize)
+            .unwrap_or(&first.text)
     }
 
     fn kw(&self, c: usize) -> Kw {
@@ -409,7 +461,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn adjacent(&self, a: usize, b: usize) -> bool {
-        self.tok(a).span.end == self.tok(b).span.start
+        self.last_tok(a).span.end == self.tok(b).span.start
     }
 
     /// The `$` of a named variable at `c`.
@@ -425,9 +477,7 @@ impl<'a> Scanner<'a> {
 
     /// A bare word (a name or keyword, not a variable's name) at `c`.
     fn is_word(&self, c: usize) -> bool {
-        let t = self.tok(c);
-        t.class == TokenClass::Identifier
-            && !(c > 0 && self.is_var(c - 1) && self.adjacent(c - 1, c))
+        self.view.word[c] && !(c > 0 && self.is_var(c - 1) && self.adjacent(c - 1, c))
     }
 
     fn close(&self, c: usize, hi: usize) -> Option<usize> {
@@ -442,7 +492,7 @@ impl<'a> Scanner<'a> {
             name.to_string(),
             kind,
             Some(lang.to_string()),
-            span_between(&self.tok(first).span, &self.tok(last).span),
+            span_between(&self.tok(first).span, &self.last_tok(last).span),
         ));
     }
 
@@ -481,8 +531,13 @@ impl<'a> Scanner<'a> {
                 break;
             }
             let next = match self.kw(p) {
-                Kw::Namespace if p == c && ctx == (Ctx::File { top: true }) => {
-                    self.namespace(p, hi)
+                // After a modifier or an attribute neither declares.
+                Kw::Namespace if ctx == (Ctx::File { top: true }) => {
+                    if p == c {
+                        self.namespace(p, hi)
+                    } else {
+                        Some(p + 1)
+                    }
                 }
                 Kw::Class | Kw::Interface | Kw::Trait => self.type_decl(c, p, hi),
                 // `enum` is contextual: where it declares nothing it may be
@@ -496,7 +551,13 @@ impl<'a> Scanner<'a> {
                 Kw::Case if ctx == Ctx::Enum => self.case(c, p, hi),
                 Kw::Use => Some(self.use_end(p, hi)),
                 Kw::New if !in_type => self.anonymous_class(p, hi),
-                Kw::Define if !in_type && p == c => self.define(p, hi),
+                Kw::Define if !in_type => {
+                    if p == c {
+                        self.define(p, hi)
+                    } else {
+                        Some(p + 1)
+                    }
+                }
                 _ if in_type && member => self.properties(c, p, hi),
                 _ => None,
             };
@@ -556,7 +617,7 @@ impl<'a> Scanner<'a> {
         }
         let (a, b) = (
             self.tok(k).span.start as usize,
-            self.tok(last).span.end as usize,
+            self.last_tok(last).span.end as usize,
         );
         Some((self.view.src.get(a..b)?, last + 1))
     }

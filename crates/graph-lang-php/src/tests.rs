@@ -1236,6 +1236,103 @@ fn anonymous_class_in_a_method_body() {
     );
 }
 
+/// QA of #447 (P-1): every byte from 0x80 up is a name character in PHP.
+/// The shared tokenizer splits such a name (`TwigTestTokenParser_§` is an
+/// identifier and a `§`); the symbol is named by the whole range.
+#[test]
+fn names_outside_ascii() {
+    assert_eq!(
+        n("class © { function m() {} const K = 1; }"),
+        ["©", "m", "K"]
+    );
+    assert_eq!(
+        n("function →arrow() {}\nfunction 🚀launch() {}\nfunction caf€() {}"),
+        ["→arrow", "🚀launch", "caf€"]
+    );
+    assert_eq!(
+        n("class TwigTestTokenParser_§ extends Base§ implements I§\\J { public function getTag§() {} }\nfunction after() {}"),
+        ["TwigTestTokenParser_§", "getTag§", "after"]
+    );
+    assert_eq!(
+        n("namespace App\\Mod§le;\ninterface ©I { const §A = 1, B§ = 2; }\nenum É§ { case ©; case Ok§ = 1; }\ntrait §§ {}"),
+        ["App\\Mod§le", "©I", "§A", "B§", "É§", "©", "Ok§", "§§"]
+    );
+    // A keyword glued to such a character is a name, not the keyword.
+    assert_eq!(
+        n("class A { public function class§() {} public Enum§ $e; }"),
+        ["A", "class§", "e"]
+    );
+    assert_eq!(
+        n("$x = function§ + class© . interface§; function f() {}"),
+        ["f"]
+    );
+    // The name is a range of whole tokens; the tokens are as they were.
+    let src = "<?php class TwigTestTokenParser_§ {}";
+    let e = PhpExtractor.extract(src);
+    check(src, &e);
+    let texts: Vec<&str> = e.tokens.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["<?php", "class", "TwigTestTokenParser_", "§", "{", "}"]
+    );
+    assert_eq!(e.tokens[1].class, TokenClass::Keyword);
+    // Operators and brackets are not name characters.
+    assert_eq!(n("class A{} class B{function m(){}}"), ["A", "B", "m"]);
+}
+
+/// QA of #447 (N3): `define` after a modifier declares nothing.
+#[test]
+fn define_after_a_modifier() {
+    assert_eq!(
+        n("final define(\"W\", 4);\nabstract define(\"JUNK\", 1);\n#[A] define('ATTR', 1);\ndefine('OK', 1);\nfinal namespace N;\nfunction f() {}"),
+        ["OK", "f"]
+    );
+}
+
+/// QA of #447 (N5): surviving mutants.
+#[test]
+fn qa_mutants() {
+    // A bodiless method ends at a closing tag.
+    let s = php("interface I { function a() ?> <?php function b(); }");
+    assert_eq!(names(&s), ["I", "a", "b"]);
+    assert_eq!(s[1].3, "function a()");
+    // A heredoc's closing label indented by a tab.
+    let src = "<?php $x = <<<EOT\n\ttext\n\tEOT;\nfunction after() {}";
+    let e = PhpExtractor.extract(src);
+    check(src, &e);
+    assert!(!e.has_errors);
+    assert_eq!(
+        e.symbols
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["after"]
+    );
+    // Blocks nest deeper than three.
+    assert_eq!(
+        n("if (1) { if (2) { if (3) { if (4) { function deep() {} } } } }"),
+        ["deep"]
+    );
+}
+
+/// Mutants of the review fixes that survived the first run.
+#[test]
+fn review_fix_mutants() {
+    // A `\` makes a name segment only of a word that touches it.
+    assert_eq!(n("$x = $a \\ class A {}"), ["A"]);
+    // `enum` is a property's type only after a modifier.
+    assert_eq!(n("class A { enum $x; public enum $y; }"), ["A", "y"]);
+    // A keyword glued to a character outside ASCII is no keyword...
+    assert_eq!(n("class§ Foo {}\nfunction© g() {}\nclass B {}"), ["B"]);
+    let e = run("<?php function class§() {}");
+    let class = e.tokens.iter().find(|t| t.text == "class").map(|t| t.class);
+    assert_eq!(class, Some(TokenClass::Identifier));
+    // ...and a name of several tokens is one segment of a qualified name
+    // and the end of a span.
+    assert_eq!(n("namespace Mod§\\Sub;\nclass A {}"), ["Mod§\\Sub", "A"]);
+    assert_eq!(php("const A = B§;")[0].3, "const A = B§");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(cases()))]
 
