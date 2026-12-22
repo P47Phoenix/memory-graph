@@ -39,7 +39,9 @@
 //! symbols (every module manifest has the same ones); variables, `param`
 //! blocks, DSC `Node` and resource blocks and Pester `Describe` / `It`
 //! blocks are not symbols; a `function` keyword must start a statement
-//! and have its name on the same line.
+//! and have its name on the same line; a name written with a backtick
+//! escape (``function a`u{2195}``) is not read (no symbol); a bracket
+//! escaped by a backtick (`` `{ ``) is text, not a block.
 use graph_core::scan::{mark_keywords_ignore_case, span_between};
 use graph_core::tokenizer::{TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
