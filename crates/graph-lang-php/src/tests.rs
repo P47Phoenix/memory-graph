@@ -420,10 +420,11 @@ fn functions_and_methods() {
         ]
     );
     // Closures and arrow functions are not symbols, nor is anything in a
-    // function's body or in an argument list.
+    // closure's body or in an argument list; what a named function's body
+    // declares is.
     assert_eq!(
         n("$f = function () use ($a) { function inner() {} };\n$e = function () { function inner3() {} };\n$g = static fn() => 1;\nfunction h() { function inner2() {} class K {} }\nrun(function () { class Z {} });\nfunction i() {}"),
-        ["h", "i"]
+        ["h", "inner2", "K", "i"]
     );
     // A conditional declaration is found.
     assert_eq!(
@@ -493,10 +494,10 @@ fn anonymous_classes() {
         "$a = new #[A] readonly class(1, 2) implements B { function f() {} };\nfunction g() {}",
     );
     assert_eq!(names(&s), ["f", "g"]);
-    // Not as an argument, not in a function.
+    // Not as an argument; in a function's body it is.
     assert_eq!(
         n("f(new class { function a() {} });\nfunction b() { return new class { function c() {} }; }"),
-        ["b"]
+        ["b", "c"]
     );
     assert_eq!(n("$x = new Foo(); $y = new static; class A {}"), ["A"]);
     assert_eq!(
@@ -735,7 +736,7 @@ fn tricky_but_valid() {
         ("function a() { ?> <?= '}' ?> <?php } function b() {}", &["a", "b"]),
         ("function a() { $x = $y ?> <?php ; } function b() {}", &["a", "b"]),
         ("function a() { $f = function () { }; } function b() {}", &["a", "b"]),
-        ("function a() { $f = fn() => new class { function z() {} }; } function b() {}", &["a", "b"]),
+        ("function a() { $f = fn() => new class { function z() {} }; } function b() {}", &["a", "z", "b"]),
         ("function a() { return match(true) { default => '}' }; } function b() {}", &["a", "b"]),
         ("function a() { $x = (int) $y; $z = (array) $w; } function b() {}", &["a", "b"]),
         ("function a() { $$x = 1; ${'a' . $b} = 2; $o->{$p} = 3; } function b() {}", &["a", "b"]),
@@ -766,7 +767,7 @@ fn tricky_but_valid() {
         ("enum E: string { case A = 'a'; case B = 'b'; const C = self::A; public function l(): string { return 'x'; } }", &["E", "A", "B", "C", "l"]),
         ("enum E { case A; case B; public static function f(): self { return self::A; } }", &["E", "A", "B", "f"]),
         ("final class A { public function __construct(private readonly B $b, private C $c) {} }", &["A", "__construct", "b", "c"]),
-        ("class A { function f() { return new class($this) extends B { public $q; }; } function g() {} }", &["A", "f", "g"]),
+        ("class A { function f() { return new class($this) extends B { public $q; }; } function g() {} }", &["A", "f", "q", "g"]),
         ("class A extends B implements \\C\\D, E { }", &["A"]),
         ("class A { public function class() {} public function function() {} public function new() {} }", &["A", "class", "function", "new"]),
         ("class A { const CLASS_NAME = 1; const NEW = 2; function f() { return static::NEW; } }", &["A", "CLASS_NAME", "NEW", "f"]),
@@ -1099,6 +1100,140 @@ fn cases() -> u32 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(512)
+}
+
+/// Review of #447: a word next to a `\` is a segment of a name, never a
+/// keyword, so a keyword-named namespace segment does not end a header.
+#[test]
+fn keyword_named_namespace_segments() {
+    assert_eq!(
+        n("class Foo implements \\App\\Interface\\Bar { public function a() {} }"),
+        ["Foo", "a"]
+    );
+    assert_eq!(
+        php("class Foo implements \\App\\Interface\\Bar { public function a() {} }")[1].2,
+        "method"
+    );
+    assert_eq!(
+        n("class X extends \\App\\Trait\\Y { function m() {} }"),
+        ["X", "m"]
+    );
+    assert_eq!(
+        n("class X extends namespace\\Base { function m() {} }"),
+        ["X", "m"]
+    );
+    assert_eq!(
+        n("class C { public function r(): \\App\\Trait\\Z {} function s(): \\Function\\Class\\Const {} }"),
+        ["C", "r", "s"]
+    );
+    assert_eq!(
+        n("function h(): \\App\\Const\\Z {}\nfunction f(): namespace\\T {}"),
+        ["h", "f"]
+    );
+    assert_eq!(
+        n("class P { public \\App\\Enum\\Status $s; private ?\\Use\\New\\Thing $t = null; const \\App\\Class\\K A = 1; }"),
+        ["P", "s", "t", "A"]
+    );
+    assert_eq!(
+        n("interface I extends \\A\\Interface\\J, \\B\\Namespace\\K { function m(): \\Abstract\\Final; }"),
+        ["I", "m"]
+    );
+    // A namespace statement still declares; a relative name does not.
+    assert_eq!(
+        n("namespace App\\Enum;\nnamespace\\run();\n$x = new namespace\\Thing();\nclass A {}"),
+        ["App\\Enum", "A"]
+    );
+    // Segments are identifiers, the relative `namespace` stays a keyword.
+    let e = PhpExtractor.extract("<?php class A extends \\X\\Interface\\Y {}\nnamespace\\f();");
+    let class_of = |text: &str| {
+        e.tokens
+            .iter()
+            .filter(|t| t.text == text)
+            .map(|t| t.class)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(class_of("Interface"), [TokenClass::Identifier]);
+    assert_eq!(class_of("namespace"), [TokenClass::Keyword]);
+    assert_eq!(class_of("class"), [TokenClass::Keyword]);
+}
+
+/// Review of #447: `enum` and `define` are not reserved, so a type may have
+/// either name; the other contextual words name types too.
+#[test]
+fn contextual_words_as_types() {
+    assert_eq!(
+        n("class H { public Enum $status; private ?Enum $x = null; function __construct(private Enum $e, public int $n, Enum $plain) {} }"),
+        ["H", "status", "x", "__construct", "e", "n"]
+    );
+    assert_eq!(
+        n("class H { public Define $d; protected Enum|Define|null $u; public readonly mixed $m; public self $me; public ?parent $up; public static Enum $shared; var Enum $v; }"),
+        ["H", "d", "u", "m", "me", "up", "shared", "v"]
+    );
+    assert_eq!(
+        n("class H { public function a(): static {} public function b(): never {} function c(): Enum {} function d(): ?self {} function e(Enum $x): parent {} static function match() {} function readonly() {} }"),
+        ["H", "a", "b", "c", "d", "e", "match", "readonly"]
+    );
+    // An enum declared in a class body position is still not a property,
+    // and an enum declaration is still one.
+    assert_eq!(
+        n("enum Suit: string { case A = 'a'; public Enum $no; }"),
+        ["Suit", "A", "no"]
+    );
+    assert_eq!(n("final class K { public enum $e; }"), ["K", "e"]);
+    for src in [
+        "class H { public Enum $status; }",
+        "class H { function __construct(private Enum $e) {} }",
+        "class H { public Define $d; }",
+    ] {
+        let s = php(src);
+        assert_eq!(s.last().map(|x| x.2.as_str()), Some("property"), "{src}");
+    }
+}
+
+/// Review of #447: the statements of a named function's body are scanned,
+/// so the members of `return new class { ... };` in a method are symbols
+/// (the class is not); a closure's body and an argument list are not.
+#[test]
+fn anonymous_class_in_a_method_body() {
+    use SymbolKind::*;
+    let src = "<?php\nclass AsThing implements Castable {\n    public static function castUsing(array $arguments) {\n        return new class implements CastsAttributes {\n            public function get($model, $key, $value, $attributes) { return 1; }\n            public function set($model, $key, $value, $attributes) { return [$key => $value]; }\n            private int $n = 0;\n        };\n    }\n    public function after() {}\n}\n";
+    assert_eq!(
+        triples(&syms(src)),
+        [
+            ("AsThing", Type, "class"),
+            ("castUsing", Method, "method"),
+            ("get", Method, "method"),
+            ("set", Method, "method"),
+            ("n", Variable, "property"),
+            ("after", Method, "method"),
+        ]
+    );
+    // The members nest in the method that creates the class.
+    let e = PhpExtractor.extract(src);
+    let span = |name: &str| {
+        e.symbols
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.span)
+            .unwrap()
+    };
+    assert!(span("castUsing").start < span("get").start && span("set").end < span("castUsing").end);
+    assert!(span("after").start > span("castUsing").end);
+    // In a function, a branch, an assignment; local variables are nothing.
+    assert_eq!(
+        n("function make() { $x = 1; static $cache; if ($x) { $o = new class { function a() {} }; } return new class($x) extends B { const C = 1; function b() {} }; }"),
+        ["make", "a", "C", "b"]
+    );
+    // Not in an argument list, not in a closure.
+    assert_eq!(
+        n("class A { function m() { return run(new class { function no() {} }); } function k() { $f = function () { return new class { function no2() {} }; }; } }"),
+        ["A", "m", "k"]
+    );
+    // Calls and member names in a body declare nothing.
+    assert_eq!(
+        n("class A { function m() { $this->define('x', 1); Foo::class; $a->function; static::create(); switch ($x) { case 1: break; } foreach ($a as $use) {} return self::const; } }"),
+        ["A", "m"]
+    );
 }
 
 proptest! {

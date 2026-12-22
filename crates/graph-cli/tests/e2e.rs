@@ -5078,7 +5078,7 @@ fn php_groovy_and_powershell_symbols() {
     assert!(rows(&["test", "--language", "gradle"]).is_empty());
     for (name, kind, lk) in [
         ("Color", "type", "enum"),
-        ("Green", "constant", "enum member"),
+        ("Green", "constant", "enum_member"),
         ("Shape", "type", "class"),
         ("Shape", "method", "constructor"),
         ("Parse", "method", "method"),

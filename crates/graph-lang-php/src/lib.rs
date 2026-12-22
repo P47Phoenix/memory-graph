@@ -25,13 +25,16 @@
 //! the last token before its `;`. A property is named without its `$`; a
 //! namespace as written (`A\B`); a `define` by its string.
 //!
-//! Function and method bodies are not scanned (no nested functions, no
-//! closures); other blocks (`if (!function_exists('f')) { ... }`, bare
-//! blocks, `namespace { }`) are, and so is the body of an anonymous class
-//! at statement level (`return new class extends Migration { ... }`), whose
-//! members are symbols though the class is not. Parenthesized and bracketed
-//! groups are skipped, so closures and anonymous classes passed as
-//! arguments give nothing. Blocks nested more than [`MAX_DEPTH`] deep are
+//! The statements of a named function's or method's body are scanned as
+//! other blocks are (`if (!function_exists('f')) { ... }`, bare blocks,
+//! `namespace { }`): a function or class declared there is a symbol, and so
+//! are the members of an anonymous class at statement level (`return new
+//! class extends Migration { ... }`, also inside a method), though the
+//! class itself is not. A closure's body is not scanned, and parenthesized
+//! and bracketed groups are skipped, so closures and anonymous classes
+//! passed as arguments give nothing. A word next to a `\` is a name segment
+//! (`\App\Interface\Bar`), and `enum` and `define` may name a type
+//! (`public Enum $status`). Blocks nested more than [`MAX_DEPTH`] deep are
 //! not scanned. Unbalanced braces do not set `has_errors` (the scanner
 //! resynchronizes); an unterminated string, heredoc or block comment does,
 //! and the file then gets tokens only.
@@ -299,6 +302,29 @@ impl<'a> View<'a> {
             });
             code.push(i);
         }
+        // A word directly before or after a `\` is a segment of a name
+        // (`\App\Interface\Bar`, `namespace\Base`), not a keyword. (The
+        // relative-name `namespace` keeps its token class.)
+        for c in 0..code.len() {
+            let t = &tokens[code[c]];
+            if t.text != "\\" || t.class == TokenClass::Literal {
+                continue;
+            }
+            if let Some(&p) = c.checked_sub(1).and_then(|p| code.get(p)) {
+                if tokens[p].span.end == t.span.start {
+                    kw[c - 1] = Kw::None;
+                    if !tokens[p].text.eq_ignore_ascii_case("namespace") {
+                        plain[p] = true;
+                    }
+                }
+            }
+            if let Some(&n) = code.get(c + 1) {
+                if tokens[n].span.start == t.span.end {
+                    kw[c + 1] = Kw::None;
+                    plain[n] = true;
+                }
+            }
+        }
         View {
             src,
             code,
@@ -458,7 +484,13 @@ impl<'a> Scanner<'a> {
                 Kw::Namespace if p == c && ctx == (Ctx::File { top: true }) => {
                     self.namespace(p, hi)
                 }
-                Kw::Class | Kw::Interface | Kw::Trait | Kw::Enum => self.type_decl(c, p, hi),
+                Kw::Class | Kw::Interface | Kw::Trait => self.type_decl(c, p, hi),
+                // `enum` is contextual: where it declares nothing it may be
+                // a property's type (`public Enum $status;`).
+                Kw::Enum => match self.type_decl(c, p, hi) {
+                    None if in_type && member => self.properties(c, p, hi),
+                    next => next,
+                },
                 Kw::Function => Some(self.function(c, p, hi, in_type)),
                 Kw::Const => self.constants(c, p, hi),
                 Kw::Case if ctx == Ctx::Enum => self.case(c, p, hi),
@@ -642,8 +674,9 @@ impl<'a> Scanner<'a> {
     }
 
     /// A function, method or closure starting at `start` with `function`
-    /// at `p`; returns where to go on (after its body, which is not
-    /// scanned).
+    /// at `p`; returns where to go on (after its body; a named one's
+    /// body is scanned for what its statements declare, a closure's is
+    /// not).
     fn function(&mut self, start: usize, p: usize, hi: usize, in_type: bool) -> usize {
         let mut n = p + 1;
         if n < hi && self.text(n) == "&" {
@@ -680,6 +713,11 @@ impl<'a> Scanner<'a> {
         } else {
             self.push(name, SymbolKind::Function, "function", start, last);
         }
+        if block {
+            // What its statements declare: a conditional function or
+            // class, the members of `return new class { ... };`.
+            self.body(end + 1, last, Ctx::File { top: false });
+        }
         last + 1
     }
 
@@ -701,7 +739,9 @@ impl<'a> Scanner<'a> {
     fn typed_var(&self, k: usize, hi: usize) -> Option<usize> {
         (k..hi.min(k + TYPE))
             .find(|&j| {
-                !(self.is_word(j) && self.kw(j) == Kw::None
+                // `enum` and `define` are no reserved words: a class may
+                // have either name.
+                !(self.is_word(j) && matches!(self.kw(j), Kw::None | Kw::Enum | Kw::Define)
                     || matches!(self.text(j), "?" | "|" | "&" | "\\" | "(" | ")"))
             })
             .filter(|&j| self.is_var(j))

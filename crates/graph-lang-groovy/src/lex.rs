@@ -554,6 +554,15 @@ impl<'a> Lexer<'a> {
             self.cut = cut;
             self.off_until = self.off_until.max(limit);
         }
+        // Known limit of keeping them: a cut-off learnt inside a closed
+        // interpolation ends at that interpolation's window, not at the
+        // input's end (`cut.block = lim` when a `/*` did not close before
+        // the window's end), and it stays in force for the code after the
+        // `}`. A real `/* ... */` (or string) that opens after the
+        // interpolation but before its 16 KiB window would have ended is
+        // then read as operators and words, not as one token. It takes an
+        // unclosed `/*` or quote inside a `${...}` that still closes, which
+        // valid Groovy does not have; tokens still tile and nothing fails.
         end
     }
 }

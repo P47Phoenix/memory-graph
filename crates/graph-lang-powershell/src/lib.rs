@@ -15,7 +15,7 @@
 //! | `configuration Name { ... }` | Function | `configuration` |
 //! | `class Name [: Base] { ... }` | Type | `class` |
 //! | `enum Name { ... }` | Type | `enum` |
-//! | a label of an enum | Constant | `enum member` |
+//! | a label of an enum | Constant | `enum_member` |
 //! | a method of a class | Method | `method` |
 //! | a constructor (a method named as its class) | Method | `constructor` |
 //! | a property of a class (`[int] $Count`, `hidden static $x = 1`) | Variable | `property` |
@@ -66,7 +66,7 @@ pub const LANG_KINDS: &[&str] = &[
     "configuration",
     "class",
     "enum",
-    "enum member",
+    "enum_member",
     "method",
     "constructor",
     "property",
@@ -506,7 +506,7 @@ impl<'a> Scanner<'a> {
                 j += 1;
             }
             let name = self.text(k).to_string();
-            self.push(name, SymbolKind::Constant, "enum member", k, j - 1);
+            self.push(name, SymbolKind::Constant, "enum_member", k, j - 1);
             k = j;
         }
         Some(close + 1)

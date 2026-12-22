@@ -193,7 +193,7 @@ fn check(src: &str, ex: &Extraction) {
         assert!(d <= 2 * MAX_DEPTH + 2, "{s:?} at depth {d}");
         assert!(s.owner.is_none());
         // Every declaration with a body ends at its `}`.
-        if !matches!(lk, "property" | "enum member") {
+        if !matches!(lk, "property" | "enum_member") {
             assert!(src[a..b].ends_with('}'), "{s:?} in {src:?}");
         }
     }
@@ -207,13 +207,13 @@ fn fixture() {
         triples(&s),
         [
             ("Color", Type, "enum"),
-            ("Red", Constant, "enum member"),
-            ("Green", Constant, "enum member"),
-            ("Blue", Constant, "enum member"),
-            ("Alpha", Constant, "enum member"),
+            ("Red", Constant, "enum_member"),
+            ("Green", Constant, "enum_member"),
+            ("Blue", Constant, "enum_member"),
+            ("Alpha", Constant, "enum_member"),
             ("Sides", Type, "enum"),
-            ("None", Constant, "enum member"),
-            ("Left", Constant, "enum member"),
+            ("None", Constant, "enum_member"),
+            ("Left", Constant, "enum_member"),
             ("Shape", Type, "class"),
             ("Name", Variable, "property"),
             ("Sides", Variable, "property"),
@@ -394,13 +394,13 @@ fn enums() {
         triples(&s),
         [
             ("E", Type, "enum"),
-            ("A", Constant, "enum member"),
-            ("B", Constant, "enum member"),
-            ("C", Constant, "enum member"),
+            ("A", Constant, "enum_member"),
+            ("B", Constant, "enum_member"),
+            ("C", Constant, "enum_member"),
             ("F", Type, "enum"),
-            ("None", Constant, "enum member"),
-            ("One", Constant, "enum member"),
-            ("Both", Constant, "enum member"),
+            ("None", Constant, "enum_member"),
+            ("One", Constant, "enum_member"),
+            ("Both", Constant, "enum_member"),
             ("Empty", Type, "enum"),
         ]
     );
