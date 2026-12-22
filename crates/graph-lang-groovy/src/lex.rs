@@ -104,6 +104,7 @@ pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool) {
         limit: src.len(),
         off_until: 0,
         cut: Cuts::default(),
+        eol: (1, 0),
     };
     lx.run();
     (assemble(src, &lx.regions), lx.error)
@@ -143,6 +144,10 @@ struct Lexer<'a> {
     /// window one failed to close in.
     off_until: usize,
     cut: Cuts,
+    /// A line break (or the input's end) and an offset with none between
+    /// them: the last answer of [`Lexer::line_end`], so that a line with
+    /// many slashy strings is searched for its end once.
+    eol: (usize, usize),
 }
 
 fn trim_end(b: &[u8], start: usize, mut end: usize) -> usize {
@@ -198,13 +203,19 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// The offset of the line break at or after `i` (or the limit).
-    fn line_end(&self, i: usize) -> usize {
-        let lim = self.limit;
-        self.b[i..lim]
-            .iter()
-            .position(|&c| is_break(c))
-            .map_or(lim, |p| i + p)
+    /// The offset of the line break at or after `i <= limit` (or the
+    /// limit).
+    fn line_end(&mut self, i: usize) -> usize {
+        let (from, end) = self.eol;
+        if !(from <= i && i <= end) {
+            let b = self.b;
+            let end = b[i..]
+                .iter()
+                .position(|&c| is_break(c))
+                .map_or(b.len(), |p| i + p);
+            self.eol = (i, end);
+        }
+        self.eol.1.min(self.limit)
     }
 
     /// One lexeme (or space) at `i < limit`; returns where the next one

@@ -1051,6 +1051,8 @@ fn pathological_shapes() -> Vec<String> {
         "/${",
         "= /${",
         "= /${/*}",
+        "= /a/ ",
+        "= /${a}/ ",
         "#!",
         "@",
         "@A\n",
@@ -1206,9 +1208,10 @@ fn pathological_inputs_are_linear() {
     assert_eq!(GradleExtractor.extract(&tasks).symbols.len(), 100_000);
 }
 
-/// Prints the time each pathological shape takes at 1, 2 and 4 MB (run
-/// with `--release -- --ignored --nocapture timing`): the ratios should
-/// stay near 2.
+/// Prints the time each pathological shape takes at 1, 2, 4 and 16 MB
+/// (run with `--release -- --ignored --nocapture timing`): each doubling
+/// should take about twice as long, and 16 MB about four times 4 MB (a
+/// quadratic term with a small constant shows there first).
 #[test]
 #[ignore]
 fn timing() {
@@ -1216,7 +1219,7 @@ fn timing() {
         if shape.len() >= 1_000_000 {
             continue;
         }
-        let t: Vec<f64> = [1usize, 2, 4]
+        let t: Vec<f64> = [1usize, 2, 4, 16]
             .iter()
             .map(|mb| {
                 let src = shape.repeat(mb * 1_048_576 / shape.len() + 1);
@@ -1224,12 +1227,14 @@ fn timing() {
             })
             .collect();
         println!(
-            "{:>8.1} {:>8.1} {:>8.1} ms  x{:.1} x{:.1}  {:?}",
+            "{:>8.1} {:>8.1} {:>8.1} {:>8.1} ms  x{:.1} x{:.1} x{:.1}  {:?}",
             t[0],
             t[1],
             t[2],
+            t[3],
             t[1] / t[0].max(0.01),
             t[2] / t[1].max(0.01),
+            t[3] / t[2].max(0.01),
             shape.chars().take(30).collect::<String>()
         );
     }
