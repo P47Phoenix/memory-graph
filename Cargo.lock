@@ -1050,6 +1050,7 @@ dependencies = [
  "graph-lang-fsharp",
  "graph-lang-gdscript",
  "graph-lang-go",
+ "graph-lang-groovy",
  "graph-lang-haskell",
  "graph-lang-hcl",
  "graph-lang-html",
@@ -1058,6 +1059,8 @@ dependencies = [
  "graph-lang-kotlin",
  "graph-lang-lua",
  "graph-lang-perl",
+ "graph-lang-php",
+ "graph-lang-powershell",
  "graph-lang-python",
  "graph-lang-r",
  "graph-lang-rpg",
@@ -1253,6 +1256,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-lang-groovy"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
 name = "graph-lang-haskell"
 version = "0.1.0"
 dependencies = [
@@ -1310,6 +1321,22 @@ dependencies = [
 
 [[package]]
 name = "graph-lang-perl"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-php"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-powershell"
 version = "0.1.0"
 dependencies = [
  "graph-core",

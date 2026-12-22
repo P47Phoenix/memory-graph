@@ -13,7 +13,7 @@ name = "memory-graph"
 path = "src/main.rs"
 
 [features]
-default = ["lang-rust", "lang-csharp", "lang-javascript", "lang-aspx", "lang-html", "lang-sql", "lang-shell", "lang-r", "lang-fsharp", "lang-haskell", "lang-elixir", "lang-gdscript", "lang-c", "lang-go", "lang-scala", "lang-cobol", "lang-rpg", "lang-asm", "lang-typescript", "lang-python", "lang-java", "lang-hcl", "lang-docs", "lang-css", "lang-config", "lang-xml", "lang-build", "lang-schema", "lang-kotlin", "lang-swift", "lang-dart", "lang-ruby", "lang-lua", "lang-perl"]
+default = ["lang-rust", "lang-csharp", "lang-javascript", "lang-aspx", "lang-html", "lang-sql", "lang-shell", "lang-r", "lang-fsharp", "lang-haskell", "lang-elixir", "lang-gdscript", "lang-c", "lang-go", "lang-scala", "lang-cobol", "lang-rpg", "lang-asm", "lang-typescript", "lang-python", "lang-java", "lang-hcl", "lang-docs", "lang-css", "lang-config", "lang-xml", "lang-build", "lang-schema", "lang-kotlin", "lang-swift", "lang-dart", "lang-ruby", "lang-lua", "lang-perl", "lang-php", "lang-groovy", "lang-powershell"]
 lang-rust = ["dep:graph-lang-rust"]
 lang-csharp = ["dep:graph-lang-csharp"]
 lang-javascript = ["dep:graph-lang-javascript"]
@@ -48,6 +48,10 @@ lang-dart = ["dep:graph-lang-dart"]
 lang-ruby = ["dep:graph-lang-ruby"]
 lang-lua = ["dep:graph-lang-lua"]
 lang-perl = ["dep:graph-lang-perl"]
+lang-php = ["dep:graph-lang-php"]
+# One feature for both the Groovy and the Gradle extractor (one crate, one scanner).
+lang-groovy = ["dep:graph-lang-groovy"]
+lang-powershell = ["dep:graph-lang-powershell"]
 # One feature for both the C and the C++ extractor (one crate, one scanner).
 lang-c = ["dep:graph-lang-c"]
 lang-go = ["dep:graph-lang-go"]
@@ -94,6 +98,9 @@ graph-lang-dart = { path = "../graph-lang-dart", optional = true }
 graph-lang-ruby = { path = "../graph-lang-ruby", optional = true }
 graph-lang-lua = { path = "../graph-lang-lua", optional = true }
 graph-lang-perl = { path = "../graph-lang-perl", optional = true }
+graph-lang-php = { path = "../graph-lang-php", optional = true }
+graph-lang-groovy = { path = "../graph-lang-groovy", optional = true }
+graph-lang-powershell = { path = "../graph-lang-powershell", optional = true }
 graph-lang-c = { path = "../graph-lang-c", optional = true }
 graph-lang-go = { path = "../graph-lang-go", optional = true }
 graph-lang-scala = { path = "../graph-lang-scala", optional = true }
