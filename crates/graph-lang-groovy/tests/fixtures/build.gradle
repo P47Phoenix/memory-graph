@@ -1,0 +1,73 @@
+plugins {
+    id 'java'
+    id "com.example.plugin" version "1.2.3"
+}
+
+def libVersion = '1.0.0'
+ext.buildNumber = 42
+String artifact = "lib-${libVersion}"
+
+allprojects {
+    repositories { mavenCentral() }
+
+    task printName {
+        doLast { println project.name }
+    }
+}
+
+dependencies {
+    implementation "com.example:lib:${libVersion}"
+    testImplementation 'junit:junit:4.13'
+}
+
+task hello {
+    doLast {
+        println "Hello } ${artifact}"
+    }
+}
+
+task copyDocs(type: Copy, dependsOn: hello) {
+    from 'src/docs'
+    into "$buildDir/docs"
+    include '**/*.md'
+}
+
+task('zipDocs', type: Zip) {
+    from copyDocs
+}
+
+task "quoted" << {
+    println 'old style'
+}
+
+task bare
+
+tasks.register("integrationTest", Test) {
+    useJUnitPlatform()
+}
+
+tasks.create(name: 'legacy', type: Exec) {
+    commandLine 'echo', 'legacy'
+}
+
+def publishing = tasks.register('publishAll') {
+    dependsOn tasks.named('hello')
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+
+def versionOf(String module) {
+    return module.split(':')[2]
+}
+
+class Greeting extends DefaultTask {
+    @Input
+    String message = 'hi'
+
+    @TaskAction
+    void greet() {
+        println message
+    }
+}
