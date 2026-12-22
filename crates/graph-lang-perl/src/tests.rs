@@ -453,6 +453,19 @@ fn regex_after_a_block() {
 }
 
 #[test]
+fn extended_regex_stops_at_statements() {
+    // A `/` after a line ending in `;` is no multi-line regex.
+    let src =
+        "sub a {\n    my @p = grep / 2;\n    my $w = 1;\n    return $w /x;\n}\nsub zz { 1 }\n";
+    let out = run(src);
+    assert!(
+        out.tokens.iter().filter(|t| t.text == "/").count() == 2,
+        "{src}"
+    );
+    assert_eq!(n(src), ["a", "zz"]);
+}
+
+#[test]
 fn split_patterns() {
     // `split //` and `split / *' */` take a regex (the quote is in it).
     let out =

@@ -45,7 +45,8 @@
 //! plain tokens. Lexing is linear: a failed regex or percent literal is not
 //! retried before the end of the line (or input) it scanned, interpolations
 //! nested more than [`MAX_TEMPLATE_DEPTH`] deep fail, and once one fails to
-//! close later `#{` are text.
+//! close, every `#{` up to the end of the scan it failed in (its line for a
+//! regex, the rest of the input for a string) is text.
 use graph_core::tokenizer::tokenize_with;
 use graph_core::{Span, TokenClass, TokenDecl};
 use std::collections::HashMap;
@@ -100,7 +101,7 @@ pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool, Vec<Fused>) {
         b: src.as_bytes(),
         regions: Vec::new(),
         error: false,
-        off: false,
+        off_until: 0,
         last: Last::Start,
         last_word: (0, 0),
         space: false,
@@ -177,8 +178,9 @@ struct Lexer<'a> {
     b: &'a [u8],
     regions: Vec<(usize, usize, TokenClass)>,
     error: bool,
-    /// Interpolations are no longer looked for (one failed to close).
-    off: bool,
+    /// No interpolation is looked for before this offset: the end of the
+    /// scan an interpolation failed to close in.
+    off_until: usize,
     last: Last,
     /// Byte range of the last word.
     last_word: (usize, usize),
@@ -293,7 +295,7 @@ impl<'a> Lexer<'a> {
     /// the whole is recorded for the scanner as one token of `class`.
     fn sigiled(&mut self, a: usize, k: usize, end: usize, class: TokenClass) {
         for j in a..k {
-            let c = if b"@%&*".contains(&self.b[j]) {
+            let c = if self.b[j] == b'@' {
                 TokenClass::Operator
             } else {
                 TokenClass::Punctuation
@@ -852,9 +854,9 @@ impl<'a> Lexer<'a> {
     /// later line, within [`MAX_EXTENDED`] bytes, followed by flags holding
     /// `x`, no line in between ends with `;`, and the body (with its
     /// `#{...}` and `[...]`) closes exactly there. The slashes and
-    /// line-final `;`s are found once per file; the body checked runs only
-    /// to the next `/`, which an attempt from any later `/` cannot reach
-    /// back over, so all attempts together are linear.
+    /// line-final `;`s are found once per file; each attempt checks at most
+    /// [`MAX_EXTENDED`] bytes of body, and attempts are made only after a
+    /// regex failed on its line (at most once per line).
     fn extended_regex(&mut self, i: usize, limit: usize) -> Option<usize> {
         let b = self.b;
         let (slashes, semis) = self.slashes.get_or_insert_with(|| {
@@ -975,12 +977,12 @@ impl<'a> Lexer<'a> {
                 j += 2;
                 continue;
             }
-            if interp && c == b'#' && b.get(j + 1) == Some(&b'{') && !self.off {
+            if interp && c == b'#' && b.get(j + 1) == Some(&b'{') && j >= self.off_until {
                 match self.template(j + 2, depth, limit) {
                     Some(e) => j = e,
                     None => {
                         // Not closed: the `#{` is text from here on.
-                        self.off = true;
+                        self.off_until = self.off_until.max(limit);
                         j += 2;
                     }
                 }
@@ -1073,7 +1075,12 @@ impl<'a> Lexer<'a> {
         self.space = saved.space;
         self.cont = saved.cont;
         self.def_state = saved.def_state;
-        self.pending = saved.pending;
+        // Heredocs opened in an interpolation that closed on their line take
+        // the next lines as their bodies; a failed attempt's are dropped.
+        let inner = std::mem::replace(&mut self.pending, saved.pending);
+        if end.is_some() {
+            self.pending.extend(inner);
+        }
         self.regions.truncate(saved.regions);
         self.fused.truncate(saved.fused);
         self.error = saved.error;

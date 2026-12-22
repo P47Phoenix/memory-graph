@@ -530,11 +530,29 @@ fn block_words(toks: &[TokenDecl], closes: &[Option<usize>]) -> Vec<Bw> {
 /// `\`, `,`, `.` or an operator, or before a leading `.` / `&.`.
 fn continued(toks: &[TokenDecl], j: usize) -> bool {
     let p = &toks[j - 1];
+    if p.text == "|" && block_params_end(toks, j - 1) {
+        return false;
+    }
     if p.class == TokenClass::Operator || matches!(p.text.as_str(), "\\" | "," | ".") {
         return true;
     }
     let t = &toks[j];
     t.text == "." || (t.text == "&" && toks.get(j + 1).is_some_and(|n| n.text == "."))
+}
+
+/// Whether the `|` at `e` closes block parameters (`do |x|`, `{ |a, b|`):
+/// an earlier `|` on its line follows `do` or `{`. Looks back over that
+/// line only (each line once, from its last token).
+fn block_params_end(toks: &[TokenDecl], e: usize) -> bool {
+    let line = toks[e].span.start_line;
+    let mut k = e;
+    while k > 0 && toks[k - 1].span.end_line == line {
+        k -= 1;
+        if toks[k].text == "|" {
+            return k > 0 && matches!(toks[k - 1].text.as_str(), "do" | "{");
+        }
+    }
+    false
 }
 
 /// For every code position, the last position of the statement it starts:

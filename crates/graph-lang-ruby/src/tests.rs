@@ -388,6 +388,28 @@ fn interpolation_is_code() {
         .tokens
         .iter()
         .any(|t| t.text == "\"#{ <<A\n\" } {\nA\n}\""));
+    // A heredoc opened in an interpolation that closes on its line takes
+    // the next lines as its body.
+    for src in [
+        "class A\n  def a\n    x = \"#{<<~EOS}\"\n      it's \"body\n    EOS\n  end\n  def b; end\nend\n",
+        "x = \"pre #{<<~EOS.strip} post\"\n      it's body\n    EOS\ndef zz; end\n",
+        "foo(\"#{<<~EOS}\", 1)\n it's body\n EOS\ndef zz; end\n",
+        // The pending heredoc opened before an interpolation is kept.
+        "class A\n  def m(x)\n    foo(<<~EOS, \"#{x}\")\n      its ' body\n    EOS\n  end\n  def zz; end\nend\n",
+    ] {
+        assert!(!errors(src), "{src}");
+        let names = n(src);
+        assert!(names.last().is_some_and(|l| l == "b" || l == "zz"), "{src}: {names:?}");
+    }
+    assert_eq!(
+        n("class A\n  def m(x)\n    foo(<<~EOS, \"#{x}\")\n      its ' body\n    EOS\n  end\n  def zz; end\nend\n"),
+        ["A", "m", "zz"]
+    );
+    // A failed interpolation turns off interpolations only to the end of
+    // its scan (here the regex's line).
+    let src = "class A\n  RE = /#{[\n    \"a\", \"b\"\n  ].join(\"|\")}/\n  S7 = \"#{x.gsub('\"', '')}\"\n  def a; end\nend\n";
+    assert!(!errors(src), "{src}");
+    assert_eq!(n(src), ["A", "RE", "S7", "a"]);
     // A failed interpolation leaves no trace on the code after its
     // string: `/c/` is still a regex.
     let out = run("x = \"#{ /[ \"; z = (/c/)\n");
@@ -476,6 +498,9 @@ fn constants_and_endless_spans() {
     assert_eq!(find(&s, "C").3, "C = lambda do |x|\n    x\n  end");
     assert_eq!(find(&s, "d").3, "def d = begin\n    1\n  end");
     assert_eq!(find(&s, "X").1, SymbolKind::Constant);
+    // A `|` closing block parameters ends its line's statement.
+    let s = syms("class A\n  W = foo do |x|\n    X2 = x\n    def n; end\n  end\nend\n");
+    assert_eq!(names(&s), ["A", "W", "X2", "n"]);
     // A block opened after a closer that ends the statement: the
     // declarations after the block do not overlap the constant.
     let src = "A = 1class A =begin]%w[\rdef x = 1\tend if x";
@@ -895,6 +920,8 @@ fn pathological_inputs_are_linear() {
     // Multi-line regexes: unclosed, closing on the next line, failing in
     // a class.
     let ext_open = "x = /\n".repeat(200_000);
+    // Interpolations failing again and again, each in its own regex line.
+    let tmpl_fail_lines = "x = /#{[\n".repeat(150_000);
     let ext_close = "x = /\n/x\n".repeat(150_000);
     let ext_class = "x = (/[\n/x)\n".repeat(120_000);
     for src in [
@@ -910,6 +937,7 @@ fn pathological_inputs_are_linear() {
         tmpl_deep,
         tmpl_code,
         ext_open,
+        tmpl_fail_lines,
         ext_close,
         ext_class,
     ] {
