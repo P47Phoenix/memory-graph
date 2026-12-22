@@ -1438,6 +1438,142 @@ fn timing() {
     }
 }
 
+/// Documented limits of the Gradle task forms.
+#[test]
+fn gradle_task_limits() {
+    // The block of `doFirst` on the next line: no task.
+    assert_eq!(names(&gsyms("task g doFirst\n{\n}\n")), [""; 0]);
+    // A call chained on the task's block is outside the span.
+    let s = gsyms("task h(type: X) { }.doLast { }\n");
+    assert_eq!(find(&s, "h").3, "task h(type: X) { }");
+}
+
+/// Shapes of the review fixes of #447, at >= 1 MB in the bounded test below
+/// and at 1, 2, 4 and 8 MB in `review_shapes_timing`.
+const REVIEW_SHAPES: &[&str] = &[
+    "<T> ",
+    "<T> T ",
+    "<T> T f",
+    "<T> T f(",
+    "<A<",
+    "<T, ",
+    "<T>\n",
+    "public\nString\n",
+    "public\n",
+    "public <T> T\n",
+    "throws A, ",
+    "void f() throws A\n",
+    "void f() throws ",
+    "task a doLast ",
+    "task a doLast {",
+    "x = task ",
+    "x = task a { }\n",
+    "non-sealed ",
+    "non-",
+    "boolean flag\n",
+    "class A { <T> T f() { }\n",
+];
+
+/// The review shapes stay linear: >= 1 MB each, well under 5 s.
+#[test]
+fn review_shapes_are_linear() {
+    for shape in REVIEW_SHAPES {
+        let src = shape.repeat(1_048_576 / shape.len() + 1);
+        let took = bounded(src);
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{shape:?}: {took:?}"
+        );
+    }
+}
+
+/// Prints the time each review shape takes at 1, 2, 4 and 8 MB (run with
+/// `--release -- --ignored --nocapture review_shapes_timing`): each
+/// doubling should take about twice as long.
+#[test]
+#[ignore]
+fn review_shapes_timing() {
+    for shape in REVIEW_SHAPES {
+        let t: Vec<f64> = [1usize, 2, 4, 8]
+            .iter()
+            .map(|mb| {
+                let src = shape.repeat(mb * 1_048_576 / shape.len() + 1);
+                (0..3)
+                    .map(|_| bounded(src.clone()).as_secs_f64() * 1000.0)
+                    .fold(f64::MAX, f64::min)
+            })
+            .collect();
+        println!(
+            "{:>8.1} {:>8.1} {:>8.1} {:>8.1} ms  x{:.2} x{:.2} x{:.2}  {shape:?}",
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+            t[1] / t[0].max(0.01),
+            t[2] / t[1].max(0.01),
+            t[3] / t[2].max(0.01),
+        );
+    }
+}
+
+/// One long run inside a declaration: `(before, repeated, after)`.
+const REVIEW_RUNS: &[(&str, &str, &str)] = &[
+    ("<T", ", T", "> T f() { }"),
+    ("public <T", "<A", "> T f() { }"),
+    ("void f() throws ", "A, ", "B { }"),
+    ("void f() throws ", "a.", "B { }"),
+    ("public\n", "String\n", "f() { }"),
+    ("public ", "\n", "String f() { }"),
+    ("task a ", "doLast ", "{ }"),
+    ("x = ", "task ", "a { }"),
+    ("", "non-sealed ", "class A { }"),
+    ("class A { ", "<T> ", "T f() { } }"),
+];
+
+fn review_run(bytes: usize, (before, unit, after): (&str, &str, &str)) -> String {
+    format!("{before}{}{after}", unit.repeat(bytes / unit.len() + 1))
+}
+
+/// A long run inside one declaration stays linear: >= 1 MB each, well
+/// under 5 s.
+#[test]
+fn review_runs_are_linear() {
+    for &run in REVIEW_RUNS {
+        let took = bounded(review_run(1_048_576, run));
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{run:?}: {took:?}"
+        );
+    }
+}
+
+/// As `review_shapes_timing`, for the runs (`review_runs_timing`).
+#[test]
+#[ignore]
+fn review_runs_timing() {
+    for &run in REVIEW_RUNS {
+        let t: Vec<f64> = [1usize, 2, 4, 8]
+            .iter()
+            .map(|mb| {
+                let src = review_run(mb * 1_048_576, run);
+                (0..3)
+                    .map(|_| bounded(src.clone()).as_secs_f64() * 1000.0)
+                    .fold(f64::MAX, f64::min)
+            })
+            .collect();
+        println!(
+            "{:>8.1} {:>8.1} {:>8.1} {:>8.1} ms  x{:.2} x{:.2} x{:.2}  {run:?}",
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+            t[1] / t[0].max(0.01),
+            t[2] / t[1].max(0.01),
+            t[3] / t[2].max(0.01),
+        );
+    }
+}
+
 #[test]
 fn metadata() {
     assert_eq!(GroovyExtractor.language(), "groovy");

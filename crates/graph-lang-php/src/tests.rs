@@ -1087,6 +1087,133 @@ fn timing_ratios() {
     assert!(worst.0 < 3.0, "{worst:?}");
 }
 
+/// Shapes of the review fixes of #447, at >= 1 MB in the bounded test below
+/// and at 1, 2, 4 and 8 MB in `review_shapes_timing`.
+const REVIEW_SHAPES: &[&str] = &[
+    "a\u{a7}",
+    "\u{a7}",
+    "\u{540d}\u{a7}",
+    "\u{1f600}\u{a9}",
+    "\u{2013}\u{2014}",
+    "a\u{a7} ",
+    "\u{a7}\\",
+    "\\A",
+    "A\\",
+    "\\Interface\\",
+    "public Enum ",
+    "class A { public Enum ",
+    "function f() { ",
+    "function f() { } ",
+    "function f() { new class { ",
+    "final define('A', 1); ",
+    "define\u{a7}",
+];
+
+/// The review shapes stay linear: >= 1 MB each, well under 5 s.
+#[test]
+fn review_shapes_are_linear() {
+    for shape in REVIEW_SHAPES {
+        let src = format!("<?php {}", shape.repeat(1_048_576 / shape.len() + 1));
+        let took = bounded(src);
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{shape:?}: {took:?}"
+        );
+    }
+}
+
+/// Prints the time each review shape takes at 1, 2, 4 and 8 MB (run with
+/// `--release -- --ignored --nocapture review_shapes_timing`): each
+/// doubling should take about twice as long.
+#[test]
+#[ignore]
+fn review_shapes_timing() {
+    for shape in REVIEW_SHAPES {
+        let t: Vec<f64> = [1usize, 2, 4, 8]
+            .iter()
+            .map(|mb| {
+                let src = format!("<?php {}", shape.repeat(mb * 1_048_576 / shape.len() + 1));
+                (0..3)
+                    .map(|_| bounded(src.clone()).as_secs_f64() * 1000.0)
+                    .fold(f64::MAX, f64::min)
+            })
+            .collect();
+        println!(
+            "{:>8.1} {:>8.1} {:>8.1} {:>8.1} ms  x{:.2} x{:.2} x{:.2}  {shape:?}",
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+            t[1] / t[0].max(0.01),
+            t[2] / t[1].max(0.01),
+            t[3] / t[2].max(0.01),
+        );
+    }
+}
+
+/// One long run inside a declaration: `(before, repeated, after)`.
+const REVIEW_RUNS: &[(&str, &str, &str)] = &[
+    ("class A { public ", "a\u{a7}", " $x; }"),
+    ("class A { public function ", "\u{a7}", "() { } }"),
+    ("namespace ", "\u{a7}\\", "A;"),
+    ("function ", "\u{540d}\u{a7}", "() { }"),
+    ("class ", "\u{1f600}\u{a9}", " { }"),
+    ("const ", "\u{2013}\u{2014}", " = 1;"),
+    ("class A { const ", "a\u{a7}", " = 1; }"),
+    ("enum E { case ", "\u{a7}", "; }"),
+    ("use ", "a\u{a7}\\", ";"),
+    ("class A extends ", "\u{a7}", " { }"),
+    ("function f(): ", "a\u{a7}", " { }"),
+    ("class A { public ?", "\u{a7}\\", " $x; }"),
+];
+
+fn review_run(bytes: usize, (before, unit, after): (&str, &str, &str)) -> String {
+    format!(
+        "<?php {before}{}{after}",
+        unit.repeat(bytes / unit.len() + 1)
+    )
+}
+
+/// A long run inside one declaration stays linear: >= 1 MB each, well
+/// under 5 s.
+#[test]
+fn review_runs_are_linear() {
+    for &run in REVIEW_RUNS {
+        let took = bounded(review_run(1_048_576, run));
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{run:?}: {took:?}"
+        );
+    }
+}
+
+/// As `review_shapes_timing`, for the runs (`review_runs_timing`).
+#[test]
+#[ignore]
+fn review_runs_timing() {
+    for &run in REVIEW_RUNS {
+        let t: Vec<f64> = [1usize, 2, 4, 8]
+            .iter()
+            .map(|mb| {
+                let src = review_run(mb * 1_048_576, run);
+                (0..3)
+                    .map(|_| bounded(src.clone()).as_secs_f64() * 1000.0)
+                    .fold(f64::MAX, f64::min)
+            })
+            .collect();
+        println!(
+            "{:>8.1} {:>8.1} {:>8.1} {:>8.1} ms  x{:.2} x{:.2} x{:.2}  {run:?}",
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+            t[1] / t[0].max(0.01),
+            t[2] / t[1].max(0.01),
+            t[3] / t[2].max(0.01),
+        );
+    }
+}
+
 #[test]
 fn metadata() {
     assert_eq!(PhpExtractor.language(), "php");
@@ -1327,6 +1454,16 @@ fn review_fix_mutants() {
     let e = run("<?php function class§() {}");
     let class = e.tokens.iter().find(|t| t.text == "class").map(|t| t.class);
     assert_eq!(class, Some(TokenClass::Identifier));
+    // Nor is one at the end or in the middle of a longer name.
+    for src in [
+        "<?php function a§class() {}",
+        "<?php function a§class§b() {}",
+    ] {
+        let e = run(src);
+        let class = e.tokens.iter().find(|t| t.text == "class").map(|t| t.class);
+        assert_eq!(class, Some(TokenClass::Identifier), "{src}");
+        assert_eq!(e.symbols.len(), 1, "{src}");
+    }
     // ...and a name of several tokens is one segment of a qualified name
     // and the end of a span.
     assert_eq!(n("namespace Mod§\\Sub;\nclass A {}"), ["Mod§\\Sub", "A"]);
@@ -1349,6 +1486,17 @@ proptest! {
         0..40,
     )) {
         let src: String = parts.concat();
+        check(&src, &PhpExtractor.extract(&src));
+    }
+
+    /// Long runs of name tokens (hundreds of adjacent identifier and
+    /// non-ASCII tokens), with declarations around them.
+    #[test]
+    fn name_runs(parts in proptest::collection::vec(
+        "(a|B|§|名|😀|©|–|—|€|_|9|[\\\\]|§§§§§§§§|a§a§a§a§| |\n|class |function |const |enum |namespace |public |[$]|[(][)] [{][}]| [{]| [}]|;| = 1)",
+        0..600,
+    )) {
+        let src = format!("<?php {}", parts.concat());
         check(&src, &PhpExtractor.extract(&src));
     }
 

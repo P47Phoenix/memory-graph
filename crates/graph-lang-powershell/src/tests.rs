@@ -1022,6 +1022,131 @@ fn pathological_inputs_are_linear() {
     assert_eq!(s.len(), 200_001);
 }
 
+/// Shapes of the review fixes of #447, at >= 1 MB in the bounded test below
+/// and at 1, 2, 4 and 8 MB in `review_shapes_timing`.
+const REVIEW_SHAPES: &[&str] = &[
+    "[A()]",
+    "[A()] ",
+    "[A()]\n",
+    "[A()] class X { }\n",
+    "[A()] enum ",
+    "[A()] class ",
+    "class X { } [A()]",
+    "a#",
+    "function a#b ",
+    "function a#",
+    "function a\u{2013}b { }\n",
+    "\u{2013}",
+    "a\u{2013}",
+    "param() ",
+    "param($a) function f { }\n",
+    "param(",
+    "param() function ",
+    "){ param() function f { } }\n",
+];
+
+/// The review shapes stay linear: >= 1 MB each, well under 5 s.
+#[test]
+fn review_shapes_are_linear() {
+    for shape in REVIEW_SHAPES {
+        let src = shape.repeat(1_048_576 / shape.len() + 1);
+        let took = bounded(src);
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{shape:?}: {took:?}"
+        );
+    }
+}
+
+/// Prints the time each review shape takes at 1, 2, 4 and 8 MB (run with
+/// `--release -- --ignored --nocapture review_shapes_timing`): each
+/// doubling should take about twice as long.
+#[test]
+#[ignore]
+fn review_shapes_timing() {
+    for shape in REVIEW_SHAPES {
+        let t: Vec<f64> = [1usize, 2, 4, 8]
+            .iter()
+            .map(|mb| {
+                let src = shape.repeat(mb * 1_048_576 / shape.len() + 1);
+                (0..3)
+                    .map(|_| bounded(src.clone()).as_secs_f64() * 1000.0)
+                    .fold(f64::MAX, f64::min)
+            })
+            .collect();
+        println!(
+            "{:>8.1} {:>8.1} {:>8.1} {:>8.1} ms  x{:.2} x{:.2} x{:.2}  {shape:?}",
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+            t[1] / t[0].max(0.01),
+            t[2] / t[1].max(0.01),
+            t[3] / t[2].max(0.01),
+        );
+    }
+}
+
+/// One long run inside a declaration: `(before, repeated, after)`.
+const REVIEW_RUNS: &[(&str, &str, &str)] = &[
+    ("", "[A()]", " class X { }"),
+    ("", "[A()]\n", "enum E { a }"),
+    ("", "[A(1, 2)] ", "class X { }"),
+    ("", "[A()]", "class class class X { }"),
+    ("function ", "a#", " { }"),
+    ("function ", "#", " { }"),
+    ("function ", "a\u{2013}", " { }"),
+    ("function ", "\u{2014}\u{2013}", " { }"),
+    ("function a", "#\u{2013}-", " { }"),
+    ("class X { [A()] ", "[B()]", " $p }"),
+    ("param(", "[A()]", ") class X { }"),
+    ("param() ", "[A()]", " class X { }"),
+];
+
+fn review_run(bytes: usize, (before, unit, after): (&str, &str, &str)) -> String {
+    format!("{before}{}{after}", unit.repeat(bytes / unit.len() + 1))
+}
+
+/// A long run inside one declaration stays linear: >= 1 MB each, well
+/// under 5 s.
+#[test]
+fn review_runs_are_linear() {
+    for &run in REVIEW_RUNS {
+        let took = bounded(review_run(1_048_576, run));
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{run:?}: {took:?}"
+        );
+    }
+}
+
+/// As `review_shapes_timing`, for the runs (`review_runs_timing`).
+#[test]
+#[ignore]
+fn review_runs_timing() {
+    for &run in REVIEW_RUNS {
+        let t: Vec<f64> = [1usize, 2, 4, 8]
+            .iter()
+            .map(|mb| {
+                let src = review_run(mb * 1_048_576, run);
+                (0..3)
+                    .map(|_| bounded(src.clone()).as_secs_f64() * 1000.0)
+                    .fold(f64::MAX, f64::min)
+            })
+            .collect();
+        println!(
+            "{:>8.1} {:>8.1} {:>8.1} {:>8.1} ms  x{:.2} x{:.2} x{:.2}  {run:?}",
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+            t[1] / t[0].max(0.01),
+            t[2] / t[1].max(0.01),
+            t[3] / t[2].max(0.01),
+        );
+    }
+}
+
 #[test]
 fn metadata() {
     assert_eq!(PowerShellExtractor.language(), "powershell");

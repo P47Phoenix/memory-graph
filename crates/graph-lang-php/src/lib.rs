@@ -30,9 +30,12 @@
 //! `namespace { }`): a function or class declared there is a symbol, and so
 //! are the members of an anonymous class at statement level (`return new
 //! class extends Migration { ... }`, also inside a method), though the
-//! class itself is not. A closure's body is not scanned, and parenthesized
-//! and bracketed groups are skipped, so closures and anonymous classes
-//! passed as arguments give nothing. A word next to a `\` is a name segment
+//! class itself is not. The braced body of a closure (`function () { ... }`)
+//! is not scanned, and parenthesized and bracketed groups are skipped, so
+//! closures and anonymous classes passed as arguments give nothing. An
+//! arrow function has no block of its own: the members of the class in
+//! `$g = fn($a) => new class { public $z; };` are symbols like those of
+//! any statement-level `new class`. A word next to a `\` is a name segment
 //! (`\App\Interface\Bar`), and `enum` and `define` may name a type
 //! (`public Enum $status`). Blocks nested more than [`MAX_DEPTH`] deep are
 //! not scanned. Unbalanced braces do not set `has_errors` (the scanner
@@ -305,13 +308,13 @@ impl<'a> View<'a> {
             // The next token of the name before it.
             if let (true, Some(true), Some(&l)) = (namey, runs.last(), last.last()) {
                 if tokens[l].span.end == t.span.start {
-                    for flag in plain
-                        .iter_mut()
-                        .take(i + 1)
-                        .skip(code.last().map_or(i, |&f| f))
-                    {
+                    // The name's first token and this one are no
+                    // keywords; those between were marked as they joined
+                    // (marking the whole run each time would be quadratic).
+                    if let Some(flag) = code.last().and_then(|&f| plain.get_mut(f)) {
                         *flag = true;
                     }
+                    plain[i] = true;
                     if let (Some(k), Some(e)) = (kw.last_mut(), last.last_mut()) {
                         *k = Kw::None;
                         *e = i;
