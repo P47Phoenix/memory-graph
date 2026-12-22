@@ -289,6 +289,14 @@ fn functions() {
     assert_eq!(find(&s, "Get-Thing").3, "function Get-Thing { 1 }");
     assert_eq!(find(&s, "Set-Thing").3, "Function Set-Thing($a, $b) { 2 }");
     assert_eq!(find(&s, "f").3, "FILTER f { $_ }");
+    // A name is a run of adjacent tokens: wildcard characters are legal
+    // in one (Pester's Mock.Tests.ps1 has `function f[f]f`).
+    assert_eq!(
+        n("function f[f]f { }\nfunction cd.. { }\nfunction Test? { }\nfunction 7z { }\n"),
+        ["f[f]f", "cd..", "Test?", "7z"]
+    );
+    // A backtick escape in a name is not read: no symbol, no error.
+    assert!(n("function xy`u{2195}($p) { $p }\n").is_empty());
 }
 
 #[test]
@@ -303,6 +311,8 @@ fn not_functions() {
     // middle of a statement declares nothing.
     let src = "$function = 1\n$x.function\nGet-Command -Function foo { }\nGet-Item function:foo { }\n@{ function = 1; filter = 2; class = 3; enum = 4 }\nWrite-Host the function foo { }\n$function:prompt = { 'x' }\nfunction\nfoo { }\nfunction $x { }\nfunction 'x' { }\nfunction foo\nfunction foo; { }\n";
     assert!(n(src).is_empty(), "{:?}", n(src));
+    // The parts of a name are adjacent.
+    assert!(n("function a - b { }\nfunction c .d { }\n").is_empty());
     // A backtick continues the line, so `-Filter x {` is no statement.
     assert!(n("Get-Thing `\n  filter x { }\n").is_empty());
     assert_eq!(n("Get-Thing\nfilter x { }\n"), ["x"]);
@@ -543,6 +553,11 @@ fn comments_and_hash() {
     // Lone CR ends a comment line.
     assert_eq!(comments("# a\rfunction f { }"), ["# a"]);
     assert_eq!(n("# a\rfunction f { }"), ["f"]);
+    // A comment ends before trailing whitespace of any kind (two proptest
+    // finds), and an unclosed `<#` before it is plain.
+    assert_eq!(comments("<#\u{a0}"), ["#"]);
+    assert_eq!(comments("x\u{a0}#\u{85}\r"), ["#"]);
+    assert_eq!(comments("# a \u{3000}\t\nb"), ["# a"]);
     // `#requires` and `#region` are comments.
     assert_eq!(
         comments("#Requires -Version 5\n#region x"),

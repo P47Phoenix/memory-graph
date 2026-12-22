@@ -372,7 +372,7 @@ impl<'a> Scanner<'a> {
         let n = c + 1;
         // The name: adjacent tokens (`Get-Item`, `script:Do.It`), after a
         // space on the keyword's line.
-        if n >= hi || !self.is_ident(n) || self.adjacent(c, n) || self.starts_line(n) {
+        if n >= hi || !self.name_start(n) || self.adjacent(c, n) || self.starts_line(n) {
             return None;
         }
         let mut last = n;
@@ -405,17 +405,24 @@ impl<'a> Scanner<'a> {
         Some(close + 1)
     }
 
+    /// A word or a number (`7z`): what a function name starts with.
+    fn name_start(&self, c: usize) -> bool {
+        self.is_ident(c)
+            || self.toks.get(c).is_some_and(|t| {
+                t.class == TokenClass::Literal && t.text.starts_with(|ch: char| ch.is_ascii_digit())
+            })
+    }
+
     /// Whether the token at `c` can continue a function name.
     fn name_part(&self, c: usize) -> bool {
         let Some(t) = self.toks.get(c) else {
             return false;
         };
         match t.class {
-            TokenClass::Identifier => self.is_ident(c),
-            TokenClass::Literal => t.text.starts_with(|ch: char| ch.is_ascii_digit()),
+            TokenClass::Identifier | TokenClass::Literal => self.name_start(c),
             _ => matches!(
                 t.text.as_str(),
-                "-" | "." | ":" | "?" | "!" | "*" | "+" | "~" | "^" | "%" | "\\" | "/"
+                "-" | "." | ":" | "?" | "!" | "*" | "+" | "~" | "^" | "%" | "\\" | "/" | "[" | "]"
             ),
         }
     }
