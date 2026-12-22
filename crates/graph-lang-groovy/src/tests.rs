@@ -671,6 +671,9 @@ fn generic_methods_without_modifiers() {
         let got = n(src);
         assert!(got == ["A"] || got == ["A", "m"], "{src}: {got:?}");
     }
+    assert_eq!(n("class A {\n  <T> T make\n  (x) { }\n}\n"), ["A"]);
+    assert_eq!(n("class A {\n  <T + 1> T make(T x) { }\n  <T = 1> T other(T x) { }\n  <T(1)> T third(T x) { }\n}\n"), ["A"]);
+    assert!(n("<T + 1> T make(T x) { }\n<T ; U> T other(T x) { }\n").is_empty());
     // Longer than a header may be: not type parameters.
     let long = format!("<T{}> T make(T x) {{ }}\n", ", U".repeat(40));
     assert!(n(&long).is_empty());
@@ -764,10 +767,10 @@ fn split_headers_and_small_forms() {
         "non-sealed\n",
         "non-\n",
     ] {
-        let got = n(src);
-        assert!(got.is_empty() || got == ["B"], "{src}: {got:?}");
+        assert!(n(src).is_empty(), "{src}: {:?}", n(src));
     }
     assert!(n("x = non-sealed\nnon-sealed\nnon-\nnon\n").is_empty());
+    assert!(n("non-static class B {}\nnon-x class C {}\n").is_empty());
     // A split header is its method, not a field named by the type.
     let src = "class A {\n    public\n    String\n    toString() { 'a' }\n    private <T> T\n    bar(T t) { t }\n    static int\n    count() { 1 }\n    def after() { }\n}\n";
     let s = syms(src);
@@ -796,6 +799,8 @@ fn split_headers_and_small_forms() {
         n("def x\nfoo(1) { }\nfinal y\nbar(2) { }\nString s = 'a'\nbaz(3) { }\n"),
         ["x", "y", "s"]
     );
+    assert!(n("Foo\nbar(x) { }\n").is_empty());
+    assert_eq!(n("class A {\n  Foo\n  bar(x) { }\n}\n"), ["A"]);
     // Script variables: a primitive type needs no initializer.
     let s = syms("boolean flag\nint count\nlong[] ids\ndouble a, b\nint n = 1\nString s\nFoo bar\nvoid nothing\nboolean\nint 5\nprintln flag\n");
     assert_eq!(names(&s), ["flag", "count", "ids", "a", "n"]);

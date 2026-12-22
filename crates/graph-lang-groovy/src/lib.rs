@@ -602,7 +602,6 @@ impl Scanner<'_> {
                 && self.adjacent(k, k + 1)
                 && self.adjacent(k + 1, k + 2)
             {
-                m.count += 1;
                 k += 3;
                 continue;
             }
