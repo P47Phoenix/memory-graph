@@ -379,6 +379,15 @@ fn interpolation_is_code() {
     }
     let src = "class Base\n  def condition(name = \"#{caller.first[/`.*'/]} condition\", &block)\n    1\n  end\n  def b; end\nend\n";
     assert_eq!(n(src), ["Base", "condition", "b"]);
+    // A heredoc inside an interpolation takes the next lines as its body,
+    // as in Ruby, even when they hold a quote or a brace.
+    let src = "def a\n  x = \"#{ <<A\n\" } {\nA\n}\"\nend\ndef b; end\n";
+    assert!(!errors(src), "{src}");
+    assert_eq!(n(src), ["a", "b"]);
+    assert!(run(src)
+        .tokens
+        .iter()
+        .any(|t| t.text == "\"#{ <<A\n\" } {\nA\n}\""));
     // A failed interpolation leaves no trace on the code after its
     // string: `/c/` is still a regex.
     let out = run("x = \"#{ /[ \"; z = (/c/)\n");

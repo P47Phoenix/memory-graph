@@ -903,8 +903,7 @@ impl<'a> Lexer<'a> {
         let after_class = self.last_word.1 > self.last_word.0
             && &b[self.last_word.0..self.last_word.1] == b"class"
             && matches!(self.last, Last::Word { .. });
-        if self.def_name() || after_class || self.depth > 0 || !(strict || self.command_arg(i + 2))
-        {
+        if self.def_name() || after_class || !(strict || self.command_arg(i + 2)) {
             if self.def_name() {
                 self.def_state = Def::None;
             }

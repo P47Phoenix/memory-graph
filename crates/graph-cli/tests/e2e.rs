@@ -4784,6 +4784,25 @@ fn ruby_lua_and_perl_symbols() {
         "sub",
         "perl",
     );
+    // An alias's name position is its name after the `:` sigil
+    // (`    alias_method :label, :to_s`, line 40 of the fixture).
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "symbols",
+        "label",
+        "--json",
+        "--language",
+        "ruby",
+    ]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let hit = &v["results"][0];
+    assert_eq!(
+        (hit["name_line"].as_u64(), hit["name_col"].as_u64()),
+        (Some(40), Some(19)),
+        "{hit}"
+    );
     // Owner hints, the qualifier as written.
     let owner = |name: &str, lang: &str| -> String {
         let hits = rows(&[name, "--language", lang]);
