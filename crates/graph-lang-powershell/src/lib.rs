@@ -176,17 +176,27 @@ pub fn symbols(src: &str, tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
     // token after one does not start a line).
     let mut toks: Vec<&TokenDecl> = Vec::with_capacity(tokens.len());
     let mut new_line: Vec<bool> = Vec::with_capacity(tokens.len());
+    // Whether each is escaped by a backtick right before it (`` `{ `` is
+    // a character, not a block).
+    let mut escaped: Vec<bool> = Vec::with_capacity(tokens.len());
     let mut continued = false;
     let mut prev_end = 0usize;
+    let mut tick_end = None;
     for t in tokens {
         if t.class == TokenClass::Comment {
             continue;
         }
         let (start, end) = (t.span.start as usize, t.span.end as usize);
-        if t.text == "`" && matches!(b.get(end), Some(b'\n' | b'\r')) {
-            continued = true;
-            continue;
+        let is_escaped = tick_end == Some(start);
+        tick_end = None;
+        if t.text == "`" && !is_escaped {
+            if matches!(b.get(end), Some(b'\n' | b'\r')) {
+                continued = true;
+                continue;
+            }
+            tick_end = Some(end);
         }
+        escaped.push(is_escaped);
         let broke = b
             .get(prev_end..start)
             .is_some_and(|gap| gap.iter().any(|&c| c == b'\n' || c == b'\r'));
@@ -200,7 +210,7 @@ pub fn symbols(src: &str, tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
         let mut out = vec![None; toks.len()];
         let mut stack = Vec::new();
         for (i, t) in toks.iter().enumerate() {
-            if !plain(t) {
+            if !plain(t) || escaped.get(i) == Some(&true) {
                 continue;
             }
             if t.text == open {
@@ -219,6 +229,7 @@ pub fn symbols(src: &str, tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
         squares: table("[", "]"),
         toks: &toks,
         new_line: &new_line,
+        escaped: &escaped,
         out: Vec::new(),
         depth: 0,
     };
@@ -231,6 +242,8 @@ struct Scanner<'a> {
     /// Whether each token starts a line (a line continued with a backtick
     /// does not end).
     new_line: &'a [bool],
+    /// Whether each token is escaped by a backtick.
+    escaped: &'a [bool],
     /// The closer of each `{`, `(` and `[`, each kind matched on its own.
     braces: Vec<Option<usize>>,
     parens: Vec<Option<usize>>,
@@ -257,11 +270,13 @@ impl<'a> Scanner<'a> {
         self.is_ident(c) && self.text(c).eq_ignore_ascii_case(w)
     }
 
-    /// Whether `c` is the punctuation `p` (not a literal holding it).
+    /// Whether `c` is the punctuation `p` (not a literal holding it, nor
+    /// escaped).
     fn punct(&self, c: usize, p: &str) -> bool {
-        self.toks.get(c).is_some_and(|t| {
-            t.text == p && !matches!(t.class, TokenClass::Literal | TokenClass::Identifier)
-        })
+        self.escaped.get(c) != Some(&true)
+            && self.toks.get(c).is_some_and(|t| {
+                t.text == p && !matches!(t.class, TokenClass::Literal | TokenClass::Identifier)
+            })
     }
 
     fn adjacent(&self, a: usize, b: usize) -> bool {

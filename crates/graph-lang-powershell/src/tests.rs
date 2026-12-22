@@ -311,6 +311,11 @@ fn not_functions() {
     // middle of a statement declares nothing.
     let src = "$function = 1\n$x.function\nGet-Command -Function foo { }\nGet-Item function:foo { }\n@{ function = 1; filter = 2; class = 3; enum = 4 }\nWrite-Host the function foo { }\n$function:prompt = { 'x' }\nfunction\nfoo { }\nfunction $x { }\nfunction 'x' { }\nfunction foo\nfunction foo; { }\n";
     assert!(n(src).is_empty(), "{:?}", n(src));
+    // A whole variable is no name.
+    assert!(n("function $_ { }\nfunction ${x} { }\nclass $_ { }\nenum ${e} { A }\n").is_empty());
+    assert_eq!(n("class C { $_() { } ${m}() { } }"), ["C"]);
+    // An escaped `;` ends no statement.
+    assert!(n("Write-Host a`; function x { }\n").is_empty());
     // The parts of a name are adjacent.
     assert!(n("function a - b { }\nfunction c .d { }\n").is_empty());
     // A backtick continues the line, so `-Filter x {` is no statement.
@@ -466,6 +471,7 @@ fn subexpressions_are_lexed_as_code() {
         "\"a $( (1 + (2)) ) b\"",
         "\"a $( '`' ) b\"",
         "\"$($x.y)$($z)\"",
+        "\"$( (1) + \"x\" )\"",
     ] {
         let src = format!("function a {{ {s} }}\nfunction b {{ }}\n");
         assert_eq!(literals(&src), [s], "{src}");
@@ -667,7 +673,16 @@ fn stop_parsing() {
     assert_eq!(literals(src), ["C:\\x /grant \"a:(OI) } '"]);
     assert_eq!(n(src), ["a", "b"]);
     // Not the token: part of a word, or nothing after it.
-    assert!(literals("x--% 'a'\n--%'b'").iter().all(|l| l.len() == 3));
+    assert_eq!(literals("x--% 'a' b\n--%'c' d"), ["'a'", "'c'"]);
+    // A brace in the rest of the line is text.
+    assert_eq!(
+        n("function a {\n  cmd --% {\n}\nfunction b { }\n"),
+        ["a", "b"]
+    );
+    assert_eq!(
+        n("function a {\n  cmd --% }\n}\nfunction b { }\n"),
+        ["a", "b"]
+    );
     run("--%");
     run("--% ");
 }
@@ -751,7 +766,9 @@ fn tricky_but_valid() {
         ("function a { ${function:b} = { } }\nfunction b { }", &["a", "b"]),
         ("function a { $x = [regex]::Escape('{') }\nfunction b { }", &["a", "b"]),
         ("function a { [char]'}' }\nfunction b { }", &["a", "b"]),
-        ("function a { Write-Host `{ }\nfunction b { }", &["b"]),
+        ("function a { Write-Host `{ }\nfunction b { }", &["a", "b"]),
+        ("function a { Write-Host `} `( `[ }\nfunction b { }", &["a", "b"]),
+        ("function a { Write-Host ``{ } }\nfunction b { }", &["a", "b"]),
         ("function a { $x = 1 # }\n}\nfunction b { }", &["a", "b"]),
         ("function a { <# } #> }\nfunction b { }", &["a", "b"]),
         ("function a {\n  param(\n    [Parameter(Mandatory)]\n    [ValidateScript({ $_ -gt 0 })]\n    [int] $n\n  )\n}\nfunction b { }", &["a", "b"]),
