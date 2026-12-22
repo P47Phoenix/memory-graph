@@ -1022,6 +1022,30 @@ fn pathological_inputs_are_linear() {
     assert_eq!(s.len(), 200_001);
 }
 
+/// Forms found by QA of #447.
+#[test]
+fn qa_retest_forms() {
+    // A `param(...)` that is not the first of its block ends a statement
+    // all the same.
+    assert_eq!(
+        n("function Z { . param($a) function Gap1 { } }"),
+        ["Z", "Gap1"]
+    );
+    // Hyphens and the minus sign inside a name; no name starts with a
+    // dash character.
+    assert_eq!(
+        n("function a\u{2010}b { }\nfunction c\u{2011}d { }\nfunction e\u{2212}f { }"),
+        ["a\u{2010}b", "c\u{2011}d", "e\u{2212}f"]
+    );
+    for src in [
+        "function \u{2013}x { }",
+        "function -x { }",
+        "function \u{2010}x { }",
+    ] {
+        assert_eq!(n(src), [""; 0], "{src}");
+    }
+}
+
 /// Shapes of the review fixes of #447, at >= 1 MB in the bounded test below
 /// and at 1, 2, 4 and 8 MB in `review_shapes_timing`.
 const REVIEW_SHAPES: &[&str] = &[

@@ -1448,6 +1448,44 @@ fn gradle_task_limits() {
     assert_eq!(find(&s, "h").3, "task h(type: X) { }");
 }
 
+/// Forms found by QA of #447 (each fails under a mutant of its rule).
+#[test]
+fn qa_retest_forms() {
+    let none = [""; 0];
+    // No task in a type's body.
+    assert_eq!(
+        names(&gsyms(
+            "class Holder {\n    tasks.register(\"inClassBody\")\n    x = task inClassAssigned { }\n}"
+        )),
+        ["Holder"]
+    );
+    // `&` in a type parameter's bounds.
+    assert_eq!(
+        n("interface I {\n    <T extends A & B> T both(T t)\n}"),
+        ["I", "both"]
+    );
+    // `> =` is no `>=`; `non -sealed` is not `non-sealed`.
+    assert_eq!(names(&gsyms("a > = task viaGap { }")), ["viaGap"]);
+    assert_eq!(names(&gsyms("a >= task noGap { }")), none);
+    assert_eq!(n("non -sealed class Gap {}"), none);
+    assert_eq!(n("non-sealed class NoGap {}"), ["NoGap"]);
+    // A generic constructor, in a type's body only.
+    let s = syms("class Box {\n  <T> Box(T t) { }\n  <T> Other(T t) { }\n}");
+    assert_eq!(names(&s), ["Box", "Box"]);
+    assert_eq!(s[1].3, "<T> Box(T t) { }");
+    assert_eq!(n("<T> Box(T t) { }"), none);
+    // A split header in a script needs a parameter list: `bar(1) { }` is
+    // a call after the variable `Foo`.
+    assert_eq!(n("final Foo\nbar(1) { }"), ["Foo"]);
+    assert_eq!(n("final Foo\nbar(x + 1) { }"), ["Foo"]);
+    assert_eq!(n("final Foo\nbar() { }"), ["bar"]);
+    assert_eq!(n("final Foo\nbar(String a, int b = 1) { }"), ["bar"]);
+    assert_eq!(n("class A {\n  final Foo\n  bar(1) { }\n}"), ["A", "bar"]);
+    // A dotted word after `task` names no task.
+    assert_eq!(names(&gsyms("task ee.ff { }")), none);
+    assert_eq!(names(&gsyms("task c(type: Copy).doLast { }")), ["c"]);
+}
+
 /// Shapes of the review fixes of #447, at >= 1 MB in the bounded test below
 /// and at 1, 2, 4 and 8 MB in `review_shapes_timing`.
 const REVIEW_SHAPES: &[&str] = &[

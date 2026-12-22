@@ -512,7 +512,10 @@ impl<'a> Scanner<'a> {
                 "-" | "." | ":" | "?" | "!" | "*" | "+" | "~" | "^" | "%" | "\\" | "/" | "[" | "]"
                     // Inside a name a `#` starts no comment, and PowerShell
                     // reads the en dash, em dash and horizontal bar as `-`.
+                    // The hyphens U+2010 and U+2011 and the minus sign
+                    // U+2212 are plain name characters.
                     | "#" | "\u{2013}" | "\u{2014}" | "\u{2015}"
+                    | "\u{2010}" | "\u{2011}" | "\u{2212}"
             ),
         }
     }

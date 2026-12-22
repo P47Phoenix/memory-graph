@@ -47,7 +47,9 @@
 //! needs a capitalized or primitive return type (`String f() { }`); a
 //! script variable without an initializer needs `def`, a modifier or a
 //! primitive type (`Foo bar` may be a command chain); a header split over
-//! lines is found only after a modifier or type parameters (`public\nString\nname()`);
+//! lines is found only after a modifier or type parameters (`public\nString\nname()`),
+//! in a script only when its parentheses read as a parameter list;
+//! a generic constructor (`<T> Box(T t) { }`) is found in its type's body;
 //! a task is not looked for in a type's body; a
 //! slashy string never runs past its line; a file with lone-CR line ends
 //! is one line.
@@ -694,8 +696,17 @@ impl Scanner<'_> {
             && self.is_name(te)
             && self.is(te + 1, "(")
             && !self.new_line(te + 1)
-            && self.typey(k, te);
+            && self.typey(k, te)
+            && (matches!(ctx, Ctx::Type(..))
+                || self
+                    .close(te + 1, hi)
+                    .is_some_and(|close| self.params_like(te + 1, close)));
+        // A generic constructor (`<T> Box(T t) { }`): no type, so the name
+        // at `k` is checked as a method's without one below (in a script
+        // that needs `def` or a modifier).
+        let constructor = te < hi && self.is(te, "(");
         if generic
+            && !constructor
             && !(te + 1 < hi
                 && (split || !self.new_line(te))
                 && self.is_name(te)
@@ -1173,7 +1184,8 @@ impl Scanner<'_> {
                 after = last + 1;
             } else if self.is(after, "<")
                 || self.is(after, ",")
-                || (!self.is(n, "(")
+                || (after > n + 1
+                    && !self.is(n, "(")
                     && self.is(after, ".")
                     && after + 1 < hi
                     && self.is_ident(after + 1))

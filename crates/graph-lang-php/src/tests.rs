@@ -1087,6 +1087,52 @@ fn timing_ratios() {
     assert!(worst.0 < 3.0, "{worst:?}");
 }
 
+/// `\define` is the global `define`; a qualified one is another function.
+#[test]
+fn define_with_a_leading_backslash() {
+    assert_eq!(
+        n("\\define(\"A\", 1);\ndefine(\"B\", 2);\nif (!\\defined(\"C\")) { \\define(\"C\", 3); }\n"),
+        ["A", "B", "C"]
+    );
+    assert_eq!(n("\\DEFINE(\"UPPER\", 2);"), ["UPPER"]);
+    // Directly after a token that is no name.
+    assert_eq!(n("$y =\\define('Q', 1);f();\\define('R', 2);"), ["Q", "R"]);
+    // Other keywords after a leading `\` are still name segments.
+    assert_eq!(
+        n("class A { public \\Interface $i; private \\Function $f; }"),
+        ["A", "i", "f"]
+    );
+    assert_eq!(n("$y = \\define (\"SPACED\", 1);"), ["SPACED"]);
+    assert_eq!(
+        n("namespace N;\nif (!\\function_exists('f')) { \\define('IN', 1); }"),
+        ["N", "IN"]
+    );
+    let s = php("\\define('A', 1);");
+    assert_eq!(s[0].3, "define('A', 1)");
+    for src in [
+        "Foo\\define('A', 1);",
+        "namespace\\define('A', 1);",
+        "\\Foo\\define('A', 1);",
+        "\\define\\x('A', 1);",
+    ] {
+        assert_eq!(n(src), [""; 0], "{src}");
+    }
+}
+
+/// Inside a function's body `namespace` declares nothing, and a modifier
+/// starts no property.
+#[test]
+fn function_bodies_are_not_files_or_types() {
+    assert_eq!(
+        n("function f() { namespace Inner; function g() {} }"),
+        ["f", "g"]
+    );
+    assert_eq!(
+        n("function f() { static enum $cache = []; public enum $p; }"),
+        ["f"]
+    );
+}
+
 /// Shapes of the review fixes of #447, at >= 1 MB in the bounded test below
 /// and at 1, 2, 4 and 8 MB in `review_shapes_timing`.
 const REVIEW_SHAPES: &[&str] = &[

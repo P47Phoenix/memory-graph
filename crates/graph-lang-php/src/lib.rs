@@ -36,7 +36,7 @@
 //! arrow function has no block of its own: the members of the class in
 //! `$g = fn($a) => new class { public $z; };` are symbols like those of
 //! any statement-level `new class`. A word next to a `\` is a name segment
-//! (`\App\Interface\Bar`), and `enum` and `define` may name a type
+//! (`\App\Interface\Bar`; `\define('A', 1)` is still the global `define`), and `enum` and `define` may name a type
 //! (`public Enum $status`). Blocks nested more than [`MAX_DEPTH`] deep are
 //! not scanned. Unbalanced braces do not set `has_errors` (the scanner
 //! resynchronizes); an unterminated string, heredoc or block comment does,
@@ -350,8 +350,12 @@ impl<'a> View<'a> {
             if t.text != "\\" || t.class == TokenClass::Literal {
                 continue;
             }
+            // Whether a name ends at this `\`: without one it leads a
+            // fully qualified name.
+            let mut qualifies = false;
             if let Some((&p, &e)) = c.checked_sub(1).and_then(|p| code.get(p).zip(last.get(p))) {
                 if tokens[e].span.end == t.span.start {
+                    qualifies = word[c - 1];
                     kw[c - 1] = Kw::None;
                     if !tokens[p].text.eq_ignore_ascii_case("namespace") {
                         plain[p] = true;
@@ -360,7 +364,12 @@ impl<'a> View<'a> {
             }
             if let Some(&n) = code.get(c + 1) {
                 if tokens[n].span.start == t.span.end {
-                    kw[c + 1] = Kw::None;
+                    // `\define('A', 1)` is the global function, whatever
+                    // the namespace; `Foo\define(...)` is another one. (A
+                    // `\` after it clears it as the word before that.)
+                    if qualifies || kw[c + 1] != Kw::Define {
+                        kw[c + 1] = Kw::None;
+                    }
                     plain[n] = true;
                 }
             }
