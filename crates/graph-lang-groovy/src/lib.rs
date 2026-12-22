@@ -12,15 +12,15 @@
 //! | `package a.b` (to the end of the file) | Module | `package` |
 //! | `class` `interface` `trait` `enum` `record` | Type | the keyword |
 //! | `@interface` | Type | `annotation` |
-//! | methods in a type (typed, `def`, or named by a string: `def "adds two"()`) | Method | `method` |
+//! | methods in a type (typed, `def`, starting with type parameters `<T> T f()`, or named by a string: `def "adds two"()`) | Method | `method` |
 //! | constructors (named by their class) | Method | `constructor` |
 //! | methods of a script (file level) | Function | `method` |
 //! | fields with an access modifier | Variable | `field` |
 //! | fields without one (Groovy properties) | Variable | `property` |
 //! | `static final` fields, interface and annotation fields | Constant | `constant` |
 //! | enum constants | Constant | `enum_constant` |
-//! | script variables (`def x = ...`, `String x = ...`, `@Field`) | Variable | `variable` |
-//! | Gradle only: `task name { }`, `task name(type: X)`, `task('name')`, `task "name"`, `tasks.register("name")`, `tasks.create("name")` | Function | `task` |
+//! | script variables (`def x = ...`, `String x = ...`, `boolean x`, `@Field`) | Variable | `variable` |
+//! | Gradle only: `task name { }`, `task name(type: X)`, `task name doLast { }`, `task name(type: X).doLast { }`, `task('name')`, `task "name"`, `x = task name { }`, `tasks.register("name")`, `tasks.create("name")` | Function | `task` |
 //!
 //! [`GroovyExtractor`] (`.groovy`, `.gvy`, language `groovy`) and
 //! [`GradleExtractor`] (`.gradle`, language `gradle`) differ only in the
@@ -45,6 +45,10 @@
 //! multi-declarator field (`int a, b`) is one symbol, named by its first
 //! declarator; a script method without `def`, a modifier or an annotation
 //! needs a capitalized or primitive return type (`String f() { }`); a
+//! script variable without an initializer needs `def`, a modifier or a
+//! primitive type (`Foo bar` may be a command chain); a header split over
+//! lines is found only after a modifier or type parameters (`public\nString\nname()`);
+//! a task is not looked for in a type's body; a
 //! slashy string never runs past its line; a file with lone-CR line ends
 //! is one line.
 use graph_core::scan::{code_close_table, code_index, mark_keywords, span_between};
@@ -504,7 +508,8 @@ impl Scanner<'_> {
                 }
             }
             if tasks {
-                if let Some(next) = self.tasks_call(c, hi) {
+                let next = self.tasks_call(c, hi).or_else(|| self.assigned_task(c, hi));
+                if let Some(next) = next {
                     c = next;
                     continue;
                 }
@@ -589,6 +594,18 @@ impl Scanner<'_> {
                 m.annotated = true;
                 continue;
             }
+            // `non-sealed` is three tokens.
+            if t == "non"
+                && k + 2 < hi
+                && self.is(k + 1, "-")
+                && self.text(k + 2) == "sealed"
+                && self.adjacent(k, k + 1)
+                && self.adjacent(k + 1, k + 2)
+            {
+                m.count += 1;
+                k += 3;
+                continue;
+            }
             if self.is_ident(k) && MODIFIERS.contains(&t) {
                 m.count += 1;
                 match t {
@@ -642,8 +659,18 @@ impl Scanner<'_> {
             };
         }
         // The type parameters of a generic method: `static <T> T f()`.
-        if self.is(k, "<") && m.count > 0 {
-            k = self.angle_end(k, hi)? + 1;
+        // With no modifier before them (`<T> T f()`) they must read as
+        // type parameters, and only a typed method may follow: `a < b >
+        // c(d)` never starts with the `<`, and a line that does is no
+        // comparison.
+        let mut generic = false;
+        if self.is(k, "<") {
+            k = if m.count > 0 {
+                self.angle_end(k, hi)?
+            } else {
+                generic = true;
+                self.type_params_end(k, hi)?
+            } + 1;
             if k >= hi {
                 return None;
             }
@@ -658,7 +685,27 @@ impl Scanner<'_> {
             return None;
         }
         let te = self.type_end(k, hi);
-        if te < hi && !self.new_line(te) {
+        // A header split over lines (`public\nString\ntoString() {`): the
+        // name may start a line after a modifier or type parameters and a
+        // type that looks like one. (Without those, `x\nfoo(1) { }` is a
+        // statement and a call.)
+        let split = te + 1 < hi
+            && self.new_line(te)
+            && (m.count > 0 || generic)
+            && self.is_name(te)
+            && self.is(te + 1, "(")
+            && !self.new_line(te + 1)
+            && self.typey(k, te);
+        if generic
+            && !(te + 1 < hi
+                && (split || !self.new_line(te))
+                && self.is_name(te)
+                && self.is(te + 1, "(")
+                && !self.new_line(te + 1))
+        {
+            return None;
+        }
+        if te < hi && (split || !self.new_line(te)) {
             if string_method(self, te) {
                 return self.method(c, te, hi, ctx, &m, Some(k));
             }
@@ -750,6 +797,37 @@ impl Scanner<'_> {
         None
     }
 
+    /// The `>` closing the type parameters whose `<` is at `open`
+    /// (`<T>`, `<K, V extends List<? super K>>`), within [`HEADER`]
+    /// tokens: a capitalized name first, then only names, `,`, `.`, `?`,
+    /// `&`, `[`, `]` and nested angle brackets.
+    fn type_params_end(&self, open: usize, hi: usize) -> Option<usize> {
+        let first = open + 1;
+        if !(first < hi && self.is_ident(first) && self.text(first).starts_with(char::is_uppercase))
+        {
+            return None;
+        }
+        let mut depth = 0usize;
+        for k in open..hi.min(open.saturating_add(HEADER)) {
+            if self.is_literal(k) {
+                return None;
+            }
+            match self.text(k) {
+                "<" => depth += 1,
+                ">" => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(k);
+                    }
+                }
+                "," | "." | "?" | "&" | "[" | "]" => {}
+                _ if self.is_ident(k) => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Whether the group `(open ... close)` reads as a parameter list:
     /// every parameter starts with a name (or an annotation) and ends with
     /// one before its default value, and none is a named argument.
@@ -818,11 +896,18 @@ impl Scanner<'_> {
         let mut p = close + 1;
         if p < hi && self.text(p) == "throws" {
             p += 1;
+            // `A, b.C`: names joined by `,` or `.`. A name after a name is
+            // the next declaration (`throws A\n void next()`).
             let mut steps = 0;
-            while p < hi
-                && steps < HEADER
-                && (self.is_name(p) || self.is(p, ".") || self.is(p, ","))
-            {
+            let mut want_name = true;
+            while p < hi && steps < HEADER {
+                if want_name && self.is_name(p) {
+                    want_name = false;
+                } else if !want_name && (self.is(p, ".") || self.is(p, ",")) {
+                    want_name = true;
+                } else {
+                    break;
+                }
                 p += 1;
                 steps += 1;
             }
@@ -889,8 +974,18 @@ impl Scanner<'_> {
             Ctx::File => {
                 // `Foo bar = ...` needs a type that looks like one; a
                 // plain `foo bar` is a call.
-                if m.count == 0 && !m.annotated && !(assigned && self.typey(typed?, name)) {
-                    return None;
+                // Without an initializer only a primitive type declares
+                // (`boolean flag`): `Foo bar` may be a command chain.
+                if m.count == 0 && !m.annotated {
+                    let ty = typed?;
+                    let declares = if assigned {
+                        self.typey(ty, name)
+                    } else {
+                        PRIMITIVES.contains(&self.text(ty)) && self.text(ty) != "void"
+                    };
+                    if !declares {
+                        return None;
+                    }
                 }
                 (SymbolKind::Variable, "variable")
             }
@@ -909,11 +1004,15 @@ impl Scanner<'_> {
         };
         let last = self.stmt_end(name, hi);
         self.push(self.text(name).to_string(), kind, lang, c, last);
-        if self.gradle {
+        if self.gradle && !matches!(ctx, Ctx::Type(..)) {
             // `def t = tasks.register("name") { ... }`
+            // and `final lint = task lintAll { ... }`.
             let mut p = n;
             while p <= last {
-                p = self.tasks_call(p, last + 1).unwrap_or(p + 1);
+                p = self
+                    .tasks_call(p, last + 1)
+                    .or_else(|| self.assigned_task(p, last + 1))
+                    .unwrap_or(p + 1);
             }
         }
         Some(last + 1)
@@ -1073,9 +1172,24 @@ impl Scanner<'_> {
             if self.is(after, "{") {
                 last = self.close(after, hi)?;
                 after = last + 1;
-            } else if self.is(after, "<") || self.is(after, ",") {
-                // `task a << { ... }`, `task a, type: X`
+            } else if self.is(after, "<")
+                || self.is(after, ",")
+                || (!self.is(n, "(")
+                    && self.is(after, ".")
+                    && after + 1 < hi
+                    && self.is_ident(after + 1))
+            {
+                // `task a << { ... }`, `task a, type: X`,
+                // `task a(type: X).doLast { ... }`
                 last = self.stmt_end(after, hi);
+                after = last + 1;
+            } else if self.is_ident(after)
+                && after + 1 < hi
+                && self.is(after + 1, "{")
+                && !self.new_line(after + 1)
+            {
+                // `task a doLast { ... }`, `task a(dependsOn: b) doLast {`
+                last = self.close(after + 1, hi)?;
                 after = last + 1;
             } else if !self.is(after, ";") && !self.is(after, "}") && !self.is(after, ")") {
                 // `task = 1`, `task.x`, `task x y`
@@ -1084,6 +1198,21 @@ impl Scanner<'_> {
         }
         self.push(name, SymbolKind::Function, "task", c, last);
         Some(after)
+    }
+
+    /// A task defined on the right of an assignment (`x = task name { }`)
+    /// with its `task` at `c`.
+    fn assigned_task(&mut self, c: usize, hi: usize) -> Option<usize> {
+        // Not `==`, `!=`, `<=`, `>=`.
+        let compared = c > 1
+            && !self.is_literal(c - 2)
+            && matches!(self.text(c - 2), "=" | "!" | "<" | ">")
+            && self.adjacent(c - 2, c - 1);
+        if c > 0 && self.is(c - 1, "=") && !compared && self.is_ident(c) && self.text(c) == "task" {
+            self.task(c, hi)
+        } else {
+            None
+        }
     }
 
     /// The string value of `name: '...'` among the arguments `[a, close)`.

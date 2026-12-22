@@ -610,6 +610,199 @@ fn gradle_tasks() {
     assert!(n("task a { }\ntasks.register('b')\n").is_empty());
 }
 
+/// QA of #447 (G-3): a method may start with its type parameters.
+#[test]
+fn generic_methods_without_modifiers() {
+    use SymbolKind::*;
+    let src = "interface Reg {\n    <T extends Service> Iterable<T> getServices()\n    <T> T getService(Class<T> interfaceType)\n    void plain()\n}\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["Reg", "getServices", "getService", "plain"]);
+    assert_eq!(
+        find(&s, "getServices").3,
+        "<T extends Service> Iterable<T> getServices()"
+    );
+    assert_eq!(
+        find(&s, "getService").3,
+        "<T> T getService(Class<T> interfaceType)"
+    );
+    assert_eq!(find(&s, "getService").1, Method);
+    let src = "class Impl {\n    <T> T make(Class<T> c) { c.newInstance() }\n    <K, V> Map<K, V> pair(K k, V v) { [(k): v] }\n    public <T> T pub(Class<T> c) { null }\n    def <T> T withDef(Class<T> c) { null }\n    static <T> List<T> listOf(T t) { [t] }\n    @Override <T extends Comparable<? super T>> T max(List<T> l) { null }\n    <T> T[] arr(T... ts) { ts }\n    void after() {}\n}\n";
+    assert_eq!(
+        n(src),
+        ["Impl", "make", "pair", "pub", "withDef", "listOf", "max", "arr", "after"]
+    );
+    assert_eq!(
+        find(&syms(src), "pair").3,
+        "<K, V> Map<K, V> pair(K k, V v) { [(k): v] }"
+    );
+    // At script level, a function.
+    let s = syms("<T> T scriptGeneric(T t) { t }\ndef x = 1\n");
+    assert_eq!(
+        triples(&s),
+        [
+            ("scriptGeneric", Function, "method"),
+            ("x", Variable, "variable")
+        ]
+    );
+    // Not type parameters, or no typed method after them: nothing.
+    for src in [
+        "a < b > c(d)\n",
+        "a <b> c(d) { }\n",
+        "x = y\n<b> c(d) { }\n",
+        "x = y\n< T > t(d)\n",
+        "<T> T\n",
+        "<T> T field\n",
+        "<T> T field = 1\n",
+        "<T> make(x) { }\n",
+        "<T + 1> T make(x) { }\n",
+        "<T, 'a'> T make(x) { }\n",
+        "<T> T make\n(x) { }\n",
+        "<t> T make(x) { }\n",
+        "<T T make(T x) { }\n",
+        "<T>> T make(T x) { }\n",
+        "<> T make(T x) { }\n",
+    ] {
+        assert!(n(src).is_empty(), "{src}: {:?}", n(src));
+    }
+    for src in [
+        "class A {\n  <T> T field\n  <T> noType(x) { }\n  <t> T low(x) { }\n  <T + 1> T make(x) { }\n}\n",
+        "class A {\n  def m() { }\n  < b > c(d)\n}\n",
+    ] {
+        let got = n(src);
+        assert!(got == ["A"] || got == ["A", "m"], "{src}: {got:?}");
+    }
+    // Longer than a header may be: not type parameters.
+    let long = format!("<T{}> T make(T x) {{ }}\n", ", U".repeat(40));
+    assert!(n(&long).is_empty());
+    let ok = format!("<T{}> T make(T x) {{ }}\n", ", U".repeat(20));
+    assert_eq!(n(&ok), ["make"]);
+}
+
+/// QA of #447 (G-1): a bodiless method's `throws` list ends at its last
+/// name.
+#[test]
+fn throws_does_not_swallow_the_next_declaration() {
+    let src = "interface Svc2 {\n    String find(String id) throws NotFound\n    void save2(Map m)\n    void both() throws A, b.C,\n        D\n    int last()\n}\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["Svc2", "find", "save2", "both", "last"]);
+    assert_eq!(find(&s, "find").3, "String find(String id) throws NotFound");
+    assert_eq!(find(&s, "save2").3, "void save2(Map m)");
+    assert_eq!(find(&s, "both").3, "void both() throws A, b.C,\n        D");
+    let src = "abstract class A {\n    abstract void a() throws X\n    String name\n    void b() throws X, Y { }\n    void c() throws X\n    { }\n    def d\n}\n";
+    let s = syms(src);
+    assert_eq!(names(&s), ["A", "a", "name", "b", "c", "d"]);
+    assert_eq!(find(&s, "a").3, "abstract void a() throws X");
+    assert_eq!(find(&s, "b").3, "void b() throws X, Y { }");
+    assert_eq!(find(&s, "c").3, "void c() throws X\n    { }");
+}
+
+/// QA of #447 (G-2, N5): more task forms.
+#[test]
+fn gradle_task_forms() {
+    use SymbolKind::*;
+    let src = "task a(dependsOn: \"x\") doLast {\n  println 1\n}\ntask c(type: Copy).doLast { }\ntask e doLast { }\nfinal lint = task lintAll { }\next.all = task everything(type: Zip) { }\nother = task 'quoted'\n";
+    let s = gsyms(src);
+    assert_eq!(
+        triples(&s),
+        [
+            ("a", Function, "task"),
+            ("c", Function, "task"),
+            ("e", Function, "task"),
+            ("lint", Variable, "variable"),
+            ("lintAll", Function, "task"),
+            ("everything", Function, "task"),
+            ("quoted", Function, "task"),
+        ]
+    );
+    assert_eq!(
+        find(&s, "a").3,
+        "task a(dependsOn: \"x\") doLast {\n  println 1\n}"
+    );
+    assert_eq!(find(&s, "c").3, "task c(type: Copy).doLast { }");
+    assert_eq!(find(&s, "e").3, "task e doLast { }");
+    assert_eq!(find(&s, "lint").3, "final lint = task lintAll { }");
+    assert_eq!(find(&s, "lintAll").3, "task lintAll { }");
+    assert_eq!(find(&s, "everything").3, "task everything(type: Zip) { }");
+    // Not tasks.
+    let src = "task a b\ntask a b\n{ }\nx == task y { }\nx != task y2 { }\nx <= task y3 { }\nx = task\nx = tasks\ntask(x).doLast { }\nmytask z { }\n";
+    assert!(gn(src).is_empty(), "{:?}", gn(src));
+    // `tasks.register('a')` ends at its line when the brace starts the
+    // next one.
+    let s = gsyms("tasks.register('a')\n{ println 1 }\n");
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].3, "tasks.register('a')");
+    // No task in a type's body.
+    assert_eq!(gn("class Holder { task inClass { } }\n"), ["Holder"]);
+    assert_eq!(
+        gn("class Holder { def x = task inClass { }\n def y = tasks.register('z') }\n"),
+        ["Holder", "x", "y"]
+    );
+    // A Groovy file has none of these.
+    assert_eq!(
+        n("final lint = task lintAll { }\ntask e doLast { }\n"),
+        ["lint"]
+    );
+}
+
+/// QA of #447 (N1): `non-sealed`, headers split over lines, script
+/// variables of a primitive type without an initializer.
+#[test]
+fn split_headers_and_small_forms() {
+    use SymbolKind::*;
+    assert_eq!(
+        n("sealed interface S permits A, B {}\nfinal class A implements S {}\nnon-sealed class B implements S {}\nclass C { non-sealed static class D extends C {} }\n"),
+        ["S", "A", "B", "C", "D"]
+    );
+    assert_eq!(
+        find(&syms("non-sealed class B implements S {}\n"), "B").3,
+        "non-sealed class B implements S {}"
+    );
+    // `non - sealed`, `non-sealed` without a declaration: nothing.
+    for src in [
+        "non - sealed class B {}\n",
+        "x = non-sealed\n",
+        "non-sealed\n",
+        "non-\n",
+    ] {
+        let got = n(src);
+        assert!(got.is_empty() || got == ["B"], "{src}: {got:?}");
+    }
+    assert!(n("x = non-sealed\nnon-sealed\nnon-\nnon\n").is_empty());
+    // A split header is its method, not a field named by the type.
+    let src = "class A {\n    public\n    String\n    toString() { 'a' }\n    private <T> T\n    bar(T t) { t }\n    static int\n    count() { 1 }\n    def after() { }\n}\n";
+    let s = syms(src);
+    assert_eq!(
+        triples(&s),
+        [
+            ("A", Type, "class"),
+            ("toString", Method, "method"),
+            ("bar", Method, "method"),
+            ("count", Method, "method"),
+            ("after", Method, "method"),
+        ]
+    );
+    assert_eq!(
+        find(&s, "toString").3,
+        "public\n    String\n    toString() { 'a' }"
+    );
+    assert_eq!(find(&s, "bar").3, "private <T> T\n    bar(T t) { t }");
+    // Without a modifier, or with a type that does not look like one, the
+    // lines stay apart.
+    assert_eq!(
+        n("class A {\n  def x\n  A(int i) { }\n  final y\n  def m() { }\n}\n"),
+        ["A", "x", "A", "y", "m"]
+    );
+    assert_eq!(
+        n("def x\nfoo(1) { }\nfinal y\nbar(2) { }\nString s = 'a'\nbaz(3) { }\n"),
+        ["x", "y", "s"]
+    );
+    // Script variables: a primitive type needs no initializer.
+    let s = syms("boolean flag\nint count\nlong[] ids\ndouble a, b\nint n = 1\nString s\nFoo bar\nvoid nothing\nboolean\nint 5\nprintln flag\n");
+    assert_eq!(names(&s), ["flag", "count", "ids", "a", "n"]);
+    assert!(s.iter().all(|x| x.1 == Variable && x.2 == "variable"));
+    assert_eq!(find(&s, "flag").3, "boolean flag");
+}
+
 #[test]
 fn strings_are_single_tokens() {
     let src = "a = 'it\\'s } {'\nb = \"q \\\" ${x + \"}\" + '}' + /}/} $y.z { \"\nc = '''multi\n' '' } {\n'''\nd = \"\"\"multi ${ [1].collect { \"\"\"inner ${it}\"\"\" } } \"\" } {\n\"\"\"\ne = ''\nf = \"\"\n";
