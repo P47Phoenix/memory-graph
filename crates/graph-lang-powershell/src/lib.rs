@@ -24,8 +24,9 @@
 //! (`Get-Item`, `Test.Thing`), without a scope prefix: `function
 //! global:Reset-All` is `Reset-All` (also `script:`, `local:`,
 //! `private:`). A property is named without its `$`. A declaration spans
-//! from its keyword (a class member: from its first attribute, type or
-//! modifier) through the `}` of its body (a property or enum label: through
+//! from its keyword (a class or enum: from its first attribute, `[Flags()]
+//! enum`; a class member: from its first attribute, type or modifier)
+//! through the `}` of its body (a property or enum label: through
 //! the last token of its statement).
 //!
 //! Every block is scanned, so a function nested in a function, a script
@@ -38,8 +39,11 @@
 //! Known limits: the keys of a data file's hashtable (`.psd1`) are not
 //! symbols (every module manifest has the same ones); variables, `param`
 //! blocks, DSC `Node` and resource blocks and Pester `Describe` / `It`
-//! blocks are not symbols; a `function` keyword must start a statement
-//! and have its name on the same line; a name written with a backtick
+//! blocks are not symbols; a `function` keyword must start a statement (a
+//! line, or after `;`, `{`, `}` or a `param(...)` block) and have its name
+//! on the same line; a `#` inside a function name is part of it
+//! (`Get-Hash#Not`), as are the en dash, em dash and horizontal bar that
+//! PowerShell reads as `-`; a name written with a backtick
 //! escape (``function a`u{2195}``) is not read (no symbol); a bracket
 //! escaped by a backtick (`` `{ ``) is text, not a block.
 use graph_core::scan::{mark_keywords_ignore_case, span_between};
@@ -225,10 +229,24 @@ pub fn symbols(src: &str, tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
         }
         out
     };
+    // The opener of each closer.
+    let openers = |closes: &[Option<usize>]| {
+        let mut out = vec![None; toks.len()];
+        for (open, close) in closes.iter().enumerate() {
+            if let Some(slot) = close.and_then(|c| out.get_mut(c)) {
+                *slot = Some(open);
+            }
+        }
+        out
+    };
+    let parens = table("(", ")");
+    let squares = table("[", "]");
     let mut s = Scanner {
         braces: table("{", "}"),
-        parens: table("(", ")"),
-        squares: table("[", "]"),
+        paren_opens: openers(&parens),
+        square_opens: openers(&squares),
+        parens,
+        squares,
         toks: &toks,
         new_line: &new_line,
         escaped: &escaped,
@@ -250,6 +268,9 @@ struct Scanner<'a> {
     braces: Vec<Option<usize>>,
     parens: Vec<Option<usize>>,
     squares: Vec<Option<usize>>,
+    /// The opener of each `)` and `]`.
+    paren_opens: Vec<Option<usize>>,
+    square_opens: Vec<Option<usize>>,
     out: Vec<SymbolDecl>,
     depth: usize,
 }
@@ -331,12 +352,61 @@ impl<'a> Scanner<'a> {
     }
 
     /// Whether a statement can start at `c`: at the start of the range or
-    /// of a line, or after `;`, `{` or `}`.
+    /// of a line, after `;`, `{` or `}`, or after a `param(...)` block.
     fn stmt_start(&self, c: usize, lo: usize) -> bool {
         c == lo
             || self.starts_line(c)
-            || c.checked_sub(1)
-                .is_some_and(|p| self.punct(p, ";") || self.punct(p, "{") || self.punct(p, "}"))
+            || c.checked_sub(1).is_some_and(|p| {
+                self.punct(p, ";")
+                    || self.punct(p, "{")
+                    || self.punct(p, "}")
+                    || self.closes_param(p, lo)
+            })
+    }
+
+    /// Whether `p` is the `)` of a `param(...)` block in `[lo, ..)`: the
+    /// keyword right before its `(`, not a member, variable or parameter
+    /// of that name (`.param(`, `$param(`, `-param(`).
+    fn closes_param(&self, p: usize, lo: usize) -> bool {
+        if !self.punct(p, ")") {
+            return false;
+        }
+        let Some(open) = self.paren_opens.get(p).copied().flatten() else {
+            return false;
+        };
+        let Some(kw) = open.checked_sub(1).filter(|&k| k >= lo) else {
+            return false;
+        };
+        if !self.word(kw, "param") {
+            return false;
+        }
+        !kw.checked_sub(1).is_some_and(|q| {
+            self.adjacent(q, kw) && matches!(self.text(q), "." | "$" | "-" | ":" | "@")
+        })
+    }
+
+    /// The first token of the attributes (`[Flags()]`, `[DscResource()]`)
+    /// before the type keyword at `c`: bracket groups ending in `)]`, back
+    /// to the earliest one that starts a statement. `c` itself when there
+    /// is none, or when a symbol was already found among them.
+    fn attributes_start(&self, c: usize, lo: usize) -> usize {
+        let mut first = c;
+        let mut best = c;
+        while first >= lo + 2 && self.punct(first - 1, "]") && self.punct(first - 2, ")") {
+            let open = self.square_opens.get(first - 1).copied().flatten();
+            let Some(open) = open.filter(|&o| o >= lo) else {
+                break;
+            };
+            first = open;
+            if self.stmt_start(first, lo) {
+                best = first;
+            }
+        }
+        let start = self.toks.get(best).map_or(0, |t| t.span.start);
+        if self.out.last().is_some_and(|s| s.span.start > start) {
+            return c;
+        }
+        best
     }
 
     fn body(&mut self, lo: usize, hi: usize) {
@@ -440,6 +510,9 @@ impl<'a> Scanner<'a> {
             _ => matches!(
                 t.text.as_str(),
                 "-" | "." | ":" | "?" | "!" | "*" | "+" | "~" | "^" | "%" | "\\" | "/" | "[" | "]"
+                    // Inside a name a `#` starts no comment, and PowerShell
+                    // reads the en dash, em dash and horizontal bar as `-`.
+                    | "#" | "\u{2013}" | "\u{2014}" | "\u{2015}"
             ),
         }
     }
@@ -483,7 +556,8 @@ impl<'a> Scanner<'a> {
         let n = self.type_name(c, lo, hi)?;
         let (open, close) = self.type_body(n, hi)?;
         let name = self.text(n).to_string();
-        self.push(name.clone(), SymbolKind::Type, "class", c, close);
+        let first = self.attributes_start(c, lo);
+        self.push(name.clone(), SymbolKind::Type, "class", first, close);
         self.members(open + 1, close, &name);
         Some(close + 1)
     }
@@ -492,7 +566,14 @@ impl<'a> Scanner<'a> {
     fn enumeration(&mut self, c: usize, lo: usize, hi: usize) -> Option<usize> {
         let n = self.type_name(c, lo, hi)?;
         let (open, close) = self.type_body(n, hi)?;
-        self.push(self.text(n).to_string(), SymbolKind::Type, "enum", c, close);
+        let first = self.attributes_start(c, lo);
+        self.push(
+            self.text(n).to_string(),
+            SymbolKind::Type,
+            "enum",
+            first,
+            close,
+        );
         let mut k = open + 1;
         while k < close {
             let first = k == open + 1 || self.starts_line(k) || self.punct(k - 1, ";");

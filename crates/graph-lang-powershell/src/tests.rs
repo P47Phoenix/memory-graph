@@ -408,7 +408,7 @@ fn enums() {
     assert_eq!(find(&s, "B").3, "B = 2");
     assert_eq!(find(&s, "One").3, "One = 1 -shl 0");
     assert_eq!(find(&s, "Both").3, "Both = One -bor 2");
-    assert!(find(&s, "F").3.starts_with("enum F : uint32 {"));
+    assert!(find(&s, "F").3.starts_with("[Flags()] enum F : uint32 {"));
 }
 
 #[test]
@@ -1039,6 +1039,121 @@ fn cases() -> u32 {
         .unwrap_or(512)
 }
 
+/// QA of #447 (S-1): a statement starts after a `param(...)` block.
+#[test]
+fn a_statement_starts_after_a_param_block() {
+    assert_eq!(
+        n("function Outer1 { param($a) function Inner1 { } }"),
+        ["Outer1", "Inner1"]
+    );
+    assert_eq!(
+        n("$sb = { param($p) function After-Param { } }"),
+        ["After-Param"]
+    );
+    assert_eq!(
+        n("function O { [CmdletBinding()] Param([string]$a, [int]$b = (1 + 2)) filter F { } class C { } enum E { A } }"),
+        ["O", "F", "C", "E", "A"]
+    );
+    assert_eq!(n("param() function Top { }"), ["Top"]);
+    // Not after any other `)`, nor after a member, variable, parameter or
+    // command named `param`.
+    for src in [
+        "foo(1) function No { }",
+        "if ($x) function No { }",
+        "$o.param(1) function No { }",
+        "$param(1) function No { }",
+        "x -param(1) function No { }",
+        "param ($a) + (1) function No { }",
+        "myparam(1) function No { }",
+        "Write-Host (param) function No { }",
+        "$h = @{ a = (1) function No { } }",
+    ] {
+        assert_eq!(n(src), [] as [&str; 0], "{src}");
+    }
+    // An unclosed param block starts nothing.
+    assert_eq!(n("param($a function No { }"), [] as [&str; 0]);
+}
+
+/// QA of #447 (S-2): a `#` inside a function name is part of it, and the
+/// en dash, em dash and horizontal bar are dashes.
+#[test]
+fn hash_and_typographic_dashes_in_function_names() {
+    let s = syms("function Get-Hash#Not { }\nfunction Use-#Reserved { 1 }\nfunction After { }");
+    assert_eq!(names(&s), ["Get-Hash#Not", "Use-#Reserved", "After"]);
+    assert_eq!(find(&s, "Get-Hash#Not").3, "function Get-Hash#Not { }");
+    assert_eq!(
+        n("function Get\u{2013}EnDash { }\nfunction Get\u{2014}EmDash { }\nfunction Get\u{2015}Bar { }\nfunction a#b#c { }"),
+        ["Get\u{2013}EnDash", "Get\u{2014}EmDash", "Get\u{2015}Bar", "a#b#c"]
+    );
+    // The name's tokens tile it: `#` starts no comment inside a word.
+    assert_eq!(
+        texts("function Get-Hash#Not { }"),
+        ["function", "Get", "-", "Hash", "#", "Not", "{", "}"]
+    );
+    assert_eq!(
+        comments("function Get-Hash#Not { }\nfunction Use-#Reserved { }"),
+        [] as [&str; 0]
+    );
+    // Where a word can start it still does: the name ends before it.
+    assert_eq!(n("function Get-Thing #c { }\n"), [] as [&str; 0]);
+    assert_eq!(n("function Get-Thing #c\n{ }"), ["Get-Thing"]);
+    assert_eq!(
+        comments("$x = 1 # note\nfoo #c\nfunction f { } # end"),
+        ["# note", "#c", "# end"]
+    );
+    assert_eq!(n("function f {#c\n}\nfunction g(){ }#d"), ["f", "g"]);
+}
+
+/// QA of #447 (N2): a class or enum spans from its first attribute.
+#[test]
+fn a_type_spans_from_its_attributes() {
+    let s = syms("[DscResource()]\nclass FileRes {\n  [DscProperty(Key)] [string] $Path\n}\n[Flags()] enum Perm { Read = 1; Write = 2 }\n");
+    assert_eq!(
+        triples(&s),
+        [
+            ("FileRes", SymbolKind::Type, "class"),
+            ("Path", SymbolKind::Variable, "property"),
+            ("Perm", SymbolKind::Type, "enum"),
+            ("Read", SymbolKind::Constant, "enum_member"),
+            ("Write", SymbolKind::Constant, "enum_member"),
+        ]
+    );
+    assert!(find(&s, "FileRes")
+        .3
+        .starts_with("[DscResource()]\nclass FileRes {"));
+    assert_eq!(
+        find(&s, "Perm").3,
+        "[Flags()] enum Perm { Read = 1; Write = 2 }"
+    );
+    // Several attributes, on lines of their own or after `;` / `}`.
+    let s = syms(
+        "$a = 1; [A()]\n[B(1, 'x')] [C()]\nclass K { }\nfunction f { } [Flags()] enum E { X }",
+    );
+    assert!(find(&s, "K")
+        .3
+        .starts_with("[A()]\n[B(1, 'x')] [C()]\nclass K"));
+    assert_eq!(find(&s, "E").3, "[Flags()] enum E { X }");
+    // Not an index or a cast of the statement before, and not when the
+    // brackets do not start a statement.
+    let s = syms(
+        "$a = $b[0]\n[Flags()] enum E { X }\n$c = $d[1]\nclass K { }\n$e = [int] enum F { Y }\n$g = $h[f()]\n[A()] class L { }\n$i = $j[k()] class M { }\n[int]\n[A()] class N { }",
+    );
+    assert_eq!(find(&s, "E").3, "[Flags()] enum E { X }");
+    assert_eq!(find(&s, "K").3, "class K { }");
+    assert_eq!(find(&s, "F").3, "enum F { Y }");
+    assert_eq!(find(&s, "L").3, "[A()] class L { }");
+    assert_eq!(find(&s, "N").3, "[A()] class N { }");
+    assert_eq!(find(&s, "M").3, "class M { }");
+    // A symbol found inside an attribute keeps the order: no extension.
+    let s = syms("[A({ function g { } })] class K { }");
+    assert_eq!(names(&s), ["g", "K"]);
+    assert_eq!(find(&s, "K").3, "class K { }");
+    // In a nested block, the attribute is not looked for outside it.
+    let s = syms("function f { [Flags()] enum E { X } }\nif ($x) {[A()] class K { } }");
+    assert_eq!(find(&s, "E").3, "[Flags()] enum E { X }");
+    assert_eq!(find(&s, "K").3, "[A()] class K { }");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(cases()))]
 
@@ -1051,7 +1166,7 @@ proptest! {
     /// Declaration soup.
     #[test]
     fn declaration_soup(parts in proptest::collection::vec(
-        "(function f |function global:g-h |filter |workflow w |configuration c |class C |class D : C |enum E |\\{|\\}|\\(|\\)|\\[|\\]|\\[int\\] |hidden |static |\\$x|\\$_|\\$\\$|\\$\\{a b\\}|\\$\\{|\\$\\(|@\\(|@\\{|m\\(\\) |: base\\(\\) |A = 1|@'|'@|@\"|\"@|<#|#>|#c|'|\"|`|--% |-|:|;|,|=|\u{2018}|\u{201d}|\u{a0}|\u{3000}|\u{feff}|\u{2028}|\u{85}|é|\r|\n|\t| )",
+        "(function f |function global:g-h |filter |workflow w |configuration c |class C |class D : C |enum E |param\\(|\\[A\\(\\)\\] |\\[Flags\\(\\)\\]\n|n#m |\u{2013}|\\{|\\}|\\(|\\)|\\[|\\]|\\[int\\] |hidden |static |\\$x|\\$_|\\$\\$|\\$\\{a b\\}|\\$\\{|\\$\\(|@\\(|@\\{|m\\(\\) |: base\\(\\) |A = 1|@'|'@|@\"|\"@|<#|#>|#c|'|\"|`|--% |-|:|;|,|=|\u{2018}|\u{201d}|\u{a0}|\u{3000}|\u{feff}|\u{2028}|\u{85}|é|\r|\n|\t| )",
         0..40,
     )) {
         let src: String = parts.concat();
