@@ -409,10 +409,20 @@ fn functions_and_methods() {
     assert_eq!(find(&s, "s").3, "public static function s(): static {}");
     assert_eq!(find(&s, "a").3, "abstract protected function a(): A|B");
     assert_eq!(find(&s, "m").3, "function m(array $a = []): (A&B)|null");
+    // `__construct` in any case, with its promoted parameters.
+    let s = php("class A { function __Construct(private $x) {} }");
+    assert_eq!(
+        triples(&s),
+        [
+            ("A", Type, "class"),
+            ("__Construct", Method, "constructor"),
+            ("x", Variable, "property"),
+        ]
+    );
     // Closures and arrow functions are not symbols, nor is anything in a
     // function's body or in an argument list.
     assert_eq!(
-        n("$f = function () use ($a) { function inner() {} };\n$g = static fn() => 1;\nfunction h() { function inner2() {} class K {} }\nrun(function () { class Z {} });\nfunction i() {}"),
+        n("$f = function () use ($a) { function inner() {} };\n$e = function () { function inner3() {} };\n$g = static fn() => 1;\nfunction h() { function inner2() {} class K {} }\nrun(function () { class Z {} });\nfunction i() {}"),
         ["h", "i"]
     );
     // A conditional declaration is found.
@@ -489,6 +499,10 @@ fn anonymous_classes() {
         ["b"]
     );
     assert_eq!(n("$x = new Foo(); $y = new static; class A {}"), ["A"]);
+    assert_eq!(
+        n("$x = [new class { function z() {} }, function () { class Y {} }]; class A {}"),
+        ["A"]
+    );
 }
 
 #[test]
@@ -519,6 +533,20 @@ fn strings_and_interpolations() {
         literals("<?php $a = \"{ $x \" . \"\\{$y\" . '';"),
         ["\"{ $x \"", "\"\\{$y\"", "''"]
     );
+    // Braces nest in an interpolation.
+    assert_eq!(
+        literals("<?php $a = \"{$o->{$p}} {$f(function () { return 1; })}\" . 'x';"),
+        ["\"{$o->{$p}} {$f(function () { return 1; })}\"", "'x'"]
+    );
+    // A quote in a `${...}`; a nested brace must not eat the next string's.
+    assert_eq!(
+        literals("<?php $a = \"${a[\"}\"]}\" . $b;"),
+        ["\"${a[\"}\"]}\""]
+    );
+    assert_eq!(
+        literals("<?php $a = \"{$o->{$p}}\" . \"{$a[\"k\"]}\";"),
+        ["\"{$o->{$p}}\"", "\"{$a[\"k\"]}\""]
+    );
     // Multi-line strings.
     assert_eq!(
         n("$sql = \"SELECT {\n  }\n\";\n$t = 'a\n}';\nfunction f() {}"),
@@ -542,6 +570,7 @@ fn unclosed_interpolation_backs_off() {
         "]}\"".repeat(lex::MAX_TEMPLATE_DEPTH + 1)
     );
     assert!(!run(&deep).has_errors);
+    assert!(literals(&deep).len() > 1);
     let ok = format!(
         "<?php $a = {}1{};\nfunction f() {{}}",
         "\"{$a[".repeat(lex::MAX_TEMPLATE_DEPTH),
@@ -804,7 +833,7 @@ fn deep_nesting_is_bounded() {
         .stack_size(64 * 1024 * 1024)
         .spawn(move || PhpExtractor.extract(&deep).symbols.len())
         .unwrap();
-    assert!(h.join().unwrap() <= MAX_DEPTH);
+    assert_eq!(h.join().unwrap(), MAX_DEPTH - 1);
 }
 
 /// Extracts `src` on its own thread and returns how long it took, failing
