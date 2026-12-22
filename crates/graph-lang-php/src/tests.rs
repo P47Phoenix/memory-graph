@@ -1338,14 +1338,14 @@ proptest! {
 
     /// Any input: exact spans, nested symbols, no panic.
     #[test]
-    fn spans_match_source(src in "(<\\?php |<\\?= |<\\? |\\?>)?[a-zA-Z0-9{}()\\[\\]<>;=\"'`$#/*@!~|&%?^.,:\\\\\\- \t\n\rré名\u{feff}\u{a0}\u{3000}\u{2028}\u{85}]{0,200}") {
+    fn spans_match_source(src in "(<\\?php |<\\?= |<\\? |\\?>)?[a-zA-Z0-9{}()\\[\\]<>;=\"'`$#/*@!~|&%?^.,:\\\\\\- \t\n\rré名§©🚀\u{feff}\u{a0}\u{3000}\u{2028}\u{85}]{0,200}") {
         check(&src, &PhpExtractor.extract(&src));
     }
 
     /// Declaration soup.
     #[test]
     fn declaration_soup(parts in proptest::collection::vec(
-        "(<\\?php |<\\?php |<\\?= |<\\? |\\?>|namespace A;|namespace B\\\\C \\{|namespace \\{|namespace\\\\|class A |class |new class |interface I |trait T |enum E |enum E: int |case A;|case B = 1;|extends X |implements Y, Z |function f|function |function &g|fn |\\(\\)|\\(\\$a, \\$b\\)|\\(public \\$p, private readonly int \\$q = 1\\)|__construct|: int |: \\?A\\|B |\\{|\\}|public |private |protected |static |final |abstract |readonly |var |private\\(set\\) |const X = 1|const int Y = 2, Z = 3|define\\('D', 1\\)|use T;|use T \\{|use A\\\\\\{|\\$x|\\$\\$y|\\$\\{|\\{\\$|\"|'|`|\"a\\{\\$b\\['c'\\]\\}d\"|'s'|<<<E\n|<<<'E'\n|<<<\"E\"\n|E\n|  E;|//c|#c|#\\[A\\]|#\\[|/\\*|\\*/|->class|::class|->|::|=|,|;|\\(|\\)|\\[|\\]|__halt_compiler\\(\\);|<p>|</p>|\u{a0}|\u{3000}|\u{feff}|\u{2028}|\u{85}|é|\r|\n|\t| | )",
+        "(<\\?php |<\\?php |<\\?= |<\\? |\\?>|namespace A;|§|©|A§ |\\\\|Enum |namespace B\\\\C \\{|namespace \\{|namespace\\\\|class A |class |new class |interface I |trait T |enum E |enum E: int |case A;|case B = 1;|extends X |implements Y, Z |function f|function |function &g|fn |\\(\\)|\\(\\$a, \\$b\\)|\\(public \\$p, private readonly int \\$q = 1\\)|__construct|: int |: \\?A\\|B |\\{|\\}|public |private |protected |static |final |abstract |readonly |var |private\\(set\\) |const X = 1|const int Y = 2, Z = 3|define\\('D', 1\\)|use T;|use T \\{|use A\\\\\\{|\\$x|\\$\\$y|\\$\\{|\\{\\$|\"|'|`|\"a\\{\\$b\\['c'\\]\\}d\"|'s'|<<<E\n|<<<'E'\n|<<<\"E\"\n|E\n|  E;|//c|#c|#\\[A\\]|#\\[|/\\*|\\*/|->class|::class|->|::|=|,|;|\\(|\\)|\\[|\\]|__halt_compiler\\(\\);|<p>|</p>|\u{a0}|\u{3000}|\u{feff}|\u{2028}|\u{85}|é|\r|\n|\t| | )",
         0..40,
     )) {
         let src: String = parts.concat();
@@ -1354,7 +1354,7 @@ proptest! {
 
     /// The fixture with random noise inserted keeps exact spans.
     #[test]
-    fn fixture_mutations(at in 0usize..3000, noise in "[{}()\\[\\]<>;=\"'`$#/*?|&.\\\\\t\n\r\u{feff}\u{a0}é:,-]{0,4}") {
+    fn fixture_mutations(at in 0usize..3000, noise in "[{}()\\[\\]<>;=\"'`$#/*?|&.\\\\\t\n\r\u{feff}\u{a0}é§:,-]{0,4}") {
         let mut src = SHAPES.to_string();
         let mut at = at.min(src.len());
         while !src.is_char_boundary(at) { at -= 1; }
