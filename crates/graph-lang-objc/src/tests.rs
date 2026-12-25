@@ -599,6 +599,51 @@ fn conditional_code() {
 }
 
 #[test]
+fn cpp_declarations() {
+    use SymbolKind::*;
+    let s = syms(
+        "#import <a.h>\nclass A : public B {\npublic:\n  A(int n) : B{n}, x_{n} {}\n  ~A() {}\n  bool operator==(const A &o) const { return true; }\n  operator bool() const { return x_; }\n  friend void f(A);\n  int x_;\n};\nusing Ids = int;\ntemplate <typename T> T Max(T a) { return a; }\ntypedef struct S { int s; } STag;\nint A::area() { return 1; }\nnamespace n { static int z = 1; }\nint last;\n",
+    );
+    assert_eq!(
+        triples(&s),
+        [
+            ("A", Type, "class"),
+            ("A", Method, "constructor"),
+            ("~A", Method, "destructor"),
+            ("operator==", Method, "operator"),
+            ("operator bool", Method, "operator"),
+            ("x_", Variable, "field"),
+            ("Ids", Type, "using"),
+            ("Max", Function, "function"),
+            ("STag", Type, "typedef"),
+            ("S", Type, "struct"),
+            ("s", Variable, "field"),
+            ("area", Method, "method"),
+            ("n", Module, "namespace"),
+            ("z", Variable, "variable"),
+            ("last", Variable, "variable"),
+        ]
+    );
+    // One C++ form is enough to read a file as C++.
+    let s = syms("#import <a.h>\nint A::area() { return 1; }\nclass B;");
+    assert_eq!(find(&s, "area").2, "method");
+    let s = syms("#import <a.h>\nstruct P { public: int a; };");
+    assert_eq!(names(&s), ["P", "a"]);
+}
+
+#[test]
+fn a_minus_in_an_expression_is_no_method() {
+    let s = syms(
+        "#import <a.h>\nint f(int b) {\n  return b\n    - (int)c;\n}\nint g(void) { return 1; }",
+    );
+    assert_eq!(names(&s), ["f", "g"]);
+    assert!(find(&s, "f").3.ends_with("c;\n}"));
+    // An `@` word in the middle of a line says nothing.
+    let src = "hello world @interface Foo\nbar\n";
+    assert!(syms(src).is_empty());
+}
+
+#[test]
 fn unicode_and_line_ends() {
     let src = "\u{feff}#import <a.h>\r\n@interface \u{c9}t\u{e9} : B\r\n- (void)\u{540d}:(int)x;\u{2028}@end\r\nint\u{a0}f()\u{3000}{ }\r\n";
     assert_eq!(names(&syms(src)), ["\u{c9}t\u{e9}", "\u{540d}:", "f"]);

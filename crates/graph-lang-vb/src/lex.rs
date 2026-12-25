@@ -356,7 +356,8 @@ impl<'a> Lexer<'a> {
     /// The first word after the `#` of a directive at `i`, and its end.
     fn directive(&self, i: usize) -> (&'a [u8], usize) {
         let b = self.b;
-        let mut j = i + 1;
+        // `i` may be the end of the input (`#End` with nothing after it).
+        let mut j = (i + 1).min(b.len());
         while matches!(b.get(j), Some(b' ' | b'\t')) {
             j += 1;
         }

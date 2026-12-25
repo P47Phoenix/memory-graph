@@ -817,6 +817,60 @@ fn runs_timing() {
 }
 
 #[test]
+fn a_directive_cut_at_the_end_of_the_file() {
+    for end in [
+        "",
+        "#",
+        "# ",
+        "#End",
+        "#End ",
+        "#End I",
+        "#Else",
+        "#If",
+        "#If False",
+    ] {
+        let src = format!("Class C\nEnd Class\n#If False Then\nClass D\n{end}");
+        assert_eq!(names(&syms(&src))[0], "C", "{end}");
+        check(end, &run(end));
+    }
+}
+
+#[test]
+fn regions_queries_and_xml_operands() {
+    // `#End Region` does not close an `#If`.
+    let s = syms("#If A Then\n#Region \"r\"\nClass C\n#End Region\n#Else\nClass D\n#End If\nSub M()\nEnd Sub\nEnd Class");
+    assert_eq!(names(&s), ["C", "M"]);
+    // Only a query keeps the commas after it.
+    let s = syms("Class C\nDim a = New Foo, b = 1\nDim d = q\n    .W(1), e = 2\nEnd Class");
+    assert_eq!(names(&s), ["C", "a", "b", "d", "e"]);
+    // XML literals: after a keyword that takes an operand, not after a
+    // member of that name; names with multi-byte letters.
+    let xml = |code: &str| {
+        syms(&format!(
+            "Class C\nFunction F()\n{code}\nEnd Function\nSub G()\nEnd Sub\nEnd Class"
+        ))
+        .len()
+    };
+    assert_eq!(xml("Return <a>\nEnd Function\nEnd Class\nit's</a>"), 3);
+    assert_eq!(
+        xml("Return <\u{c0}\u{c0}>\nEnd Function\nEnd Class\n</\u{c0}\u{c0}>"),
+        3
+    );
+    assert_eq!(
+        run("Class C\nDim a = b.Return <c>.d</c>\nEnd Class")
+            .symbols
+            .len(),
+        2
+    );
+    // Words in the text of each literal are no keywords.
+    let k = of_class(
+        "Dim a = <x>Class</x>\nDim b = <x>Class</x>\nDim c = <x>Class</x>",
+        TokenClass::Keyword,
+    );
+    assert_eq!(k, ["Dim", "Dim", "Dim"]);
+}
+
+#[test]
 fn metadata() {
     assert_eq!(VbExtractor.language(), "vb");
     assert_eq!(VbExtractor.extensions(), ["vb"]);

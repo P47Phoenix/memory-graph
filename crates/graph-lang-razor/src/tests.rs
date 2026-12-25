@@ -352,6 +352,55 @@ fn markup_in_code() {
 }
 
 #[test]
+fn raw_text_and_void_elements_in_code() {
+    // Tags in a script's strings neither open nor close an element, inside
+    // code as outside.
+    for body in [
+        "var a = \"<div>\";",
+        "var a = \"</div>\";",
+        "if (a < b) { c(\"<p id='no'>\") }",
+    ] {
+        let s = n(&format!(
+            "@if (x) {{ <script id=\"s\">{body}</script> y(); }}<i id='z'></i>"
+        ));
+        assert_eq!(s, ["s", "z"], "{body}");
+        let s = n(&format!(
+            "@if (x) {{ <div id=\"d\"><script>{body}</script></div> y(); }}<i id='z'></i>"
+        ));
+        assert_eq!(s, ["d", "script", "z"], "{body}");
+    }
+    // A void element, and one that closes itself, end with their tag: the
+    // rest is code.
+    for tag in [
+        "<br>",
+        "<br/>",
+        "<br />",
+        "<p/>",
+        "<Row />",
+        "<img src=\"a\">",
+    ] {
+        let src = format!("@if (x) {{ {tag} it(\"a b\"); }} <i id='z'></i>");
+        assert!(literals(&src).contains(&"\"a b\"".to_string()), "{tag}");
+        assert_eq!(n(&src), ["z"], "{tag}");
+        let src = format!("@if (x) {{ <div>{tag} it's</div> it(\"a b\"); }}<i id='z'></i>");
+        assert!(literals(&src).contains(&"\"a b\"".to_string()), "{tag}");
+        assert_eq!(n(&src), ["z"], "{tag}");
+    }
+}
+
+#[test]
+fn await_foreach() {
+    let src = "@await foreach (var a in b) { <p id='p'>it's</p> }<i id='z'></i>";
+    assert_eq!(n(src), ["p", "z"]);
+    let k = of_class(src, TokenClass::Keyword);
+    assert!(k.contains(&"foreach".to_string()), "{k:?}");
+    // `@await F()` is an expression.
+    let src = "@await F() { it's }<i id='z'></i>";
+    assert_eq!(n(src), ["z"]);
+    assert_eq!(texts(src)[..4], ["@", "await", "F", "("]);
+}
+
+#[test]
 fn strings_and_comments_in_code() {
     for s in [
         "\"a\\\"}\"",
