@@ -116,6 +116,7 @@ EXT_LANG = {
     ".groovy": "Groovy", ".gvy": "Groovy", ".gradle": "Gradle",
     ".ps1": "PowerShell", ".psm1": "PowerShell", ".psd1": "PowerShell",
     ".vb": "Visual Basic", ".m": "Objective-C", ".mm": "Objective-C",
+    ".zig": "Zig", ".zon": "ZON", ".nim": "Nim", ".nims": "Nim", ".nimble": "Nim", ".jl": "Julia",
 }
 
 def entry(t):

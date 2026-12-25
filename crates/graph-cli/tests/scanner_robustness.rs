@@ -621,6 +621,41 @@ fn line_soup_never_panics_and_tokens_are_exact() {
         "R\"(",
         "1'0",
         "@protocol P;",
+        // Zig, Nim and Julia (#456).
+        "const A = struct {\n",
+        "pub fn F(T: type) type { return struct {",
+        "a: enum { b, c },",
+        "error{X} || Y;",
+        "\\\\ multi \"line\n",
+        "@\"a b\"",
+        "test \"t\" {",
+        "blk: { break :blk 1; }",
+        ".{ .a = 1 }",
+        "type A* = ref object of B\n",
+        "  case k*: K of x: y: int\n",
+        "proc `+`*(a: A): int =\n",
+        "when x: let a = 1; let b = 2\n",
+        "#[ a #[ b",
+        "]#",
+        "##[",
+        "]##",
+        "fmt\"{x}\\\"",
+        "1'u8",
+        "{.pragma.}",
+        "tuple[a, b: int]",
+        "module M\n",
+        "function Base.:+(a, b)\n",
+        "f(x)::T where {T} = ",
+        "a[end]'",
+        "[x for x in y if ",
+        "@inline ",
+        "@enum E a b = 1\n",
+        "\"$(f(\"",
+        "#= a",
+        "=#",
+        "mutable struct S\n",
+        ":end",
+        "\u{2207}f!",
         "\u{2028}",
         "\u{85}",
     ];
@@ -694,22 +729,10 @@ fn line_col(src: &str, at: usize) -> (u32, u32) {
     (line, col)
 }
 
-/// Every Razor file the extractor reads passes the store's span validation
-/// (#449): a directive that ended inside a token cost the file all its
-/// symbols. Generated files, mostly directive lines; fixed seed.
-#[test]
-fn generated_razor_files_pass_the_span_validation() {
-    #[rustfmt::skip]
-    let pieces = [
-        "\n", "\n", "\n", " ", " ", "\r\n", "@page ", "@model ", "@using ", "@inject ",
-        "\n@page ", "\n@model ", "\n@using ", "\n@inject ", "\n@attribute ", "\n@inherits ",
-        "A", "b", "List<", ">", ",", ";", "=", "(", ")", "[", "]", "{", "}",
-        "\"", "\"", "'", "'\"'", "'\\''", "\\\"", "`", "//", "/* k */", "/*", "*/", "$\"", "$\"{", "@\"", "\"\"\"",
-        "\"/a\\\"//b\"", "\"x // y\"", "\"a`b\"", "@*", "*@", "@code {", "@functions {", "int c;", "void F() {",
-        "@section S {", "@if (x) {", "@{", "<p id=\"z\">", "</p>", "<p @onclick=\"", "<b ", "<Title>", "</Title>",
-        "<title>", "</TITLE>", "<SCRIPT id=\"s\">", "</script>", "<br>", "\u{e9}", "\u{a0}", "\u{feff}",
-    ];
-    let mut seed = 0x449_u64;
+/// `n` files of up to `most` random pieces each, every one
+/// followed by `after`; fixed seed.
+fn generated(seed: u64, n: usize, most: usize, pieces: &[&str], after: &str) -> Vec<String> {
+    let mut seed = seed;
     let mut next = |n: usize| {
         // xorshift64
         seed ^= seed << 13;
@@ -717,21 +740,25 @@ fn generated_razor_files_pass_the_span_validation() {
         seed ^= seed << 17;
         (seed >> 16) as usize % n
     };
-    let mut files = vec![
-        "@page \"/a\\\"//b\"\n<p id=\"z\"></p>\n".to_string(),
-        "@inject A b '\"' \"x // y\"\n<p id=\"z\"></p>\n".to_string(),
-    ];
-    for _ in 0..6000 {
-        let n = 1 + next(24);
-        let mut src: String = (0..n).map(|_| pieces[next(pieces.len())]).collect();
-        src.push_str("\n<p id=\"z\"></p>\n");
-        files.push(src);
-    }
+    (0..n)
+        .map(|_| {
+            let n = 1 + next(most);
+            let mut src: String = (0..n).map(|_| pieces[next(pieces.len())]).collect();
+            src.push_str(after);
+            src
+        })
+        .collect()
+}
+
+/// Indexes `files` through the store, each as language `lang` by its
+/// extension, requires that every one passes the span validation, and
+/// returns the number of symbols.
+fn index_generated(files: &[String], ext: &str, lang: &str) -> usize {
     let dir = tempfile::tempdir().expect("tempdir");
     let store =
         graph_store::open_store(&dir.path().join("g.redb"), graph_cli::shipped_extractors())
             .expect("open store");
-    let names: Vec<String> = (0..files.len()).map(|i| format!("{i}.cshtml")).collect();
+    let names: Vec<String> = (0..files.len()).map(|i| format!("{i}.{ext}")).collect();
     let batch: Vec<graph_store::BatchFile<'_>> = files
         .iter()
         .zip(&names)
@@ -748,11 +775,74 @@ fn generated_razor_files_pass_the_span_validation() {
         .index_batch("o", "r", &batch, Default::default())
         .expect("index");
     let mut symbols = 0;
-    for (st, src) in stats.into_iter().zip(&files) {
+    for (st, src) in stats.into_iter().zip(files) {
         let st = st.unwrap_or_else(|e| panic!("{e}: {src:?}"));
-        assert_eq!(st.language, "razor");
+        assert_eq!(st.language, lang);
         assert_eq!(st.span_warning, None, "{src:?}");
         symbols += st.symbols;
     }
+    symbols
+}
+
+/// Every Razor file the extractor reads passes the store's span validation
+/// (#449): a directive that ended inside a token cost the file all its
+/// symbols. Generated files, mostly directive lines; fixed seed.
+#[test]
+fn generated_razor_files_pass_the_span_validation() {
+    #[rustfmt::skip]
+    let pieces = [
+        "\n", "\n", "\n", " ", " ", "\r\n", "@page ", "@model ", "@using ", "@inject ",
+        "\n@page ", "\n@model ", "\n@using ", "\n@inject ", "\n@attribute ", "\n@inherits ",
+        "A", "b", "List<", ">", ",", ";", "=", "(", ")", "[", "]", "{", "}",
+        "\"", "\"", "'", "'\"'", "'\\''", "\\\"", "`", "//", "/* k */", "/*", "*/", "$\"", "$\"{", "@\"", "\"\"\"",
+        "\"/a\\\"//b\"", "\"x // y\"", "\"a`b\"", "@*", "*@", "@code {", "@functions {", "int c;", "void F() {",
+        "@section S {", "@if (x) {", "@{", "<p id=\"z\">", "</p>", "<p @onclick=\"", "<b ", "<Title>", "</Title>",
+        "<title>", "</TITLE>", "<SCRIPT id=\"s\">", "</script>", "<br>", "\u{e9}", "\u{a0}", "\u{feff}",
+    ];
+    let mut files = vec![
+        "@page \"/a\\\"//b\"\n<p id=\"z\"></p>\n".to_string(),
+        "@inject A b '\"' \"x // y\"\n<p id=\"z\"></p>\n".to_string(),
+    ];
+    files.extend(generated(0x449, 6000, 24, &pieces, "\n<p id=\"z\"></p>\n"));
+    let symbols = index_generated(&files, "cshtml", "razor");
     assert!(symbols > files.len(), "{symbols}");
+}
+
+/// The same for Zig, Nim and Julia (#456), whose declarations end where the
+/// token list says.
+#[test]
+fn generated_zig_nim_and_julia_files_pass_the_span_validation() {
+    #[rustfmt::skip]
+    let zig = [
+        "const A = ", "pub const B: T = ", "var c", "fn f(", "fn f() void {", "pub fn G(T: type) type {", "return ",
+        "struct {", "extern struct {", "enum(u8) {", "union(enum) {", "error{", "opaque {", "a: u8", "b", " = 1", ", ", ", ",
+        ";", ";", ";\n", "\n", "\n", "\n    ", " ", "{", "}", "}", "};", "(", ")", "[", "]", "|| E", "if (x) ", "else ",
+        "switch (x) {", ".a => ", "blk: {", "break :blk ", "comptime ", "extern \"c\" ", "test \"t\" {", "test {", "@\"q r\"",
+        "@import(\"x\")", "'\"'", "'\\''", "\"a\\\"//\"", "\\\\ \"x\n", "// \"c\n", "/// d'\n", "0..n", ".{ .x = 1 }", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
+    ];
+    #[rustfmt::skip]
+    let nim = [
+        "type\n", "type A = ", "\n  B* = ", "object\n", "ref object of C", "enum ", "tuple[", "concept x\n", "distinct int",
+        "\n    a*, b: int", "\n    case k: K", "\n    of x: ", "\n    else: ", "\n    when y: ", "\n    c = 1, d", "proc f*(x: A) = ",
+        "\nproc `+`(a, b: A): A =\n", "\nmethod m(", "\nfunc g[T]", "\niterator i", "\ntemplate t", "const ", "\nlet x = 1; ", "var\n", "\n  v, w*: int",
+        "\nwhen z: ", "\nelse:\n", "\nblock:\n", "\ntask u, ", "\n", "\n", "\n  ", "\n  ", " ", ", ", ":", "=", ";", "(", ")", "[", "]", "{.", ".}", "`", "`q`",
+        "\"a\\\"#\"", "r\"\\\"", "fmt\"{a}\"\"\"", "\"\"\"\"x\"#\n\"\"\"", "'\"'", "1'u8", "0..n", "# \"c\n", "#[ \" #[ ]# ]#", "##[ x ]##", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
+    ];
+    #[rustfmt::skip]
+    let julia = [
+        "\nmodule M\n", "\nfunction f(x)", "\nfunction Base.:+(", "\nf(x) = ", "\n(f::F)(x) = ", "\nf(x)::T where T = ", "\nmacro m(x)", "\nstruct S{T} <: A\n",
+        "\nmutable struct R\n", "\n  a::Int", "\n  b", "\nabstract type A end", "\nprimitive type P 8 end", "\nconst c = ", "\nconst d, e", "\n@enum E a b = 1 ", "\n@enum E begin\n",
+        "\n@inline ", "\nBase.@kwdef ", "\n@testset \"x\" begin\n", "\nif x\n", "\nelse\n", "\nlet y = 1\n", " do z\n", " begin ", "quote ", "\nend\n", "\nend\n", " end ", " end", "a[end]", "a[",
+        "[x for x in y if z]", "(", ")", "]", ", ", ";", "\n", "\n", " ", " + ", "=", "::T", "x'", "'a'", "'\"'", "\"s$(f(\"b\", 'c'))\"", "\"\"\"\n\"d\"\n\"\"\"", "r\"\\\"$(\"i", "`c $x`",
+        "# \"c\n", "#= \" #= =# =#", ":end", ":(x)", "v!", "\u{2207}", "\u{2218}", "2x", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
+    ];
+    for (ext, lang, pieces, after) in [
+        ("zig", "zig", &zig[..], "\npub const z = 1;\n"),
+        ("nim", "nim", &nim[..], "\nproc z() = discard\n"),
+        ("jl", "julia", &julia[..], "\nz(x) = 1\n"),
+    ] {
+        let files = generated(0x456, 6000, 30, pieces, after);
+        let symbols = index_generated(&files, ext, lang);
+        assert!(symbols > files.len(), "{lang}: {symbols}");
+    }
 }

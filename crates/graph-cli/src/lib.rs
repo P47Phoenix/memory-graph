@@ -115,6 +115,14 @@ pub fn shipped_extractors() -> Vec<Box<dyn graph_core::Extractor>> {
     v.push(Box::new(graph_lang_vb::VbExtractor));
     #[cfg(feature = "lang-objc")]
     v.push(Box::new(graph_lang_objc::ObjcExtractor));
+    #[cfg(feature = "lang-zig")]
+    v.push(Box::new(graph_lang_zig::ZigExtractor));
+    #[cfg(feature = "lang-zig")]
+    v.push(Box::new(graph_lang_zig::ZonExtractor));
+    #[cfg(feature = "lang-nim")]
+    v.push(Box::new(graph_lang_nim::NimExtractor));
+    #[cfg(feature = "lang-julia")]
+    v.push(Box::new(graph_lang_julia::JuliaExtractor));
     #[cfg(feature = "lang-c")]
     v.push(Box::new(graph_lang_c::CExtractor));
     #[cfg(feature = "lang-c")]

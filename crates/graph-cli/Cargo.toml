@@ -13,7 +13,7 @@ name = "memory-graph"
 path = "src/main.rs"
 
 [features]
-default = ["lang-rust", "lang-csharp", "lang-javascript", "lang-aspx", "lang-html", "lang-sql", "lang-shell", "lang-r", "lang-fsharp", "lang-haskell", "lang-elixir", "lang-gdscript", "lang-c", "lang-go", "lang-scala", "lang-cobol", "lang-rpg", "lang-asm", "lang-typescript", "lang-python", "lang-java", "lang-hcl", "lang-docs", "lang-css", "lang-config", "lang-xml", "lang-build", "lang-schema", "lang-kotlin", "lang-swift", "lang-dart", "lang-ruby", "lang-lua", "lang-perl", "lang-php", "lang-groovy", "lang-powershell", "lang-razor", "lang-vb", "lang-objc"]
+default = ["lang-rust", "lang-csharp", "lang-javascript", "lang-aspx", "lang-html", "lang-sql", "lang-shell", "lang-r", "lang-fsharp", "lang-haskell", "lang-elixir", "lang-gdscript", "lang-c", "lang-go", "lang-scala", "lang-cobol", "lang-rpg", "lang-asm", "lang-typescript", "lang-python", "lang-java", "lang-hcl", "lang-docs", "lang-css", "lang-config", "lang-xml", "lang-build", "lang-schema", "lang-kotlin", "lang-swift", "lang-dart", "lang-ruby", "lang-lua", "lang-perl", "lang-php", "lang-groovy", "lang-powershell", "lang-razor", "lang-vb", "lang-objc", "lang-zig", "lang-nim", "lang-julia"]
 lang-rust = ["dep:graph-lang-rust"]
 lang-csharp = ["dep:graph-lang-csharp"]
 lang-javascript = ["dep:graph-lang-javascript"]
@@ -55,6 +55,10 @@ lang-powershell = ["dep:graph-lang-powershell"]
 lang-razor = ["dep:graph-lang-razor"]
 lang-vb = ["dep:graph-lang-vb"]
 lang-objc = ["dep:graph-lang-objc"]
+# One feature for both the Zig and the ZON extractor (one crate, one lexer).
+lang-zig = ["dep:graph-lang-zig"]
+lang-nim = ["dep:graph-lang-nim"]
+lang-julia = ["dep:graph-lang-julia"]
 # One feature for both the C and the C++ extractor (one crate, one scanner).
 lang-c = ["dep:graph-lang-c"]
 lang-go = ["dep:graph-lang-go"]
@@ -107,6 +111,9 @@ graph-lang-powershell = { path = "../graph-lang-powershell", optional = true }
 graph-lang-razor = { path = "../graph-lang-razor", optional = true }
 graph-lang-vb = { path = "../graph-lang-vb", optional = true }
 graph-lang-objc = { path = "../graph-lang-objc", optional = true }
+graph-lang-zig = { path = "../graph-lang-zig", optional = true }
+graph-lang-nim = { path = "../graph-lang-nim", optional = true }
+graph-lang-julia = { path = "../graph-lang-julia", optional = true }
 graph-lang-c = { path = "../graph-lang-c", optional = true }
 graph-lang-go = { path = "../graph-lang-go", optional = true }
 graph-lang-scala = { path = "../graph-lang-scala", optional = true }

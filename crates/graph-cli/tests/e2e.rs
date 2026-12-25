@@ -5542,3 +5542,244 @@ fn razor_vb_and_objective_c_symbols() {
         }
     }
 }
+
+/// Issue #456: Zig, Nim and Julia symbols, found by `symbols`, `--grain` and
+/// `describe`. `.nims` and `.nimble` files are language `nim`, `.jl` files
+/// `julia`, `.zon` files keep `zon`.
+#[test]
+fn zig_nim_and_julia_symbols() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("repo");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for (from, to) in [
+        ("graph-lang-zig/tests/fixtures/shapes.zig", "src/shapes.zig"),
+        ("graph-lang-nim/tests/fixtures/shapes.nim", "src/shapes.nim"),
+        (
+            "graph-lang-julia/tests/fixtures/shapes.jl",
+            "src/shapes_jl.jl",
+        ),
+    ] {
+        std::fs::copy(crates.join(from), root.join(to)).unwrap();
+    }
+    let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+    write(
+        "build.zig.zon",
+        ".{\n    .name = .wdemo,\n    .dependencies = .{\n        .@\"w-dep\" = .{ .url = \"https://x\" },\n    },\n}\n",
+    );
+    write(
+        "config.nims",
+        "switch(\"path\", \"$projectDir\")\ntask wdocs, \"Docs\":\n  exec \"nim doc x\"\n",
+    );
+    write(
+        "w.nimble",
+        "version = \"0.1.0\"\nrequires \"nim >= 1.0\"\nproc wversion(): string = \"1\"\n",
+    );
+    // An unterminated string: tokens only.
+    write(
+        "src/broken.zig",
+        "const BrokenZig = struct {};\nconst s = \"open;\n",
+    );
+    write(
+        "src/broken.nim",
+        "type BrokenNim = object\nlet s = \"\"\"open\n",
+    );
+    write("src/broken.jl", "struct BrokenJulia end\ns = \"open\n");
+    let db = d.path().join("g").to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        root.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    // (name, kind, lang_kind, language, owner)
+    let rows = |args: &[&str]| -> Vec<[String; 5]> {
+        let mut a = vec!["--db", &db, "symbols", "--json", "--no-token-fallback"];
+        a.extend_from_slice(args);
+        let (ok, out, err) = run(&a);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                [
+                    s("name"),
+                    s("kind"),
+                    s("lang_kind"),
+                    s("language"),
+                    s("owner"),
+                ]
+            })
+            .collect()
+    };
+    let has = |name: &str, kind: &str, lk: &str, lang: &str, owner: &str| {
+        let hits = rows(&[name, "--language", lang]);
+        assert!(
+            hits.iter()
+                .any(|r| r[0] == name && r[1] == kind && r[2] == lk && r[4] == owner),
+            "{name}/{kind}/{lk}/{lang}/{owner} not in {hits:?}"
+        );
+    };
+    for (name, kind, lk) in [
+        ("Point", "type", "struct"),
+        ("Color", "type", "enum"),
+        ("Shape", "type", "union"),
+        ("Handle", "type", "opaque"),
+        ("DrawError", "type", "error_set"),
+        ("List", "function", "function"),
+        ("List", "type", "struct"),
+        ("push", "method", "function"),
+        ("write", "function", "function"),
+        ("max_sides", "constant", "const"),
+        ("counter", "variable", "var"),
+        ("sides", "variable", "field"),
+        ("dark blue", "constant", "enum_member"),
+        ("Empty", "constant", "error"),
+        ("parse", "function", "test"),
+    ] {
+        has(name, kind, lk, "zig", "");
+    }
+    for name in ["name", "dependencies", "w-dep", "url"] {
+        has(name, "variable", "key", "zon", "");
+    }
+    for (name, kind, lk, owner) in [
+        ("Shape", "type", "object", ""),
+        ("ShapeKind", "type", "enum", ""),
+        ("Pair", "type", "tuple", ""),
+        ("Drawable", "type", "concept", ""),
+        ("Meters", "type", "distinct", ""),
+        ("Callback", "type", "type", ""),
+        ("radius", "variable", "field", ""),
+        ("skRect", "constant", "enum_value", ""),
+        ("maxSides", "constant", "const", ""),
+        ("origin", "variable", "let", ""),
+        ("counter", "variable", "var", ""),
+        ("area", "function", "proc", "Shape"),
+        ("+", "function", "func", "Point"),
+        ("name=", "function", "proc", "Shape"),
+        ("draw", "method", "method", "Shape"),
+        ("items", "function", "iterator", "Point"),
+        ("toFloat", "function", "converter", "Meters"),
+        ("withShape", "function", "template", "Shape"),
+        ("dump", "function", "macro", ""),
+        ("docs", "function", "task", ""),
+        ("wdocs", "function", "task", ""),
+        ("wversion", "function", "proc", ""),
+    ] {
+        has(name, kind, lk, "nim", owner);
+    }
+    for (name, kind, lk, owner) in [
+        ("Shapes", "module", "module", ""),
+        ("Inner", "module", "baremodule", ""),
+        ("Circle", "type", "struct", ""),
+        ("Circle", "method", "function", "Circle"),
+        ("AbstractShape", "type", "abstract_type", ""),
+        ("Handle", "type", "primitive_type", ""),
+        ("Color", "type", "enum", ""),
+        ("green", "constant", "enum_value", ""),
+        ("radius", "variable", "field", ""),
+        ("scale!", "function", "function", ""),
+        ("show", "function", "function", ""),
+        ("shape", "function", "macro", ""),
+        ("MAX_SIDES", "constant", "const", ""),
+    ] {
+        has(name, kind, lk, "julia", owner);
+    }
+    let grain = |token: &str, grain: &str, lang: &str| -> Vec<(String, String)> {
+        let (ok, out, err) = run(&[
+            "--db",
+            &db,
+            "search",
+            token,
+            "--grain",
+            grain,
+            "--language",
+            lang,
+            "--json",
+        ]);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                (s("symbol"), s("lang_kind"))
+            })
+            .collect()
+    };
+    // A name in a routine, with its class and the routine itself. The type a
+    // Zig function returns holds its members; a Nim routine rolls up to the
+    // type of its first parameter.
+    for (token, lang, class, class_kind, method) in [
+        ("dx", "zig", "Point", "struct", "distance"),
+        ("item", "zig", "List", "struct", "push"),
+        ("value", "nim", "Shape", "object", "name="),
+        ("new", "julia", "Circle", "struct", "Circle"),
+    ] {
+        let r = grain(token, "class", lang);
+        assert!(
+            r.iter().any(|x| x.0.ends_with(class) && x.1 == class_kind),
+            "{token}: {r:?}"
+        );
+        let r = grain(token, "method", lang);
+        assert!(r.iter().any(|x| x.0.ends_with(method)), "{token}: {r:?}");
+    }
+    // The broken files have tokens but no symbols.
+    for (name, file) in [
+        ("BrokenZig", "src/broken.zig"),
+        ("BrokenNim", "src/broken.nim"),
+        ("BrokenJulia", "src/broken.jl"),
+    ] {
+        assert!(rows(&["*", "--file", file]).is_empty(), "{file}");
+        let (ok, out, _) = run(&["--db", &db, "search", name, "--json"]);
+        assert!(ok && out.contains(file), "{name}: {out}");
+    }
+    // Bare names: after a range, in backquotes, before `!`, a string prefix.
+    for (name, lang) in [
+        ("len", "zig"),
+        ("n", "nim"),
+        ("scale", "julia"),
+        ("fmt", "nim"),
+    ] {
+        let (ok, out, _) = run(&["--db", &db, "search", name, "--language", lang, "--json"]);
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert!(
+            ok && !v["results"].as_array().unwrap().is_empty(),
+            "{name}: {out}"
+        );
+    }
+    let (ok, out, _) = run(&["--db", &db, "describe", "--json"]);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let langs = &v["repos"][0]["languages"];
+    for (lang, files) in [("zig", 2), ("zon", 1), ("nim", 4), ("julia", 2)] {
+        assert_eq!(langs[lang]["files"], files, "{lang}: {langs}");
+    }
+    for old in ["jl", "nims", "nimble"] {
+        assert!(langs.get(old).is_none(), "{old}: {langs}");
+    }
+    // `describe` lists a closed set of symbol kinds for these languages.
+    for (lang, set) in [
+        ("zig", graph_lang_zig::LANG_KINDS),
+        ("zon", graph_lang_zig::ZON_LANG_KINDS),
+        ("nim", graph_lang_nim::LANG_KINDS),
+        ("julia", graph_lang_julia::LANG_KINDS),
+    ] {
+        let kinds = langs[lang]["symbol_kinds"].as_object().unwrap();
+        assert!(!kinds.is_empty());
+        for k in kinds.keys() {
+            let lk = k.split_once('/').map_or(k.as_str(), |(_, l)| l);
+            assert!(set.contains(&lk), "{lang}: {k}");
+        }
+    }
+}

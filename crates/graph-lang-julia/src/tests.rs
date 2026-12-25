@@ -1,0 +1,1168 @@
+use super::*;
+use graph_core::{Span, SymbolKind, TokenClass};
+use proptest::prelude::*;
+
+/// (name, kind, lang_kind, source text of the span)
+type S = (String, SymbolKind, String, String);
+
+const SHAPES: &str = include_str!("../tests/fixtures/shapes.jl");
+
+fn run(src: &str) -> Extraction {
+    let out = JuliaExtractor.extract(src);
+    check(src, &out);
+    out
+}
+
+fn syms(src: &str) -> Vec<S> {
+    let out = run(src);
+    assert!(!out.has_errors, "{src}");
+    out.symbols
+        .iter()
+        .map(|s| {
+            (
+                s.name.clone(),
+                s.kind,
+                s.lang_kind.clone().unwrap_or_default(),
+                src[s.span.start as usize..s.span.end as usize].to_string(),
+            )
+        })
+        .collect()
+}
+
+fn names(s: &[S]) -> Vec<&str> {
+    s.iter().map(|x| x.0.as_str()).collect()
+}
+
+fn find<'a>(s: &'a [S], name: &str) -> &'a S {
+    s.iter()
+        .find(|x| x.0 == name)
+        .unwrap_or_else(|| panic!("{name} not in {:?}", names(s)))
+}
+
+fn triples(s: &[S]) -> Vec<(&str, SymbolKind, &str)> {
+    s.iter()
+        .map(|x| (x.0.as_str(), x.1, x.2.as_str()))
+        .collect()
+}
+
+fn errors(src: &str) -> bool {
+    run(src).has_errors
+}
+
+/// Line and column (1-based, Unicode scalars, BOM not counted) of every
+/// byte offset of `src`.
+fn line_cols(src: &str) -> Vec<(u32, u32)> {
+    let mut v = Vec::with_capacity(src.len() + 1);
+    let (mut line, mut col) = (1, 1);
+    for c in src.chars() {
+        for _ in 0..c.len_utf8() {
+            v.push((line, col));
+        }
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else if c != '\u{feff}' {
+            col += 1;
+        }
+    }
+    v.push((line, col));
+    v
+}
+
+/// Symbol spans checked to nest or be disjoint; each symbol's depth.
+fn nesting(spans: &[Span]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by_key(|&i| (spans[i].start, std::cmp::Reverse(spans[i].end)));
+    let mut open: Vec<u32> = Vec::new();
+    let mut depth = vec![0; spans.len()];
+    for i in order {
+        let sp = &spans[i];
+        while open.last().is_some_and(|&end| end <= sp.start) {
+            open.pop();
+        }
+        if let Some(&end) = open.last() {
+            assert!(
+                sp.end <= end,
+                "{sp:?} partially overlaps a symbol ending at {end}"
+            );
+        }
+        open.push(sp.end);
+        depth[i] = open.len();
+    }
+    depth
+}
+
+/// Exact token and symbol spans; tokens in order, disjoint and covering
+/// every character but whitespace; the tokens are exactly the lexer's
+/// (keywords aside); symbols in order, nested or disjoint, no token
+/// crossing a symbol boundary, lang_kinds from the closed set.
+fn check(src: &str, ex: &Extraction) {
+    let lc = line_cols(src);
+    let (plain, error) = lex::tokenize(src);
+    assert_eq!(error, ex.has_errors);
+    assert_eq!(plain.len(), ex.tokens.len(), "{src:?}");
+    for (a, b) in plain.iter().zip(&ex.tokens) {
+        assert_eq!((&a.text, a.span), (&b.text, b.span));
+        if a.class != b.class {
+            assert!(
+                a.class == TokenClass::Identifier && b.class == TokenClass::Keyword,
+                "{a:?} became {b:?}"
+            );
+        }
+    }
+    let mut prev_end = 0;
+    for t in &ex.tokens {
+        let (a, b) = (t.span.start as usize, t.span.end as usize);
+        assert!(a >= prev_end && a < b, "tokens overlap at {a} in {src:?}");
+        assert!(
+            src[prev_end..a]
+                .chars()
+                .all(|c| c.is_whitespace() || c == '\u{feff}'),
+            "{src:?}"
+        );
+        prev_end = b;
+        assert_eq!(src.get(a..b), Some(t.text.as_str()), "{src:?}");
+        assert_eq!(lc[a], (t.span.start_line, t.span.start_col));
+        assert_eq!(lc[b], (t.span.end_line, t.span.end_col));
+    }
+    assert!(src[prev_end..]
+        .chars()
+        .all(|c| c.is_whitespace() || c == '\u{feff}'));
+    if ex.has_errors {
+        assert!(ex.symbols.is_empty());
+    }
+    let spans: Vec<Span> = ex.symbols.iter().map(|s| s.span).collect();
+    let depth = nesting(&spans);
+    let crosses = |x: u32| {
+        let k = ex.tokens.partition_point(|t| t.span.end <= x);
+        ex.tokens.get(k).is_some_and(|t| t.span.start < x)
+    };
+    let mut last_start = 0;
+    for (s, d) in ex.symbols.iter().zip(depth) {
+        let sp = &s.span;
+        let (a, b) = (sp.start as usize, sp.end as usize);
+        assert!(a < b && src.get(a..b).is_some(), "{sp:?} in {src:?}");
+        assert!(sp.start >= last_start, "symbols out of order in {src:?}");
+        last_start = sp.start;
+        assert_eq!(lc[a], (sp.start_line, sp.start_col));
+        assert_eq!(lc[b], (sp.end_line, sp.end_col));
+        assert!(!s.name.is_empty());
+        assert_eq!(s.name.trim(), s.name);
+        let lk = s.lang_kind.as_deref().unwrap_or_default();
+        assert!(LANG_KINDS.contains(&lk), "lang_kind {lk:?} not in the set");
+        assert!(
+            !crosses(sp.start) && !crosses(sp.end),
+            "a token crosses {s:?} in {src:?}"
+        );
+        assert!(d >= 1, "{s:?} at depth {d}");
+        if let Some(o) = &s.owner {
+            assert!(!o.is_empty() && o.trim() == o);
+        }
+    }
+}
+
+/// `name/lang_kind` of every symbol, with the kind's first letter for a
+/// Method (`m:`) or Function (`f:`), in source order.
+fn list(src: &str) -> String {
+    syms(src)
+        .iter()
+        .map(|s| {
+            let k = match s.1 {
+                SymbolKind::Method => "m:",
+                SymbolKind::Function => "f:",
+                _ => "",
+            };
+            format!("{k}{}/{}", s.0, s.2)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The token texts of one class.
+fn of_class(src: &str, class: TokenClass) -> Vec<String> {
+    run(src)
+        .tokens
+        .into_iter()
+        .filter(|t| t.class == class)
+        .map(|t| t.text)
+        .collect()
+}
+
+fn texts(src: &str) -> Vec<String> {
+    run(src).tokens.into_iter().map(|t| t.text).collect()
+}
+
+/// `name->owner` of every symbol with an owner hint.
+fn owners(src: &str) -> String {
+    run(src)
+        .symbols
+        .iter()
+        .filter_map(|s| Some(format!("{}->{}", s.name, s.owner.as_ref()?)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn fixture() {
+    use SymbolKind::*;
+    let src = SHAPES.replace("\r\n", "\n");
+    let s = syms(&src);
+    assert_eq!(
+        triples(&s),
+        [
+            ("Shapes", Module, "module"),
+            ("MAX_SIDES", Constant, "const"),
+            ("ORIGIN", Constant, "const"),
+            ("UNIT", Constant, "const"),
+            ("TABLE", Constant, "const"),
+            ("AbstractShape", Type, "abstract_type"),
+            ("Handle", Type, "primitive_type"),
+            ("Color", Type, "enum"),
+            ("red", Constant, "enum_value"),
+            ("green", Constant, "enum_value"),
+            ("blue", Constant, "enum_value"),
+            ("Kind", Type, "enum"),
+            ("solid", Constant, "enum_value"),
+            ("dashed", Constant, "enum_value"),
+            ("Circle", Type, "struct"),
+            ("radius", Variable, "field"),
+            ("name", Variable, "field"),
+            ("Circle", Method, "function"),
+            ("Circle", Method, "function"),
+            ("Options", Type, "struct"),
+            ("width", Variable, "field"),
+            ("tags", Variable, "field"),
+            ("Empty", Type, "struct"),
+            ("area", Function, "function"),
+            ("area", Function, "function"),
+            ("scale!", Function, "function"),
+            ("render", Function, "function"),
+            ("+", Function, "function"),
+            ("show", Function, "function"),
+            ("==", Function, "function"),
+            ("Circle", Method, "function"),
+            ("∇f", Function, "function"),
+            ("shape", Function, "macro"),
+            ("compat", Function, "function"),
+            ("compat", Function, "function"),
+            ("Inner", Module, "baremodule"),
+            ("f", Function, "function"),
+        ]
+    );
+    let kinds: std::collections::HashSet<&str> = s.iter().map(|x| x.2.as_str()).collect();
+    assert_eq!(kinds.len(), LANG_KINDS.len());
+    let shapes = &find(&s, "Shapes").3;
+    assert!(shapes.starts_with("module Shapes") && shapes.ends_with("\nend\n\nend"));
+    assert_eq!(find(&s, "ORIGIN").3, "const ORIGIN");
+    assert_eq!(find(&s, "UNIT").3, "UNIT = (0.0, 0.0),\n    1.5e-3");
+    assert!(find(&s, "TABLE").3.ends_with("lookup\nend"));
+    assert_eq!(
+        find(&s, "AbstractShape").3,
+        "abstract type AbstractShape{T<:Real} end"
+    );
+    assert_eq!(find(&s, "green").3, "green = 2");
+    assert_eq!(find(&s, "solid").3, "solid = 1");
+    assert_eq!(find(&s, "width").3, "const width::Int = 1");
+    assert_eq!(
+        find(&s, "tags").3,
+        "tags::Vector{String} = [\"a\", \"end\"]"
+    );
+    assert!(find(&s, "Options")
+        .3
+        .starts_with("Base.@kwdef mutable struct"));
+    assert_eq!(
+        find(&s, "area").3,
+        "@doc raw\"The area, \\pi r^2.\" area(c::Circle) = π * c.radius^2"
+    );
+    assert!(
+        find(&s, "scale!").3.starts_with("@inline function")
+            && find(&s, "scale!").3.ends_with("c\nend")
+    );
+    assert_eq!(find(&s, "∇f").3, "∇f(x)::Float64 = x' * x");
+    assert!(find(&s, "shape").3.ends_with("end\n    end\nend"));
+    assert_eq!(owners(&src), "Circle->Circle");
+}
+
+#[test]
+fn lexical_forms() {
+    let lits = |src: &str| of_class(src, TokenClass::Literal);
+    let comments = |src: &str| of_class(src, TokenClass::Comment);
+    assert_eq!(
+        comments("# a's\r\nx #= b #= \" =# # c =# y #=# z =# #"),
+        ["# a's", "#= b #= \" =# # c =#", "#=# z =#", "#"]
+    );
+    // Strings and commands, with nested interpolations; over lines.
+    assert_eq!(
+        lits(r#""a\"$(f("b)", '"', x'))c" "$x $" `ls $(g(`x`))` "\$(" "\\""#),
+        [
+            r#""a\"$(f("b)", '"', x'))c""#,
+            "\"$x $\"",
+            "`ls $(g(`x`))`",
+            r#""\$(""#,
+            r#""\\""#
+        ]
+    );
+    assert_eq!(
+        lits("\"a\nb\" \"\"\"c \"d\" $(\"\"\"e\"\"\") \\\"\"\"\" \"\" ```x`y```"),
+        [
+            "\"a\nb\"",
+            "\"\"\"c \"d\" $(\"\"\"e\"\"\") \\\"\"\"\"",
+            "\"\"",
+            "```x`y```"
+        ]
+    );
+    // Prefixed strings are raw, with flags; not after a keyword.
+    assert_eq!(
+        texts(r#"r"a$(\""i raw"\\" M.big"1" foo`$(` r"""a"$("""s return"$(x)" in"a""#),
+        [
+            "r",
+            r#""a$(\""i"#,
+            "raw",
+            r#""\\""#,
+            "M",
+            ".",
+            "big",
+            "\"1\"",
+            "foo",
+            "`$(`",
+            "r",
+            r#""""a"$("""s"#,
+            "return",
+            "\"$(x)\"",
+            "in",
+            "\"a\""
+        ]
+    );
+    assert_eq!(texts("x \"a\"b"), ["x", "\"a\"", "b"]);
+    // Characters against adjoints.
+    assert_eq!(
+        lits(
+            r"'a' '\'' '\\' '\u2200' '\xe2\x88\x80' 'é' ''' '#' f('b') in'c' return'd' x∈'e' 'f'..'g' x='h'"
+        ),
+        [
+            "'a'",
+            r"'\''",
+            r"'\\'",
+            r"'\u2200'",
+            r"'\xe2\x88\x80'",
+            "'é'",
+            "'''",
+            "'#'",
+            "'b'",
+            "'c'",
+            "'d'",
+            "'e'",
+            "'f'",
+            "'g'",
+            "'h'"
+        ]
+    );
+    for src in [
+        "a' * b'",
+        "f(x)'y'",
+        "a[1]'b'",
+        "{a}'b'",
+        "a''b'",
+        "a.'b'",
+        "x₂'b'",
+        "∇'b'",
+        "a[end]'b'",
+        "x̂'b'",
+        "end'b'",
+        "a'",
+    ] {
+        assert_eq!(
+            lits(src).iter().filter(|t| t.contains('\'')).count(),
+            0,
+            "{src}"
+        );
+    }
+    assert_eq!(texts("'ab' x"), ["'", "ab", "'", "x"]);
+    // Numbers and what follows them.
+    assert_eq!(
+        texts("1:n 2x 1.5e-3im 1_000 0x1f.8p-3 0b1 0o7y 1f0 3e 1..2 1. 2.x 0xg a1 1-2 5_x 1E+5 7f"),
+        [
+            "1",
+            ":",
+            "n",
+            "2",
+            "x",
+            "1.5e-3",
+            "im",
+            "1_000",
+            "0x1f.8p-3",
+            "0b1",
+            "0o7",
+            "y",
+            "1f0",
+            "3",
+            "e",
+            "1",
+            ".",
+            ".",
+            "2",
+            "1",
+            ".",
+            "2",
+            ".",
+            "x",
+            "0",
+            "xg",
+            "a1",
+            "1",
+            "-",
+            "2",
+            "5",
+            "_x",
+            "1E+5",
+            "7",
+            "f"
+        ]
+    );
+    assert_eq!(texts("a // b /* c"), ["a", "/", "/", "b", "/", "*", "c"]);
+    // Reserved words, but not names, symbols and macros.
+    assert_eq!(
+        of_class(
+            "x.end :end @if (:for) a[1:end] b...end A::if :a c[x:end] c[f(x):end] y.z:end",
+            TokenClass::Keyword
+        ),
+        ["end", "end", "if", "end", "end", "end"]
+    );
+}
+
+#[test]
+fn errors_give_tokens_only() {
+    for src in [
+        "a = \"open\nf(x) = 1",
+        "a = \"\"\"open\"\"\nf(x) = 1",
+        "a = `open\nf(x) = 1",
+        "a = \"$(open\"\nf(x) = 1",
+        "a = \"$(f(\"x\")\nf(x) = 1",
+        "#= open #= x =#\nf(x) = 1",
+        "a = r\"open\\\"\nf(x) = 1",
+        "\"",
+        "\"\\",
+        "\"$(",
+        "\"$(\"",
+        "#=",
+    ] {
+        assert!(errors(src), "{src}");
+    }
+    for src in [
+        "",
+        "\u{feff}",
+        "#",
+        "'",
+        "''",
+        "'\\",
+        "\"\"",
+        "\"$\"",
+        "\"\"\"\"\"\"",
+        "end",
+        ")",
+        "@",
+        "x'",
+    ] {
+        assert!(!errors(src), "{src}");
+    }
+}
+
+#[test]
+fn interpolation_depth_cap() {
+    let nest = |n: usize| format!("a = {}x{}\nf(x) = 1", "\"$(".repeat(n), ")\"".repeat(n));
+    assert_eq!(names(&syms(&nest(lex::MAX_INTERPOLATION_DEPTH))), ["f"]);
+    assert!(errors(&nest(lex::MAX_INTERPOLATION_DEPTH + 1)));
+    let deep = nest(200_000);
+    let h = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || JuliaExtractor.extract(&deep).has_errors)
+        .unwrap();
+    assert!(h.join().unwrap());
+}
+
+/// Words that end or open a block, and the same words used otherwise: the
+/// function after each piece is found, and the function around it whole.
+#[test]
+fn blocks_and_the_words_that_are_none() {
+    for code in [
+        "a[end]",
+        "a[end - 1, begin]",
+        "a[begin:end]",
+        "a[f(end)][(end)]",
+        "a[min(end, 3)]",
+        "f(a)[end]",
+        "a[b[end]:end]",
+        "a[begin+1:end]'",
+        "a[if x 1 else 2 end]",
+        "a[begin x end]",
+        "a[[i for i in 1:end]]",
+        "[x for x in y if x > 0]",
+        "[x[end] for x in y for z in x]",
+        "[(x, y)\n for x in a, y in b\n if x]",
+        "sum(x for x in y)",
+        "sum(f(x)... for x in y)",
+        "Dict(k => v for (k, v) in y)",
+        "[f! for f! in g]",
+        "[x' for x in y]",
+        "[\"a\" for _ in 1:3]",
+        "[∇ for ∇ in y]",
+        "[if a b else c end for x in y]",
+        "[begin z = x; z end for x in y]",
+        "T[x for x in y]",
+        "(if a b else c end)",
+        "(for i in 1:3 g(i) end)",
+        "f(@static if a b else c end)",
+        "[let y = x; y end for x in z]",
+        "f(x, begin 1 end)",
+        "(a; for i in b c end)",
+        "g(function (x) x end, 1)",
+        "g(function (x)\n if x 1 end\n end)",
+        "x = :end",
+        "x = (:if, :for, :function)",
+        "x.end = a.function",
+        "x == :begin && :end",
+        "quote if $x end end",
+        ":(if x end)",
+        "x ? :a : :end",
+        "map(x) do y; y end",
+        "open(f) do io\n for l in io end\n end",
+        "try a catch e b finally c end",
+        "try a catch; b end",
+        "let x = 1, y = 2; x end",
+        "while true break end",
+        "if a b elseif c d else e end",
+        "f = function (x) x end",
+        "f = function g(x) x end",
+        "x -> begin x end",
+        "@threads for i in 1:3 end",
+        "@foo x begin end",
+        "type = 1; mutable = 2; abstract = type",
+        "abstract(type)",
+        "for i = 1:3, j = 1:3 end",
+        "a[1, :]; a[:, end]; a[:]",
+        "x = cond ? a[end] : b",
+        "@view a[1:end-1]",
+        "return",
+        "[1 2; 3 4][end]",
+        "(a, b...)...",
+        "a.b[end].c[end]",
+        "{end}",
+        "global x = 1; local y",
+    ] {
+        let src = format!("function a(x)\n    {code}\nend\nfunction b(x) end");
+        let s = syms(&src);
+        assert_eq!(names(&s), ["a", "b"], "{code}");
+        assert_eq!(
+            s[0].3,
+            src.strip_suffix("\nfunction b(x) end").unwrap(),
+            "{code}"
+        );
+        // Also as a statement of a module.
+        let src = format!("module M\n{code}\nb(x) = 1\nend\nc(x) = 1");
+        let s = syms(&src);
+        assert_eq!(names(&s), ["M", "b", "c"], "{code}");
+        assert!(s[0].3.ends_with("b(x) = 1\nend"), "{code}");
+    }
+}
+
+#[test]
+fn unbalanced_brackets_and_blocks() {
+    for (src, want) in [
+        ("function a(x\nb(x) = 1", "f:a/function f:b/function"),
+        (
+            "function a(x)\n  if y\nend\nb(x) = 1",
+            "f:a/function f:b/function",
+        ),
+        ("end\nend\n)\n]\na(x) = 1", "f:a/function"),
+        ("x = (1\na(x) = 1\nstruct B end", "f:a/function B/struct"),
+        ("module A\nb(x) = 1", "A/module f:b/function"),
+        ("struct A\n  a::Int", "A/struct"),
+        ("a = [x for (y in z]\nb(x) = 1", "f:b/function"),
+        ("const a = (1\nconst b = 2", "a/const b/const"),
+        ("const a = ", "a/const"),
+        ("const a = )", "a/const"),
+        ("a(x) =", "f:a/function"),
+        ("a(x) = )\nb(x) = 1", "f:a/function f:b/function"),
+        ("@enum", ""),
+        ("@enum A", "A/enum"),
+        ("@enum(", ""),
+        ("@enum(A", ""),
+        ("@enum A begin", "A/enum"),
+        ("@enum A begin b", "A/enum b/enum_value"),
+        ("@enum A b =", "A/enum b/enum_value"),
+        ("@enum A::", "A/enum"),
+        ("@enum 1", ""),
+        ("function", ""),
+        ("function end", ""),
+        ("function a", "f:a/function"),
+        ("function Base.", ""),
+        ("function Base.:", ""),
+        ("function (", ""),
+        ("function (a::", ""),
+        ("function (a::)(x) end", ""),
+        ("struct", ""),
+        ("struct end", ""),
+        ("mutable", ""),
+        ("module", ""),
+        ("abstract type", ""),
+        ("abstract type A", "A/abstract_type"),
+        ("const", ""),
+        ("global const", ""),
+        ("macro", ""),
+        ("@", ""),
+        ("@a", ""),
+        ("@a @b", ""),
+        ("a.", ""),
+        ("a.@", ""),
+        ("f(x)::", ""),
+        ("f(x) where", ""),
+        ("var\"\"(x) = 1", ""),
+    ] {
+        assert_eq!(list(src), want, "{src}");
+    }
+}
+
+#[test]
+fn functions() {
+    for (src, want) in [
+        // Long forms.
+        ("function f(x::T)::T where {T<:Real} x end", "f:f/function"),
+        ("function f(x,\n  y)\n  x end\nfunction g end", "f:f/function f:g/function"),
+        ("function M.N.f(x) end\nfunction Base.:-(x) end\nfunction Base.:(<:)(x, y) end\nfunction +(x, y) end\nfunction (+)(x) end\nfunction !(x) end", "f:f/function f:-/function f:<:/function f:+/function f:+/function f:!/function"),
+        ("function Foo{T}(x) where T end\nfunction f! end\nfunction var\"a b\"(x) end\nfunction x̂(y) end\nfunction ∂₁f(x) end", "f:Foo/function f:f!/function f:a b/function f:x̂/function f:∂₁f/function"),
+        ("function (x) x end\nfunction (x, y)\n x end\nfunction ((x, y),) x end\nfunction $f(x) end", ""),
+        // Short forms.
+        ("f(x) = x\nf(x)::Int = x\nf(x) where T = x\nf(x::T)::T where {T} = x\nf(x) where T<:A where S>:B = x", "f:f/function f:f/function f:f/function f:f/function f:f/function"),
+        ("M.f(x) = 1\nBase.:+(a, b) = 1\nBase.:(==)(a, b) = 1\n+(a, b) = 1\n√(x) = 1\n(∘)(f, g) = 1\nBase.:∈(a) = 1\n-(a) = 1; !(a) = 1\n(:)(a, b) = 1\nf!(x) = 1\nFoo{T}(x) where T = 1\n.+(a, b) = 1", "f:f/function f:+/function f:==/function f:+/function f:√/function f:∘/function f:∈/function f:-/function f:!/function f::/function f:f!/function f:Foo/function f:.+/function"),
+        ("∇f(x) = 1\nf′(x) = 1\n∑ᵢ(x) = 1\n😀(x) = 1\nα₂!(x) = 1", "f:∇f/function f:f′/function f:∑ᵢ/function f:😀/function f:α₂!/function"),
+        ("f() = 1; g() = 2\nbegin h() = 3 end", "f:f/function f:g/function f:h/function"),
+        // None of these.
+        ("f(x) == y\nf(x) => y\nf(x) += 1\nf(x) .= 1\nf(x) ≤ 1\nf(x).a = 1\nf(x)[1] = 1\nf(x), b = 1\nf (x) = 1\nx = f(y)\na[f(x)] = 1\nf(x)::T\nf(x) where T\nf.(x) = 1\n:(f(x)) = 1\n$f(x) = 1\n-x(y) = 1\n(x, y) = 1\n(a)(b) = 1\nf(x) <= 1\nf(x) != 1\nf(x) |> g(y) = 1\nx + f(y) = 1", ""),
+        ("f(x)::T,\nf(x)::T,\ng(x) = 1", "f:g/function"),
+        ("f(x)\n= 1\ng(x) = 1", "f:g/function"),
+        // Local ones.
+        ("function f(x)\n  g(y) = 1\n  function h(z) end\n  const c = 1\n  struct S end\nend", "f:f/function"),
+        ("f(x) = begin\n  g(y) = 1\nend\nf(x) = let\n  g(y) = 1\nend\nh(x) = map(x) do y\n  g(y) = 1\nend", "f:f/function f:f/function f:h/function"),
+        ("x = let\n  g(y) = 1\nend\nfoo(x) do y\n  g(y) = 1\nend\nquote\n  g(y) = 1\nend\nx = function (a)\n  g(y) = 1\nend", ""),
+        // Macros.
+        ("macro m(x) end\nmacro m_str(s, f=\"\")\n  s end\n@inline f(x) = 1\nBase.@pure @noinline function g(x) end\n@m(1) h(x) = 1\n@foo(x)\n@foo f(x)\n@foo\ni(x) = 1", "f:m/macro f:m_str/macro f:f/function f:g/function f:h/function f:i/function"),
+        ("@doc \"a\" f(x) = 1\n@doc raw\"\"\"b\n\"\"\"\nfunction g end\n@memoize Dict function h(x) end\n@foo bar struct S end", "f:f/function f:g/function f:h/function S/struct"),
+    ] {
+        assert_eq!(list(src), want, "{src}");
+    }
+}
+
+/// The expression of a short form or a constant: where it ends.
+#[test]
+fn expressions_end() {
+    for (src, end) in [
+        ("f(x) = x", "x"),
+        ("f(x) = x # c", "x"),
+        ("f(x) =\n    # c\n    x + 1", "x + 1"),
+        ("f(x) = a +\n  b", "b"),
+        ("f(x) = a &&\n  b ||\n  c", "c"),
+        ("f(x) = a ? b :\n  c", "c"),
+        ("f(x) = a ?\n  b : c", "c"),
+        ("f(x) = a |>\n  b", "b"),
+        ("f(x) = a ∘\n  b", "b"),
+        ("f(x) = a \\\n  b", "b"),
+        ("f(x) = a in\n  b", "b"),
+        ("f(x) = (a\n  + b)", "b)"),
+        ("f(x) = if a\n b\nelse\n c\nend", "end"),
+        ("f(x) = g(x) do y\n y\nend", "end"),
+        ("f(x) = g(x);", "g(x)"),
+        ("f(x) = :+", ":+"),
+        ("f(x) = (:+,\n  1)", "1)"),
+        ("f(x) = :a", ":a"),
+        ("f(x) = x...", "x..."),
+        ("f(x) = f!", "f!"),
+        ("f(x) = x'", "x'"),
+        ("f(x) = ∇", "∇"),
+        ("f(x) = \"\"\"\na\n\"\"\"", "\"\"\""),
+        ("f(x) = y -> y + 1", "+ 1"),
+        ("f(x) = y = 1", "y = 1"),
+        ("f(x)::T where {T} =\n  x::T", "x::T"),
+    ] {
+        for (a, b) in [
+            (src.to_string(), "f"),
+            (src.replacen("f(x)", "const f", 1), "f"),
+        ] {
+            if a.contains("const f::T") {
+                continue;
+            }
+            let whole = format!("{a}\ng(y) = 1");
+            let s = syms(&whole);
+            assert_eq!(names(&s), [b, "g"], "{a}");
+            assert!(
+                s[0].3.ends_with(end) && s[0].3.len() + 2 >= a.trim_end_matches(" # c").len(),
+                "{a}: {}",
+                s[0].3
+            );
+        }
+    }
+}
+
+#[test]
+fn owner_hints_of_callable_types() {
+    for (src, want) in [
+        ("(f::Foo)(x) = 1", "Foo->Foo"),
+        ("(f::M.Foo{T})(x) where T = 1", "Foo->Foo"),
+        ("(::Foo)(x) = 1", "Foo->Foo"),
+        ("function (f::Foo)(x) end", "Foo->Foo"),
+        (
+            "function (::Type{Foo})(x) end\n(::Type{<:Bar{T}})(x) where T = 1",
+            "Foo->Foo Bar->Bar",
+        ),
+        ("(::Type{T})(x) = 1", "T->T"),
+        ("Base.show(io) = 1\nFoo(x) = 1", ""),
+    ] {
+        assert_eq!(owners(src), want, "{src}");
+    }
+}
+
+#[test]
+fn types_and_constants() {
+    for (src, want) in [
+        ("struct A end\nstruct A{T} <: B{T} end\nmutable struct C\n a\n b::Int; c\n d::T = 1\n const e::Int\nend", "A/struct A/struct C/struct a/field b/field c/field d/field e/field"),
+        ("struct A <:\n   B\n  a\nend", "A/struct a/field"),
+        ("struct A{T,\n  S}\n  @atomic a::T\n  # c\n  \"\"\"doc\"\"\"\n  b::S\n  A() = new()\n  function A(x)\n    y::Int = 1\n  end\n  A(x, y) where T = new()\n  c::Vector{\n Int}\nend", "A/struct a/field b/field m:A/function m:A/function m:A/function c/field"),
+        ("struct A; a; b::Int; end\n@kwdef struct B\n  a = 1\n  b = f(1,\n   2)\nend", "A/struct a/field b/field B/struct a/field b/field"),
+        ("abstract type A end\nabstract type M{T} <: N end\nprimitive type P <: Q 8 end", "A/abstract_type M/abstract_type P/primitive_type"),
+        // Before Julia 0.6.
+        ("type A\n  a::Int\nend\nimmutable B a end\nabstract C\nf(x) = 1", "A/struct a/field B/struct f:f/function"),
+        ("@enum A b c\n@enum A::Int8 b=1 c=-2 d = f(x, 1) e\n@enum A begin\n  b\n  c = 0x1 # d\n  d; e\nend\n@enum(A, b, c = 2)\nf(x) = 1", "A/enum b/enum_value c/enum_value A/enum b/enum_value c/enum_value d/enum_value e/enum_value A/enum b/enum_value c/enum_value d/enum_value e/enum_value A/enum b/enum_value c/enum_value f:f/function"),
+        // Constants.
+        ("const a = 1; const b = 2\nconst c::Int = 3\nconst d, e = 1, 2\nglobal const g = 1\nconst global h = 1\n@m const i = 1", "a/const b/const c/const d/const e/const g/const h/const i/const"),
+        ("const a\nconst (a, b) = 1\nconst a::Int\nx = 1\nx::Int = 1\nglobal y = 1\nconst a == 1\nconst b = 1", "b/const"),
+        ("const a = x == 1 ? 2 : 3\nconst b = Dict(\n  :end => 1,\n)\nconst c = [\nx for x in y\n]\nconst α̂ = 1", "a/const b/const c/const α̂/const"),
+        ("const f = function (x)\n  const g = 1\nend\nconst h = quote\n const i = 1\nend", "f/const h/const"),
+    ] {
+        assert_eq!(list(src), want, "{src}");
+    }
+    let s = syms("struct A\n  a::Int # c\n  b\nend\n@enum E x = -1 y=1<<2 z");
+    assert_eq!(find(&s, "a").3, "a::Int");
+    assert_eq!(find(&s, "b").3, "b");
+    assert_eq!(find(&s, "x").3, "x = -1");
+    assert_eq!(find(&s, "y").3, "y=1<<2");
+    assert_eq!(find(&s, "E").3, "@enum E x = -1 y=1<<2 z");
+}
+
+/// Declarations are found in every block that may hold them at the top
+/// level, in a module or not.
+#[test]
+fn top_level_blocks() {
+    let decls = "f(x) = 1\nfunction g(x) end\nstruct S\n  a\nend\nconst c = 1\nmacro m() end\nabstract type T end\n";
+    let want = "f:f/function f:g/function S/struct a/field c/const f:m/macro T/abstract_type";
+    for (head, tail) in [
+        ("", ""),
+        ("if x\n", "end"),
+        ("if x\n a\nelseif y\n", "end"),
+        ("if x\n a\nelse\n", "end"),
+        ("@static if x\n", "end"),
+        ("begin\n", "end"),
+        ("@eval begin\n", "end"),
+        ("let x = 1\n", "end"),
+        ("for i in 1:3\n", "end"),
+        ("while x\n", "end"),
+        ("try\n", "catch\nend"),
+        ("try\n a\ncatch e\n", "end"),
+        ("@testset \"x\" begin\n", "end"),
+        ("@testset \"x $(1)\" verbose = true begin\n", "end"),
+        ("@testset \"x\" for i in 1:3\n", "end"),
+        ("Test.@testset Foo \"x\" begin\n", "end"),
+        ("@timeit to \"x\" begin\n", "end"),
+    ] {
+        assert_eq!(list(&format!("{head}{decls}{tail}\n")), want, "{head}");
+        let m = format!("module M\n{head}{decls}{tail}\nend\nz(x) = 1");
+        assert_eq!(list(&m), format!("M/module {want} f:z/function"), "{head}");
+    }
+    assert_eq!(
+        list("@show f(x) do y\n g(x) = 1\nend\n@foo x = begin\n g(x) = 1\nend"),
+        ""
+    );
+    assert_eq!(
+        list("module A; f(x) = 1; end\nmodule B module C end end"),
+        "A/module f:f/function B/module"
+    );
+}
+
+#[test]
+fn bom_crlf_unicode_and_odd_whitespace() {
+    let src = "\u{feff}const a = \"né\"\r\nstruct Bü # é\r\n\u{a0}ñ::Int\u{3000}\r\n    c\u{85}\r\nend\r\nf(x)\u{a0}= 'é'\r\nfunction 名()\r\n  1\r\nend\r\ng(x) = 1\r";
+    let s = syms(src);
+    assert_eq!(names(&s), ["a", "Bü", "ñ", "c", "f", "名", "g"]);
+    assert_eq!(find(&s, "ñ").3, "ñ::Int");
+    assert_eq!(find(&s, "f").3, "f(x)\u{a0}= 'é'");
+    assert_eq!(find(&s, "名").3, "function 名()\r\n  1\r\nend");
+    assert!(!syms("\u{feff}f() = x")[0].3.starts_with('\u{feff}'));
+}
+
+/// Blocks nested ever deeper: no recursion.
+#[test]
+fn deep_nesting_is_bounded() {
+    for (open, close) in [
+        ("module A\n", "\nend"),
+        ("if x\n", "\nend"),
+        ("(", ")"),
+        ("a[", "]"),
+        ("function f(x)\n", "\nend"),
+        ("struct S\n", "\nend"),
+    ] {
+        let src = format!(
+            "{}{}\ng(x) = 1",
+            open.repeat(100_000),
+            close.repeat(100_000)
+        );
+        let h = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                JuliaExtractor
+                    .extract(&src)
+                    .symbols
+                    .last()
+                    .map(|s| s.name.clone())
+            })
+            .unwrap();
+        assert_eq!(h.join().unwrap().as_deref(), Some("g"), "{open}");
+    }
+}
+
+/// `(before, repeated, after)`: long runs of one shape.
+const RUNS: &[(&str, &str, &str)] = &[
+    ("", "\"", ""),
+    ("", "\"\\\"", ""),
+    ("\"", "\\\"", ""),
+    ("", "\"\"\"", ""),
+    ("", "\"\"\" ", ""),
+    ("", "a\"", ""),
+    ("", "\"$(", ""),
+    ("", "\"$(\"", ""),
+    ("", "\"$(a) ", ""),
+    ("\"", "$(", ""),
+    ("\"", "$(a)", "\""),
+    ("\"", "$", ""),
+    ("", "\"$(a'", ""),
+    ("", "\"$(#=", ""),
+    ("", "\"$(`$(", ""),
+    ("", "\"\"\"$(", ""),
+    ("", "`", ""),
+    ("", "```", ""),
+    ("", "'", ""),
+    ("", "\\'", ""),
+    ("", "'\\", ""),
+    ("", "a'", ""),
+    ("", "=", ""),
+    ("", "#=", ""),
+    ("", "#= =#", ""),
+    ("", "#", ""),
+    ("", "#\n", ""),
+    ("", "0.", ""),
+    ("", "1e+", ""),
+    ("", "1_", ""),
+    ("", "\\", ""),
+    ("", "(", ""),
+    ("", ")", ""),
+    ("", "(", ")"),
+    ("", "[(", ""),
+    ("", "a[", ""),
+    ("", "a[end", ""),
+    ("", "end ", ""),
+    ("", "end\n", ""),
+    ("(", "end ", ")"),
+    ("", "begin ", ""),
+    ("", "begin\n", ""),
+    ("", "if ", ""),
+    ("", "[x for ", ""),
+    ("", "[x for y in z] ", ""),
+    ("", "do ", ""),
+    ("", "function ", ""),
+    ("", "function\n", ""),
+    ("", "function f", ""),
+    ("", "function f\n", ""),
+    ("", "function f(", ""),
+    ("", "function f(x)\n", ""),
+    ("", "function (", ""),
+    ("function ", "a.", ""),
+    ("", "a.", ""),
+    ("", "a.b(", ""),
+    ("", "a.\n", ""),
+    ("", "f(x) = ", ""),
+    ("", "f(x) = \n", ""),
+    ("", "f(x)::a,\n", ""),
+    ("", "f(x)::a ", ""),
+    ("", "f(x) where\n", ""),
+    ("", "f(x) where a\n", ""),
+    ("", "f(x)::a;", ""),
+    ("", "f(x) = 1;", ""),
+    ("", "f(x) = 1 +\n", ""),
+    ("", "f(", ""),
+    ("", "f(x)", ""),
+    ("", "f(x)\n", ""),
+    ("", "+", ""),
+    ("", "+\n", ""),
+    ("", "+(", ""),
+    ("", "!", ""),
+    ("a", "!", ""),
+    ("", "∇", ""),
+    ("", "∘", ""),
+    ("", "struct ", ""),
+    ("", "struct A\n", ""),
+    ("struct A\n", "a\n", "end"),
+    ("struct A\n", "a::B,\n", "end"),
+    ("struct A\n", "a::B;", "end"),
+    ("struct A <:\n", "B,\n", "end"),
+    ("", "module ", ""),
+    ("", "module A\n", ""),
+    ("", "abstract type ", ""),
+    ("", "type A\n", ""),
+    ("", "const ", ""),
+    ("", "const a, ", ""),
+    ("", "const a = ", ""),
+    ("", "const a::", ""),
+    ("", "const a::b,\n", ""),
+    ("const ", "a, ", ""),
+    ("const ", "a, ", "= 1"),
+    ("", "@", ""),
+    ("", "@a ", ""),
+    ("", "@a\n", ""),
+    ("", "@a(", ""),
+    ("", "@a \"\" ", ""),
+    ("", "@a b, ", ""),
+    ("", "@a b;", ""),
+    ("", "@a.b", ""),
+    ("", "@enum ", ""),
+    ("", "@enum A ", ""),
+    ("", "@enum(", ""),
+    ("", "@enum A begin ", ""),
+    ("@enum A ", "a ", ""),
+    ("@enum A ", "a=", ""),
+    ("@enum A ", "a,\n", ""),
+    ("", ":", ""),
+    ("", ":end ", ""),
+    ("", "quote ", ""),
+    ("", ";", ""),
+    ("", "\u{e9}", ""),
+    ("", "\u{a0}", ""),
+    ("", "\u{feff}", ""),
+];
+
+/// Pieces that open, continue or close a form, for [`pairs_timing`].
+const PIECES: &[&str] = &[
+    "\"",
+    "\"\"\"",
+    "\\\"",
+    "\"$(",
+    "$(",
+    "a\"",
+    "`",
+    "'",
+    "a'",
+    "\\",
+    "#=",
+    "=#",
+    "#",
+    "\n",
+    "\r\n",
+    "(",
+    ")",
+    "[",
+    "a[",
+    "]",
+    "{",
+    "}",
+    ";",
+    ", ",
+    " = ",
+    "::",
+    " where ",
+    "end ",
+    "begin ",
+    "\nif ",
+    " for ",
+    " do ",
+    "\nfunction ",
+    "\nfunction f(x) ",
+    "\nf(x) = ",
+    "\nf(x)::",
+    "\nstruct S\n",
+    " a::",
+    "\nmodule M\n",
+    "\nconst a",
+    "\n@m ",
+    "\n@enum E ",
+    "\n@enum E begin ",
+    ":",
+    "a.",
+    "+",
+    "+\n",
+    "!",
+    "∇",
+    "∘",
+    "quote ",
+];
+
+/// Extracts `src` on its own thread and returns how long it took, failing
+/// after 20 s: a quadratic regression (minutes on 1 MB in a debug build)
+/// then fails in seconds instead of hanging the run.
+fn bounded(src: String) -> std::time::Duration {
+    let label: String = src.chars().take(24).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        JuliaExtractor.extract(&src);
+        let _ = tx.send(t.elapsed());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap_or_else(|_| panic!("extraction took over 20 s: {label:?}"))
+}
+
+fn run_of(bytes: usize, (before, unit, after): (&str, &str, &str)) -> String {
+    format!("{before}{}{after}", unit.repeat(bytes / unit.len() + 1))
+}
+
+/// Pathological shapes stay linear: 1 MB each, well under 10 s in a debug
+/// build on a busy machine (a quadratic scan takes minutes). Four at a time.
+#[test]
+fn pathological_inputs_are_linear() {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| loop {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&r) = RUNS.get(at) else { break };
+                let took = bounded(run_of(1_048_576, r));
+                assert!(took < std::time::Duration::from_secs(10), "{r:?}: {took:?}");
+            });
+        }
+    });
+}
+
+/// Prints the time each run takes at 1, 2, 4 and 8 MB (run with
+/// `--release -- --ignored --nocapture runs_timing`): each doubling should
+/// take about twice as long.
+#[test]
+#[ignore]
+fn runs_timing() {
+    for &r in RUNS {
+        let t: Vec<f64> = [1usize, 2, 4, 8]
+            .iter()
+            .map(|mb| {
+                let src = run_of(mb * 1_048_576, r);
+                (0..3)
+                    .map(|_| bounded(src.clone()).as_secs_f64() * 1000.0)
+                    .fold(f64::MAX, f64::min)
+            })
+            .collect();
+        println!(
+            "{:>8.1} {:>8.1} {:>8.1} {:>8.1} ms  x{:.2} x{:.2} x{:.2}  {r:?}",
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+            t[1] / t[0].max(0.01),
+            t[2] / t[1].max(0.01),
+            t[3] / t[2].max(0.01),
+        );
+    }
+}
+
+/// Prints every pair of pieces whose alternation grows faster than linearly (run with `--release -- --ignored --nocapture
+/// pairs_timing`): 2 MB must take less than three times 1 MB.
+#[test]
+#[ignore]
+fn pairs_timing() {
+    let mut slow = 0;
+    for a in PIECES {
+        for b in PIECES {
+            for (before, unit, after) in [
+                (String::new(), format!("{a}{b}"), String::new()),
+                (a.repeat(100_000), b.to_string(), String::new()),
+            ] {
+                let time = |mb: usize| {
+                    let src = run_of(mb * 1_048_576, (&before, &unit, &after));
+                    bounded(src).as_secs_f64() * 1000.0
+                };
+                let one = time(1);
+                if one < 150.0 {
+                    continue;
+                }
+                let (one, two) = (time(1).min(one), time(2).min(time(2)));
+                if two > 3.0 * one || one > 1000.0 {
+                    slow += 1;
+                    println!("{one:.0} -> {two:.0} ms  {a:?} {b:?} {}", before.len());
+                }
+            }
+        }
+    }
+    println!("pairs: {}, slow: {slow}", 2 * PIECES.len() * PIECES.len());
+}
+
+#[test]
+fn metadata() {
+    assert_eq!(JuliaExtractor.language(), "julia");
+    assert_eq!(JuliaExtractor.extensions(), ["jl"]);
+    assert!(JuliaExtractor.version().starts_with("julia-scan-1+tok"));
+}
+
+/// The fixture cut at every character: a file can end in any state.
+#[test]
+fn every_prefix_of_the_fixture() {
+    for at in (0..=SHAPES.len()).filter(|&at| SHAPES.is_char_boundary(at)) {
+        let src = &SHAPES[..at];
+        check(src, &JuliaExtractor.extract(src));
+    }
+}
+
+/// Proptest cases: `PROPTEST_CASES` if set, else 512.
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512)
+}
+
+/// `at` moved back to a character boundary of the fixture.
+fn boundary(at: usize) -> usize {
+    let mut at = at.min(SHAPES.len());
+    while !SHAPES.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+    /// Any input: exact spans, nested symbols, no panic.
+    #[test]
+    fn spans_match_source(src in "[a-zA-Z0-9{}()\\[\\]<>;=\"'`$#/*@!~|&%?^.,:\\\\\\-_ \t\n\r\u{e9}\u{540d}\u{a9}\u{1f680}\u{feff}\u{a0}\u{3000}\u{2028}\u{85}\u{201c}\u{201d}\u{2018}\u{2019}]{0,200}") {
+        check(&src, &JuliaExtractor.extract(&src));
+    }
+
+    /// Declaration soup.
+    #[test]
+    fn declaration_soup(parts in proptest::collection::vec(
+        "(function f\\(x\\)|function |function g end|macro m\\(\\)|f\\(x\\) = |f\\(x::T\\)::T where \\{T\\} = |Base\\.:\\+\\(a, b\\) = |Base\\.show\\(|\\(f::Foo\\)\\(x\\) = |struct S|mutable struct |abstract type A end|primitive type |module M|baremodule |quote |begin |let |let x = 1|if x|elseif y|else|for i in 1:n|while |try|catch e|finally| do y|end|end|end|end|return |const c = |const a, b|global |@inline |Base\\.@kwdef |@enum E |@enum E begin|@doc \"d\" |@t\\(x\\) |a\\[|a\\[end|begin:end|\\[x for |\\(x if | for x in y|x' |'a'|'|\"\\$\\(|\\$\\(|\"s\\\\\"\"|\"|\"\"\"|r\"\\\\\"|`|:end|:\\(|:|x\\.end|::Int|name|a::T|v!|∇|∘|\\+|=|=>|==|,|;|\\(|\\(|\\)|\\)|\\]|\\{|\\}|#=|=#|# c|2x|1\\.5e-3|é|\u{a0}|\u{feff}|\u{2028}|\u{85}|\r|\n|\n|\n|\n| | | )",
+        0..60,
+    )) {
+        let src: String = parts.concat();
+        check(&src, &JuliaExtractor.extract(&src));
+    }
+
+    /// The fixture with random noise inserted keeps exact spans.
+    #[test]
+    fn fixture_mutations(at in 0usize..6000, noise in "[{}()\\[\\]<>;=\"'`$#/*?|&.\\\\\t\n\r\u{feff}\u{a0}\u{e9}:_,-]{0,4}") {
+        let at = boundary(at);
+        let src = format!("{}{noise}{}", &SHAPES[..at], &SHAPES[at..]);
+        check(&src, &JuliaExtractor.extract(&src));
+    }
+
+    /// The fixture cut anywhere, or with a piece cut out.
+    #[test]
+    fn fixture_cuts(a in 0usize..6000, len in 0usize..400) {
+        let (a, b) = (boundary(a), boundary(a + len));
+        let src = format!("{}{}", &SHAPES[..a], &SHAPES[b.max(a)..]);
+        check(&src, &JuliaExtractor.extract(&src));
+        check(&SHAPES[..a], &JuliaExtractor.extract(&SHAPES[..a]));
+    }
+}
