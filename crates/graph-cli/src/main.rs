@@ -2005,11 +2005,30 @@ fn run() -> Result<i32> {
             cfg.backup = Some(b);
         }
         cfg.sysinfo = Some(std::sync::Arc::new(server_sysinfo));
+        // The test-only hooks below inject faults: say so if one is set.
+        let hooks: Vec<String> = std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter(|k| k.starts_with("MEMORY_GRAPH_TESTING_"))
+            .collect();
+        if !hooks.is_empty() {
+            eprintln!(
+                "warning: test-only fault injection is on ({}); never set these outside tests",
+                hooks.join(", ")
+            );
+        }
         // Test-only fault injection (serve_e2e): park writes after N
         // proposals so a test can kill the server mid-run. Not a feature.
         if let Ok(v) = std::env::var("MEMORY_GRAPH_TESTING_STALL_WRITES_AFTER") {
             cfg.testing.stall_writes_after = Some(v.trim().parse().with_context(|| {
                 format!("MEMORY_GRAPH_TESTING_STALL_WRITES_AFTER={v}: not a count")
+            })?);
+        }
+        // Test-only fault injection (serve_e2e, #443): the apply fails with
+        // an I/O error just before the entry at this log index, so the Raft
+        // core stops and `serve` must exit. Not a feature.
+        if let Ok(v) = std::env::var("MEMORY_GRAPH_TESTING_FAIL_BEFORE_APPLY") {
+            cfg.testing.fail_before_apply = Some(v.trim().parse().with_context(|| {
+                format!("MEMORY_GRAPH_TESTING_FAIL_BEFORE_APPLY={v}: not a log index")
             })?);
         }
         // Test-only (serve_e2e): act as if no leader were known, so a

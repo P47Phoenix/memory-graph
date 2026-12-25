@@ -105,6 +105,21 @@ fn degraded_files_are_query_equivalent_across_configurations() {
     conformance::run_invalid_symbol_span_differential(&*a, &b);
 }
 
+/// #443: a file whose extractor panics fails alike whatever the chunk and
+/// cache sizes, and the rest answers alike.
+#[test]
+fn extractor_panics_are_query_equivalent_across_configurations() {
+    let d = tempfile::tempdir().unwrap();
+    let ex = conformance::panicking_extractors;
+    let a = open_store(&d.path().join("a.redb"), ex()).unwrap();
+    let mut b = V2Store::open_with_cache_bytes(d.path().join("b.redb"), Some(1 << 20)).unwrap();
+    b.set_chunk_bytes(1);
+    for e in ex() {
+        b.register(e);
+    }
+    conformance::run_extractor_panic_differential(&*a, &b);
+}
+
 /// Epic story 58 (#276): a store written by the current binary, then by one
 /// that maintains no derived table (`LEGACY_WRITER`), then reopened, answers
 /// every query like a fresh index of the same inputs.
