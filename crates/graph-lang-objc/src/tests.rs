@@ -365,6 +365,9 @@ fn objective_c_is_recognized() {
         "void /* c */ f(void) {\n}\n",
         "#!/usr/bin/env runner\n#import <a.h>\n",
         "#!/usr/bin/env runner\nint f(void) { }\n",
+        "\u{feff}#!/usr/bin/env runner\n#import <a.h>\n",
+        "# warning \"x\"\n#import <a.h>\n",
+        "# error \"x\"\n@implementation A\n@end\n",
         "#pragma once\n",
         "\u{feff}// c\n/* d */\n\n#import <A.h>\n",
         "// a \\\n x = 1\n@class A;\n",
@@ -691,6 +694,17 @@ fn macros_before_at_words() {
         let mut s = n(&src);
         s.retain(|x| x != "Z");
         assert_eq!(s, ["f", "x"], "{src}");
+    }
+}
+
+/// A method on the line after a macro call with no `;`.
+#[test]
+fn a_method_after_a_macro_call() {
+    for macros in ["FOO(x)", "int x;\nFOO(x)", "FOO(x) BAR(y)"] {
+        let s = syms(&format!(
+            "@implementation A\n{macros}\n- (void)a {{ }}\n@end"
+        ));
+        assert_eq!(find(&s, "a").3, "- (void)a { }", "{macros}");
     }
 }
 

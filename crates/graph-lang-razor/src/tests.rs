@@ -630,6 +630,14 @@ fn statements_and_strings_in_code() {
     // `catch ... when`.
     let s = n("@try { <p id='a'>it's</p> } catch (E e) when (e.F(\"}\")) { <p id='b'>it's</p> } finally { <p id='c'></p> } it's <p id='d'></p>");
     assert_eq!(s, ["a", "b", "c", "d"]);
+    let src = "@try { } catch (E e) when (e.X) { <p id='a'></p> } finally { }";
+    for word in ["try", "catch", "finally"] {
+        assert!(
+            of_class(src, TokenClass::Keyword).contains(&word.to_string()),
+            "{word}"
+        );
+    }
+    assert_eq!(n(src), ["a"]);
     // The `;` after `while (x)` is code.
     let src = "@do { <p id='a'>it's</p> } while (x);<p id='b'>it's</p>";
     assert_eq!(n(src), ["a", "b"]);
@@ -642,6 +650,10 @@ fn statements_and_strings_in_code() {
     let src = "@{ var a = $\"{{\"; var b = $\"{{{c}}}\"; <p id='a'></p> }<p id='b'></p>";
     assert_eq!(n(src), ["a", "b"]);
     assert_eq!(texts(src).iter().filter(|t| t.starts_with('$')).count(), 2);
+    let string = "$\"{{ {(a ? \"}\" : \"{\")}\"";
+    for src in [format!("@{{ var a = {string}; }}"), format!("@F({string})")] {
+        assert_eq!(literals(&src), [string]);
+    }
     // An HTML comment as a statement.
     let src = "@{ <!-- it's } <p id='x'> --> F(\"}\"); <p id='a'></p> }<p id='b'></p>";
     assert_eq!(n(src), ["a", "b"]);

@@ -1071,9 +1071,9 @@ impl Scanner<'_> {
                 // A line that declares ends any statement, however it ended.
                 let new = self.declares(c) || self.word(c, "end") || self.punct(c, "<");
                 let query = query && self.one_of(c, QUERY).is_some();
-                // `a >` and `From`, whose `{` stands on the next line. (Not in
-                // `goes_on`: a line after `<Attribute>` starts anew.)
-                let more = c > start && self.punct(c - 1, ">") || self.punct(c, "{");
+                // `From` and `With`, whose `{` stands on the next line. (A line
+                // that ends in `>` may end in an attribute or `x.<y>`.)
+                let more = self.punct(c, "{");
                 if new || !(self.goes_on(c) || query || more) {
                     break;
                 }

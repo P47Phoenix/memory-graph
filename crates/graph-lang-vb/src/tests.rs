@@ -576,14 +576,28 @@ fn a_typed_lambda_in_a_function() {
 
 #[test]
 fn fields_over_several_lines() {
-    let s = members("Dim a = 1 >\n 0\nDim b As New List(Of Integer) From\n {1,\n 2}\nDim c = New D With\n {.E = 1}\nDim d = <x/>\n<A>\nDim e = 1\nConst Public F = 2\nConst G = 1, H = 2");
+    let s = members("Dim a = x.<y>.<z>\nDim b As New List(Of Integer) From\n {1,\n 2}\nDim c = New D With\n {.E = 1}\nDim d = <x/>\n<A>\nDim e = 1\nConst Public F = 2\nConst G = 1, H = 2");
     assert_eq!(names(&s), ["a", "b", "c", "d", "e", "F", "G", "H"]);
-    assert_eq!(find(&s, "a").3, "Dim a = 1 >\n 0");
+    assert_eq!(find(&s, "a").3, "Dim a = x.<y>.<z>");
     assert!(find(&s, "b").3.ends_with("2}"));
     assert!(find(&s, "c").3.ends_with("1}"));
     assert_eq!(find(&s, "d").3, "Dim d = <x/>");
     assert_eq!(find(&s, "e").3, "<A>\nDim e = 1");
     assert_eq!(find(&s, "F").3, "Const Public F = 2");
+    // An XML axis at the end of a line ends the field.
+    for (next, name) in [
+        ("Dim c As Integer = 0", "c"),
+        ("Static c As Integer", "c"),
+        ("#Region \"r\"\nDim c As Integer\n#End Region", "c"),
+        ("#If X Then\nDim c As Integer\n#End If", "c"),
+        ("Sub c()\nEnd Sub", "c"),
+    ] {
+        let s = syms(&format!(
+            "Module M\nDim users = doc.<root>.<user>\n{next}\nDim total As Integer = 0\nEnd Module"
+        ));
+        assert_eq!(names(&s), ["M", "users", name, "total"], "{next}");
+        assert_eq!(find(&s, "users").3, "Dim users = doc.<root>.<user>");
+    }
     // An enum member after an attribute starts anew.
     assert_eq!(n("Enum A\n<B>\nC\n<D> E\nEnd Enum"), ["A", "C", "E"]);
 }

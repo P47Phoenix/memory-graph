@@ -199,7 +199,7 @@ fn first_says(src: &str) -> Option<bool> {
             }
         } else {
             // The line a script starts with says nothing.
-            if i == 0 && trimmed.starts_with("#!") {
+            if matches!(&src[..i], "" | "\u{feff}") && trimmed.starts_with("#!") {
                 i = line_comment(b, i);
                 continue;
             }
