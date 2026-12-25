@@ -70,7 +70,7 @@ fn special(src: &str, i: usize) -> Option<(usize, TokenClass, bool)> {
         },
         b'`' => (i + 1, TokenClass::Punctuation, true),
         b'"' | b'{' => {
-            let (end, ok) = string(b, i)?;
+            let (end, ok) = string(src, i)?;
             (end, TokenClass::Literal, ok)
         }
         c if c.is_ascii_digit() => (number(b, i), TokenClass::Literal, true),
@@ -97,7 +97,7 @@ fn comment(src: &str, i: usize) -> (usize, bool) {
                     return (j, true);
                 }
             }
-            b'"' | b'{' => match string(b, j) {
+            b'"' | b'{' => match string(src, j) {
                 Some((_, false)) => return (b.len(), false),
                 Some((end, true)) => j = end,
                 None => j += 1,
@@ -111,7 +111,8 @@ fn comment(src: &str, i: usize) -> (usize, bool) {
 
 /// The string or quoted string at `i`, if one is there: its end and whether
 /// it closed.
-fn string(b: &[u8], i: usize) -> Option<(usize, bool)> {
+fn string(src: &str, i: usize) -> Option<(usize, bool)> {
+    let b = src.as_bytes();
     let mut j = i + 1;
     if b[i] == b'"' {
         while j < b.len() {
@@ -135,7 +136,8 @@ fn string(b: &[u8], i: usize) -> Option<(usize, bool)> {
     }
     let id = j;
     j = run(j, |c| c.is_ascii_lowercase() || c == b'_' || c >= 0x80);
-    if b.get(j) != Some(&b'|') {
+    // An identifier is lowercase, in any script: `(* {Été| *)` opens nothing.
+    if b.get(j) != Some(&b'|') || src[id..j].contains(char::is_uppercase) {
         return None;
     }
     let id = &b[id..j];
