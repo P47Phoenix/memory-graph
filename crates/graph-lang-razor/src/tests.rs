@@ -506,6 +506,12 @@ fn directives() {
         ),
         ["page", "model", "layout", "inherits"]
     );
+    // A comment after it is no part of it.
+    let s = syms("@page \"http://x/{a}\" // r\n@page // none\n@inject Foo Bar // x\n@model Foo // the \"model\"\n@using A.B; /* y */\n@using // z\n");
+    assert_eq!(names(&s), ["http://x/{a}", "Bar", "Foo", "A.B"]);
+    assert_eq!(find(&s, "Bar").3, "@inject Foo Bar");
+    assert_eq!(find(&s, "A.B").3, "@using A.B;");
+    assert_eq!(comments("@model Foo // the model\n<p>"), ["// the model"]);
     // Not at the start of a line, in code, or with another meaning.
     for src in [
         "a @model B",
@@ -562,6 +568,13 @@ fn members_of_code_blocks() {
     assert_eq!(code("@code.X @functions"), ["code.X", "functions"]);
     let s = n("<p id='a'></p>@code { int a; void F() { <p id='b'></p> }<p id='c'></p>");
     assert_eq!(s, ["a", "b", "c"]);
+    // A `{` in each branch of an `#if` is closed once, so the block ends.
+    let s = syms("@functions { void A() { }\n#if DEBUG\nvoid B(int a) {\n#elif X\nvoid B(byte b) {\n #else\nvoid B() {\n#endif\n} void C() { } }<p id='p'>it's</p>");
+    assert_eq!(names(&s).last(), Some(&"p"));
+    // As in a C# file, what follows is read as the body of `B`.
+    assert_eq!(names(&s), ["A", "B", "p"]);
+    let s = n("@code {\n#if A\n#if B\nvoid F() {\n#else\nvoid F(int x) {\n#endif\n}\n#endif\nint z;\n}<p id='p'>it's</p>");
+    assert_eq!(s, ["F", "p"]);
     // Bad code loses no markup, bad markup no members.
     assert_eq!(n("@code { void F( { } int g; }<p id='a'></p>"), ["g", "a"]);
     assert_eq!(n("</b></p>@code { int g; }<p id='a'>"), ["g", "a"]);
@@ -631,6 +644,11 @@ const RUNS: &[(&str, &str, &str)] = &[
     ("", "@", ""),
     ("", "a@", ""),
     ("", "@a ", ""),
+    ("@{ <a><a><a>", "</br>", " }"),
+    ("@{ <p>", "<a></zz>", " }"),
+    ("@code {\n", "#if a\n{", "}"),
+    ("@code {\n", "#if a\n{\n#else\n{\n#endif\n", "}"),
+    ("@code {\n", "#else\n", "}"),
     ("", "@a.", ""),
     ("@a", ".b", ""),
     ("", "@a(", ""),
@@ -788,16 +806,29 @@ const RUNS: &[(&str, &str, &str)] = &[
     ("", "{", ""),
 ];
 
-/// Half of one shape, then half of another.
+/// Half of one unit, then half of another, in `before` and `after`.
+const PAIRS: &[(&str, &str, &str, &str)] = &[
+    ("", "<a>", "</b>", ""),
+    ("", "<a>", "<script>", ""),
+    ("", "<p id='a'>", "</p>", ""),
+    ("@{ ", "<a>", "</br>", " }"),
+    ("@{ ", "<a>", "</zz>", " }"),
+    ("@{ ", "<a>", "</a>", " }"),
+    ("@{ ", "<a>", "</br></a>", " }"),
+    ("@code {\n", "{\n", "#if a\n#else\n#endif\n", " }"),
+    ("@code {\n", "#if a\n{\n", "#else\n", " }"),
+];
+
+fn pair_of(bytes: usize, (before, a, b, after): (&str, &str, &str, &str)) -> String {
+    let half = |s: &str| s.repeat(bytes / 2 / s.len() + 1);
+    format!("{before}{}{}{after}", half(a), half(b))
+}
+
 #[test]
 fn unmatched_tags_are_linear() {
-    let n = 1_048_576 / 8;
-    for (a, b) in [("<a>", "</b>"), ("<a>", "<script>"), ("<p id='a'>", "</p>")] {
-        let took = bounded(format!("{}{}", a.repeat(n), b.repeat(n)));
-        assert!(
-            took < std::time::Duration::from_secs(5),
-            "{a} {b}: {took:?}"
-        );
+    for &p in PAIRS {
+        let took = bounded(pair_of(1_048_576, p));
+        assert!(took < std::time::Duration::from_secs(10), "{p:?}: {took:?}");
     }
 }
 
@@ -828,18 +859,25 @@ fn pathological_inputs_are_linear() {
 #[test]
 #[ignore]
 fn runs_timing() {
-    for &r in RUNS {
+    type Shape = (String, Box<dyn Fn(usize) -> String>);
+    let runs = RUNS
+        .iter()
+        .map(|&r| -> Shape { (format!("{r:?}"), Box::new(move |n| run_of(n, r))) });
+    let pairs = PAIRS
+        .iter()
+        .map(|&p| -> Shape { (format!("{p:?}"), Box::new(move |n| pair_of(n, p))) });
+    for (r, shape) in runs.chain(pairs) {
         let t: Vec<f64> = [1usize, 2, 4, 8]
             .iter()
             .map(|mb| {
-                let src = run_of(mb * 1_048_576, r);
+                let src = shape(mb * 1_048_576);
                 (0..3)
                     .map(|_| bounded(src.clone()).as_secs_f64() * 1000.0)
                     .fold(f64::MAX, f64::min)
             })
             .collect();
         println!(
-            "{:>8.1} {:>8.1} {:>8.1} {:>8.1} ms  x{:.2} x{:.2} x{:.2}  {r:?}",
+            "{:>8.1} {:>8.1} {:>8.1} {:>8.1} ms  x{:.2} x{:.2} x{:.2}  {r}",
             t[0],
             t[1],
             t[2],

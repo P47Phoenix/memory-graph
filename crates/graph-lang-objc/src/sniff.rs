@@ -7,7 +7,9 @@
 //!    it can start no Objective-C file (`%`, `(*`, `:-`, `function`,
 //!    `classdef`, `x =`, `[a, b] =`, `Foo[`, `# prose`, `##`, `$(`, `<map`),
 //!    or can start nothing else (`#import`, `@interface`, `typedef`,
-//!    `static`, `- (`).
+//!    `static`, `extern "C"`, `- (`). A `# word` with a space is a
+//!    directive when what follows is no sentence (`# pragma mark`,
+//!    `# if defined(X)`, `# define X`), else a comment of Octave.
 //! 2. Otherwise a line that starts with such a directive or `@` word does,
 //!    or a first declaration that reads as a C function (`T f(...) {`).
 use crate::lex::{block_comment, line_comment};
@@ -88,8 +90,35 @@ fn word(s: &str) -> &str {
     &s[..end]
 }
 
+/// Words after `# pragma`.
+const PRAGMAS: &[&str] = &[
+    "mark",
+    "once",
+    "clang",
+    "GCC",
+    "STDC",
+    "omp",
+    "pack",
+    "weak",
+    "message",
+    "warning",
+    "unused",
+    "push_macro",
+    "pop_macro",
+];
+
+/// Whether `name` is written as macros are: `DEBUG`, `X_1`, `__APPLE__`,
+/// `__has_include`.
+fn is_macro(name: &str) -> bool {
+    !name.is_empty()
+        && (name.starts_with("__")
+            || name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()))
+}
+
 /// Whether the directive at the `#` starting `s` is one of C, not a
-/// comment of Octave (`# if you like`) or a Mathematica slot.
+/// comment of Octave (`# if you like`, `# error in x`) or a Mathematica slot.
 fn is_directive(s: &str) -> bool {
     let after = &s[1..];
     let body = after.trim_start_matches([' ', '\t']);
@@ -99,14 +128,24 @@ fn is_directive(s: &str) -> bool {
         "import" | "include" | "include_next" => {
             rest.starts_with(['<', '"']) || (body.len() == after.len() && !word(rest).is_empty())
         }
-        "define" | "undef" | "if" | "ifdef" | "ifndef" | "pragma" | "error" | "warning" => {
-            // `# define X`: a space only before a name in capitals.
-            body.len() == after.len()
-                || word(rest)
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
-                    && !word(rest).is_empty()
+        "define" | "undef" | "if" | "ifdef" | "ifndef" | "pragma" | "error" | "warning"
+            if body.len() == after.len() =>
+        {
+            true
         }
+        // After a space, only what is no English sentence: a name in
+        // capitals or with a `__`, and the forms below.
+        "define" | "undef" | "if" | "error" | "warning" if is_macro(word(rest)) => true,
+        "if" => {
+            let test = rest.trim_start_matches(['!', '(', ' ', '\t']);
+            let of = test
+                .strip_prefix("defined")
+                .map(|t| t.trim_start_matches([' ', '\t']));
+            // `# if defined(x)`, `# if defined X`.
+            of.is_some_and(|t| t.starts_with('(') || is_macro(word(t))) || is_macro(word(test))
+        }
+        "ifdef" | "ifndef" => !word(rest).is_empty(),
+        "pragma" => PRAGMAS.contains(&word(rest)),
         _ => false,
     }
 }
@@ -152,6 +191,9 @@ fn first_says(src: &str) -> Option<bool> {
     if C_WORDS.contains(&w)
         && after.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '*' | '<'))
     {
+        return Some(true);
+    }
+    if w == "extern" && (after.starts_with("\"C\"") || after.starts_with("\"C++\"")) {
         return Some(true);
     }
     if after.starts_with("::") {

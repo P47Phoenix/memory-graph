@@ -50,7 +50,9 @@
 //! `@protocol P;` forward declarations and C prototypes; a method declared
 //! by a macro (`RCT_EXPORT_METHOD(...)`) is not one; a file whose first
 //! line could be of another language and that has no directive, no `@` word
-//! and no C function up front is taken for that language; those of the C
+//! and no C function up front is taken for that language, as is one that
+//! starts with a directive with a space after its `#` that could be a
+//! sentence (`# define the_name 1`, `# if x`); those of the C
 //! extractor (only the first declarator of `int a, b;`, for one).
 use graph_core::scan::{mark_keywords, span_between};
 use graph_core::tokenizer::{self, TOKENIZER_VERSION};
@@ -525,6 +527,23 @@ impl Marks {
     }
 }
 
+/// The `@` words that stand between the members of a block (`@protocol`,
+/// also an expression, is told apart by the name after it).
+const MEMBER_WORDS: &[&str] = &[
+    "property",
+    "synthesize",
+    "dynamic",
+    "class",
+    "import",
+    "optional",
+    "required",
+    "public",
+    "private",
+    "protected",
+    "package",
+    "compatibility_alias",
+];
+
 struct ObjcScanner<'a> {
     c: Scanner<'a>,
     marks: &'a Marks,
@@ -667,13 +686,22 @@ impl ObjcScanner<'_> {
                     continue;
                 }
             }
-            if inside && self.text(c) == "@" {
+            // Not the `@` of an expression (`@"a"`, `@[a]`, `@(1)`,
+            // `@selector(a)`, `@protocol(P)`): that is part of the C code.
+            if inside && self.member_word(c) {
                 self.c_code(from, c);
                 c = if self.at(c, "property") {
                     self.property(c, hi)
-                } else if ["synthesize", "dynamic", "class", "import"]
-                    .iter()
-                    .any(|w| self.at(c, w))
+                } else if [
+                    "synthesize",
+                    "dynamic",
+                    "class",
+                    "import",
+                    "protocol",
+                    "compatibility_alias",
+                ]
+                .iter()
+                .any(|w| self.at(c, w))
                 {
                     (c..hi).find(|&k| self.text(k) == ";").unwrap_or(hi - 1) + 1
                 } else {
@@ -685,6 +713,12 @@ impl ObjcScanner<'_> {
             c = self.any_group(c, hi).map_or(c + 1, |close| close + 1);
         }
         self.c_code(from, hi);
+    }
+
+    /// Whether an `@` word at `c` is a statement of a block, not part of
+    /// an expression.
+    fn member_word(&self, c: usize) -> bool {
+        MEMBER_WORDS.iter().any(|w| self.at(c, w)) || self.at(c, "protocol") && self.is_ident(c + 2)
     }
 
     /// Whether a method starts at `c`: a `-` or `+` that starts a line (or

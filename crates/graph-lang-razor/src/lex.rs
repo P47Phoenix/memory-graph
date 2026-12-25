@@ -28,6 +28,10 @@ const MAX_DOLLARS: usize = 16;
 /// Bytes a character literal may take.
 const MAX_CHAR: usize = 14;
 
+/// Brackets open at an `#if`, and `#if`s open, that its `#else` still goes
+/// back to.
+const MAX_IF: usize = 64;
+
 /// The position reached, on success and on failure.
 type Reached = Result<usize, usize>;
 
@@ -179,6 +183,16 @@ fn is_name_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b':' | b'.') || c >= 0x80
 }
 
+/// Where the `//` or `/*` comment in the C# line `b` starts, not in a string
+/// (`"http://x"`).
+fn comment_start(b: &[u8]) -> Option<usize> {
+    let mut quoted = false;
+    b.iter().enumerate().position(|(k, &c)| {
+        quoted ^= c == b'"';
+        !quoted && c == b'/' && matches!(b.get(k + 1), Some(b'/' | b'*'))
+    })
+}
+
 impl<'a> Lexer<'a> {
     fn at(&self, i: usize) -> u8 {
         self.b.get(i).copied().unwrap_or(0)
@@ -328,10 +342,14 @@ impl<'a> Lexer<'a> {
                         continue;
                     }
                     if closing {
-                        match open.iter().rposition(|o| o.eq_ignore_ascii_case(name)) {
-                            Some(p) => open.truncate(p),
-                            None if VOID.contains(&name) => {}
-                            None => return Err(i),
+                        // A void element is never open: tested first, since
+                        // a search that finds nothing costs the whole stack
+                        // (any other name then ends this attempt).
+                        if !VOID.contains(&name) {
+                            match open.iter().rposition(|o| o.eq_ignore_ascii_case(name)) {
+                                Some(p) => open.truncate(p),
+                                None => return Err(i),
+                            }
                         }
                     } else if !empty {
                         open.push(name);
@@ -554,9 +572,10 @@ impl<'a> Lexer<'a> {
         let text = self.src.get(after..end).unwrap_or_default();
         end = after + text.trim_end_matches(is_blank).len();
         let text = end - text.trim_matches(is_blank).len();
+        let comment = comment_start(&self.b[text..end]);
         let ok = match *known {
             "using" => blank && self.at(text) != b'(' && text < end,
-            "page" => text == end || matches!(self.b[text], b'"' | b'@'),
+            "page" => text == end || matches!(self.b[text], b'"' | b'@') || comment == Some(0),
             "attribute" => self.at(text) == b'[',
             "addTagHelper" | "removeTagHelper" | "tagHelperPrefix" => blank,
             // `@model is a word` in text: the directive has a type.
@@ -568,11 +587,18 @@ impl<'a> Lexer<'a> {
         self.one(i, i + 1, TokenClass::Punctuation);
         self.one(i + 1, after, TokenClass::Keyword);
         self.push(text, end, Kind::Code);
+        // The directive ends before a comment.
+        let code = comment.map_or(end, |p| text + p);
+        let code = self.src.get(text..code).unwrap_or_default();
+        let code = match code.trim_end_matches(is_blank).len() {
+            0 => after,
+            len => text + len,
+        };
         self.out.decls.push(Decl::Line {
             word: known,
             start: i,
             text,
-            end,
+            end: code,
         });
         Some(end)
     }
@@ -681,6 +707,8 @@ impl<'a> Lexer<'a> {
             return Err(i);
         }
         let mut open = vec![closer(self.b[i])];
+        // The brackets open at each `#if`: a later branch starts there.
+        let mut at_if: Vec<Option<Vec<u8>>> = Vec::new();
         // Code up to `gap` is recorded; whether a statement can start here.
         let mut gap = i;
         let mut start = self.b[i] == b'{';
@@ -793,6 +821,24 @@ impl<'a> Lexer<'a> {
                     start = true;
                 }
                 b';' | b':' => start = true,
+                b'#' if self.starts_line(i) => {
+                    match self.word(self.skip_space(i + 1)) {
+                        "if" => {
+                            let keep = open.len() <= MAX_IF && at_if.len() < MAX_IF;
+                            at_if.push(keep.then(|| open.clone()));
+                        }
+                        "else" | "elif" => {
+                            if let Some(Some(o)) = at_if.last() {
+                                open.clone_from(o);
+                            }
+                        }
+                        "endif" => {
+                            at_if.pop();
+                        }
+                        _ => {}
+                    }
+                    start = false;
+                }
                 c if c.is_ascii_whitespace() => {}
                 _ => start = false,
             }

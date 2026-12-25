@@ -20,7 +20,7 @@
 //!
 //! Spans of elements follow the HTML scanner's rule, those of members the C#
 //! scanner's. A section runs from its `@` through its `}`, a directive to
-//! the end of its line. `@code` itself is no symbol, so its members are at
+//! the end of its line or a comment on it. `@code` itself is no symbol, so its members are at
 //! the top level, or in the element around it.
 //!
 //! Tokens: C# in expressions, blocks, directives and the values of directive
@@ -36,7 +36,8 @@
 //! only itself (see [`lex`]).
 //!
 //! Known limits: an id computed by code gives no name (`id="row-@n"`);
-//! elements inside a `<script>` (an `x-template` included) are text;
+//! when the branches of an `#if` in `@code` each open a brace that is closed
+//! once, the members after it are missed, as in a C# file; elements inside a `<script>` (an `x-template` included) are text;
 //! variables in blocks and expressions, `@page` with no route and the other
 //! directives (`@inherits`, `@layout`, `@attribute`, ...) are tokens only; a
 //! component attribute with no `@` in its value (`Items="cart.Items"`) is one

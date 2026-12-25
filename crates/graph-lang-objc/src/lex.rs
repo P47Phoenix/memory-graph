@@ -29,6 +29,7 @@ pub fn tokenize(src: &str) -> (Vec<TokenDecl>, bool) {
         regions: Vec::new(),
         error: false,
         budget: 4 * src.len() + 65_536,
+        unclosed: Vec::new(),
     };
     let mut i = 0;
     while i < lx.b.len() {
@@ -44,6 +45,9 @@ struct Lexer<'a> {
     error: bool,
     /// Bytes failed raw strings may still read.
     budget: usize,
+    /// The offsets a failed string passed through, a bit each: a later one
+    /// that gets to one of them does not close either.
+    unclosed: Vec<u64>,
 }
 
 fn is_word(c: u8) -> bool {
@@ -135,17 +139,46 @@ impl Lexer<'_> {
         }
     }
 
-    /// End of the string whose opening quote is at `i`.
-    fn string(&self, i: usize) -> Option<usize> {
+    /// End of the string whose opening quote is at `i`. What a scan finds
+    /// from an offset on depends on the offset only, so no offset is part of
+    /// two failed scans, and `\"\"\"...` stays linear.
+    fn string(&mut self, i: usize) -> Option<usize> {
+        let end = self.string_end(i);
+        if end.is_none() {
+            let b = self.b;
+            self.unclosed.resize(b.len() / 64 + 1, 0);
+            let mut j = i + 1;
+            while j < b.len() && !matches!(b[j], b'\n' | b'\r') && !self.is_unclosed(j) {
+                self.unclosed[j / 64] |= 1 << (j % 64);
+                j = self.string_step(j);
+            }
+        }
+        end
+    }
+
+    fn is_unclosed(&self, j: usize) -> bool {
+        self.unclosed
+            .get(j / 64)
+            .is_some_and(|w| w >> (j % 64) & 1 == 1)
+    }
+
+    /// Where the character of a string after the one at `j` starts.
+    fn string_step(&self, j: usize) -> usize {
+        match self.b[j] {
+            b'\\' if self.b[j + 1..].starts_with(b"\r\n") => j + 3,
+            b'\\' => j + 2,
+            _ => j + 1,
+        }
+    }
+
+    fn string_end(&self, i: usize) -> Option<usize> {
         let b = self.b;
         let mut j = i + 1;
-        while j < b.len() {
+        while j < b.len() && !self.is_unclosed(j) {
             match b[j] {
-                b'\\' if b[j + 1..].starts_with(b"\r\n") => j += 3,
-                b'\\' => j += 2,
                 b'"' => return Some(j + 1),
                 b'\n' | b'\r' => return None,
-                _ => j += 1,
+                _ => j = self.string_step(j),
             }
         }
         None

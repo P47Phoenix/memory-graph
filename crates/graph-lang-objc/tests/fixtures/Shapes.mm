@@ -81,7 +81,10 @@ static CGFloat Scale(CGFloat x) {
 @synthesize title = _title;
 @dynamic open;
 
-static void Helper(void) { NSLog(@"}"); }
+static NSString *const kBoxKey = @"box";
+static NSArray *defaults = @[@"a", @(SHAPE_MAX * 2), @{@"b": @1}];
+
+static void Helper(void) { NSLog(@"}", @selector(draw), @[@"{"]); }
 
 #pragma mark - Life
 

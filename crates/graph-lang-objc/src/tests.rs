@@ -240,6 +240,8 @@ fn fixture() {
             ("total", Method, "method"),
             ("Scale", Function, "function"),
             ("Box", Type, "implementation"),
+            ("kBoxKey", Constant, "const"),
+            ("defaults", Variable, "variable"),
             ("Helper", Function, "function"),
             ("boxWithSize:", Method, "class_method"),
             ("initWithFrame:style:", Method, "method"),
@@ -287,6 +289,14 @@ fn look_alikes_keep_their_tokens() {
         "[a, b] = size(x);\n",
         "## Copyright (C)\n## usage: f\nfunction f ()\nendfunction\n",
         "# define the thing\nx = 1\n",
+        "# if defined by the user\nx = 1\n",
+        "# if x is set\nx = 1\n",
+        "# if (x) then\nx = 1\n",
+        "# error in f\nx = 1\n",
+        "# warning \"x\"\nx = 1\n",
+        "# pragma is not a word\nx = 1\n",
+        "# undef\nx = 1\n",
+        "extern \"x\"\n",
         "#!/usr/bin/octave\nx = 1\n",
         "1;\nfunction f\nend\n",
         "clear all; close all\n",
@@ -327,6 +337,17 @@ fn objective_c_is_recognized() {
         "#ifndef X\n#endif\n",
         "#if X\n#endif\n",
         "# define X 1\n",
+        "# pragma mark - x\nint x;\n",
+        "# pragma once\n",
+        "#\tpragma clang diagnostic push\n",
+        "# if defined(X)\n# endif\n",
+        "# if !defined X && 1\n# endif\n",
+        "# if (!defined(X))\n# endif\n",
+        "# if __has_include(<A/A.h>)\n# endif\n",
+        "# ifndef Foo_h\n# endif\n",
+        "extern \"C\" {\nint f(void);\n}\n",
+        "extern \"C\" int foo(void);\n",
+        "extern \"C++\" { }\n",
         "#pragma once\n",
         "\u{feff}// c\n/* d */\n\n#import <A.h>\n",
         "// a \\\n x = 1\n@class A;\n",
@@ -598,6 +619,45 @@ fn conditional_code() {
     );
 }
 
+/// C code in an `@implementation` (or outside one) with literals that start
+/// with an `@`.
+#[test]
+fn at_expressions_in_c_code() {
+    let c = "static NSString *const kZ = @\"a\";\nstatic NSNumber *num = @(A * b);\nstatic NSArray *arr = @[@\"a\", @1, @(x, y)];\nstatic NSDictionary *dict = @{@\"a\": @1, @\"b\": @{}};\nstatic SEL sel = @selector(a:b:);\nstatic const char *enc = @encode(struct x);\nstatic Protocol *pro = @protocol(P);\nstatic id Make(id a) {\n  @try { @throw a; } @catch (id e) { @synchronized(e) { } } @finally { }\n  if (@available(iOS 9, *)) { return @[@\"x\", @selector(y)]; }\n  @autoreleasepool { return @{@\"}\": @protocol(Q)}; }\n}\nNSString *const kLast = @\"b\" @\"c\";";
+    let want = [
+        ("kZ", "const"),
+        ("num", "variable"),
+        ("arr", "variable"),
+        ("dict", "variable"),
+        ("sel", "variable"),
+        ("enc", "variable"),
+        ("pro", "variable"),
+        ("Make", "function"),
+        ("kLast", "const"),
+    ];
+    let kinds = |s: &[S]| -> Vec<(String, String)> {
+        s.iter().map(|x| (x.0.clone(), x.2.clone())).collect()
+    };
+    let want: Vec<(String, String)> = want
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    let s = syms(&format!("#import <a.h>\n{c}\n- (void)m {{ }}\n"));
+    assert_eq!(kinds(&s)[..9], want);
+    let s = syms(&format!(
+        "@implementation A\n{c}\n@synthesize q = _q;\n- (void)m {{ }}\n{c}\n@protocol F;\n@class G;\nstatic int z;\n@end\n"
+    ));
+    assert_eq!(kinds(&s)[1..10], want);
+    assert_eq!(names(&s)[10], "m");
+    assert_eq!(kinds(&s)[11..20], want);
+    assert_eq!(names(&s)[20..], ["z"]);
+    assert_eq!(find(&s, "num").3, "static NSNumber *num = @(A * b);");
+    assert!(find(&s, "Make").3.ends_with("@protocol(Q)}; }\n}"));
+    // The words between members.
+    let s = syms("@interface A {\n}\n@public int x;\n@optional\n- (void)a;\n@protocol P;\n@required @property int b;\n@end");
+    assert!(names(&s).ends_with(&["a", "b"]), "{s:?}");
+}
+
 #[test]
 fn cpp_declarations() {
     use SymbolKind::*;
@@ -691,6 +751,17 @@ const RUNS: &[(&str, &str, &str)] = &[
     ("#import <a>\n", "\"", ""),
     ("#import <a>\n", "\"a\n", ""),
     ("#import <a>\n", "\"\\\n", ""),
+    ("#import <a>\n", "\\\"", ""),
+    ("#import <a>\n", "\\\"", "\n\"a\""),
+    ("x = 1;\n", "\\\"", ""),
+    ("#import <a>\n@implementation A\n", "@\"a\" ", ""),
+    ("#import <a>\n@implementation A\n", "@(", ""),
+    (
+        "#import <a>\n@implementation A\n",
+        "static id a = @[@\"a\"];",
+        "",
+    ),
+    ("#import <a>\n@implementation A\n", "@protocol(a) ", ""),
     ("#import <a>\n", "'", ""),
     ("#import <a>\n", "' ", ""),
     ("#import <a>\n", "1'0", ""),
