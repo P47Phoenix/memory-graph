@@ -103,6 +103,100 @@ pub fn is_strict_encoding_refusal(e: &StoreError) -> bool {
 /// for one release only.
 const LEGACY_STRICT_ENCODING_SUFFIX: &str = "(strict encoding)";
 
+/// What follows the backquoted path in the per-file refusal of a file
+/// whose extractor panicked (issue #443): `` `path`: extractor panicked:
+/// <panic message> ``, a [`StoreError::Rejected`] in that file's slot.
+const EXTRACTOR_PANICKED: &str = "extractor panicked: ";
+
+/// The per-file refusal of a file whose extractor panicked (#82, #443).
+/// Every write path that extracts (`index_batch`, `prepare`, the commit of
+/// a prepared file that changed since, a server's Raft apply) gives the
+/// same one, so `index --db` and `index --server` report the same failure.
+/// It is a `Rejected` with a fixed shape rather than a variant of its own,
+/// so it travels over the existing wire contract unchanged. `path` is the
+/// normalized path the store keeps.
+pub fn extractor_panic_refusal(path: &str, message: &str) -> StoreError {
+    StoreError::Rejected(format!("`{path}`: {EXTRACTOR_PANICKED}{message}"))
+}
+
+/// The reason of the [`extractor_panic_refusal`] of the file at `path`
+/// (normalized), `extractor panicked: <panic message>`, which `index`
+/// prints after the path; `None` for any other error, including the
+/// refusal of another file. Matching the exact `path` prefix, rather than
+/// searching the text, keeps a path that itself contains the marker from
+/// misparsing.
+pub fn extractor_panic_reason<'a>(e: &'a StoreError, path: &str) -> Option<&'a str> {
+    let StoreError::Rejected(m) = e else {
+        return None;
+    };
+    let rest = m
+        .strip_prefix('`')?
+        .strip_prefix(path)?
+        .strip_prefix("`: ")?;
+    rest.starts_with(EXTRACTOR_PANICKED).then_some(rest)
+}
+
+/// The reason given for a panic whose payload is not a string
+/// (`std::panic::panic_any(7)`), so the refusal never ends empty.
+pub const NON_STRING_PANIC: &str = "(non-string panic payload)";
+
+/// At most this many characters of a panic message are kept (before
+/// escaping); a longer one ends in `...`.
+const PANIC_MESSAGE_MAX_CHARS: usize = 512;
+
+/// The message of a caught panic's payload (`panic!` with a literal or a
+/// formatted string), or [`NON_STRING_PANIC`] for any other payload. It is
+/// made safe to print on one terminal line: its first
+/// [`PANIC_MESSAGE_MAX_CHARS`] characters are kept, then escaped (control
+/// characters such as newlines and ANSI escapes, and bidirectional
+/// controls, become `\u{..}`, and a backslash becomes `\\`). A pure
+/// function of the payload, so the same panic reads the same everywhere;
+/// it is not guaranteed identical across nodes, whose payloads can differ
+/// (it is reported and logged, never stored; issue #443).
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    let raw = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied());
+    match raw {
+        Some(s) => printable_panic_text(s),
+        None => NON_STRING_PANIC.to_string(),
+    }
+}
+
+fn printable_panic_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(PANIC_MESSAGE_MAX_CHARS));
+    for (n, c) in s.chars().enumerate() {
+        if n == PANIC_MESSAGE_MAX_CHARS {
+            out.push_str("...");
+            break;
+        }
+        let bidi = matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        );
+        if c == '\\' {
+            // So a literal `\u{a}` in a message never reads as an escape.
+            out.push_str("\\\\");
+        } else if c.is_control() || bidi {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Testing only, not a supported API: whether an extractor panic is
+/// contained as a per-file refusal (`true`, always in production). A test
+/// turns it off to build what an older binary left behind (issue #443: a
+/// Raft log whose committed entry panics on apply). Process-wide, so a test
+/// that turns it off runs in a test binary of its own.
+#[doc(hidden)]
+pub fn testing_contain_extractor_panics(on: bool) {
+    common::CONTAIN_EXTRACTOR_PANICS.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("database is locked by another process: {0}")]

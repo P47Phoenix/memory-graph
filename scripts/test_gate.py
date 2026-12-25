@@ -152,4 +152,52 @@ TEST_BINDS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check-tes
 for args in (["--self-test"], []):
     r = subprocess.run([sys.executable, TEST_BINDS, *args], cwd=ROOT, capture_output=True, text=True)
     assert r.returncode == 0, f"check-test-binds.py {' '.join(args)} failed:\n{r.stdout}{r.stderr}"
+# Unwinding (#82, #443): the store catches an extractor panic as one failed
+# file, which keeps a server's Raft apply alive. `panic = "abort"` in any
+# profile or build config, or `-C panic=abort` in any RUSTFLAGS we ship
+# with, would turn that file into a dead process (a dead cluster).
+import re
+
+def panic_abort_lines(text):
+    """The lines of `text` that set panic to abort, comments left out."""
+    out = []
+    for line in text.splitlines():
+        code = line.split("#", 1)[0]
+        if re.search(r'\bpanic\s*=\s*"abort"', code) or re.search(r"panic\s*=\s*abort", code):
+            out.append(line.strip())
+    return out
+
+assert panic_abort_lines('[profile.release]\npanic = "abort"\n')
+assert panic_abort_lines('RUSTFLAGS="-C panic=abort"')
+assert panic_abort_lines("export RUSTFLAGS='-Cpanic=abort -C strip=symbols'")
+assert not panic_abort_lines('# Never set `panic = "abort"` in any profile\n')
+assert not panic_abort_lines('[profile.release]\npanic = "unwind"\n')
+
+# Directories never shipped from: other checkouts (`.claude/worktrees/*`
+# holds whole copies of the repo, on other branches), build output and
+# vendored test inputs.
+SKIPPED_DIRS = (".git", ".claude", "target", "node_modules", "testdata")
+
+def shipped_build_files(root=ROOT):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [x for x in dirnames if x not in SKIPPED_DIRS]
+        for f in filenames:
+            rel = os.path.relpath(os.path.join(dirpath, f), root).replace(os.sep, "/")
+            if f == "Cargo.toml" or f == "Dockerfile" or (rel.startswith(".cargo/") and f.startswith("config")) \
+                    or (rel.startswith(".github/workflows/") and f.endswith((".yml", ".yaml"))):
+                yield rel
+
+with tempfile.TemporaryDirectory() as t:
+    for rel in ("Cargo.toml", "crates/a/Cargo.toml", ".claude/worktrees/w/Cargo.toml",
+                "target/debug/build/x/Cargo.toml", ".cargo/config.toml", ".github/workflows/ci.yml"):
+        os.makedirs(os.path.dirname(os.path.join(t, rel)) or t, exist_ok=True)
+        open(os.path.join(t, rel), "w").close()
+    assert sorted(shipped_build_files(t)) == [".cargo/config.toml", ".github/workflows/ci.yml",
+                                              "Cargo.toml", "crates/a/Cargo.toml"], sorted(shipped_build_files(t))
+
+found = []
+for rel in shipped_build_files():
+    text = open(os.path.join(ROOT, rel), encoding="utf-8", errors="replace").read()
+    found += [f"{rel}: {l}" for l in panic_abort_lines(text)]
+assert not found, "panic must unwind (#443); these set it to abort:\n" + "\n".join(found)
 print("gate tests passed")
