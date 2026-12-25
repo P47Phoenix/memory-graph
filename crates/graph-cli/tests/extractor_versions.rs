@@ -61,6 +61,10 @@ fn bumped_extractor_versions_are_pinned() {
         ("groovy", "groovy-scan-1+tok"),
         ("gradle", "gradle-scan-1+tok"),
         ("powershell", "powershell-scan-1+tok"),
+        // #449: Razor, Visual Basic and Objective-C symbols.
+        ("razor", "razor-scan-1+tok"),
+        ("vb", "vb-scan-1+tok"),
+        ("objc", "objc-scan-1+tok"),
         // `+deep1` (#245): Rust nested too deep for `syn` is tokens only.
         ("rust", "rust-syn-2+kw1+deep1+em1+sb1+tok"),
     ] {

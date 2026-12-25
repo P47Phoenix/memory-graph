@@ -5294,3 +5294,251 @@ fn symbols_lists_identifier_tokens_of_languages_without_symbols() {
         );
     }
 }
+
+/// Issue #449: Razor, Visual Basic and Objective-C symbols, found by
+/// `symbols`, `--grain` and `describe`. `.cshtml` files are language `razor`
+/// and `.m` / `.mm` files `objc`; a MATLAB `.m` file has tokens only.
+#[test]
+fn razor_vb_and_objective_c_symbols() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("repo");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for (from, to) in [
+        (
+            "graph-lang-razor/tests/fixtures/Cart.razor",
+            "src/Cart.razor",
+        ),
+        ("graph-lang-vb/tests/fixtures/Shapes.vb", "src/Shapes.vb"),
+        ("graph-lang-objc/tests/fixtures/Shapes.mm", "src/Shapes.mm"),
+    ] {
+        std::fs::copy(crates.join(from), root.join(to)).unwrap();
+    }
+    let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+    write(
+        "src/Index.cshtml",
+        "@model Shop.WCart\n@inject IClock WClock\n<div id=\"wmain\" class=\"a @wcss\">@WClock.Now</div>\n@section WScripts { <script id=\"wjs\"></script> }\n@functions { int WTwice(int n) { return n * 2; } }\n",
+    );
+    // A bad C# region keeps the markup symbols.
+    write(
+        "src/Bad.cshtml",
+        "@{ var wopen = 1;\n<p id=\"wbad\">x</p>\n@if (a { <p id=\"wbad2\"></p>\n",
+    );
+    write(
+        "src/View.m",
+        "#import \"View.h\"\n@interface WView ()\n@property (nonatomic) int wsize;\n@end\n@implementation WView\n- (id)initWithWidth:(int)w height:(int)h {\n    return [self wmeasure:w];\n}\n- (id)wmeasure:(int)w { return nil; }\n@end\n",
+    );
+    write("src/include.h", "int wheader(void) { return 1; }\n");
+    // MATLAB.
+    write(
+        "src/wsolve.m",
+        "% solve\nfunction y = wsolve(x)\n  y = x' + 1;\nend\n",
+    );
+    // An unterminated string / comment: tokens only.
+    write(
+        "src/broken.vb",
+        "Class BrokenVb\n    Dim s = \"open\nEnd Class\n",
+    );
+    write(
+        "src/broken.m",
+        "#import <a.h>\n@interface BrokenObjc\n@end\n/* open\n",
+    );
+    let db = d.path().join("g").to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        root.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    // (name, kind, lang_kind, language, owner)
+    let rows = |args: &[&str]| -> Vec<[String; 5]> {
+        let mut a = vec!["--db", &db, "symbols", "--json", "--no-token-fallback"];
+        a.extend_from_slice(args);
+        let (ok, out, err) = run(&a);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                [
+                    s("name"),
+                    s("kind"),
+                    s("lang_kind"),
+                    s("language"),
+                    s("owner"),
+                ]
+            })
+            .collect()
+    };
+    let has = |name: &str, kind: &str, lk: &str, lang: &str| {
+        let hits = rows(&[name, "--language", lang]);
+        assert!(
+            hits.iter()
+                .any(|r| r[0] == name && r[1] == kind && r[2] == lk && r[4].is_empty()),
+            "{name}/{kind}/{lk}/{lang} not in {hits:?}"
+        );
+    };
+    for (name, kind, lk) in [
+        ("/basket", "other", "page"),
+        ("Shop.WCart", "other", "model"),
+        ("Shop.Data", "other", "using"),
+        ("WClock", "variable", "inject"),
+        ("WScripts", "other", "section"),
+        ("wmain", "other", "element"),
+        ("wjs", "other", "script"),
+        ("pay", "other", "form"),
+        ("WTwice", "method", "method"),
+        ("OnInitializedAsync", "method", "method"),
+        ("items", "variable", "field"),
+        ("Row", "type", "class"),
+        ("wbad", "other", "element"),
+        ("wbad2", "other", "element"),
+    ] {
+        has(name, kind, lk, "razor");
+    }
+    for (name, kind, lk) in [
+        ("Acme.Shapes", "module", "namespace"),
+        ("Shape", "type", "class"),
+        ("IShape", "type", "interface"),
+        ("Point", "type", "structure"),
+        ("Native", "type", "module"),
+        ("Color", "type", "enum"),
+        ("Blue", "constant", "enum_member"),
+        ("Scale", "type", "delegate"),
+        ("New", "method", "constructor"),
+        ("Describe", "method", "function"),
+        ("Reset", "method", "sub"),
+        ("Operator +", "method", "operator"),
+        ("GetTick", "method", "declare"),
+        ("Title", "variable", "property"),
+        ("Moved", "variable", "event"),
+        ("Sides", "constant", "const"),
+        ("Watcher", "variable", "field"),
+    ] {
+        has(name, kind, lk, "vb");
+    }
+    for (name, kind, lk) in [
+        ("Box", "type", "interface"),
+        ("Box", "type", "extension"),
+        ("Box", "type", "implementation"),
+        ("Box(Drawing)", "type", "category"),
+        ("Shape", "type", "protocol"),
+        ("initWithFrame:style:", "method", "method"),
+        ("initWithWidth:height:", "method", "method"),
+        ("boxWithSize:", "method", "class_method"),
+        ("onTap", "variable", "property"),
+        ("wsize", "variable", "property"),
+        ("ShapeKind", "type", "enum"),
+        ("ShapeKindBox", "constant", "enumerator"),
+        ("Scale", "function", "function"),
+        ("Holder", "type", "class"),
+        ("SHAPE_MAX", "other", "macro"),
+    ] {
+        has(name, kind, lk, "objc");
+    }
+    // A method is found by its whole selector or a pattern.
+    let hits = rows(&["initWith*", "--language", "objc"]);
+    assert!(hits.len() >= 3, "{hits:?}");
+    // A C++ member defined out of its class has it as owner.
+    let hits = rows(&["total", "--language", "objc"]);
+    assert!(hits.len() == 1 && hits[0][4] == "Outer", "{hits:?}");
+    // Headers stay C, MATLAB files have no symbols.
+    let hits = rows(&["wheader"]);
+    assert!(hits.len() == 1 && hits[0][3] == "c", "{hits:?}");
+    assert!(rows(&["*", "--file", "src/wsolve.m"]).is_empty());
+    let grain = |token: &str, grain: &str, lang: &str| -> Vec<(String, String)> {
+        let (ok, out, err) = run(&[
+            "--db",
+            &db,
+            "search",
+            token,
+            "--grain",
+            grain,
+            "--language",
+            lang,
+            "--json",
+        ]);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                (s("symbol"), s("lang_kind"))
+            })
+            .collect()
+    };
+    // A name in a method, with its class and the method itself.
+    for (token, lang, class, class_kind, method) in [
+        ("doc", "vb", "Shape", "class", "Describe"),
+        ("Print", "vb", "Native", "module", "Trace"),
+        (
+            "wmeasure",
+            "objc",
+            "WView",
+            "implementation",
+            "initWithWidth:height:",
+        ),
+    ] {
+        let r = grain(token, "class", lang);
+        assert!(
+            r.iter().any(|x| x.0.ends_with(class) && x.1 == class_kind),
+            "{token}: {r:?}"
+        );
+        let r = grain(token, "method", lang);
+        assert!(r.iter().any(|x| x.0.ends_with(method)), "{token}: {r:?}");
+    }
+    let r = grain("Load", "method", "razor");
+    assert!(
+        r.len() == 1 && r[0].0.ends_with("OnInitializedAsync"),
+        "{r:?}"
+    );
+    // The broken files have tokens but no symbols.
+    for (name, file) in [
+        ("BrokenVb", "src/broken.vb"),
+        ("BrokenObjc", "src/broken.m"),
+        ("wsolve", "src/wsolve.m"),
+    ] {
+        assert!(rows(&["*", "--file", file]).is_empty(), "{file}");
+        let (ok, out, _) = run(&["--db", &db, "search", name, "--json"]);
+        assert!(ok && out.contains(file), "{name}: {out}");
+    }
+    // Code in an attribute value and in a Blazor directive attribute.
+    for (name, file) in [("wcss", "Index.cshtml"), ("Save", "Cart.razor")] {
+        let (ok, out, _) = run(&["--db", &db, "search", name, "--json"]);
+        assert!(ok && out.contains(file), "{name}: {out}");
+    }
+    let (ok, out, _) = run(&["--db", &db, "describe", "--json"]);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let langs = &v["repos"][0]["languages"];
+    assert_eq!(langs["razor"]["files"], 3, "{langs}");
+    assert_eq!(langs["vb"]["files"], 2, "{langs}");
+    assert_eq!(langs["objc"]["files"], 4, "{langs}");
+    for old in ["cshtml", "m", "mm"] {
+        assert!(langs.get(old).is_none(), "{old}: {langs}");
+    }
+    // `describe` lists a closed set of symbol kinds for these languages.
+    for (lang, set) in [
+        ("razor", graph_lang_razor::LANG_KINDS),
+        ("vb", graph_lang_vb::LANG_KINDS),
+        ("objc", graph_lang_objc::LANG_KINDS),
+    ] {
+        let kinds = langs[lang]["symbol_kinds"].as_object().unwrap();
+        assert!(!kinds.is_empty());
+        for k in kinds.keys() {
+            let lk = k.split_once('/').map_or(k.as_str(), |(_, l)| l);
+            assert!(set.contains(&lk), "{lang}: {k}");
+        }
+    }
+}

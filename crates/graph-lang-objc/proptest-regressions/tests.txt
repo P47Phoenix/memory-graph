@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ed98a2b3769a0b2155d94c85871e576bde8758ebdb4b3ae66d76b1008ade64b9 # shrinks to head = "", src = "\"\r"
+cc 117b5172e77d3750a21fd8e3106c306590b586fd99015810598476052c12f9a7 # shrinks to parts = ["NS_ENUM", "/* c */", "R\"(", "R\"(", "R\"(", "A_EXPORT "]
+cc db7f9410fc7bd2c676fa5e72a62478bedb536d248fe4ea34456622541f75d92f # shrinks to a = 1, len = 1
+cc 4443d4b057f4ccaa99724623bfc6883867d18118b1a8053638bf424fca19a53e # shrinks to parts = ["K::m() {", "// c", "\u{2028}", "\u{2028}", "\r", "#import <a>\n"]
+cc 59cfe08a4f520e54427b336fa22ab05843c9cd2fe57db33b1af165c3fd40a233 # shrinks to head = "#import <a>\n", src = "/*\u{85}"

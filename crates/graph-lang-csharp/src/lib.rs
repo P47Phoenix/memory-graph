@@ -840,6 +840,26 @@ impl Scanner<'_> {
         }
     }
 
+    /// The `<` in `[lo, hi)` that open no generic arguments: the ones for
+    /// which [`type_end`] finds no `>` in the range.
+    fn unclosed_angles(&self, lo: usize, hi: usize) -> HashSet<usize> {
+        let mut unclosed = HashSet::new();
+        let mut open = Vec::new();
+        for c in lo..hi {
+            match self.text(c) {
+                "<" => open.push(c),
+                ">" => {
+                    open.pop();
+                }
+                "." | "," | "?" | "[" | "]" => {}
+                _ if is_type_word(self.tok(c)) => {}
+                _ => unclosed.extend(open.drain(..)),
+            }
+        }
+        unclosed.extend(open);
+        unclosed
+    }
+
     /// Members of an enum body in code positions `[lo, hi)`: comma-separated
     /// `[Attr] Name = value` entries. Each span runs from its first token
     /// (attributes included) through the end of its initializer. The name is
@@ -850,6 +870,9 @@ impl Scanner<'_> {
     /// that enum are dropped).
     fn enum_members(&mut self, lo: usize, hi: usize) {
         let mut c = lo;
+        let open_angles = self.unclosed_angles(lo, hi);
+        // Before this position, every type runs into an unclosed `<`.
+        let mut no_type_until = lo;
         while c < hi {
             let start = c;
             let mut name = None;
@@ -864,7 +887,20 @@ impl Scanner<'_> {
                         _ => return,
                     },
                     "=" => in_initializer = true,
+                    _ if in_initializer && self.is_ident(c) && c < no_type_until => {}
                     _ if in_initializer && self.is_ident(c) => {
+                        // `a.b<` with no closing `>`: no type starts at any
+                        // name up to there, so none is looked for (which
+                        // keeps `a<a<a<...` linear).
+                        let mut p = c + 1;
+                        while p + 1 < hi && self.text(p) == "." && is_type_word(self.tok(p + 1)) {
+                            p += 2;
+                        }
+                        if memo_on() && open_angles.contains(&p) {
+                            no_type_until = p;
+                            c += 1;
+                            continue;
+                        }
                         // `type_end` accepts `<...>` only when it holds
                         // nothing but type words, `.`, `,`, `?` and `[]`.
                         match type_end(self.tokens, self.code, c) {

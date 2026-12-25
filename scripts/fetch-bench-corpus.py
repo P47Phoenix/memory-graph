@@ -115,6 +115,7 @@ EXT_LANG = {
     ".gemspec": "Ruby", ".ru": "Ruby", ".lua": "Lua", ".php": "PHP", ".phtml": "PHP",
     ".groovy": "Groovy", ".gvy": "Groovy", ".gradle": "Gradle",
     ".ps1": "PowerShell", ".psm1": "PowerShell", ".psd1": "PowerShell",
+    ".vb": "Visual Basic", ".m": "Objective-C", ".mm": "Objective-C",
 }
 
 def entry(t):
