@@ -778,6 +778,7 @@ fn types_and_constants() {
 fn nothing_goes_past_the_end_of_its_block() {
     for (code, want) in [
         ("module M\n@foo x end function g end", vec!["M"]),
+        ("module M\n@foo x = end a function g end", vec!["M"]),
         ("module M\nconst a::T end = 1", vec!["M"]),
         ("module M\nf(x)::T end = 1", vec!["M"]),
         ("module M\nf(x) where T end = 1", vec!["M"]),
