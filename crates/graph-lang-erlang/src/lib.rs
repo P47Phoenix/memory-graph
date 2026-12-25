@@ -392,12 +392,14 @@ impl Scanner<'_> {
     /// The function whose clauses are the form `[lo, hi]`, if it is one.
     fn function(&mut self, lo: usize, hi: usize, spec: Option<(String, usize, usize)>) {
         let mut at = lo;
-        // A macro before the first clause: `?NIF_STUB f(X) -> ...`.
-        if self.text(at) == "?" && self.word(at + 1) {
+        // Macros before the first clause, or for whole clauses:
+        // `?NIF_STUB f(X) -> ...`, `?CLAUSE(a); f(X) -> ...`.
+        while self.text(at) == "?" && self.word(at + 1) && at < hi {
             at += 2;
             if self.text(at) == "(" {
                 at = self.closes[at].unwrap_or(at) + 1;
             }
+            at += usize::from(self.text(at) == ";");
         }
         let Some((name, open)) = self.atom(at) else {
             return;
@@ -425,11 +427,8 @@ impl Scanner<'_> {
         while c < hi {
             let first = c;
             let mut blocks = 0usize;
-            let mut typed = false;
             while c < hi && (self.text(c) != "," || blocks > 0) {
-                if self.op(c, "::") {
-                    typed = true;
-                } else if !typed && self.word(c) && !(c > 0 && self.text(c - 1) == "?") {
+                if self.word(c) && !(c > 0 && self.text(c - 1) == "?") {
                     match self.text(c) {
                         "begin" | "case" | "if" | "receive" | "try" => blocks += 1,
                         "fun" if self.fun_block(c) => blocks += 1,

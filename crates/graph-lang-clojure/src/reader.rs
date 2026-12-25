@@ -6,8 +6,7 @@ use graph_core::{Span, TokenClass, TokenDecl};
 /// What an element is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// `(`, `[` or `{`; the `#` of `#(` and `#{` and the prefix of a
-    /// namespaced map (`#:a{`) are not elements.
+    /// `(`, `[` or `{`.
     Open,
     Close,
     /// A symbol, a keyword, or a number.
@@ -24,8 +23,10 @@ pub enum Kind {
     Conditional,
     /// `#?@`: as `#?`, with sequences of forms.
     Splice,
-    /// `#inst`, `#js`: reads the next form.
+    /// `#inst`, `#js`, the `#` of `#(` and `#=(`: reads the next form.
     Tag,
+    /// The `#` of `#{` and `#^`, the `#:a` of `#:a{`: part of the next form.
+    Prefix,
 }
 
 /// An element: the tokens `first..=last`.
@@ -96,8 +97,9 @@ impl<'a> Reader<'a> {
             };
             if toks[first].text == "#" && kind == Kind::Atom {
                 kind = match toks.get(first + 1).filter(|_| t > first + 1) {
-                    // `#(`, `#{`, `#^`
-                    None => continue,
+                    None if t >= toks.len() || !adjacent(t) => continue,
+                    None if toks[t].text == "(" => Kind::Tag,
+                    None => Kind::Prefix,
                     Some(n) => match n.text.as_str() {
                         "?" if t == first + 2 => {
                             if t < toks.len() && adjacent(t) && toks[t].text == "@" {
@@ -107,8 +109,7 @@ impl<'a> Reader<'a> {
                                 Kind::Conditional
                             }
                         }
-                        // `#:a{`, `#=(`
-                        ":" | "=" => continue,
+                        ":" => Kind::Prefix,
                         // `#'x`, `##Inf`; alone (`#'~x`) as a quote.
                         "'" if t == first + 2 => Kind::Quote,
                         "'" | "#" => Kind::Atom,
@@ -173,6 +174,12 @@ impl<'a> Reader<'a> {
             .is_some_and(|x| x.kind == Kind::Open && self.toks[x.first].text == bracket)
     }
 
+    /// Whether the bracket of `f` is that of a set.
+    pub fn is_set(&self, f: &Form) -> bool {
+        let before = &self.elems[f.start.max(f.base.saturating_sub(1))];
+        before.kind == Kind::Prefix && before.first == before.last
+    }
+
     /// The span of the elements `first..=last`.
     pub fn span(&self, first: usize, last: usize) -> Span {
         let (a, b) = (self.elems[first].first, self.elems[last].last);
@@ -202,7 +209,7 @@ impl<'a> Reader<'a> {
             match self.elems[e].kind {
                 Kind::Close => break,
                 Kind::Meta | Kind::Discard => need += 1,
-                Kind::Quote | Kind::Conditional | Kind::Splice | Kind::Tag => {}
+                Kind::Quote | Kind::Conditional | Kind::Splice | Kind::Tag | Kind::Prefix => {}
                 Kind::Open => {
                     need -= 1;
                     e = self.closes[e].filter(|&x| x < hi).unwrap_or(e);
@@ -242,6 +249,7 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 Kind::Quote | Kind::Tag => quoted = true,
+                Kind::Prefix => {}
                 Kind::Conditional => conditional = true,
                 Kind::Splice => (conditional, splice) = (true, true),
                 Kind::Open | Kind::Atom | Kind::Literal | Kind::Close | Kind::Discard => {

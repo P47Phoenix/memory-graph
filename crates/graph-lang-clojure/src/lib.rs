@@ -26,10 +26,12 @@
 //!
 //! The namespace of a head does not matter (`s/defn`, `mu/defn` and
 //! `clojure.core/defn` are `defn`), nor do a leading `>` and a trailing `+`,
-//! `*` or `-` (`>defn`, `defrecord+`, `defmacro-`). Words that only start with the same
-//! letters (`default-...`, `defer`, `defined?`, ...) define nothing. The
+//! `*` or `-` (`>defn`, `defrecord+`, `defmacro-`). Words that only start
+//! with the same letters (`default-...`, `defer`, `defined?`, ...) define
+//! nothing. The
 //! rule for other heads finds what the macros of libraries define
-//! (`defroutes`, `defstate`, `rum/defc`, `defspec`, `defproject`).
+//! (`defroutes`, `defstate`, `rum/defc`, `defspec`, `defproject`). One named
+//! by a keyword and a string (`(defendpoint :get "/path" ...)`) is `get /path`.
 //!
 //! A name loses its namespace and the colons of a keyword (`::a/b` is `b`);
 //! the dispatch value of a `defmethod` is as written, at most 256
@@ -117,9 +119,28 @@ const TRANSPARENT: &[&str] = &[
     "with-redefs",
 ];
 
-/// Words that start with `def` and define nothing.
+/// Words that start with `def` and define nothing, as the first word of a
+/// head: `default-value` and `deferred`, but not `defendpoint` or `deferror`.
 const NOT_DEFINING: &[&str] = &[
-    "default", "defeat", "defect", "defend", "defer", "deficit", "defined", "definit", "deflat",
+    "default",
+    "defaults",
+    "defeat",
+    "defect",
+    "defects",
+    "defend",
+    "defer",
+    "deferred",
+    "defers",
+    "deficit",
+    "defined",
+    "defines",
+    "defining",
+    "definite",
+    "definitely",
+    "definition",
+    "definitions",
+    "deflate",
+    "deflated",
 ];
 
 /// Clojure's special forms, keywords at the head of a list.
@@ -363,8 +384,9 @@ impl Scanner<'_> {
         let word = head.strip_prefix('>').unwrap_or(head);
         let word = word.trim_end_matches(['+', '*']);
         let extend = matches!(word, "extend-type" | "extend-protocol");
-        if !(extend || word.starts_with("def")) || NOT_DEFINING.iter().any(|w| word.starts_with(w))
-        {
+        let letters = word.find(|c: char| !c.is_ascii_lowercase());
+        let first_word = &word[..letters.unwrap_or(word.len())];
+        if !(extend || word.starts_with("def")) || NOT_DEFINING.contains(&first_word) {
             return;
         }
         let Some(n) = self.r.form(head_form.end, hi) else {
@@ -396,7 +418,16 @@ impl Scanner<'_> {
             match word {
                 "def" => self.push(name.to_string(), SymbolKind::Other, "spec", first, last),
                 _ if KNOWN.iter().any(|k| k.0 == word) => {}
-                _ => self.other(name.to_string(), &n, first, last, hi),
+                _ => {
+                    // `(defendpoint :get "/path" ...)` is `get /path`.
+                    let mut name = name.to_string();
+                    if let Some(path) = self.r.form(n.end, hi).map(|p| self.text(&p)) {
+                        if let Some(p) = path.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+                            name = format!("{name} {p}").trim_end().to_string();
+                        }
+                    }
+                    self.other(name, &n, first, last, hi);
+                }
             }
             return;
         }
@@ -485,7 +516,7 @@ impl Scanner<'_> {
             if name == ":-" {
                 // A type (plumatic/schema, malli).
                 at = self.r.form(at, close).map_or(at, |t| t.end);
-            } else if !x.quoted && is_name(&name) {
+            } else if is_name(&name) {
                 self.push(name, SymbolKind::Variable, "field", x.start, x.end - 1);
             }
         }

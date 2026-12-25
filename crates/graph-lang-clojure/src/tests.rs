@@ -333,6 +333,12 @@ fn unbalanced_brackets() {
     assert_eq!(list("(defn f [x] 1))\n(def y 1)"), "f:f/defn y/def");
     assert_eq!(list("(defrecord R [a b)\n(def y 1)"), "R/defrecord y/def");
     assert_eq!(list("(do (def x 1)\n(def y 1)"), "x/def y/def");
+    assert_eq!(
+        list("(defprotocol P (a [x]]) (b [y]))"),
+        "P/defprotocol m:a/method m:b/method"
+    );
+    // A prefix without a form is not part of the next one.
+    assert_eq!(syms("')\n(def y 1)")[0].3, "(def y 1)");
 }
 
 #[test]
@@ -348,6 +354,10 @@ fn definitions() {
     );
     assert_eq!(list("(definline a [x] x)(defstruct b :c :d)(defonce c 1)(defmacro d [])(defprotocol e)(definterface f)"), "f:a/definline b/defstruct c/defonce f:d/defmacro e/defprotocol f/definterface");
     assert_eq!(list("(reg/defevent :a/b [x] 1)(defevent ::c)(s/def ::d int?)(s/def :e.f/g int?)(s/def h/i int?)"), "f:b/definition c/definition d/spec g/spec i/def");
+    assert_eq!(
+        list("(api/defendpoint :get \"/a/:id\" [id] 1)(defendpoint :post \"\" [a] 1)(defendpoint GET \"/b\" [] 1)(deferror e \"d\")(defaulted-to f)(defections g)"),
+        "f:get /a/:id/definition f:post/definition f:GET/definition e/definition f/definition g/definition"
+    );
     // Not definitions.
     for src in [
         "(default x)",
@@ -356,6 +366,8 @@ fn definitions() {
         "(deferred x)",
         "(defined? x)",
         "(deflate x)",
+        "(defaultValue x)",
+        "(definite x)",
         "(definitely x)",
         "(def)",
         "(def 1)",
@@ -367,6 +379,10 @@ fn definitions() {
         "(def @x 1)",
         "(def #'x 1)",
         "(def #?(:clj a) 1)",
+        "#(def x 1)",
+        "#=(def x 1)",
+        "'(ns a)",
+        "(extend-type 'a P (b [_]))",
         "(#?(:clj def) x 1)",
         "('def x 1)",
         "(\"def\" x 1)",
@@ -414,11 +430,13 @@ fn definitions() {
 #[test]
 fn methods_of_multimethods() {
     assert_eq!(
-        names(&syms("(defmethod area :default [x] 1)\n(defmethod ig/init-key ::db [_ x] 1)\n(defmethod m [String  \"a\n  b\", 1] [a] 1)\n(defmethod m nil [_])(defmethod ^:x m ^:y 'z [_])")),
-        ["area :default", "init-key ::db", "m [String \"a b\", 1]", "m nil", "m ^:y 'z"]
+        names(&syms("(defmethod area :default [x] 1)\n(defmethod ig/init-key ::db [_ x] 1)\n(defmethod m [String  \"a\n  b\", 1] [a] 1)\n(defmethod m nil [_])(defmethod ^:x m ^:y 'z [_])(defmethod n #{1 2} [_])(defmethod n #:a{:b 1} [_])")),
+        ["area :default", "init-key ::db", "m [String \"a b\", 1]", "m nil", "m ^:y 'z", "n #{1 2}", "n #:a{:b 1}"]
     );
     let long = syms(&format!("(defmethod m [{}] [_])", "é ".repeat(5000)));
     assert_eq!(long[0].0.chars().count(), 256);
+    let long = syms(&format!("(defmethod mm [{}] [_])", "é ".repeat(5000)));
+    assert_eq!(long[0].0.chars().count(), 255);
     assert!(long[0].3.len() > 10_000);
 }
 
@@ -462,19 +480,16 @@ fn metadata_prefixes() {
         assert_eq!(names(&s), ["foo"], "{m}");
         let s = syms(&format!("{m}(defn {m}foo [] 1) (def b 2)"));
         assert_eq!(names(&s), ["foo", "b"], "{m}");
-        assert!(
-            s[0].3.starts_with(m.trim_start_matches('#').trim_end()),
-            "{m}"
-        );
+        assert!(s[0].3.starts_with(m.trim_end()), "{m}");
     }
 }
 
 #[test]
 fn nested_definitions_and_discards() {
-    let all = "(def a 1) (when-let [b 1] (def c 1)) (if-foo x (def d 1) (def e 1)) (compile-if (x) (do (defn f [])) (def g 1)) (try (def h 1) (catch E e (def i 1)) (finally (def j 1))) (cond x (def k 1)) (binding [*x* 1] (def l 1)) (doseq [x y] (def m 1))";
+    let all = "(def a 1) (when-let [b 1] (def c 1)) (if-foo x (def d 1) (def e 1)) (compile-if (x) (do (defn f [])) (def g 1)) (try (def h 1) (catch E e (def i 1)) (finally (def j 1))) (cond x (def k 1)) (binding [*x* 1] (def l 1)) (jvm-when x (def n 1)) (doseq [x y] (def m 1))";
     assert_eq!(
         names(&syms(all)),
-        ["a", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"]
+        ["a", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "n", "m"]
     );
     assert_eq!(list("#_(def a 1) (def b 1) #_ #_ (def c 1) (def d 1) (def e 1) #_:x (def f 1) #_^:m (def g 1) (def h 1)"), "b/def e/def f/def h/def");
     assert_eq!(
@@ -558,6 +573,7 @@ fn edn() {
     assert_eq!(spans, [":a {:b 1}", ":b 1", ":c #x/y {:d 2}", ":d 2"]);
     assert_eq!(keys("#a/tag ^:m {:a 1}"), "a");
     assert_eq!(keys("#:p{:a 1}"), "a");
+    assert_eq!(keys("{:a #{:b 1} :c #:d{:e 1}}"), "a c e");
     for src in [
         "",
         "[{:a 1}]",
@@ -568,6 +584,9 @@ fn edn() {
         "{:a 1",
         "(def x 1)",
         "{\"\" 1 \" \" 2 : 3}",
+        "#{:a 1 :b 2}",
+        "#t #{:a 1}",
+        "{#inst \"2020\" 1 'b 2 #{c} 3}",
     ] {
         assert_eq!(keys(src), "", "{src}");
     }

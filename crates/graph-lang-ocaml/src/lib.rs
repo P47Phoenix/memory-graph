@@ -374,8 +374,9 @@ impl Scanner<'_> {
             _ => last + 1,
         };
         let function = value <= last
-            && (value == c || (self.t.keyword[value] && self.text(value).starts_with("fun")));
-        let kind = if function && self.text(value) != "functor" {
+            && (value == c
+                || (self.t.keyword[value] && matches!(self.text(value), "fun" | "function")));
+        let kind = if function {
             SymbolKind::Function
         } else {
             SymbolKind::Variable
@@ -430,11 +431,9 @@ impl Scanner<'_> {
         self.push(name, SymbolKind::Type, lang_kind, d.first, d.last);
         c += usize::from(extension);
         let mut variant = false;
-        let mut equations = 0;
         while c < hi {
             match self.text(c) {
-                "=" if !extension || equations == 0 => {
-                    equations += 1;
+                "=" => {
                     let mut n = c + 1;
                     while matches!(self.text(n), "private" | "|") {
                         n += 1;
@@ -455,7 +454,6 @@ impl Scanner<'_> {
                     c = self.constructor(c + 1, hi);
                     continue;
                 }
-                "constraint" => return,
                 _ => {}
             }
             c = self.past(c);

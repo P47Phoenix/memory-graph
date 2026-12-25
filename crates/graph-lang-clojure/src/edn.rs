@@ -54,7 +54,7 @@ impl Extractor for EdnExtractor {
 
 /// Records the keys at `level` in `f`, if it is a map.
 fn keys(r: &Reader, f: &Form, level: usize, out: &mut Vec<SymbolDecl>) {
-    if !r.is_open(f.base, "{") {
+    if !r.is_open(f.base, "{") || r.is_set(f) {
         return;
     }
     let Some(close) = r.closes[f.base] else {

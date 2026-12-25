@@ -329,6 +329,15 @@ fn lexical_forms() {
     );
 }
 
+/// Three quotes with text after them on the line are a string and `""`.
+#[test]
+fn quotes_of_old_code() {
+    assert_eq!(
+        texts("\"\"\"a\" b\n\"\"\"\"\n"),
+        ["\"\"", "\"a\"", "b", "\"\"", "\"\""]
+    );
+}
+
 #[test]
 fn errors_give_tokens_only() {
     for src in [
@@ -419,6 +428,11 @@ fn functions() {
         list("?STUB f(X) -> a.\n?S(1, 2)\ng() -> b.\nh(X) ?WHEN(X) -> c.\nf(?A(X), ?B) -> d."),
         "f:f/function f:g/function f:h/function f:f/function"
     );
+    // Macros for whole clauses.
+    assert_eq!(
+        list("?C(a);\n?C(b);\n?D;\nf(_) -> no.\n?C(a); ?C(b).\n?C(a); X.\ng() -> 1."),
+        "f:f/function f:g/function"
+    );
     // Reserved words quoted, and `maybe` and `else` as names.
     assert_eq!(
         list("'case'(X) -> a.\nmaybe(X) -> X.\nelse() -> b.\n'a b'() -> c."),
@@ -441,6 +455,7 @@ fn specs() {
         "-spec f(a, <<_:8, _:_*8>>, {b, c}) -> c.\nf(A, <<B, C>>, [D, E]) -> c."
     ));
     assert!(!first("-spec f(a) -> c.\nf(A, B) -> c."));
+    assert!(!first("-spec f(a) -> c.\nf() -> c."));
     assert!(!first("-spec f(a) -> c.\ng(A) -> c."));
     assert!(!first("-spec f(a) -> c.\n-ifdef(X).\nf(A) -> c."));
     assert!(!first("-spec f(a) -> c.\ng(A) -> c.\nf(A) -> c."));
@@ -460,8 +475,8 @@ fn records_types_and_macros() {
         "r/record a/field b/field c/field d e/field"
     );
     // Blocks in defaults, and words that open none.
-    assert_eq!(list("-record(r, {a = begin x, y end, b = if X -> a, b; true -> c end, c = receive x -> a, b end, d = try a, b catch _ -> c end, e})."), "r/record a/field b/field c/field d/field e/field");
-    assert_eq!(list("-record(r, {a = fun() -> x, y end, b = fun F() when A -> x, y end, c = fun f/1, d = fun m:f/1, e})."), "r/record a/field b/field c/field d/field e/field");
+    assert_eq!(list("-record(r, {a = begin x, y end, b = if X -> a, b; true -> c end, c = receive x -> a, b, c end, d = try a, b catch _ -> c end, e})."), "r/record a/field b/field c/field d/field e/field");
+    assert_eq!(list("-record(r, {a = fun() -> x, y, z end, b = fun F() when A -> x, y end, c = fun f/1, d = fun m:f/1, e})."), "r/record a/field b/field c/field d/field e/field");
     assert_eq!(list("-record(r, {a :: fun((x, y) -> z), b :: fun(), c = 'begin', d = ?case, e = #{x => 1, y => 2}, f})."), "r/record a/field b/field c/field d/field e/field f/field");
     assert_eq!(
         list("-record(r, {a = <<1, 2>>, b = <<<<X, 1>> || X <- [1, 2]>>, c = x >> y, d})."),
@@ -530,6 +545,9 @@ fn deep_nesting_is_bounded() {
 
 /// `(before, repeated, after)`: long runs of one shape.
 const RUNS: &[(&str, &str, &str)] = &[
+    ("", "?M(a);", ""),
+    ("", "?M(;", ""),
+    ("", "?M ", "f() -> a."),
     ("", "f() -> a.\n", ""),
     ("-module(m).\n", "f() -> a.\n", ""),
     ("", "-module(m).\n", ""),

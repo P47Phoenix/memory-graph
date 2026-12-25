@@ -369,6 +369,7 @@ y""#
         "(***)",
         "(* don't x' \"q\" *)",
         "(* \"(*\" *)",
+        "(* x'\"' *)\" *)",
         "(* 'a *)",
         "(* { | *)",
     ] {
@@ -470,6 +471,8 @@ fn items_and_expressions() {
         list("let open M in let a = 1 in a;; let module N = struct let b = 1 end in b;; let c = 1"),
         "c/let"
     );
+    // A last `;` may end an expression.
+    assert_eq!(list("let f () = a;\ntype t = int\nlet g () = b (c; let d = 1 in d);\nmodule M = N let h = 1; let i = 1 in i;\nexception E"), "f:f/let t/type f:g/let M/module h/let E/exception");
     // An unfinished item costs only itself.
     assert_eq!(list("let a = let b = 1\nlet c = 2"), "a/let c/let");
     assert_eq!(list("let a = (1, [2\nlet c = 2"), "a/let c/let");
@@ -481,6 +484,18 @@ fn items_and_expressions() {
         list("module M = struct let a = (1 end let b = 1"),
         "M/module a/let b/let"
     );
+    for (src, last) in [
+        ("let g = a;%lwt let b = 1 in b", "let c = 1"),
+        ("let g = if[@x] let b = d in b then 1 else 2", "let c = 1"),
+        ("let b = x\n  #define y", "let c = 1"),
+        ("module M = struct let a = (1)) let b = 2 end", "let c = 1"),
+        (
+            "module M = struct let a = 1 done let b = 2 end",
+            "let c = 1",
+        ),
+    ] {
+        assert_eq!(syms(&format!("{src}\n{last}"))[0].3, src);
+    }
     // Extensions and attributes of keywords in expressions.
     assert_eq!(list("let f = begin%lwt let a = 1 in a end let g = a;%lwt let b = 1 in b let h = match%a.b let c = 1 in c with _ -> 1 let i = 1"), "f/let g/let h/let i/let");
     assert_eq!(list("let f = begin[@w \"-8\"] let a = 1 in a end let g = fun[@inline] () -> 1 let h = x[@a] let i = x [@@a] let j = [%e let k = 1 let l = 2]"), "f/let f:g/let h/let i/let j/let");
@@ -489,11 +504,12 @@ fn items_and_expressions() {
 #[test]
 fn bindings() {
     assert_eq!(list("let f x = 1 let g () = 1 let h ~a ?b (c : int) = 1 let i : int -> int = fun x -> x let j : t = function _ -> 1 let k = fun[@inline] x -> x let l (type a) = 1"), "f:f/let f:g/let f:h/let f:i/let f:j/let f:k/let f:l/let");
-    assert_eq!(list("let a : t = 1 let (b : int) = 1 let (c) = 1 let d : (module S with type t = int) = (module M) let _e = 1 let e' = (fun x -> x) 1 let functional = functions"), "a/let b/let c/let d/let _e/let e'/let functional/let");
+    assert_eq!(list("let a : t = 1 let (b : int) = 1 let (c) = 1 let d : (module S with type t = int) = (module M) let _e[@a] = 1 let e' = (fun x -> x) 1 let functional = functions"), "a/let b/let c/let d/let _e/let e'/let functional/let");
     assert_eq!(
         list("let a, b = 1, 2 let (c, (d, _)) = x let e, _, f = x"),
         "a/let b/let c/let d/let e/let f/let"
     );
+    assert_eq!(syms("let a, b = 1, 2")[0].3, "let a, b = 1, 2");
     assert_eq!(list("let ( * ) a b = 1 let ( .%[] ) a i = 1 let ( .%{;..}<- ) a = 1 let (!) = f let ( :: ) = 1 let ( and+ ) a b = 1 let (or) a b = 1 let ( |> ) x f = f x"), "f:*/let f:.%[]/let f:.%{;..}<-/let !/let ::/let f:and+/let f:or/let f:|>/let");
     for src in [
         "let () = 1",
@@ -533,9 +549,9 @@ fn bindings() {
 fn types() {
     assert_eq!(list("type t type u = int type 'a v = 'a list type ('a, 'b) w = 'a type +'a x type !-'a y type _ z type nonrec q = q type (_, _) r"), "t/type u/type v/type w/type x/type y/type z/type q/type r/type");
     assert_eq!(list("type t = A type u = A.t type v = A.B.t = B | C type w = private D of int | E type x = M(X).t type y = | F | G type z = private { a : int }"), "t/type A/constructor u/type v/type B/constructor C/constructor w/type D/constructor E/constructor x/type y/type F/constructor G/constructor z/type a/field");
-    assert_eq!(list("type t = { a : int; mutable b : int -> c; d : <x : int; y : z -> u; ..>; e[@k] : int; f : 'a. 'a } type u = M.t = { g : int; }"), "t/type a/field b/field d/field e/field f/field u/type g/field");
+    assert_eq!(list("type t = { a : int; mutable b : int -> c; d : <x : int -> v; y : z>; e[@k] : int; f : 'a. 'a } type u = M.t = { g : int; }"), "t/type a/field b/field d/field e/field f/field u/type g/field");
     assert_eq!(list("type _ t = A : int -> int t | B : { a : int; b : u } -> u t | C [@x \"|D\"] | D of (int, [`X | `Y]) E.t"), "t/type A/constructor B/constructor a/field b/field C/constructor D/constructor");
-    assert_eq!(list("type t = .. type t += A | B of int type M.u += private C = M.D | E type 'a v = 'a constraint 'a = [> `A ] let x = 1"), "t/type t/type_extension A/constructor B/constructor u/type_extension C/constructor E/constructor v/type x/let");
+    assert_eq!(list("type t = .. type t += A | B of int type M.u += private C = M.D | E type u += F = G | H type 'a v = 'a constraint 'a = [> `A ] let x = 1"), "t/type t/type_extension A/constructor B/constructor u/type_extension C/constructor E/constructor u/type_extension F/constructor H/constructor v/type x/let");
     assert_eq!(list("type t := int type u = < m : int > type v = | let a = 1 type w = .. let b = 1 type x = < a : int; b : c > val y : < z : int > val z : int"), "t/type u/type v/type a/let w/type b/let x/type y/val z/val");
     assert_eq!(list("type a = A of b and b = B of a [@@deriving show] and c = { d : a } [@@x | Y] type%ext e = F type[@z] f = G"), "a/type A/constructor b/type B/constructor c/type d/field e/type F/constructor f/type G/constructor");
     assert_eq!(syms("type t = A of int [@@x]")[1].3, "A of int");
@@ -559,7 +575,7 @@ fn modules() {
     assert_eq!(list("module A = B module C = struct let a = 1 end module D : sig val a : int end = struct let a = 1 end module E = (struct let b = 1 end : S)"), "A/module C/module a/let D/module a/val a/let E/module b/let");
     assert_eq!(list("module F (X : S) = struct end module G () = X module H = functor (X : S) -> X module I : functor (X : S) -> T module J[@a] (X : S) = X"), "F/functor G/functor H/functor I/functor J/functor");
     assert_eq!(list("module type S = sig type t = int val f : t -> t end module type T module type U = S with type t = int and type u = int with module M = N and module O := P let x = 1"), "S/module_type t/type f:f/val T/module_type U/module_type x/let");
-    assert_eq!(list("module A : S with type t = int and type u = int = B module rec C : S with type t = < a : int > = D and E : T = F type t = int"), "A/module C/module E/module t/type");
+    assert_eq!(list("module A : S with type t = int and type u = int = B module rec C : S with type t = < a : int > = D and E : T = F type t = int module G = H with type t = < m : int > type u"), "A/module C/module E/module t/type G/module u/type");
     assert_eq!(list("module M : module type of N = N module type O = module type of struct include P end let a = 1 module _ = struct let b = 1 end module%test Q = struct let%test _ = 1 end"), "M/module O/module_type a/let b/let Q/module");
     assert_eq!(list("include struct let a = 1 end include (F(X) : S with type t = int) include module type of M open struct let b = 1 end open! N include sig val c : int end type d"), "a/let b/let c/val d/type");
     assert_eq!(
@@ -570,6 +586,7 @@ fn modules() {
     );
     // Items of the payload of a structure-level extension.
     assert_eq!(list("[%%client let a = 1 type t] [%%e {|let b = 1|}] let c = 1 [@@@w let d = 1] let e = [%x let f = 1]"), "a/let t/type c/let e/let");
+    assert_eq!(list("include (A : sig [%%re: type t = A] [%%a.b: val x : int] [%%c x: d] end) let e = [%a: type u]"), "t/type A/constructor x/val e/let");
     assert_eq!(
         list("let a = struct let b = 1 end let c = 1"),
         "a/let c/let"
@@ -589,6 +606,11 @@ fn classes() {
     assert_eq!(list("class a = object method b = 1 method c x = let y = 1 in y val d = 1 val mutable virtual e : int end class ['a, 'b] f x = object end class g = h let i = 1"), "a/class m:b/method m:c/method d/val e/val f/class g/class i/let");
     assert_eq!(list("class a : b -> object method c : int end = fun x -> object (self) method! c = 1 method virtual private d : int method%x e = 1 constraint 'a = int inherit z as super method f = object method hidden = 1 end end"), "a/class m:c/method m:c/method m:d/method m:e/method m:f/method");
     assert_eq!(list("class a = let x = object method hidden = 1 end in object method b = x end and c = object method d = 1 end class type virtual e = object val f : int method g : int end"), "a/class m:b/method c/class m:d/method e/class_type f/val m:g/method");
+    // An unfinished method costs only itself.
+    assert_eq!(
+        list("class a = object method b = let c = 1 method d = 2 end"),
+        "a/class m:b/method m:d/method"
+    );
     // Objects outside classes have no symbols.
     assert_eq!(list("let a = object method b = 1 val c = 2 end let d = object%js method e = 1 end let f = 1"), "a/let d/let f/let");
     assert_eq!(

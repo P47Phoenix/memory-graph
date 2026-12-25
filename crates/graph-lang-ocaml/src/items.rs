@@ -6,6 +6,7 @@
 //! follows from the token before it: an expression that is complete can only
 //! be followed by the next item (`let x = f y let z = 1`), an operator or
 //! keyword only by the rest of the expression (`let x = f (let z = 1 in z)`).
+//! After a `;`, a `let` is local and every other item keyword starts an item.
 //!
 //! Only the top of the stack is looked at. A closer without an opener is
 //! ignored, one that skips openers drops them; a new item where none can
@@ -253,16 +254,27 @@ impl<'a> Items<'a> {
     /// The position after the extension (`%a.b`) of the keyword or `;`
     /// before `c`.
     fn extension(&self, c: usize) -> usize {
+        let next = self.path(c + 1);
+        if self.text(c) == "%" && self.adjacent(c - 1, c) && next > c + 1 {
+            next
+        } else {
+            c
+        }
+    }
+
+    /// The position after the name of an attribute or extension (`a.b`) at
+    /// `c`, right after the token before it; `c` if there is none.
+    fn path(&self, mut c: usize) -> usize {
         let name =
             |k: usize| self.adjacent(k - 1, k) && self.toks[k].class == TokenClass::Identifier;
-        if self.text(c) != "%" || !self.adjacent(c - 1, c) || !name(c + 1) {
+        if !name(c) {
             return c;
         }
-        let mut k = c + 2;
-        while self.text(k) == "." && self.adjacent(k - 1, k) && name(k + 1) {
-            k += 2;
+        c += 1;
+        while self.text(c) == "." && self.adjacent(c - 1, c) && name(c + 1) {
+            c += 2;
         }
-        k
+        c
     }
 
     /// The declarations of the file, in source order of their keywords.
@@ -307,7 +319,7 @@ impl<'a> Items<'a> {
                     }
                 }
                 ";;" => {
-                    s.to_items(c);
+                    s.unwind(c);
                     s.end_item(c);
                 }
                 ";" => {
@@ -359,7 +371,7 @@ impl<'a> Items<'a> {
                 let starts = block == Block::Items
                     && !matches!(item, Item::None | Item::Decl(What::Let | What::Class));
                 if s.value || starts {
-                    s.to_items(c);
+                    s.unwind(c);
                     s.start(What::Let, c, next, next > c + 1);
                 } else {
                     s.open(Block::LetIn, 0, c);
@@ -395,8 +407,10 @@ impl<'a> Items<'a> {
             word @ ("type" | "module" | "open" | "include" | "exception" | "external" | "class"
             | "val") => {
                 let object = block == Block::Object && word == "val";
+                // `f x; type t`: a last `;` may end an expression.
                 let starts = s.value
                     || object
+                    || self.text(c - 1) == ";"
                     || (block == Block::Items
                         && match item {
                             // Types may end with a `>`, `..` or `|`.
@@ -417,7 +431,7 @@ impl<'a> Items<'a> {
                     s.start(What::ObjectVal, c, next, false);
                     return next;
                 }
-                s.to_items(c);
+                s.unwind(c);
                 let typed = self.word(next) == "type";
                 let what = match word {
                     "type" => What::Type,
@@ -485,7 +499,10 @@ impl<'a> Items<'a> {
         f.emit = emit;
         f.after = after;
         s.value = true;
-        c + 1 + attribute + extension
+        // `[%%name: type t]` holds a signature, not a type.
+        let name = c + attribute + extension;
+        let next = self.path(name + 1);
+        next + usize::from(next > name + 1 && self.text(next) == ":")
     }
 }
 
@@ -568,7 +585,7 @@ impl Scan {
     }
 
     /// Drops what is open in the current item, at `c`.
-    fn to_items(&mut self, c: usize) {
+    fn unwind(&mut self, c: usize) {
         while self.top().block != Block::Items {
             self.pop(c);
         }
