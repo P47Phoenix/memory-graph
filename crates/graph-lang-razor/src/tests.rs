@@ -482,6 +482,14 @@ fn sections() {
     assert_eq!(names(&s), ["a", "A", "b"]);
     assert!(find(&s, "a").3.ends_with("</b></p>"));
     assert_eq!(find(&s, "b").3, "<b id='b'>");
+    // In code, too.
+    let s =
+        syms("@if (x)\n{\n    @section A\n    {\n<p id='a'>it's } </p>\n@F(1) }\n}<i id='z'></i>");
+    assert_eq!(names(&s), ["A", "a", "z"]);
+    let s = syms("@if (x) { @section A { <p id='a'>it's</p>@F(1) } y(\"}\"); }<i id='z'></i>");
+    assert_eq!(names(&s), ["A", "a", "z"]);
+    assert!(find(&s, "A").3.ends_with("@F(1) }"));
+    assert_eq!(n("@if (x) { @section A { }<i id='z'></i>"), ["A", "z"]);
     // One that is not closed; no section.
     let s = syms("@section A { <b id='b'></b>");
     assert_eq!(names(&s), ["A", "b"]);

@@ -436,6 +436,12 @@ fn methods_in_an_implementation() {
     let s = syms("@implementation A\n- (void)a; { x(); }\n- (void)declared;\n- (int)b { return a\n - (b) - c; }\n+ (void)c {}\n- (void)d {\n}\n@end");
     assert_eq!(names(&s), ["A", "a", "b", "c", "d"]);
     assert!(find(&s, "b").3.ends_with("- c; }"));
+    // Two headers of one body.
+    let s =
+        syms("@implementation A\n#if X\n- (void)a\n#else\n- (void)b:(int)c\n#endif\n{\n}\n@end");
+    assert_eq!(names(&s), ["A", "a", "b:"]);
+    assert_eq!(find(&s, "a").3, "- (void)a");
+    assert!(find(&s, "b:").3.ends_with("{\n}"));
     // Braces that do not match end with the method, not the file.
     let s = syms("@implementation A\n- (void)a {\n  if (x) {\n}\n\n- (void)b {\n  }}\n}\n- (void)c {\n}\n@end\n@implementation B\n- (void)d {\n@end\nvoid f() {}\n");
     assert_eq!(names(&s), ["A", "a", "b", "c", "B", "d", "f"]);
@@ -540,6 +546,20 @@ fn c_declarations() {
             ("U", Type, "union"),
         ]
     );
+}
+
+#[test]
+fn type_arguments_and_protocol_lists() {
+    let s = syms(
+        "@import A;\nstatic NSDictionary<NSString *, NSArray<NSString *> *> *_info;\n\
+         static id<P, Q> const kP = nil;\nNSArray<void (^)(id)> *Make(id<P> a) { return a; }\n\
+         typedef NSArray<NSString *> *Names;\n\
+         @implementation X { NSMutableSet<id<P>> *_s; }\n@end",
+    );
+    assert_eq!(names(&s), ["_info", "kP", "Make", "Names", "X"]);
+    assert_eq!(find(&s, "kP").2, "const");
+    assert_eq!(find(&s, "_info").2, "variable");
+    assert_eq!(find(&s, "Make").2, "function");
 }
 
 #[test]

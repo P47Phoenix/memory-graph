@@ -299,12 +299,11 @@ impl Scanner<'_> {
             && self.tok(c).span.end == self.tok(c + 1).span.start
     }
 
-    /// A `<` at `c` that opens a template argument list (C++ only).
+    /// A `<` at `c` that opens template arguments, Objective-C type
+    /// arguments (`NSArray<NSString *> *a`) or a protocol list (`id<P> p`).
+    /// Only asked in the head of a declaration, which compares nothing.
     fn opens_angle(&self, c: usize, lo: usize) -> bool {
-        self.cpp
-            && self.text(c) == "<"
-            && c > lo
-            && (self.is_ident(c - 1) && self.text(c - 1) != "operator")
+        self.text(c) == "<" && c > lo && (self.is_ident(c - 1) && self.text(c - 1) != "operator")
     }
 
     /// The `>` closing the `<` at `open`, skipping bracket groups; `None`

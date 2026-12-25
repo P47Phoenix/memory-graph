@@ -447,8 +447,10 @@ impl<'a> Lexer<'a> {
             }
         }
         let after = i + 1 + word.len();
-        if place == Place::Text {
-            if let Some(end) = self.directive(i, word, after) {
+        // `@if (x) { @section Menu { ... } }`
+        let nested = place == Place::Code && word == "section" && self.block == 0;
+        if place == Place::Text || nested {
+            if let Some(end) = self.directive(i, word, after, nested) {
                 return end;
             }
         }
@@ -481,7 +483,8 @@ impl<'a> Lexer<'a> {
     }
 
     /// The directive `word` at `i`, whose text starts at or after `after`.
-    fn directive(&mut self, i: usize, word: &str, after: usize) -> Option<usize> {
+    /// One in code (`nested`) is a section that closes, or none.
+    fn directive(&mut self, i: usize, word: &str, after: usize, nested: bool) -> Option<usize> {
         let j = self.skip_space(after);
         match word {
             "code" | "functions" if self.at(j) == b'{' => {
@@ -525,6 +528,9 @@ impl<'a> Lexer<'a> {
                     s.one(close, close + 1, TokenClass::Punctuation);
                     Ok(close + 1)
                 });
+                if nested {
+                    return r.ok();
+                }
                 return Some(r.unwrap_or_else(|_| {
                     // Its `}` is missing: the body is markup of the page.
                     head(self);

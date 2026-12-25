@@ -743,7 +743,10 @@ impl ObjcScanner<'_> {
         }
         let semi = e < hi && self.text(e) == ";";
         let last = if semi { e } else { e - 1 };
-        if !defines {
+        // `#if A` `- (void)a` `#else` `- (void)b` `#endif` `{ ... }`: the
+        // first header has its body after the second.
+        let shares_body = !semi && e < hi && matches!(self.text(e), "-" | "+");
+        if !defines || shares_body {
             self.c.push(name, SymbolKind::Method, lang, c, last);
         }
         Some(last + 1)
