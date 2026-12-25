@@ -4632,6 +4632,286 @@ fn kotlin_swift_and_dart_symbols() {
     }
 }
 
+/// Issue #446: Ruby, Lua and Perl symbols, found by `symbols`; `.rake`
+/// files are language `ruby` and `.pm` files `perl`; `--grain class` rolls
+/// a Lua `function M.new` up to the table `M` and a Perl `sub` up to its
+/// package, `--grain method` finds the enclosing callable; the owner hints
+/// of `def Circle.unit`, `function M.new` and `sub Shapes::Shape::extra`;
+/// a file with a lexical error gets tokens only.
+#[test]
+fn ruby_lua_and_perl_symbols() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("repo");
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for (from, to) in [
+        ("graph-lang-ruby/tests/fixtures/shapes.rb", "lib/shapes.rb"),
+        ("graph-lang-lua/tests/fixtures/shapes.lua", "lib/shapes.lua"),
+        ("graph-lang-perl/tests/fixtures/Shapes.pm", "lib/Shapes.pm"),
+    ] {
+        std::fs::copy(crates.join(from), root.join(to)).unwrap();
+    }
+    std::fs::write(
+        root.join("lib/tasks.rake"),
+        "namespace :db do\n  task :seed do\n  end\nend\n\ndef rake_helper\n  1\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lib/run.pl"),
+        "#!/usr/bin/perl\nuse strict;\nsub main { return 0 }\nexit main();\n",
+    )
+    .unwrap();
+    // Sigiled names, found by their bare name.
+    std::fs::write(
+        root.join("lib/sigils.rb"),
+        "def sig\n  @wcount = :wstatus\n  $wglobal = @wcount\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lib/Sigils.pm"),
+        "my @warray = (1);\nmy $wscalar = $warray[0] + $#warray;\nmy %whash; &wfunc();\n",
+    )
+    .unwrap();
+    // Unterminated quoted heredoc / string: tokens only.
+    std::fs::write(
+        root.join("lib/broken.rb"),
+        "class Broken\n  X = <<~\"EOF\"\n    open\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lib/broken.lua"),
+        "function Broken()\n  local s = \"open\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lib/Broken.pm"),
+        "package Broken;\nsub f { print <<\"EOF\" }\nno end\n",
+    )
+    .unwrap();
+    let db = d.path().join("g").to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        root.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    // (name, kind, lang_kind, language, owner)
+    let rows = |args: &[&str]| -> Vec<[String; 5]> {
+        let mut a = vec!["--db", &db, "symbols", "--json", "--no-token-fallback"];
+        a.extend_from_slice(args);
+        let (ok, out, err) = run(&a);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                [
+                    s("name"),
+                    s("kind"),
+                    s("lang_kind"),
+                    s("language"),
+                    s("owner"),
+                ]
+            })
+            .collect()
+    };
+    let has = |args: &[&str], name: &str, kind: &str, lk: &str, lang: &str| {
+        let hits = rows(args);
+        assert!(
+            hits.iter()
+                .any(|r| r[0] == name && r[1] == kind && r[2] == lk && r[3] == lang),
+            "{name}/{kind}/{lk}/{lang} not in {hits:?} for {args:?}"
+        );
+    };
+    has(
+        &["Shapes", "--language", "ruby"],
+        "Shapes",
+        "type",
+        "module",
+        "ruby",
+    );
+    has(
+        &["Circle", "--language", "ruby"],
+        "Circle",
+        "type",
+        "class",
+        "ruby",
+    );
+    has(&["Point"], "Point", "type", "Struct.new", "ruby");
+    has(&["VERSION"], "VERSION", "constant", "constant", "ruby");
+    has(&["color"], "color", "variable", "attr_accessor", "ruby");
+    has(&["label"], "label", "method", "alias_method", "ruby");
+    has(&["registry"], "registry", "method", "singleton def", "ruby");
+    has(&["rake_helper"], "rake_helper", "function", "def", "ruby");
+    has(&["M", "--language", "lua"], "M", "type", "table", "lua");
+    has(
+        &["new", "--language", "lua"],
+        "new",
+        "method",
+        "function",
+        "lua",
+    );
+    has(&["clamp"], "clamp", "function", "local function", "lua");
+    has(&["DEFAULTS"], "DEFAULTS", "variable", "table", "lua");
+    has(
+        &["Shapes::Circle"],
+        "Shapes::Circle",
+        "type",
+        "package",
+        "perl",
+    );
+    has(
+        &["describe", "--language", "perl"],
+        "describe",
+        "method",
+        "sub",
+        "perl",
+    );
+    has(&["PI"], "PI", "constant", "constant", "perl");
+    has(&["$VERSION"], "$VERSION", "variable", "our", "perl");
+    has(
+        &["main", "--language", "perl"],
+        "main",
+        "function",
+        "sub",
+        "perl",
+    );
+    // An alias's name position is its name after the `:` sigil
+    // (`    alias_method :label, :to_s`, line 40 of the fixture).
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "symbols",
+        "label",
+        "--json",
+        "--language",
+        "ruby",
+    ]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let hit = &v["results"][0];
+    assert_eq!(
+        (hit["name_line"].as_u64(), hit["name_col"].as_u64()),
+        (Some(40), Some(19)),
+        "{hit}"
+    );
+    // Owner hints, the qualifier as written.
+    let owner = |name: &str, lang: &str| -> String {
+        let hits = rows(&[name, "--language", lang]);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        hits[0][4].clone()
+    };
+    assert_eq!(owner("unit", "ruby"), "Circle");
+    assert_eq!(owner("area", "lua"), "M");
+    assert_eq!(owner("extra", "perl"), "Shapes::Shape");
+    let grain = |token: &str, grain: &str, lang: &str| -> Vec<(String, String)> {
+        let (ok, out, err) = run(&[
+            "--db",
+            &db,
+            "search",
+            token,
+            "--grain",
+            grain,
+            "--language",
+            lang,
+            "--json",
+        ]);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                (s("symbol"), s("lang_kind"))
+            })
+            .collect()
+    };
+    // Ruby: `ArgumentError` in `Shape#initialize`; `sqrt` in a method of
+    // the `Point = Struct.new` block.
+    let r = grain("ArgumentError", "class", "ruby");
+    assert!(
+        r.len() == 1 && r[0].0.ends_with("Shape") && r[0].1 == "class",
+        "{r:?}"
+    );
+    let r = grain("ArgumentError", "method", "ruby");
+    assert!(r.len() == 1 && r[0].0.ends_with("initialize"), "{r:?}");
+    let r = grain("sqrt", "class", "ruby");
+    assert!(r.len() == 1 && r[0].0.ends_with("Point"), "{r:?}");
+    // Lua: `setmetatable` in `function M.new` rolls up to the table `M`
+    // through the owner hint.
+    let r = grain("setmetatable", "class", "lua");
+    assert!(
+        r.len() == 1 && r[0].0.ends_with('M') && r[0].1 == "table",
+        "{r:?}"
+    );
+    let r = grain("setmetatable", "method", "lua");
+    assert!(r.len() == 1 && r[0].0.ends_with("new"), "{r:?}");
+    // Perl: `sprintf` in `sub describe` of `package Shapes::Shape;`.
+    let r = grain("sprintf", "class", "perl");
+    assert!(
+        r.len() == 1 && r[0].0.ends_with("Shapes::Shape") && r[0].1 == "package",
+        "{r:?}"
+    );
+    let r = grain("sprintf", "method", "perl");
+    assert!(r.len() == 1 && r[0].0.ends_with("describe"), "{r:?}");
+    // The broken files have tokens but no symbols.
+    for f in ["lib/broken.rb", "lib/broken.lua", "lib/Broken.pm"] {
+        assert!(rows(&["*", "--file", f]).is_empty(), "{f}");
+    }
+    let (ok, out, _) = run(&["--db", &db, "search", "Broken", "--json"]);
+    assert!(
+        ok && out.contains("broken.lua") && out.contains("Broken.pm"),
+        "{out}"
+    );
+    // A bare name finds its sigiled uses (`@x`, `:x`, `$x[0]`, `$#x`).
+    for (name, hits, file) in [
+        ("wcount", 2, "sigils.rb"),
+        ("wstatus", 1, "sigils.rb"),
+        ("wglobal", 1, "sigils.rb"),
+        ("warray", 3, "Sigils.pm"),
+        ("wscalar", 1, "Sigils.pm"),
+        ("whash", 1, "Sigils.pm"),
+        ("wfunc", 1, "Sigils.pm"),
+    ] {
+        let (ok, out, err) = run(&["--db", &db, "search", name, "--json"]);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        let r = v["results"].as_array().unwrap();
+        assert_eq!(r.len(), hits, "{name}: {out}");
+        assert!(out.contains(file), "{name}: {out}");
+    }
+    let (ok, out, _) = run(&["--db", &db, "describe", "--json"]);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let langs = &v["repos"][0]["languages"];
+    assert_eq!(langs["ruby"]["files"], 4, "{langs}");
+    assert_eq!(langs["lua"]["files"], 2, "{langs}");
+    assert_eq!(langs["perl"]["files"], 4, "{langs}");
+    // `describe` lists a closed set of symbol kinds for these languages.
+    for (lang, set) in [
+        ("ruby", graph_lang_ruby::LANG_KINDS),
+        ("lua", graph_lang_lua::LANG_KINDS),
+        ("perl", graph_lang_perl::LANG_KINDS),
+    ] {
+        let kinds = langs[lang]["symbol_kinds"].as_object().unwrap();
+        assert!(!kinds.is_empty());
+        for k in kinds.keys() {
+            let lk = k.split_once('/').map_or(k.as_str(), |(_, l)| l);
+            assert!(set.contains(&lk), "{lang}: {k}");
+        }
+    }
+}
+
 /// Issue #426: `symbols` with an exact name also lists identifier tokens of
 /// languages without symbols, under their own heading (`token_matches` in
 /// --json), never as symbols; wildcards, `--kind`, `--offset` and

@@ -229,7 +229,7 @@ The vendored `testdata/corpus` is too small to settle the decode share at scale,
 
 - **Disk:** about 7.2 GB of working tree (an estimate from the manifest) plus the shallow `.git` packs, which are roughly the same size again; budget 15 GB.
 - **Submodules are not populated** (rust and dotnet-runtime have some), so those parts are absent.
-- **Extractors:** Perl has no extractor, so it is indexed as tokens only (no symbols). (When this spike ran, Python, Java, Kotlin and TypeScript had none either; they all have one now, Kotlin since #440.)
+- **Extractors:** when this spike ran, Perl, Python, Java, Kotlin and TypeScript had no extractor, so they were indexed as tokens only (no symbols); they all have one now (Kotlin since #440, Perl since #446).
 - The closing summary is on-disk bytes by file extension, not what gets indexed; the share under "other" is printed explicitly.
 - Visibility and licence are checked with `gh api` before anything is fetched (fails closed, like `vendor-corpus.py`; `--skip-verify` opts out). A repo is skipped only when HEAD is at its pinned sha and `.git/mg-bench-ok` says so; anything else is wiped and re-fetched. A failed fetch is retried, reported, and makes the exit status non-zero, while the others continue.
 
