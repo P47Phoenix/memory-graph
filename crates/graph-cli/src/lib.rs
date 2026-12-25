@@ -123,6 +123,14 @@ pub fn shipped_extractors() -> Vec<Box<dyn graph_core::Extractor>> {
     v.push(Box::new(graph_lang_nim::NimExtractor));
     #[cfg(feature = "lang-julia")]
     v.push(Box::new(graph_lang_julia::JuliaExtractor));
+    #[cfg(feature = "lang-erlang")]
+    v.push(Box::new(graph_lang_erlang::ErlangExtractor));
+    #[cfg(feature = "lang-clojure")]
+    v.push(Box::new(graph_lang_clojure::ClojureExtractor));
+    #[cfg(feature = "lang-clojure")]
+    v.push(Box::new(graph_lang_clojure::EdnExtractor));
+    #[cfg(feature = "lang-ocaml")]
+    v.push(Box::new(graph_lang_ocaml::OcamlExtractor));
     #[cfg(feature = "lang-c")]
     v.push(Box::new(graph_lang_c::CExtractor));
     #[cfg(feature = "lang-c")]
