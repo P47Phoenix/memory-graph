@@ -36,6 +36,7 @@
 //! only itself (see [`lex`]).
 //!
 //! Known limits: an id computed by code gives no name (`id="row-@n"`);
+//! elements inside a `<script>` (an `x-template` included) are text;
 //! variables in blocks and expressions, `@page` with no route and the other
 //! directives (`@inherits`, `@layout`, `@attribute`, ...) are tokens only; a
 //! component attribute with no `@` in its value (`Items="cart.Items"`) is one

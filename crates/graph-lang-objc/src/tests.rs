@@ -810,6 +810,17 @@ const RUNS: &[(&str, &str, &str)] = &[
     ("#import <a>\n", "struct a ", ""),
     ("#import <a>\n", "extern \"C\" {", ""),
     ("#import <a>\n", "extern ", ""),
+    ("#import <a>\n", "a<", ""),
+    ("#import <a>\n", "a<b> ", ""),
+    ("#import <a>\n", "a<b *, ", ""),
+    ("#import <a>\n", "static id<", ""),
+    ("#import <a>\n", "static id<a> b;", ""),
+    ("#import <a>\n", "typedef a<", ""),
+    ("#import <a>\n", "a<b *> *f(c<d> e) {}", ""),
+    ("#import <a>\n", "a<(", ""),
+    ("#import <a>\n", "int f(a<", ""),
+    ("#import <a>\n@implementation a {\n", "a<", ""),
+    ("#import <a>\n@interface a\n", "@property a<", ""),
     ("#import <a>\nnamespace a {}\n", "template <", ""),
     ("#import <a>\nnamespace a {}\n", "template <a> ", ""),
     ("#import <a>\nnamespace a {}\n", "a<", ""),
@@ -834,13 +845,21 @@ fn run_of(bytes: usize, (before, unit, after): (&str, &str, &str)) -> String {
     format!("{before}{}{after}", unit.repeat(bytes / unit.len() + 1))
 }
 
-/// Pathological shapes stay linear: >= 1 MB each, well under 5 s.
+/// Pathological shapes stay linear: 1 MB each, well under 10 s in a debug
+/// build on a busy machine (a quadratic scan takes minutes). Four at a time.
 #[test]
 fn pathological_inputs_are_linear() {
-    for &r in RUNS {
-        let took = bounded(run_of(1_048_576, r));
-        assert!(took < std::time::Duration::from_secs(5), "{r:?}: {took:?}");
-    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| loop {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&r) = RUNS.get(at) else { break };
+                let took = bounded(run_of(1_048_576, r));
+                assert!(took < std::time::Duration::from_secs(10), "{r:?}: {took:?}");
+            });
+        }
+    });
 }
 
 /// Prints the time each run takes at 1, 2, 4 and 8 MB (run with
