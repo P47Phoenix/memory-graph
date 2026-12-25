@@ -11,7 +11,8 @@
 //!   Punctuation, a `'` in a name (`x'`) is part of it;
 //! - a number, with its `.`, exponent and suffix (`1.`, `1.5e-3`, `0xFFl`):
 //!   one Literal;
-//! - `;;`: one Punctuation.
+//! - `;;`: one Punctuation;
+//! - a raw identifier (`\#type`): one Identifier.
 //!
 //! An unterminated string or comment takes the rest of the input and is a
 //! lexical error, so lexing is linear.
@@ -69,6 +70,13 @@ fn special(src: &str, i: usize) -> Option<(usize, TokenClass, bool)> {
             None => (i + 1, TokenClass::Punctuation, true),
         },
         b'`' => (i + 1, TokenClass::Punctuation, true),
+        b'\\' if next == Some(b'#') => {
+            let end = word_end(src, i + 2);
+            if end == i + 2 || b[i + 2].is_ascii_digit() {
+                return None;
+            }
+            (end, TokenClass::Identifier, true)
+        }
         b'"' | b'{' => {
             let (end, ok) = string(src, i)?;
             (end, TokenClass::Literal, ok)

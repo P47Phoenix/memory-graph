@@ -31,7 +31,9 @@
 //! nothing. The
 //! rule for other heads finds what the macros of libraries define
 //! (`defroutes`, `defstate`, `rum/defc`, `defspec`, `defproject`). One named
-//! by a keyword and a path (`(defendpoint :get "/path" ...)`) is `get /path`.
+//! by a keyword or an HTTP method in capitals, and a path (`(defendpoint :get
+//! "/path" ...)`, `(defendpoint GET "/path" ...)`), is `get /path`, `GET
+//! /path`.
 //!
 //! A name loses its namespace and the colons of a keyword (`::a/b` is `b`);
 //! the dispatch value of a `defmethod` is as written, at most 256
@@ -39,7 +41,8 @@
 //! before it, a field its metadata too. Each arity of a function is part of
 //! the one symbol.
 //!
-//! Definitions are also found in `do`, `let`, `when`, `if` and the like at
+//! Definitions are also found in `do`, `let`, `when`, `if`, `with-test`,
+//! `dosync`, `locking`, macrovich's `deftime` and the like at
 //! the top level, and in every branch of a reader conditional (`#?(:clj
 //! ...)`, `#?@(:clj [...])`). They are not looked for in the bodies of
 //! functions, `(comment ...)` blocks, quoted forms and forms discarded with
@@ -50,7 +53,8 @@
 //!
 //! Known limits: names a macro makes, names given as strings or quoted
 //! (`(defscenario "x")`), a name or head that is itself a reader
-//! conditional, `in-ns`, `declare`, `extend` with maps, and the methods of
+//! conditional (only the methods of an `extend-type` or `extend-protocol`
+//! are found then), `in-ns`, `declare`, `extend` with maps, and the methods of
 //! `reify` and `proxy` are not symbols.
 use graph_core::scan::code_index;
 use graph_core::tokenizer::{TokenizerOptions, TOKENIZER_VERSION};
@@ -109,14 +113,22 @@ const TRANSPARENT: &[&str] = &[
     "condp",
     "do",
     "doseq",
+    "dosync",
     "finally",
     "if",
     "let",
     "letfn",
+    "locking",
     "loop",
     "try",
     "when",
     "with-redefs",
+    "with-test",
+];
+
+/// The names of endpoints that are HTTP methods: `(defendpoint GET "/path")`.
+const HTTP_METHODS: &[&str] = &[
+    "ANY", "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE",
 ];
 
 /// Words that start with `def` and define nothing, as the first word of a
@@ -372,7 +384,10 @@ impl Scanner<'_> {
                 || h.ends_with("-when")
                 || h.ends_with("-if")
         };
-        if transparent(head) {
+        // macrovich's `(deftime (defmacro ...) ...)`, not a `(deftime name ...)`.
+        let block = matches!(head, "deftime" | "usetime")
+            && (self.r.form(head_form.end, hi)).is_some_and(|x| self.r.is_open(x.base, "("));
+        if transparent(head) || block {
             self.work.push(Work {
                 lo: head_form.end,
                 hi,
@@ -392,6 +407,11 @@ impl Scanner<'_> {
         let Some(n) = self.r.form(head_form.end, hi) else {
             return;
         };
+        if n.conditional && extend {
+            // `(extend-type #?(:clj A :cljs B) P (m [x]))` has no one name.
+            self.methods(n.end, hi);
+            return;
+        }
         if n.quoted || n.conditional {
             return;
         }
@@ -419,14 +439,7 @@ impl Scanner<'_> {
                 "def" => self.push(name.to_string(), SymbolKind::Other, "spec", first, last),
                 _ if KNOWN.iter().any(|k| k.0 == word) => {}
                 _ => {
-                    // `(defendpoint :get "/path" ...)` is `get /path`.
-                    // Any other string is a docstring.
-                    let path = self.r.form(n.end, hi).map(|p| self.text(&p));
-                    let path = path.filter(|p| p.starts_with("\"/"));
-                    let name = match path {
-                        Some(p) => format!("{name} {}", p.trim_matches('"')),
-                        None => name.to_string(),
-                    };
+                    let name = self.endpoint(name, &n, hi);
                     self.other(name, &n, first, last, hi);
                 }
             }
@@ -448,6 +461,11 @@ impl Scanner<'_> {
         let base = word.strip_suffix('-').unwrap_or(word);
         let known = |w: &str| KNOWN.iter().find(|k| k.0 == w);
         let Some(&(lang_kind, kind)) = known(word).or_else(|| known(base)) else {
+            let name = if HTTP_METHODS.contains(&name.as_str()) {
+                self.endpoint(&name, &n, hi)
+            } else {
+                name
+            };
             self.other(name, &n, first, last, hi);
             return;
         };
@@ -466,6 +484,16 @@ impl Scanner<'_> {
                 self.methods(at, hi);
             }
             _ => {}
+        }
+    }
+
+    /// The name of an endpoint, `name` with the path after it (`get /path`).
+    /// Any other string there is a docstring.
+    fn endpoint(&self, name: &str, n: &Form, hi: usize) -> String {
+        let path = self.r.form(n.end, hi).map(|p| self.text(&p));
+        match path.filter(|p| p.starts_with("\"/")) {
+            Some(p) => format!("{name} {}", p.trim_matches('"')),
+            None => name.to_string(),
         }
     }
 

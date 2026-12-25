@@ -486,6 +486,50 @@ fn records_types_and_macros() {
         list("-record(r, {a = end, b})."),
         "r/record a/field b/field"
     );
+    let s = syms("-record(r, {i = fun() -> maybe 1 ?= 1, 2 end, 3 end, j}).");
+    assert_eq!(s[1].3, "i = fun() -> maybe 1 ?= 1, 2 end, 3 end");
+    assert_eq!(names(&s), ["r", "i", "j"]);
+    for body in [
+        "X = 1",
+        "{a, X} ?= b",
+        "[X] ?= b",
+        "#{a := X} ?= b",
+        "<<X>> ?= b",
+        "?M",
+        "\"a\" ?= b",
+        "'a b' ?= b",
+        "ok ?= b",
+        "begin a, b end",
+    ] {
+        let field = format!("a = maybe {body}, c else _ -> d end");
+        assert_eq!(syms(&format!("-record(r, {{{field}, b}})."))[1].3, field);
+    }
+    // A comma in a block, a clause or a guard ends no field.
+    for value in [
+        "try a, b catch _ -> c end",
+        "try a, b of c -> d, e after f, g end",
+        "fun(X) when X > 1, X < 2 -> x, y end",
+        "fun F() when A -> x, y; F() -> z, z end",
+        "case a of b -> c, d end",
+        "receive x -> a, b end",
+        "if X -> a, b end",
+        "begin a, b end",
+        "fun() -> x, y end",
+    ] {
+        let field = format!("a = {value}");
+        assert_eq!(syms(&format!("-record(r, {{{field}, b}})."))[1].3, field);
+    }
+    // `maybe` as a name.
+    assert_eq!(list("-record(r, {maybe, b = maybe, c = [maybe], d = maybe(X), e = {maybe}, f :: maybe | x, g = case maybe of maybe -> b end, h = maybe =:= a, i = m:maybe(1), j = maybe orelse b, k = maybe ?= b, l = maybe < b, z})."),
+        "r/record maybe/field b/field c/field d/field e/field f/field g/field h/field i/field j/field k/field l/field z/field");
+    assert_eq!(
+        list("-record(r, {maybe = 1, b})."),
+        "r/record maybe/field b/field"
+    );
+    assert_eq!(
+        list("-record(r, {maybe :: a, b})."),
+        "r/record maybe/field b/field"
+    );
     assert_eq!(
         list("-record(r, {a, b).\nf() -> a."),
         "r/record f:f/function"
@@ -672,6 +716,7 @@ const PIECES: &[&str] = &[
     "fun(X) -> ",
     "begin ",
     "case ",
+    "maybe ",
     "end ",
     "-module(m)",
     "-module(a",

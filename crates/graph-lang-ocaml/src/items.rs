@@ -74,6 +74,11 @@ pub const KEYWORDS: &[&str] = &[
     "with",
 ];
 
+/// Declarations nested in more than this many others are not reported, as in
+/// the other scanners: the store's work for a symbol grows with its depth.
+/// What follows the nest is.
+pub const MAX_DEPTH: usize = 64;
+
 /// What an item declares.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum What {
@@ -141,6 +146,8 @@ struct Frame {
     group: usize,
     /// Whether a value is complete after the closer.
     after: bool,
+    /// How many reported declarations are open around it.
+    depth: usize,
 }
 
 #[derive(Clone)]
@@ -153,7 +160,8 @@ pub struct Items<'a> {
     pub closes: Vec<Option<usize>>,
 }
 
-/// `code` without the lines of cppo directives (`#if`, `#else`, ...).
+/// `code` without the lines of cppo directives (`#if`, `#else`, ...) and
+/// line directives (`# 3 "a.mly"`).
 pub fn without_directives(tokens: &[TokenDecl], code: Vec<usize>) -> Vec<usize> {
     let line = |k: usize| code.get(k).map(|&i| tokens[i].span.start_line);
     let text = |k: usize| code.get(k).map_or("", |&i| tokens[i].text.as_str());
@@ -169,7 +177,11 @@ pub fn without_directives(tokens: &[TokenDecl], code: Vec<usize>) -> Vec<usize> 
                 "define" | "undef" | "include" | "error" | "warning" => {
                     tokens[code[k]].span.start_col == 1
                 }
-                _ => false,
+                n => {
+                    tokens[code[k]].span.start_col == 1
+                        && n.bytes().all(|c| c.is_ascii_digit())
+                        && (line(k) != line(k + 2) || text(k + 2).starts_with('"'))
+                }
             };
         if !directive {
             out.push(code[k]);
@@ -213,7 +225,7 @@ impl<'a> Items<'a> {
 
     /// Whether the word at `c` is a reserved word and not the name of an
     /// attribute or extension (`[@open]`, `let%open`, `[@a.type]`), a type
-    /// variable, a tag or a raw identifier (`\#let`). The words before it
+    /// variable or a tag. The words before it
     /// are settled.
     fn is_keyword(&self, c: usize) -> bool {
         if self.toks[c].class != TokenClass::Identifier || !KEYWORDS.contains(&self.text(c)) {
@@ -224,7 +236,6 @@ impl<'a> Items<'a> {
         }
         match self.text(c - 1) {
             "." | "'" | "`" => false,
-            "#" => !(c > 1 && self.text(c - 2) == "\\"),
             "@" | "%" => {
                 // At most three: `[@@@a]`.
                 let mut k = c - 1;
@@ -290,6 +301,7 @@ impl<'a> Items<'a> {
                 decl: None,
                 group: 0,
                 after: true,
+                depth: 0,
             }],
             open: [0; 128],
             decls: Vec::new(),
@@ -532,6 +544,7 @@ impl Scan {
         } else {
             Item::None
         };
+        let depth = top.depth + usize::from(top.decl.is_some());
         self.open[close as usize] += 1;
         self.stack.push(Frame {
             block,
@@ -542,6 +555,7 @@ impl Scan {
             decl: None,
             group: 0,
             after: true,
+            depth,
         });
         self.value = false;
     }
@@ -621,7 +635,7 @@ impl Scan {
 
     fn declare(&mut self, what: What, c: usize, name: usize, extension: bool) {
         self.value = false;
-        if self.top().emit {
+        if self.top().emit && self.top().depth < MAX_DEPTH {
             let d = self.decls.len();
             self.top().decl = Some(d);
             self.decls.push(Decl {

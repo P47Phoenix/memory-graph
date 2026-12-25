@@ -506,6 +506,18 @@ fn items_and_expressions() {
 
 #[test]
 fn bindings() {
+    assert_eq!(list("let x as y = 1 let f x = 1"), "x/let f:f/let");
+    // Nothing in a local module.
+    assert_eq!(
+        list(
+            "let a = let module M = struct module N = struct let hidden = 1 end end in 1 let b = 1"
+        ),
+        "a/let b/let"
+    );
+    assert_eq!(
+        list("let module M = struct module N = struct let hidden = 1 end end in 1;; let b = 1"),
+        "b/let"
+    );
     assert_eq!(list("let f x = 1 let g () = 1 let h ~a ?b (c : int) = 1 let i : int -> int = fun x -> x let j : t = function _ -> 1 let k = fun[@inline] x -> x let l (type a) = 1"), "f:f/let f:g/let f:h/let f:i/let f:j/let f:k/let f:l/let");
     assert_eq!(list("let a : t = 1 let (b : int) = 1 let (c) = 1 let d : (module S with type t = int) = (module M) let _e[@a] = 1 let e' = (fun x -> x) 1 let functional = functions"), "a/let b/let c/let d/let _e/let e'/let functional/let");
     assert_eq!(
@@ -559,6 +571,32 @@ fn types() {
     assert_eq!(list("type a = A of b and b = B of a [@@deriving show] and c = { d : a } [@@x | Y] type%ext e = F type[@z] f = G"), "a/type A/constructor b/type B/constructor c/type d/field e/type F/constructor f/type G/constructor");
     assert_eq!(syms("type t = A of int [@@x]")[1].3, "A of int");
     assert_eq!(syms("type t = A | B constraint 'a = int")[2].3, "B");
+    assert_eq!(
+        list("type _ s = | (::) : int -> int s | Open : int s | Closed : int s"),
+        "s/type ::/constructor Open/constructor Closed/constructor"
+    );
+    assert_eq!(list("type 'a l = 'a list = [] | ( :: ) of 'a * 'a l type b = false | true type u = () type w = | B | () | []"), "l/type []/constructor ::/constructor b/type false/constructor true/constructor u/type ()/constructor w/type B/constructor ()/constructor []/constructor");
+    assert_eq!(
+        list("type a = [ `A | `B ] type b = (int) type c = (int * int) type d = [ | `A ]"),
+        "a/type b/type c/type d/type"
+    );
+    // An attribute after the `;` belongs to the field before it.
+    let s =
+        syms("type t = { a : int; [@default 0] b : string; [@x] [@y] mutable c : u; d : v; [@z] }");
+    let spans: Vec<&str> = s[1..].iter().map(|s| s.3.as_str()).collect();
+    assert_eq!(
+        spans,
+        [
+            "a : int; [@default 0]",
+            "b : string; [@x] [@y]",
+            "mutable c : u",
+            "d : v; [@z]"
+        ]
+    );
+    assert_eq!(
+        syms("type t = { [@x] a : int [@y]; b : u }")[1].3,
+        "a : int [@y]"
+    );
     for src in [
         "type",
         "type = int",
@@ -624,9 +662,10 @@ fn classes() {
 
 #[test]
 fn interfaces() {
+    assert_eq!(list("val i : < m : int -> int > val j : < m : a -> b; n : c > -> d val k : (a -> b) t val l : < m : < n : a -> b > >"), "i/val f:j/val k/val l/val");
     assert_eq!(
         list("open A\nval a : int\nval f : int -> int [@@x]\nval ( + ) : int -> int\nval g : (int -> int) list\nval h : a:(int) -> ?b:int -> unit\nval i : < m : int -> int >\nval%x j : int\nexternal k : int -> int = \"k\" \"l\"\nexception E\ntype t\nval l : t\nmodule M : sig val m : int end\nmodule N := O\nclass c : int -> object method n : int end\nmodule type S\ninclude S with type t := t\nval z : int"),
-        "a/val f:f/val f:+/val g/val f:h/val f:i/val j/val f:k/external E/exception t/type l/val M/module m/val N/module c/class m:n/method S/module_type z/val"
+        "a/val f:f/val f:+/val g/val f:h/val i/val j/val f:k/external E/exception t/type l/val M/module m/val N/module c/class m:n/method S/module_type z/val"
     );
     for src in [
         "val",
@@ -653,6 +692,21 @@ fn directives() {
         "a/let b/let c/let"
     );
     assert_eq!(list("#if"), "");
+    // A line directive does not end an expression.
+    let s = syms("let l8 x =\n# 3 \"a.mly\"\n  let junk = 1 in junk\nlet l9 = 1");
+    assert_eq!(names(&s), ["l8", "l9"]);
+    assert_eq!(s[0].3, "let l8 x =\n# 3 \"a.mly\"\n  let junk = 1 in junk");
+    assert_eq!(
+        list("let a =\n#12\n  let b = 1 in b\nlet c =\r\n# 1 \"x\" let y\r\n  let d = 1 in d"),
+        "a/let c/let"
+    );
+    // Neither is one: not at the start of a line, no line number.
+    assert_eq!(
+        syms("let a = x\n  # 3 \"b\"")[0].3,
+        "let a = x\n  # 3 \"b\""
+    );
+    assert_eq!(syms("let a =\n#1.0")[0].3, "let a =\n#1.0");
+    assert_eq!(syms("let a = x\n#1 y")[0].3, "let a = x\n#1 y");
 }
 
 #[test]
@@ -665,6 +719,69 @@ fn bom_crlf_unicode_and_odd_whitespace() {
         "type 'a tré = {\r\n  ñ : int;\u{a0}\r\n}"
     );
     assert_eq!(find(&s, "x'").3, "let x' = 'é'");
+}
+
+/// Symbols nest at most `MAX_DEPTH` modules deep, whatever the modules are
+/// made of; what follows the nest is found, and what is in it is not lost at
+/// the cap.
+#[test]
+fn symbols_nest_to_a_limit() {
+    let cap = items::MAX_DEPTH;
+    for (open, close) in [
+        ("module M = struct ", "end "),
+        ("module type M = sig ", "end "),
+        ("module M : sig ", "end "),
+        ("module F (X : S) = struct ", "end "),
+        ("module M = struct include struct ", "end end "),
+        ("module M = F(struct ", "end) "),
+        (
+            "module rec A : sig end = struct end and M = struct ",
+            "end ",
+        ),
+        ("[%%a module M = struct ", "end] "),
+    ] {
+        let nest = |n: usize| {
+            list(&format!(
+                "{}type t = A {}let z = 1",
+                open.repeat(n),
+                close.repeat(n)
+            ))
+        };
+        let depth =
+            |n: usize| nest(n).matches("/module").count() + nest(n).matches("/functor").count();
+        let each = depth(1);
+        assert_eq!(depth(cap), each * cap, "{open}");
+        assert_eq!(depth(cap + 1), each * cap, "{open}");
+        assert_eq!(depth(3 * cap), each * cap, "{open}");
+        assert!(
+            nest(cap - 1).ends_with("t/type A/constructor z/let"),
+            "{open}"
+        );
+        assert!(
+            nest(cap).ends_with(" z/let") && !nest(cap).contains("t/type"),
+            "{open}"
+        );
+    }
+    // A class, too, is one of the levels.
+    let class = |n: usize| {
+        list(&format!(
+            "{}class c = object method m = 1 end {} let z = 1",
+            "module M = struct ".repeat(n),
+            "end ".repeat(n)
+        ))
+    };
+    assert!(class(cap - 2).ends_with("c/class m:m/method z/let"));
+    assert!(class(cap - 1).ends_with("c/class z/let"));
+    assert!(class(cap).ends_with("M/module z/let"));
+}
+
+#[test]
+fn raw_identifiers() {
+    assert_eq!(list("let \\#type = 1 let \\#let x = x type \\#record = { \\#field : int; mutable \\#val : t } let \\#a, \\#b = c val \\#end : a -> b"), "type/let f:let/let record/type field/field val/field a/let b/let f:end/val");
+    assert_eq!(
+        texts("\\#type \\# a \\#1"),
+        ["\\#type", "\\", "#", "a", "\\", "#", "1"]
+    );
 }
 
 /// Brackets and blocks nested ever deeper: no recursion.
@@ -850,6 +967,11 @@ const PIECES: &[&str] = &[
     "{",
     "}",
     "[@a ",
+    "\\#type ",
+    "(::) ",
+    "as ",
+    "; [@a] ",
+    "\n# 1 \"a\"\n",
     "[@@a]",
     "[@@@a]",
     "[%a ",

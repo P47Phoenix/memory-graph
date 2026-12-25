@@ -356,7 +356,29 @@ fn definitions() {
     assert_eq!(list("(reg/defevent :a/b [x] 1)(defevent ::c)(s/def ::d int?)(s/def :e.f/g int?)(s/def h/i int?)"), "f:b/definition c/definition d/spec g/spec i/def");
     assert_eq!(
         list("(api/defendpoint :get \"/a/:id\" [id] 1)(defendpoint :post \"a /b\" [a] 1)(defendpoint GET \"/b\" [] 1)(deferror e \"d\")(defaulted-to f)(defections g)"),
-        "f:get /a/:id/definition f:post/definition f:GET/definition e/definition f/definition g/definition"
+        "f:get /a/:id/definition f:post/definition f:GET /b/definition e/definition f/definition g/definition"
+    );
+    assert_eq!(
+        list("(defendpoint GET \"/a\" [] 1)(x/defendpoint GET \"/b\" [] 1)(defendpoint ANY \"doc\" [] 1)(defroute home \"/c\")(defmacro PUT \"/d\" [])(defendpoint POST)"),
+        "f:GET /a/definition f:GET /b/definition f:ANY/definition home/definition f:PUT/defmacro POST/definition"
+    );
+    assert_eq!(
+        list("(clojure.test/with-test (defn wt [a] a) (is 1))(dosync (def a 1))(locking lock (def b 2))"),
+        "f:wt/defn a/def b/def"
+    );
+    // A type with no one name still has its methods.
+    assert_eq!(
+        list("(extend-type #?(:clj String :cljs string) P (m [x] 1) (n [x] 2))"),
+        "m:m/method m:n/method"
+    );
+    assert_eq!(
+        list("(extend-protocol #?(:clj P :cljs Q) String (m [x] 1))(def #?(:clj a) 1)"),
+        "m:m/method"
+    );
+    // macrovich
+    assert_eq!(
+        list("(macros/deftime (defmacro m [] 1) (defn- f [] 2))(macros/usetime (def a 1))(deftime noon 12)(usetime b)"),
+        "f:m/defmacro f:f/defn- a/def noon/definition"
     );
     // Not definitions.
     for src in [
@@ -800,6 +822,10 @@ const PIECES: &[&str] = &[
     "nil ",
     "(def ",
     "(def a 1)",
+    "(with-test ",
+    "(deftime ",
+    "(extend-type #?(:clj A) ",
+    "(defx GET \"/a\" ",
     "(defn f [x] ",
     "(defmethod a ",
     "(defrecord R [",

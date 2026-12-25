@@ -824,6 +824,42 @@ fn index_generated(files: &[String], ext: &str, lang: &str) -> usize {
     symbols
 }
 
+/// The deepest nests the Erlang, Clojure, EDN and OCaml extractors can emit,
+/// through the real store (#461): its work for a symbol grows with the depth
+/// of the symbol, so without a cap on the depth 40k nested OCaml modules took
+/// 10 s in release (and blocked the other writers of a server), minutes in
+/// debug. What follows a nest is still found.
+#[test]
+fn deep_nests_are_linear_through_the_store() {
+    let n = 40_000;
+    let nest = |open: &str, middle: &str, close: &str, after: &str| {
+        format!("{}{middle}{}{after}", open.repeat(n), close.repeat(n))
+    };
+    let z = "\nlet z = 1\n";
+    #[rustfmt::skip]
+    let files = [
+        ("ocaml", "ml", nest("module M = struct ", "let a = 1 ", "end ", z)),
+        ("ocaml", "ml", nest("module F (X : S) = struct ", "type t = A ", "end ", z)),
+        ("ocaml", "ml", nest("module M = struct include struct ", "", "end end ", z)),
+        ("ocaml", "ml", nest("module M = G(struct ", "", "end) ", z)),
+        ("ocaml", "mli", nest("module type M = sig ", "val a : t ", "end ", "\nval z : t\n")),
+        ("ocaml", "ml", nest("class c = object method m = object ", "", "end end ", z)),
+        ("clojure", "clj", nest("(do (defrecord R [a] P (m [x] 1)) ", "", ")", "\n(def z 1)\n")),
+        ("clojure", "clj", nest("(deftype T [a] P (m [x] ", "1", "))", "\n(def z 1)\n")),
+        ("edn", "edn", nest("{:a ", "1", "}", "")),
+        ("erlang", "erl", nest("-record(r, {a = fun() -> begin ", "a", " end end}).\n", "z() -> ok.\n")),
+        ("erlang", "erl", format!("-module(m).\n{}", nest("-record(r, {a, b}).\n", "", "", "z() -> ok.\n"))),
+    ];
+    for (lang, ext, src) in files {
+        let shape = src[..src.len().min(40)].to_string();
+        let start = std::time::Instant::now();
+        let symbols = index_generated(&[src], ext, lang);
+        let took = start.elapsed();
+        assert!(symbols > 0, "{lang} {shape:?}");
+        assert!(took < Duration::from_secs(20), "{lang} {shape:?}: {took:?}");
+    }
+}
+
 /// Every Razor file the extractor reads passes the store's span validation
 /// (#449): a directive that ended inside a token cost the file all its
 /// symbols. Generated files, mostly directive lines; fixed seed.

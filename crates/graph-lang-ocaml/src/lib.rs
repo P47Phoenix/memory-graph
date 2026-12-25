@@ -15,7 +15,7 @@
 //! | `let%test "name" = ...`, any extension whose pattern is a string | Function | `test` |
 //! | `type t = ...` | Type | `type` |
 //! | `type t += ...` | Type | `type_extension` |
-//! | a constructor of a type | Constant | `constructor` |
+//! | a constructor of a type, also `[]`, `()`, `(::)`, `true` and `false` | Constant | `constructor` |
 //! | a field of a record, also one in a constructor | Variable | `field` |
 //! | `exception E ...` | Type | `exception` |
 //! | `external f : ...` | Function | `external` |
@@ -25,26 +25,33 @@
 //!
 //! Each `and` declares a symbol of its own, which starts at the `and`. A
 //! declaration spans from its keyword to the end of its item, attributes
-//! after it included (`[@@deriving show]`); a comment before it is not part
+//! after it included (`[@@deriving show]`, for a field also one after its
+//! `;`); a comment before it is not part
 //! of it. An operator is named without its parentheses (`let ( + ) a b` is
-//! `+`), `type M.t += A` is `t`.
+//! `+`), `type M.t += A` is `t`, a raw identifier (`\#type`) is `type`.
 //!
 //! Items are found in the file and in every `struct` and `sig` of a module,
 //! module type, `include` or `open` item, also an argument
 //! (`Map.Make (struct ... end)`); the body of a `let`, a method or a class
 //! item is not scanned, so there are no local declarations, and neither is
 //! `let x = 1 in ...` one at the top level. `let () = ...`, `let _ = ...` and
-//! patterns other than names and tuples of names declare nothing.
+//! patterns other than names and tuples of names declare nothing, nor does
+//! what is nested in more than 64 modules.
 //!
 //! An unterminated string or comment sets `has_errors`, and the file then
 //! gets tokens only. Brackets and blocks that do not match only cost the
 //! items they stand in.
 //!
 //! Known limits: the names in record, constructor and annotated tuple
-//! patterns, the tags of polymorphic variants, the methods of object types,
+//! patterns and after `as`, the tags of polymorphic variants, the methods of object types,
 //! and what a preprocessor or an extension node makes (`[@@deriving]`,
 //! `[%%import]`, camlp4 quotations) are not symbols. All branches of a cppo
-//! `#if` are read, its directives are not.
+//! `#if` are read, its directives are not, nor are line directives (`# 1
+//! "a.mly"`). A quoted string whose identifier has a capital letter
+//! (`{Id|...|Id}`), an error in OCaml, is read as code and not flagged;
+//! one that spells it with composed letters before and decomposed ones after
+//! the text is flagged as unterminated, and so is a camlp4 or camlp5
+//! quotation that holds an odd `"` or a `(*`.
 use graph_core::scan::{code_index, span_between};
 use graph_core::tokenizer::{TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass};
@@ -152,6 +159,11 @@ impl Scanner<'_> {
     }
 
     fn push(&mut self, name: String, kind: SymbolKind, lang_kind: &str, first: usize, last: usize) {
+        // `\#type` is the name `type`.
+        let name = match name.strip_prefix("\\#") {
+            Some(raw) => raw.to_string(),
+            None => name,
+        };
         self.out.push(SymbolDecl::new(
             name,
             kind,
@@ -243,6 +255,26 @@ impl Scanner<'_> {
         self.text(c) == "-" && self.text(c + 1) == ">" && self.t.adjacent(c, c + 1)
     }
 
+    /// Whether the type in `[c, hi)` is that of a function: it has an arrow
+    /// outside brackets and object types (`< m : a -> b >`).
+    fn is_arrow_type(&self, mut c: usize, hi: usize) -> bool {
+        let mut objects = 0usize;
+        while c < hi {
+            if self.arrow(c) {
+                if objects == 0 {
+                    return true;
+                }
+                c += 1;
+            } else if self.text(c) == "<" {
+                objects += 1;
+            } else if self.text(c) == ">" {
+                objects = objects.saturating_sub(1);
+            }
+            c = self.past(c);
+        }
+        false
+    }
+
     fn declaration(&mut self, d: &Decl) {
         let (first, last) = (d.first, d.last);
         // After the keyword and its extension (`let%expect_test`).
@@ -287,7 +319,7 @@ impl Scanner<'_> {
                 };
                 let (kind, lang_kind) = if d.what == What::External {
                     (SymbolKind::Function, "external")
-                } else if self.find(next, last, Self::arrow).is_some() {
+                } else if self.is_arrow_type(next, last) {
                     (SymbolKind::Function, "val")
                 } else {
                     (SymbolKind::Variable, "val")
@@ -365,7 +397,8 @@ impl Scanner<'_> {
         let value = match self.text(next) {
             "," => return self.tuple(c, first, last),
             "=" => next + 1,
-            ":" => match self.find(next, last, |s, k| s.text(k) == "=") {
+            // `let x as y = ...` is a pattern too.
+            ":" | "as" => match self.find(next, last, |s, k| s.text(k) == "=") {
                 Some(eq) => eq + 1,
                 None => last + 1,
             },
@@ -444,19 +477,38 @@ impl Scanner<'_> {
                         c = self.past(n);
                         continue;
                     }
-                    if self.is_capital(n) && !matches!(self.text(n + 1), "." | "(") && n < hi {
+                    // `= M.t`, `= F(X).t`: another type.
+                    let path = self.is_capital(n) && matches!(self.text(n + 1), "." | "(");
+                    if self.constructor_name(n).is_some() && !path && n < hi {
                         variant = true;
                         c = self.constructor(n, hi);
                         continue;
                     }
                 }
-                "|" if variant && self.is_capital(c + 1) && c + 1 < hi => {
+                "|" if variant && self.constructor_name(c + 1).is_some() && c + 1 < hi => {
                     c = self.constructor(c + 1, hi);
                     continue;
                 }
                 _ => {}
             }
             c = self.past(c);
+        }
+    }
+
+    /// The name of the constructor at `c`: a capitalized one, `true`,
+    /// `false`, `[]`, `()` or `(::)`, which is named without parentheses.
+    fn constructor_name(&self, c: usize) -> Option<String> {
+        let text = self.text(c);
+        if self.is_capital(c) || matches!(text, "true" | "false") {
+            return Some(text.to_string());
+        }
+        let close = self.t.closes.get(c).copied().flatten()?;
+        let inner: String = (c + 1..close.min(c + 4)).map(|k| self.text(k)).collect();
+        match (text, inner.as_str()) {
+            ("(", "") => Some("()".to_string()),
+            ("(", "::") => Some(inner),
+            ("[", "") => Some("[]".to_string()),
+            _ => None,
         }
     }
 
@@ -467,13 +519,9 @@ impl Scanner<'_> {
                 matches!(s.text(k), "|" | "constraint") || (s.attribute(k) && s.text(k + 2) == "@")
             })
             .unwrap_or(hi);
-        self.push(
-            self.text(c).to_string(),
-            SymbolKind::Constant,
-            "constructor",
-            c,
-            end - 1,
-        );
+        if let Some(name) = self.constructor_name(c) {
+            self.push(name, SymbolKind::Constant, "constructor", c, end - 1);
+        }
         self.inline_record(c, end);
         end
     }
@@ -503,6 +551,13 @@ impl Scanner<'_> {
                 }
                 c = self.past(c);
             }
+            // An attribute after the `;` belongs to the field before it.
+            let mut last = c - 1;
+            let next = self.skip(c + 1, &[]).min(close);
+            if next > c + 1 {
+                last = next - 1;
+            }
+            let first = self.skip(first, &[]);
             let name = self.skip(first, &["mutable"]);
             if self.is_name(name) && self.text(self.skip(name + 1, &[])) == ":" && name < c {
                 self.push(
@@ -510,10 +565,10 @@ impl Scanner<'_> {
                     SymbolKind::Variable,
                     "field",
                     first,
-                    c - 1,
+                    last,
                 );
             }
-            c += 1;
+            c = next.max(c + 1);
         }
     }
 }

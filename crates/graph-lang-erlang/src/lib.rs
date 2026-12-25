@@ -432,6 +432,7 @@ impl Scanner<'_> {
                     match self.text(c) {
                         "begin" | "case" | "if" | "receive" | "try" => blocks += 1,
                         "fun" if self.fun_block(c) => blocks += 1,
+                        "maybe" if self.maybe_block(c) => blocks += 1,
                         "end" => blocks = blocks.saturating_sub(1),
                         _ => {}
                     }
@@ -446,6 +447,25 @@ impl Scanner<'_> {
             if last >= first && (next > last || self.text(next) == "=" || self.op(next, "::")) {
                 self.push(name, SymbolKind::Variable, "field", first, last);
             }
+        }
+    }
+
+    /// Whether the `maybe` at `c` opens a block: an expression follows. It is
+    /// a name before anything else, and before a `(` (`maybe(X)`).
+    fn maybe_block(&self, c: usize) -> bool {
+        const AFTER_A_VALUE: &[&str] = &[
+            "after", "and", "andalso", "band", "bor", "bsl", "bsr", "bxor", "div", "else", "end",
+            "of", "or", "orelse", "rem", "when", "xor",
+        ];
+        let next = c + 1;
+        match self.text(next) {
+            "{" | "[" | "#" | "'" => true,
+            "?" => !self.op(next, "?="),
+            "<" => self.op(next, "<<"),
+            word => self.toks.get(next).is_some_and(|t| match t.class {
+                TokenClass::Identifier | TokenClass::Keyword => !AFTER_A_VALUE.contains(&word),
+                class => class == TokenClass::Literal,
+            }),
         }
     }
 
