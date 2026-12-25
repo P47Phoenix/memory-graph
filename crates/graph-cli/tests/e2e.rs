@@ -4912,6 +4912,297 @@ fn ruby_lua_and_perl_symbols() {
     }
 }
 
+/// Issue #447: PHP, Groovy, Gradle and PowerShell symbols, found by
+/// `symbols`; `.phtml` files are language `php`, `.gvy` files `groovy`,
+/// `.ps1` / `.psm1` / `.psd1` files `powershell`, `.gradle` files keep
+/// `gradle` and `.gradle.kts` files stay `kotlin`; `--grain class` and
+/// `--grain method` roll a token up to its type and callable (members nest
+/// in their types, so no symbol has an owner hint); a file with a lexical
+/// error gets tokens only; a variable is found by its bare name.
+#[test]
+fn php_groovy_and_powershell_symbols() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("repo");
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for (from, to) in [
+        ("graph-lang-php/tests/fixtures/shapes.php", "lib/shapes.php"),
+        (
+            "graph-lang-groovy/tests/fixtures/Shapes.groovy",
+            "lib/Shapes.groovy",
+        ),
+        (
+            "graph-lang-groovy/tests/fixtures/build.gradle",
+            "build.gradle",
+        ),
+        (
+            "graph-lang-powershell/tests/fixtures/Shapes.psm1",
+            "lib/Shapes.psm1",
+        ),
+    ] {
+        std::fs::copy(crates.join(from), root.join(to)).unwrap();
+    }
+    let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+    // A template: only the code inside the tags is PHP.
+    write(
+        "lib/page.phtml",
+        "<ul class=\"function\">\n<?php function page_title() { return 'x'; } ?>\n<li>class NotPhp { }</li>\n<?= page_title() ?>\n</ul>\n",
+    );
+    write("lib/Legacy.gvy", "class Legacy {\n    int legacyCount\n}\n");
+    write("build.gradle.kts", "val ktsVersion = \"1.0\"\n");
+    write(
+        "lib/run.ps1",
+        "function Invoke-Run {\n    $wtotal = 1\n    \"text $wtotal\"\n}\n",
+    );
+    write(
+        "lib/Manifest.psd1",
+        "@{\n    ModuleVersion = '1.0'\n    RootModule = 'Shapes.psm1'\n}\n",
+    );
+    // Sigiled names, found by their bare name.
+    write(
+        "lib/sigils.php",
+        "<?php\n$wname = $$wdyn + $this->wprop + self::$wstatic;\necho \"$wname\";\n",
+    );
+    write(
+        "lib/sigils.groovy",
+        "def wplain = 1\nprintln \"$wplain ${wplain}\"\n",
+    );
+    // Unterminated string / here-string: tokens only.
+    write(
+        "lib/broken.php",
+        "<?php\nclass BrokenPhp {\n    public $s = \"open;\n}\n",
+    );
+    write(
+        "lib/broken.groovy",
+        "class BrokenGroovy {\n    def s = \"\"\"open\n}\n",
+    );
+    write(
+        "lib/broken.ps1",
+        "function BrokenPs {\n    $text = @\"\nnever closed\n",
+    );
+    let db = d.path().join("g").to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        root.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    // (name, kind, lang_kind, language, owner)
+    let rows = |args: &[&str]| -> Vec<[String; 5]> {
+        let mut a = vec!["--db", &db, "symbols", "--json", "--no-token-fallback"];
+        a.extend_from_slice(args);
+        let (ok, out, err) = run(&a);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                [
+                    s("name"),
+                    s("kind"),
+                    s("lang_kind"),
+                    s("language"),
+                    s("owner"),
+                ]
+            })
+            .collect()
+    };
+    let has = |name: &str, kind: &str, lk: &str, lang: &str| {
+        let hits = rows(&[name, "--language", lang]);
+        assert!(
+            hits.iter()
+                .any(|r| r[0] == name && r[1] == kind && r[2] == lk && r[4].is_empty()),
+            "{name}/{kind}/{lk}/{lang} not in {hits:?}"
+        );
+    };
+    for (name, kind, lk) in [
+        ("App\\Shapes", "module", "namespace"),
+        ("Shape", "type", "class"),
+        ("HasArea", "type", "interface"),
+        ("Describes", "type", "trait"),
+        ("Color", "type", "enum"),
+        ("Green", "constant", "case"),
+        ("make", "function", "function"),
+        ("page_title", "function", "function"),
+        ("fromHex", "method", "method"),
+        ("__construct", "method", "constructor"),
+        ("radius", "variable", "property"),
+        ("legacy", "variable", "property"),
+        ("SIDES", "constant", "const"),
+        ("SHAPES_LOADED", "constant", "define"),
+    ] {
+        has(name, kind, lk, "php");
+    }
+    for (name, kind, lk) in [
+        ("shapes.core", "module", "package"),
+        ("Shape", "type", "class"),
+        ("Drawable", "type", "interface"),
+        ("Named", "type", "trait"),
+        ("Color", "type", "enum"),
+        ("Tagged", "type", "annotation"),
+        ("Legacy", "type", "class"),
+        ("describe", "method", "method"),
+        ("Circle", "method", "constructor"),
+        ("helper", "function", "method"),
+        ("tags", "variable", "field"),
+        ("radius", "variable", "property"),
+        ("legacyCount", "variable", "property"),
+        ("PI", "constant", "constant"),
+        ("GREEN", "constant", "enum_constant"),
+        ("counter", "variable", "variable"),
+    ] {
+        has(name, kind, lk, "groovy");
+    }
+    for (name, kind, lk) in [
+        ("hello", "function", "task"),
+        ("copyDocs", "function", "task"),
+        ("zipDocs", "function", "task"),
+        ("integrationTest", "function", "task"),
+        ("printName", "function", "task"),
+        ("versionOf", "function", "method"),
+        ("Greeting", "type", "class"),
+        ("greet", "method", "method"),
+        ("libVersion", "variable", "variable"),
+    ] {
+        has(name, kind, lk, "gradle");
+    }
+    // `tasks.named('test')` configures a task and defines none.
+    assert!(rows(&["test", "--language", "gradle"]).is_empty());
+    for (name, kind, lk) in [
+        ("Color", "type", "enum"),
+        ("Green", "constant", "enum_member"),
+        ("Shape", "type", "class"),
+        ("Shape", "method", "constructor"),
+        ("Parse", "method", "method"),
+        ("Radius", "variable", "property"),
+        ("Get-Area", "function", "function"),
+        ("Reset-Shapes", "function", "function"),
+        ("Select-Round", "function", "filter"),
+        ("Invoke-Batch", "function", "workflow"),
+        ("WebServer", "function", "configuration"),
+        ("Invoke-Run", "function", "function"),
+    ] {
+        has(name, kind, lk, "powershell");
+    }
+    // Text outside the PHP tags, a manifest's keys and a string's text
+    // declare nothing.
+    for name in ["NotPhp", "not_php", "ModuleVersion", "Nope", "Nope2"] {
+        assert!(rows(&[name]).is_empty(), "{name}");
+    }
+    // The `.kts` build script is still Kotlin.
+    let hits = rows(&["ktsVersion"]);
+    assert!(hits.len() == 1 && hits[0][3] == "kotlin", "{hits:?}");
+    let grain = |token: &str, grain: &str, lang: &str| -> Vec<(String, String)> {
+        let (ok, out, err) = run(&[
+            "--db",
+            &db,
+            "search",
+            token,
+            "--grain",
+            grain,
+            "--language",
+            lang,
+            "--json",
+        ]);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                (s("symbol"), s("lang_kind"))
+            })
+            .collect()
+    };
+    // PHP: `M_PI` in `Circle::area`; Groovy: `pattern` in
+    // `Shape.describe`; Gradle: `greet`'s `message`; PowerShell: `-split`
+    // in `[Shape]::Parse`.
+    for (token, lang, class, class_kind, method) in [
+        ("M_PI", "php", "Circle", "class", "area"),
+        ("pattern", "groovy", "Shape", "class", "describe"),
+        ("split", "powershell", "Shape", "class", "Parse"),
+    ] {
+        let r = grain(token, "class", lang);
+        assert!(
+            r.len() == 1 && r[0].0.ends_with(class) && r[0].1 == class_kind,
+            "{token}: {r:?}"
+        );
+        let r = grain(token, "method", lang);
+        assert!(r.len() == 1 && r[0].0.ends_with(method), "{token}: {r:?}");
+    }
+    let r = grain("useJUnitPlatform", "method", "gradle");
+    assert!(
+        r.iter()
+            .any(|x| x.0.ends_with("integrationTest") && x.1 == "task"),
+        "{r:?}"
+    );
+    // The broken files have tokens but no symbols.
+    for f in ["lib/broken.php", "lib/broken.groovy", "lib/broken.ps1"] {
+        assert!(rows(&["*", "--file", f]).is_empty(), "{f}");
+    }
+    for (name, file) in [
+        ("BrokenPhp", "broken.php"),
+        ("BrokenGroovy", "broken.groovy"),
+        ("BrokenPs", "broken.ps1"),
+    ] {
+        let (ok, out, _) = run(&["--db", &db, "search", name, "--json"]);
+        assert!(ok && out.contains(file), "{name}: {out}");
+    }
+    // A bare name finds its sigiled uses (`$x`, `$$x`, `->x`, `::$x`); a
+    // name inside a string is part of the literal.
+    for (name, hits, file) in [
+        ("wname", 1, "sigils.php"),
+        ("wdyn", 1, "sigils.php"),
+        ("wprop", 1, "sigils.php"),
+        ("wstatic", 1, "sigils.php"),
+        ("wplain", 1, "sigils.groovy"),
+        ("wtotal", 1, "run.ps1"),
+    ] {
+        let (ok, out, err) = run(&["--db", &db, "search", name, "--json"]);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        let r = v["results"].as_array().unwrap();
+        assert_eq!(r.len(), hits, "{name}: {out}");
+        assert!(out.contains(file), "{name}: {out}");
+    }
+    let (ok, out, _) = run(&["--db", &db, "describe", "--json"]);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let langs = &v["repos"][0]["languages"];
+    assert_eq!(langs["php"]["files"], 4, "{langs}");
+    assert_eq!(langs["groovy"]["files"], 4, "{langs}");
+    assert_eq!(langs["gradle"]["files"], 1, "{langs}");
+    assert_eq!(langs["powershell"]["files"], 4, "{langs}");
+    assert_eq!(langs["kotlin"]["files"], 1, "{langs}");
+    for old in ["phtml", "gvy", "ps1", "psm1", "psd1"] {
+        assert!(langs.get(old).is_none(), "{old}: {langs}");
+    }
+    // `describe` lists a closed set of symbol kinds for these languages.
+    for (lang, set) in [
+        ("php", graph_lang_php::LANG_KINDS),
+        ("groovy", graph_lang_groovy::LANG_KINDS),
+        ("gradle", graph_lang_groovy::LANG_KINDS),
+        ("powershell", graph_lang_powershell::LANG_KINDS),
+    ] {
+        let kinds = langs[lang]["symbol_kinds"].as_object().unwrap();
+        assert!(!kinds.is_empty());
+        for k in kinds.keys() {
+            let lk = k.split_once('/').map_or(k.as_str(), |(_, l)| l);
+            assert!(set.contains(&lk), "{lang}: {k}");
+        }
+    }
+}
+
 /// Issue #426: `symbols` with an exact name also lists identifier tokens of
 /// languages without symbols, under their own heading (`token_matches` in
 /// --json), never as symbols; wildcards, `--kind`, `--offset` and

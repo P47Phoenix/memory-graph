@@ -48,7 +48,7 @@ MARKER = "wildcard-ok:"
 ADDRESS = re.compile(
     r"0\.0\.0\.0"
     r"|\[?(?:0{1,4}:){7}0{1,4}\]?"  # 0:0:0:0:0:0:0:0
-    r"|\[(?:0{0,4}:){1,7}0{0,4}\]"  # [::], [::0], [0::0]
+    r"|\[(?:0{0,4}:){2,7}0{0,4}\]"  # [::], [::0], [0::0]; not [:] (Groovy's empty map)
     r"|Ipv[46]Addr::UNSPECIFIED"
     r"|\[0, ?0, ?0, ?0\]"
     r"|\[0u8; ?4\]"
@@ -155,7 +155,7 @@ def self_test():
         for lit in ['"0.0.0.0:0"', '"[::]:0"', "Ipv4Addr::UNSPECIFIED", "Ipv6Addr::UNSPECIFIED",
                     "[0, 0, 0, 0]", "[0u8; 4]", "[0u8;4]",
                     '"0:0:0:0:0:0:0:0"', '"[0:0:0:0:0:0:0:0]:1"', '"[::0]:1"', '"[0::0]:1"',
-                    '"[0000::]:1"', "Ipv4Addr::new(0, 0, 0, 0)",
+                    '"[0000::]:1"', '"[0:0::]:1"', "Ipv4Addr::new(0, 0, 0, 0)",
                     "Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)", "Ipv6Addr::new(0,0,0,0,0,0,0,0)",
                     "Ipv4Addr::from(0u32)", "Ipv6Addr::from(0u128)",
                     "Ipv4Addr::new(192, 168, 1, 2)", "Ipv4Addr::new(10, 0, 0, 1)",
@@ -170,7 +170,8 @@ def self_test():
               "let a = v[0]; let b = &s[..]; let z = [0u8; 16]; let m = [0, 0, 0];\n"
               "Ipv4Addr::new(127, 0, 0, 1); Ipv4Addr::new(172, 32, 0, 1); Ipv4Addr::new(100, 1, 1, 1);\n"
               "Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1); Ipv4Addr::from(0x7f000001u32);\n"
-              'bind("[::1]:0"); let f = "[fe8:1]"; let x = "[fb00::1]"; matches!(t, [0, 0]);\n')
+              'bind("[::1]:0"); let f = "[fe8:1]"; let x = "[fb00::1]"; matches!(t, [0, 0]);\n'
+              'let groovy = "def m = [:]"; let map = "[:]";\n')
         assert check(d, {}) == [], check(d, {})
         # ...a marker needs a reason...
         for bare in ["// wildcard-ok:", "// wildcard-ok:   "]:

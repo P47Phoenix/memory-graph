@@ -112,7 +112,9 @@ EXT_LANG = {
     ".html": "HTML", ".htm": "HTML", ".cshtml": "Razor", ".razor": "Razor", ".aspx": "ASP.NET",
     ".rpgle": "RPG", ".sqlrpgle": "RPG", ".rpg": "RPG", ".pl": "Perl", ".pm": "Perl",
     ".swift": "Swift", ".dart": "Dart", ".rb": "Ruby", ".rake": "Ruby",
-    ".gemspec": "Ruby", ".ru": "Ruby", ".lua": "Lua",
+    ".gemspec": "Ruby", ".ru": "Ruby", ".lua": "Lua", ".php": "PHP", ".phtml": "PHP",
+    ".groovy": "Groovy", ".gvy": "Groovy", ".gradle": "Gradle",
+    ".ps1": "PowerShell", ".psm1": "PowerShell", ".psd1": "PowerShell",
 }
 
 def entry(t):

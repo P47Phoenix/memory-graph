@@ -101,6 +101,14 @@ pub fn shipped_extractors() -> Vec<Box<dyn graph_core::Extractor>> {
     v.push(Box::new(graph_lang_lua::LuaExtractor));
     #[cfg(feature = "lang-perl")]
     v.push(Box::new(graph_lang_perl::PerlExtractor));
+    #[cfg(feature = "lang-php")]
+    v.push(Box::new(graph_lang_php::PhpExtractor));
+    #[cfg(feature = "lang-groovy")]
+    v.push(Box::new(graph_lang_groovy::GroovyExtractor));
+    #[cfg(feature = "lang-groovy")]
+    v.push(Box::new(graph_lang_groovy::GradleExtractor));
+    #[cfg(feature = "lang-powershell")]
+    v.push(Box::new(graph_lang_powershell::PowerShellExtractor));
     #[cfg(feature = "lang-c")]
     v.push(Box::new(graph_lang_c::CExtractor));
     #[cfg(feature = "lang-c")]

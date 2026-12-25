@@ -56,6 +56,11 @@ fn bumped_extractor_versions_are_pinned() {
         ("ruby", "ruby-scan-1+tok"),
         ("lua", "lua-scan-1+tok"),
         ("perl", "perl-scan-1+tok"),
+        // #447: PHP, Groovy / Gradle and PowerShell symbols.
+        ("php", "php-scan-1+tok"),
+        ("groovy", "groovy-scan-1+tok"),
+        ("gradle", "gradle-scan-1+tok"),
+        ("powershell", "powershell-scan-1+tok"),
         // `+deep1` (#245): Rust nested too deep for `syn` is tokens only.
         ("rust", "rust-syn-2+kw1+deep1+em1+sb1+tok"),
     ] {
