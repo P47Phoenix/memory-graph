@@ -363,9 +363,9 @@ impl Scanner<'_> {
         let mut i = 0;
         while i < self.lines.len() {
             let Line { pos, col, end } = self.lines[i];
-            // `else` and the like continue the block at their column.
+            // `else` continues the `when` at its column.
             let word = self.text(pos, self.toks.len());
-            let branch = matches!(word, "elif" | "else" | "of" | "except" | "finally");
+            let branch = matches!(word, "elif" | "else");
             while blocks
                 .last()
                 .is_some_and(|b| b.col > col || (b.col == col && !branch))
@@ -404,15 +404,8 @@ impl Scanner<'_> {
                         self.section(&word, i + 1, self.lines[i].end, local);
                         return true;
                     }
-                    // `type(x)`, `let (a, b) = f()`.
-                    if self.text(p + 1, end) == "(" {
-                        return false;
-                    }
                     // `let a = 1; let b = 2`.
-                    let stop = match word.as_str() {
-                        "type" => None,
-                        _ => self.find(p + 1, line_end, &[";"]),
-                    };
+                    let stop = self.find(p + 1, line_end, &[";"]);
                     self.entry(&word, p + 1, stop.unwrap_or(end), local);
                     match stop {
                         Some(s) if s + 1 < line_end => p = s + 1,
@@ -622,12 +615,7 @@ impl Scanner<'_> {
                     // Its type runs through the lines nested in it, but a
                     // `case` field heads a block of its own.
                     let own = self.line_from(k + 1);
-                    let end = if p == start {
-                        self.line_pos(self.lines[own - 1].end)
-                    } else {
-                        self.line_pos(own)
-                    };
-                    let end = end.min(hi);
+                    let end = self.line_pos(self.lines[own - 1].end).min(hi);
                     let end = match self.find(k, end, &["of"]) {
                         Some(of) if p > start => of,
                         _ => end,
@@ -670,8 +658,7 @@ impl Scanner<'_> {
                 while self.line_pos(j) < c {
                     j += 1;
                 }
-                if c > p && self.line_pos(j) == c && self.toks[c - 1].class != TokenClass::Operator
-                {
+                if c > p && self.line_pos(j) == c && !self.operator(c - 1) {
                     break;
                 }
                 c = self.skip(c, hi);
@@ -687,6 +674,16 @@ impl Scanner<'_> {
                 c.max(p + 1)
             };
         }
+    }
+
+    /// Whether the token at `c` is an operator, symbol or word.
+    fn operator(&self, c: usize) -> bool {
+        let t = self.toks[c];
+        t.class == TokenClass::Operator
+            || matches!(
+                t.text.as_str(),
+                "and" | "or" | "xor" | "not" | "shl" | "shr" | "div" | "mod"
+            )
     }
 
     /// The routines a concept requires, on lines of its body `[lo, hi)`.

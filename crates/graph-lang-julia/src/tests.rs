@@ -422,11 +422,8 @@ fn lexical_forms() {
     assert_eq!(texts("a // b /* c"), ["a", "/", "/", "b", "/", "*", "c"]);
     // Reserved words, but not names, symbols and macros.
     assert_eq!(
-        of_class(
-            "x.end :end @if (:for) a[1:end] b...end A::if :a c[x:end] c[f(x):end] y.z:end",
-            TokenClass::Keyword
-        ),
-        ["end", "end", "if", "end", "end", "end"]
+        of_class("x.end :end @if (:for) a[1:end] b...end A::if :a c[x:end] c[f(x):end] y.z:end end:end true!=x end!", TokenClass::Keyword),
+        ["end", "end", "if", "end", "end", "end", "end", "end", "true"]
     );
 }
 
@@ -520,6 +517,8 @@ fn blocks_and_the_words_that_are_none() {
         "x = :end",
         "x = (:if, :for, :function)",
         "x.end = a.function",
+        "end!(x); if!(x); x = begin!",
+        "x = !y; if !y end",
         "x == :begin && :end",
         "quote if $x end end",
         ":(if x end)",
@@ -576,6 +575,11 @@ fn unbalanced_brackets_and_blocks() {
         ("end\nend\n)\n]\na(x) = 1", "f:a/function"),
         ("x = (1\na(x) = 1\nstruct B end", "f:a/function B/struct"),
         ("module A\nb(x) = 1", "A/module f:b/function"),
+        (
+            "module A\n)\nb(x) = 1\nend\nstruct C end",
+            "A/module f:b/function C/struct",
+        ),
+        ("module A\ntype\nB\nb(x) = 1\nend", "A/module f:b/function"),
         ("struct A\n  a::Int", "A/struct"),
         ("a = [x for (y in z]\nb(x) = 1", "f:b/function"),
         ("const a = (1\nconst b = 2", "a/const b/const"),
@@ -620,6 +624,8 @@ fn unbalanced_brackets_and_blocks() {
     ] {
         assert_eq!(list(src), want, "{src}");
     }
+    let s = syms("module A\n)\ntype\nB\nend\nx");
+    assert_eq!(s[0].3, "module A\n)\ntype\nB\nend");
 }
 
 #[test]
@@ -634,11 +640,13 @@ fn functions() {
         // Short forms.
         ("f(x) = x\nf(x)::Int = x\nf(x) where T = x\nf(x::T)::T where {T} = x\nf(x) where T<:A where S>:B = x", "f:f/function f:f/function f:f/function f:f/function f:f/function"),
         ("M.f(x) = 1\nBase.:+(a, b) = 1\nBase.:(==)(a, b) = 1\n+(a, b) = 1\n√(x) = 1\n(∘)(f, g) = 1\nBase.:∈(a) = 1\n-(a) = 1; !(a) = 1\n(:)(a, b) = 1\nf!(x) = 1\nFoo{T}(x) where T = 1\n.+(a, b) = 1", "f:f/function f:+/function f:==/function f:+/function f:√/function f:∘/function f:∈/function f:-/function f:!/function f::/function f:f!/function f:Foo/function f:.+/function"),
+        // `!` anywhere in a name, also after a reserved word.
+        ("f!_g(x) = 1\nfunction export!(x) end\nconst end! = 1\nf!!(x) = x!=1\nbegin! = 1\ng(x) = 1", "f:f!_g/function f:export!/function end!/const f:f!!/function f:g/function"),
         ("∇f(x) = 1\nf′(x) = 1\n∑ᵢ(x) = 1\n😀(x) = 1\nα₂!(x) = 1", "f:∇f/function f:f′/function f:∑ᵢ/function f:😀/function f:α₂!/function"),
         ("f() = 1; g() = 2\nbegin h() = 3 end", "f:f/function f:g/function f:h/function"),
         // None of these.
-        ("f(x) == y\nf(x) => y\nf(x) += 1\nf(x) .= 1\nf(x) ≤ 1\nf(x).a = 1\nf(x)[1] = 1\nf(x), b = 1\nf (x) = 1\nx = f(y)\na[f(x)] = 1\nf(x)::T\nf(x) where T\nf.(x) = 1\n:(f(x)) = 1\n$f(x) = 1\n-x(y) = 1\n(x, y) = 1\n(a)(b) = 1\nf(x) <= 1\nf(x) != 1\nf(x) |> g(y) = 1\nx + f(y) = 1", ""),
-        ("f(x)::T,\nf(x)::T,\ng(x) = 1", "f:g/function"),
+        ("f(x) == y\nf(x) => y\nf(x) += 1\nf(x) .= 1\nf(x) ≤ 1\nf(x).a = 1\nf(x)[1] = 1\nf(x), b = 1\nf (x) = 1\nx = f(y)\na[f(x)] = 1\nf(x)::T\nf(x) where T\nf.(x) = 1\n:(f(x)) = 1\n$f(x) = 1\n-x(y) = 1\n(x, y) = 1\n(a)(b) = 1\nf(x) <= 1\nf(x) != 1\nf(x)::T <= 3\nf(x)::T += 3\nf(x)::T == 3\nf(x) |> g(y) = 1\nx + f(y) = 1", ""),
+        ("f(x)::T,\nf(x)::T,\ng(x) = 1\nh(x)::T = 1", "f:g/function f:h/function"),
         ("f(x)\n= 1\ng(x) = 1", "f:g/function"),
         // Local ones.
         ("function f(x)\n  g(y) = 1\n  function h(z) end\n  const c = 1\n  struct S end\nend", "f:f/function"),
@@ -646,6 +654,7 @@ fn functions() {
         ("x = let\n  g(y) = 1\nend\nfoo(x) do y\n  g(y) = 1\nend\nquote\n  g(y) = 1\nend\nx = function (a)\n  g(y) = 1\nend", ""),
         // Macros.
         ("macro m(x) end\nmacro m_str(s, f=\"\")\n  s end\n@inline f(x) = 1\nBase.@pure @noinline function g(x) end\n@m(1) h(x) = 1\n@foo(x)\n@foo f(x)\n@foo\ni(x) = 1", "f:m/macro f:m_str/macro f:f/function f:g/function f:h/function f:i/function"),
+        ("@. f(x) = x^2\n@. x = f(y)\n\"doc\" g(x) = 1\n\"\"\"doc\"\"\" @inline function h(x) end\n\"doc\" const c = 1\n\"doc\" x\n\"a\" * f(x)", "f:f/function f:g/function f:h/function c/const"),
         ("@doc \"a\" f(x) = 1\n@doc raw\"\"\"b\n\"\"\"\nfunction g end\n@memoize Dict function h(x) end\n@foo bar struct S end", "f:f/function f:g/function f:h/function S/struct"),
     ] {
         assert_eq!(list(src), want, "{src}");
@@ -675,6 +684,9 @@ fn expressions_end() {
         ("f(x) = (:+,\n  1)", "1)"),
         ("f(x) = :a", ":a"),
         ("f(x) = x...", "x..."),
+        ("f(x) = x.in", "x.in"),
+        ("f(x) = x.where", "x.where"),
+        ("f(x) = :in", ":in"),
         ("f(x) = f!", "f!"),
         ("f(x) = x'", "x'"),
         ("f(x) = ∇", "∇"),
@@ -726,10 +738,11 @@ fn types_and_constants() {
         ("struct A end\nstruct A{T} <: B{T} end\nmutable struct C\n a\n b::Int; c\n d::T = 1\n const e::Int\nend", "A/struct A/struct C/struct a/field b/field c/field d/field e/field"),
         ("struct A <:\n   B\n  a\nend", "A/struct a/field"),
         ("struct A{T,\n  S}\n  @atomic a::T\n  # c\n  \"\"\"doc\"\"\"\n  b::S\n  A() = new()\n  function A(x)\n    y::Int = 1\n  end\n  A(x, y) where T = new()\n  c::Vector{\n Int}\nend", "A/struct a/field b/field m:A/function m:A/function m:A/function c/field"),
+        ("struct A a end\nstruct B{T} <: M.C{T} b::T; c end\nstruct D <: E d::Int end\nstruct F{T} f(x) = 1 end", "A/struct a/field B/struct b/field c/field D/struct d/field F/struct m:f/function"),
         ("struct A; a; b::Int; end\n@kwdef struct B\n  a = 1\n  b = f(1,\n   2)\nend", "A/struct a/field b/field B/struct a/field b/field"),
         ("abstract type A end\nabstract type M{T} <: N end\nprimitive type P <: Q 8 end", "A/abstract_type M/abstract_type P/primitive_type"),
         // Before Julia 0.6.
-        ("type A\n  a::Int\nend\nimmutable B a end\nabstract C\nf(x) = 1", "A/struct a/field B/struct f:f/function"),
+        ("type A\n  a::Int\nend\nimmutable B a end\nabstract C\nf(x) = 1", "A/struct a/field B/struct a/field f:f/function"),
         ("@enum A b c\n@enum A::Int8 b=1 c=-2 d = f(x, 1) e\n@enum A begin\n  b\n  c = 0x1 # d\n  d; e\nend\n@enum(A, b, c = 2)\nf(x) = 1", "A/enum b/enum_value c/enum_value A/enum b/enum_value c/enum_value d/enum_value e/enum_value A/enum b/enum_value c/enum_value d/enum_value e/enum_value A/enum b/enum_value c/enum_value f:f/function"),
         // Constants.
         ("const a = 1; const b = 2\nconst c::Int = 3\nconst d, e = 1, 2\nglobal const g = 1\nconst global h = 1\n@m const i = 1", "a/const b/const c/const d/const e/const g/const h/const i/const"),
@@ -739,6 +752,15 @@ fn types_and_constants() {
     ] {
         assert_eq!(list(src), want, "{src}");
     }
+    assert_eq!(
+        list("@enum(E, a=1,b=2)\nif x; f(x) = 1 else g(x) = 2 end\nh(x) = 1"),
+        "E/enum a/enum_value b/enum_value f:f/function f:g/function f:h/function"
+    );
+    assert_eq!(find(&syms("@enum(E, a=1,b=2)"), "a").3, "a=1");
+    assert_eq!(
+        find(&syms("if x; f(x) = 1 else g(x) = 2 end"), "f").3,
+        "f(x) = 1"
+    );
     let s = syms("struct A\n  a::Int # c\n  b\nend\n@enum E x = -1 y=1<<2 z");
     assert_eq!(find(&s, "a").3, "a::Int");
     assert_eq!(find(&s, "b").3, "b");

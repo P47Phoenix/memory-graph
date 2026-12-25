@@ -830,6 +830,34 @@ const PIECES: &[&str] = &[
     "é",
 ];
 
+/// Shapes that decide where a declaration ends or whose level it is.
+#[test]
+fn ends_and_levels() {
+    // Code after a multi-line string goes on on the string's line.
+    let s = syms("const\n    a = \"\"\"x\n\"\"\" & z\n    b = 2\n");
+    assert_eq!(names(&s), ["a", "b"]);
+    assert_eq!(s[0].3, "a = \"\"\"x\n\"\"\" & z");
+    let s = syms("type E = enum\n  a = 1 or\n    2\n  b = 1 +\n    2\n  c\n");
+    assert_eq!(names(&s), ["E", "a", "b", "c"]);
+    assert_eq!(s[2].3, "b = 1 +\n    2");
+    assert_eq!(s[1].3, "a = 1 or\n    2");
+    for (src, want) in [
+        (
+            "type A = object\n  a: int\n  case k: K\n    of x: b: int\n    of y:\n      c: int\n    else: d: int\n  e: int",
+            "A/object a/field k/field b/field c/field d/field e/field",
+        ),
+        ("type A = int; const b = 1; type C = enum d, e", "A/type b/const C/enum d/enum_value e/enum_value"),
+        ("let (a, b) = f()\nlet c = type(x)\ntype(x).f()\nvar (d, e) = (1, 2)", "c/let"),
+        ("case x\nof 1:\n  let a = 1\nelse:\n  let b = 1\nlet c = 1", "c/let"),
+        ("try:\n  let a = 1\nexcept E:\n  let b = 1\nfinally:\n  let d = 1\nlet c = 1", "c/let"),
+        ("when x:\n  let a = 1\nelif y:\n  let b = 1\nelse:\n  let c = 1\nif x:\n  let d = 1\nelse:\n  let e = 1", "a/let b/let c/let"),
+        ("\u{feff}#? stdtmpl | standard\n#proc f() =\nlet a = 1", ""),
+        ("# not stdtmpl\nlet a = 1", "a/let"),
+    ] {
+        assert_eq!(list(src), want, "{src}");
+    }
+}
+
 /// Extracts `src` on its own thread and returns how long it took, failing
 /// after 20 s: a quadratic regression (minutes on 1 MB in a debug build)
 /// then fails in seconds instead of hanging the run.

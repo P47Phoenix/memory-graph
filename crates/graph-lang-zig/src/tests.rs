@@ -815,6 +815,45 @@ const PIECES: &[&str] = &[
     "é",
 ];
 
+/// Containers that are not what a constant or function stands for, and
+/// braces that are not the body.
+#[test]
+fn containers_and_bodies_apart() {
+    for (src, want) in [
+        (
+            "const P = if (a) *struct { x: u8 } else void;",
+            "P/const x/field",
+        ),
+        (
+            "const n = if (a) @sizeOf(if (b) struct { x: u8 } else u8) else 0;",
+            "n/const x/field",
+        ),
+        (
+            "fn F() type { var t: struct { a: u8 } = undefined; return struct { b: u8 }; }",
+            "f:F/function a/field F/struct b/field",
+        ),
+        (
+            "fn F() type { if (x) return u8; _ = opaque {}; return struct { b: u8 }; }",
+            "f:F/function F/struct b/field",
+        ),
+        (
+            "fn F() type { if (x) {} const A = struct { a: u8 }; return A; }",
+            "f:F/function A/struct a/field",
+        ),
+    ] {
+        assert_eq!(list(src), want, "{src}");
+    }
+    for src in [
+        "fn f(x: T) switch (T) { u8 => u8, else => T } { return x; }",
+        "fn f() blk: { break :blk u8; } { return 1; }",
+        "fn f() error{ A, B }!struct { a: u8 } { return 1; }",
+    ] {
+        let s = syms(&format!("{src}\nconst a = 1;"));
+        assert_eq!(s[0].3, src);
+        assert_eq!(s.last().unwrap().0, "a");
+    }
+}
+
 /// Extracts `src` on its own thread and returns how long it took, failing
 /// after 20 s: a quadratic regression (minutes on 1 MB in a debug build)
 /// then fails in seconds instead of hanging the run.

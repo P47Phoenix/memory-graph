@@ -2,9 +2,9 @@
 //!
 //! Tokens come from the shared tokenizer, except comments, strings,
 //! commands, characters and numbers, which [`lex`] finds first. Brackets and
-//! `... end` blocks are matched together in one pass, which also tells the
-//! `end` and `begin` of an index (`a[end]`) and the `for` and `if` of a
-//! comprehension from those that belong to a block. Declarations are found
+//! `... end` blocks are matched together in one pass, so the `end` of an
+//! index (`a[end]`) and the `for` of a comprehension do not disturb the
+//! blocks around them. Declarations are found
 //! at the top level of the file and of its modules:
 //!
 //! | Julia | `SymbolKind` | `lang_kind` |
@@ -142,18 +142,21 @@ impl Extractor for JuliaExtractor {
     }
 }
 
-/// Whether the word at `i` is a plain name for what stands before it: a
-/// field (`x.end`), a macro (`@if`) or a symbol (`:end`, but not the range
-/// `1:end`).
+/// Whether the word at `i` is a plain name for what stands next to it: a
+/// field (`x.end`), a macro (`@if`), a symbol (`:end`, but not the range
+/// `1:end`) or the start of a longer name (`export!`).
 fn is_escaped<'t>(
     i: usize,
     tok: impl Fn(usize) -> Option<&'t TokenDecl>,
     adjacent: impl Fn(usize, usize) -> bool,
 ) -> bool {
+    let text = |k: usize| tok(k).map_or("", |t| t.text.as_str());
+    if text(i + 1) == "!" && adjacent(i, i + 1) && !(text(i + 2) == "=" && adjacent(i + 1, i + 2)) {
+        return true;
+    }
     if i == 0 || !adjacent(i - 1, i) {
         return false;
     }
-    let text = |k: usize| tok(k).map_or("", |t| t.text.as_str());
     let before = i > 1 && adjacent(i - 2, i - 1);
     match text(i - 1) {
         "@" => true,
@@ -214,6 +217,7 @@ pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
         toks,
         closes: vec![None; n],
         keyword: vec![false; n],
+        body: 0,
         no_assign: 0,
         out: Vec::new(),
     };
@@ -227,8 +231,6 @@ struct Open {
     pos: usize,
     /// `(`, `[`, `{`, or `e` for a block closed by `end`.
     kind: u8,
-    /// Inside the brackets of an index, so `end` and `begin` are values.
-    index: bool,
 }
 
 /// What encloses a declaration: a module or the file, or a struct body.
@@ -244,9 +246,10 @@ struct Scanner<'a> {
     /// The closer of each bracket and block keyword that has one.
     closes: Vec<Option<usize>>,
     /// Whether a token is a reserved word used as one: not a name after `.`,
-    /// `:` or `@`, not the `end` of an index, not the `for` or `if` of a
-    /// comprehension.
+    /// `:` or `@`, not the `end` of an index.
     keyword: Vec<bool>,
+    /// Where the body of the last struct starts, for one on its header's line.
+    body: usize,
     /// Every `where` or return type that starts before it has no `=`: a scan
     /// for one failed there.
     no_assign: usize,
@@ -289,26 +292,24 @@ impl Scanner<'_> {
         match t.class {
             TokenClass::Literal => true,
             TokenClass::Identifier => {
-                (!self.keyword[c] || matches!(t.text.as_str(), "end" | "true" | "false"))
-                    && !(c > 0 && self.text(c - 1) == "@")
+                !self.keyword[c] || matches!(t.text.as_str(), "end" | "true" | "false")
             }
             _ => match t.text.as_str() {
-                ")" | "]" | "}" | "'" => true,
-                // `f!`, `x...`
-                "!" => c > 0 && self.adjacent(c - 1, c) && self.operand_name(c - 1),
-                "." => c > 0 && self.text(c - 1) == ".",
+                ")" | "]" | "}" => true,
+                // `f!`
+                "!" => c > 0 && self.adjacent(c - 1, c) && self.operand(c - 1),
                 _ => word_mark(t),
             },
         }
     }
 
-    fn operand_name(&self, c: usize) -> bool {
-        self.class(c) == Some(TokenClass::Identifier) || word_mark(self.toks[c])
-    }
-
     /// Matches brackets and blocks, and settles which words are keywords.
+    ///
     /// Only the top of the stack is looked at, except that a closing bracket
-    /// drops what is open above its opener, if there is one.
+    /// drops what is open above its opener, if there is one. So an `end`
+    /// that is a value (`a[end]`) closes nothing, and a `begin`, `for` or
+    /// `if` that opens no block (`a[begin]`, a comprehension) is dropped with
+    /// its brackets.
     fn blocks(&mut self) {
         let mut open: Vec<Open> = Vec::new();
         // Open brackets of each kind.
@@ -320,25 +321,11 @@ impl Scanner<'_> {
         };
         for c in 0..self.toks.len() {
             let t = self.toks[c];
-            let block = |pos: usize| Open {
-                pos,
-                kind: b'e',
-                index: false,
-            };
             match t.text.as_str() {
                 b @ ("(" | "[" | "{") => {
-                    let index = if b == "[" {
-                        c > 0 && self.adjacent(c - 1, c) && self.operand(c - 1)
-                    } else {
-                        open.last().is_some_and(|o| o.index)
-                    };
                     let kind = b.as_bytes()[0];
                     count[slot(kind)] += 1;
-                    open.push(Open {
-                        pos: c,
-                        kind,
-                        index,
-                    });
+                    open.push(Open { pos: c, kind });
                 }
                 b @ (")" | "]" | "}") => {
                     let kind = match b {
@@ -369,56 +356,37 @@ impl Scanner<'_> {
                     if escaped {
                         continue;
                     }
-                    let bracket = open.last().is_some_and(|o| o.kind != b'e');
-                    match w {
+                    let block = open.last().is_none_or(|o| o.kind == b'e');
+                    let opens = match w {
                         "end" => {
-                            if let Some(o) = open.last().filter(|o| o.kind == b'e') {
+                            if let Some(o) = open.last().filter(|_| block) {
                                 self.closes[o.pos] = Some(c);
                                 self.keyword[c] = true;
                                 open.pop();
                             }
+                            continue;
                         }
-                        "begin" => {
-                            let index = open.last().is_some_and(|o| o.index)
-                                && !matches!(
-                                    self.class(c + 1),
-                                    Some(TokenClass::Identifier | TokenClass::Literal)
-                                );
-                            if !index {
-                                self.keyword[c] = true;
-                                open.push(block(c));
-                            }
-                        }
-                        // After a value in brackets: a comprehension.
-                        "for" | "if" => {
-                            if !(bracket && self.operand(c - 1)) {
-                                self.keyword[c] = true;
-                                open.push(block(c));
-                            }
-                        }
-                        "function" | "macro" | "struct" | "module" | "baremodule" | "quote"
-                        | "let" | "while" | "try" | "do" => {
-                            self.keyword[c] = true;
-                            open.push(block(c));
-                        }
+                        "begin" | "for" | "if" | "function" | "macro" | "struct" | "module"
+                        | "baremodule" | "quote" | "let" | "while" | "try" | "do" => true,
                         "abstract" | "primitive" => {
-                            if self.text(c + 1) == "type"
+                            self.text(c + 1) == "type"
                                 && self.class(c + 2) == Some(TokenClass::Identifier)
-                            {
-                                self.keyword[c] = true;
-                                open.push(block(c));
-                            }
                         }
                         // Before Julia 0.6: `type T ... end`.
                         "type" | "immutable" => {
-                            let named = self.class(c + 1) == Some(TokenClass::Identifier)
-                                && !self.new_line(c + 1);
-                            if named && self.new_line(c) && !bracket {
-                                self.keyword[c] = true;
-                                open.push(block(c));
-                            }
+                            block
+                                && self.new_line(c)
+                                && self.class(c + 1) == Some(TokenClass::Identifier)
+                                && !self.new_line(c + 1)
                         }
-                        _ => self.keyword[c] = KEYWORDS.contains(&w),
+                        _ => {
+                            self.keyword[c] = KEYWORDS.contains(&w);
+                            false
+                        }
+                    };
+                    if opens {
+                        self.keyword[c] = true;
+                        open.push(Open { pos: c, kind: b'e' });
                     }
                 }
                 _ => {}
@@ -443,9 +411,8 @@ impl Scanner<'_> {
             while ctx.last().is_some_and(|&(hi, _)| c >= hi) {
                 ctx.pop();
             }
-            // A struct's header may go on on the next line (`<:`).
-            let header = ctx.last().is_some_and(|&(_, x)| x == Ctx::Struct);
-            let starts = (self.new_line(c) && !(header && self.goes_on(c - 1)))
+            let starts = self.new_line(c)
+                || c == self.body
                 || self.text(c - 1) == ";"
                 || matches!(self.word(c - 1), "begin" | "else" | "try" | "finally");
             c = if starts {
@@ -466,6 +433,17 @@ impl Scanner<'_> {
     /// to go on (always past `start`).
     fn statement(&mut self, start: usize, ctx: &mut Vec<(usize, Ctx)>) -> usize {
         let inside = ctx.last().map_or(Ctx::Module, |&(_, c)| c);
+        // A docstring on the line of its declaration.
+        if self.text(start).starts_with('"')
+            && self.class(start) == Some(TokenClass::Literal)
+            && start + 1 < self.toks.len()
+            && !self.new_line(start + 1)
+            && (self.name(start + 1).is_some()
+                || self.keyword[start + 1]
+                || self.text(start + 1) == "@")
+        {
+            return self.statement(start + 1, ctx);
+        }
         let Some((p, is_enum)) = self.macros(start) else {
             return self.skip(start);
         };
@@ -543,7 +521,6 @@ impl Scanner<'_> {
                 {
                     return Some(k);
                 }
-                "do" => return None,
                 _ => k = self.skip(k),
             }
         }
@@ -561,6 +538,11 @@ impl Scanner<'_> {
                 && self.adjacent(q + 1, q + 2)
             {
                 q += 2;
+            }
+            // The broadcast macro, `@. f(x) = ...`.
+            if self.text(q) == "@" && self.text(q + 1) == "." && self.adjacent(q, q + 1) {
+                p = q + 2;
+                continue;
             }
             if self.text(q) != "@"
                 || self.class(q + 1) != Some(TokenClass::Identifier)
@@ -619,10 +601,10 @@ impl Scanner<'_> {
         while self.adjacent(k - 1, k) {
             let t = self.toks[k];
             let joins = word_mark(t)
-                || (word_mark(self.toks[k - 1])
+                || ((word_mark(self.toks[k - 1]) || self.text(k - 1) == "!")
                     && matches!(t.class, TokenClass::Identifier | TokenClass::Literal)
                     && t.text.starts_with(ident_char))
-                || (t.text == "!" && !(self.adjacent(k, k + 1) && self.text(k + 1) == "="));
+                || t.text == "!";
             if !joins {
                 break;
             }
@@ -821,7 +803,11 @@ impl Scanner<'_> {
                 "\\" => !quoted,
                 _ => !t.text.is_ascii() && !word_mark(t) && !quoted,
             },
-            TokenClass::Identifier => matches!(t.text.as_str(), "where" | "in" | "isa"),
+            // Not the field `x.in`.
+            TokenClass::Identifier => {
+                matches!(t.text.as_str(), "where" | "in" | "isa")
+                    && !(c > 0 && self.adjacent(c - 1, c))
+            }
             _ => false,
         }
     }
@@ -888,10 +874,24 @@ impl Scanner<'_> {
         };
         let last = self.closes[p].unwrap_or(next - 1);
         self.push(name, SymbolKind::Type, "struct", start, last);
-        if let Some(end) = self.closes[p] {
-            ctx.push((end, Ctx::Struct));
+        let Some(end) = self.closes[p] else {
+            return next;
+        };
+        ctx.push((end, Ctx::Struct));
+        // The type parameters and the supertype `<: M.B{T}`.
+        let mut k = self.after_params(next);
+        if self.text(k) == "<" && self.text(k + 1) == ":" {
+            k += 2;
+            while let Some((_, next)) = self.name(k) {
+                k = self.after_params(next);
+                if self.text(k) != "." {
+                    break;
+                }
+                k += 1;
+            }
         }
-        next
+        self.body = k;
+        k
     }
 
     /// The field of a struct whose name is at `p`: `a`, `a::T`, `a::T = 1`.
