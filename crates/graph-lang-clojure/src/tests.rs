@@ -355,7 +355,7 @@ fn definitions() {
     assert_eq!(list("(definline a [x] x)(defstruct b :c :d)(defonce c 1)(defmacro d [])(defprotocol e)(definterface f)"), "f:a/definline b/defstruct c/defonce f:d/defmacro e/defprotocol f/definterface");
     assert_eq!(list("(reg/defevent :a/b [x] 1)(defevent ::c)(s/def ::d int?)(s/def :e.f/g int?)(s/def h/i int?)"), "f:b/definition c/definition d/spec g/spec i/def");
     assert_eq!(
-        list("(api/defendpoint :get \"/a/:id\" [id] 1)(defendpoint :post \"\" [a] 1)(defendpoint GET \"/b\" [] 1)(deferror e \"d\")(defaulted-to f)(defections g)"),
+        list("(api/defendpoint :get \"/a/:id\" [id] 1)(defendpoint :post \"a /b\" [a] 1)(defendpoint GET \"/b\" [] 1)(deferror e \"d\")(defaulted-to f)(defections g)"),
         "f:get /a/:id/definition f:post/definition f:GET/definition e/definition f/definition g/definition"
     );
     // Not definitions.

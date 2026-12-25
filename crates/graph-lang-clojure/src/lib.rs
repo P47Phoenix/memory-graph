@@ -31,7 +31,7 @@
 //! nothing. The
 //! rule for other heads finds what the macros of libraries define
 //! (`defroutes`, `defstate`, `rum/defc`, `defspec`, `defproject`). One named
-//! by a keyword and a string (`(defendpoint :get "/path" ...)`) is `get /path`.
+//! by a keyword and a path (`(defendpoint :get "/path" ...)`) is `get /path`.
 //!
 //! A name loses its namespace and the colons of a keyword (`::a/b` is `b`);
 //! the dispatch value of a `defmethod` is as written, at most 256
@@ -420,12 +420,13 @@ impl Scanner<'_> {
                 _ if KNOWN.iter().any(|k| k.0 == word) => {}
                 _ => {
                     // `(defendpoint :get "/path" ...)` is `get /path`.
-                    let mut name = name.to_string();
-                    if let Some(path) = self.r.form(n.end, hi).map(|p| self.text(&p)) {
-                        if let Some(p) = path.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
-                            name = format!("{name} {p}").trim_end().to_string();
-                        }
-                    }
+                    // Any other string is a docstring.
+                    let path = self.r.form(n.end, hi).map(|p| self.text(&p));
+                    let path = path.filter(|p| p.starts_with("\"/"));
+                    let name = match path {
+                        Some(p) => format!("{name} {}", p.trim_matches('"')),
+                        None => name.to_string(),
+                    };
                     self.other(name, &n, first, last, hi);
                 }
             }
