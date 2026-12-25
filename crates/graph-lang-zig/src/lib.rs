@@ -7,7 +7,7 @@
 //!
 //! | Zig | `SymbolKind` | `lang_kind` |
 //! |---|---|---|
-//! | `const T = struct { ... }` (also `enum`, `union`, `opaque`, with `packed` / `extern`) | Type | `struct`, `enum`, `union`, `opaque` |
+//! | `const T = struct { ... }` (also `enum`, `union`, `opaque`, with `packed` / `bitpack` / `extern`) | Type | `struct`, `enum`, `union`, `opaque` |
 //! | `const E = error { A, B }`, `const E = A \|\| B` | Type | `error_set` |
 //! | the container a function returning `type` returns | Type, named as the function and nested in it | as above |
 //! | `fn` in a container | Method | `function` |
@@ -77,8 +77,8 @@ pub const LANG_KINDS: &[&str] = &[
     "test",
 ];
 
-/// Zig's reserved words, with `async` and `await` (reserved until 0.15) and
-/// `usingnamespace`.
+/// Zig's reserved words, with `usingnamespace` (until 0.14). `async` and
+/// `await` (until 0.15) and `bitpack` (new) are names in other versions.
 const KEYWORDS: &[&str] = &[
     "addrspace",
     "align",
@@ -87,8 +87,6 @@ const KEYWORDS: &[&str] = &[
     "anyframe",
     "anytype",
     "asm",
-    "async",
-    "await",
     "break",
     "callconv",
     "catch",
@@ -459,7 +457,7 @@ impl Scanner<'_> {
             lo += 1;
         }
         let mut c = lo;
-        while matches!(self.text(c, hi), "extern" | "packed") {
+        while matches!(self.text(c, hi), "extern" | "packed" | "bitpack") {
             c += 1;
         }
         if let Some(x) = self.container(c, hi) {
@@ -498,7 +496,7 @@ impl Scanner<'_> {
     /// Whether the container at `c` stands where an `if`, `else`, `=>` or
     /// `break :label` puts its value.
     fn branch(&self, mut c: usize, lo: usize) -> bool {
-        while c > lo && matches!(self.text(c - 1, c), "extern" | "packed") {
+        while c > lo && matches!(self.text(c - 1, c), "extern" | "packed" | "bitpack") {
             c -= 1;
         }
         if c <= lo {
@@ -552,7 +550,8 @@ impl Scanner<'_> {
                 if let Some(name) = returns {
                     if returning && c >= args_end && self.whole_value(&x, hi) {
                         let mut first = c;
-                        while first > lo && matches!(self.text(first - 1, hi), "extern" | "packed")
+                        while first > lo
+                            && matches!(self.text(first - 1, hi), "extern" | "packed" | "bitpack")
                         {
                             first -= 1;
                         }

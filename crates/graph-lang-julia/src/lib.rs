@@ -27,7 +27,8 @@
 //! its `@`, `var"a b"` is `a b`.
 //!
 //! The blocks a declaration may stand in at the top level (`if`, `@static
-//! if`, `begin`, `let`, `for`, `while`, `try`, `@testset "x" begin`) are
+//! if`, `begin`, `let`, `for`, `while`, `try`, `typegroup`,
+//! `@testset "x" begin`) are
 //! scanned; function bodies, `do` and `quote` blocks and blocks that are part
 //! of an expression (`x = let ... end`) are not (no local declarations). A
 //! declaration spans from the first macro before it (`@inline`,
@@ -372,6 +373,13 @@ impl Scanner<'_> {
                             self.text(c + 1) == "type"
                                 && self.class(c + 2) == Some(TokenClass::Identifier)
                         }
+                        // Julia 1.14; a name in other places.
+                        "typegroup" => {
+                            matches!(
+                                self.text(c + 1),
+                                "struct" | "mutable" | "abstract" | "primitive" | "@"
+                            ) || self.text(c + 1).starts_with('"')
+                        }
                         // Before Julia 0.6: `type T ... end`.
                         "type" | "immutable" => {
                             block
@@ -414,7 +422,10 @@ impl Scanner<'_> {
             let starts = self.new_line(c)
                 || c == self.body
                 || self.text(c - 1) == ";"
-                || matches!(self.word(c - 1), "begin" | "else" | "try" | "finally");
+                || matches!(
+                    self.word(c - 1),
+                    "begin" | "else" | "try" | "finally" | "typegroup"
+                );
             c = if starts {
                 self.statement(c, &mut ctx)
             } else {
@@ -481,7 +492,7 @@ impl Scanner<'_> {
                 return p + 1;
             }
             // Their declarations are at the level of the block.
-            "if" | "for" | "while" | "let" | "begin" | "try" => return p + 1,
+            "if" | "for" | "while" | "let" | "begin" | "try" | "typegroup" => return p + 1,
             "const" if inside == Ctx::Module => return self.constant(start, p + 1),
             "global" if self.word(p + 1) == "const" => return self.constant(start, p + 2),
             "const" => return self.field(start, p + 1),

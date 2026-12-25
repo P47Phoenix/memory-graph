@@ -741,6 +741,7 @@ fn types_and_constants() {
         ("struct A a end\nstruct B{T} <: M.C{T} b::T; c end\nstruct D <: E d::Int end\nstruct F{T} f(x) = 1 end", "A/struct a/field B/struct b/field c/field D/struct d/field F/struct m:f/function"),
         ("struct A; a; b::Int; end\n@kwdef struct B\n  a = 1\n  b = f(1,\n   2)\nend", "A/struct a/field b/field B/struct a/field b/field"),
         ("abstract type A end\nabstract type M{T} <: N end\nprimitive type P <: Q 8 end", "A/abstract_type M/abstract_type P/primitive_type"),
+        ("typegroup\n  struct A\n    b::B\n  end\n  \"doc\"\n  mutable struct B end\nend\nf(x) = 1\ntypegroup struct C end end\n@eval typegroup\n \"d\"\n struct D end\nend\ntypegroup = 3\nif typegroup end\ng(x) = 1", "A/struct b/field B/struct f:f/function C/struct D/struct f:g/function"),
         // Before Julia 0.6.
         ("type A\n  a::Int\nend\nimmutable B a end\nabstract C\nf(x) = 1", "A/struct a/field B/struct a/field f:f/function"),
         ("@enum A b c\n@enum A::Int8 b=1 c=-2 d = f(x, 1) e\n@enum A begin\n  b\n  c = 0x1 # d\n  d; e\nend\n@enum(A, b, c = 2)\nf(x) = 1", "A/enum b/enum_value c/enum_value A/enum b/enum_value c/enum_value d/enum_value e/enum_value A/enum b/enum_value c/enum_value d/enum_value e/enum_value A/enum b/enum_value c/enum_value f:f/function"),

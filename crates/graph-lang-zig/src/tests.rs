@@ -820,29 +820,21 @@ const PIECES: &[&str] = &[
 #[test]
 fn containers_and_bodies_apart() {
     for (src, want) in [
-        (
-            "const P = if (a) *struct { x: u8 } else void;",
-            "P/const x/field",
-        ),
-        (
-            "const n = if (a) @sizeOf(if (b) struct { x: u8 } else u8) else 0;",
-            "n/const x/field",
-        ),
-        (
-            "fn F() type { var t: struct { a: u8 } = undefined; return struct { b: u8 }; }",
-            "f:F/function a/field F/struct b/field",
-        ),
-        (
-            "fn F() type { if (x) return u8; _ = opaque {}; return struct { b: u8 }; }",
-            "f:F/function F/struct b/field",
-        ),
-        (
-            "fn F() type { if (x) {} const A = struct { a: u8 }; return A; }",
-            "f:F/function A/struct a/field",
-        ),
+        // Names since Zig 0.16, and a modifier since then.
+        ("pub fn async(x: u8) void {}\nfn await() void {}\nconst async = 1;\nconst E = enum { sync, async };", "f:async/function f:await/function async/const E/enum sync/enum_member async/enum_member"),
+        ("const A = bitpack struct(u32) { a: u8 };\nconst B = if (x) bitpack union { b: u8 } else u8;\nfn C() type { return bitpack struct { c: u8 }; }", "A/struct a/field B/union b/field f:C/function C/struct c/field"),
+        ("const P = if (a) *struct { x: u8 } else void;", "P/const x/field"),
+        ("const n = if (a) @sizeOf(if (b) struct { x: u8 } else u8) else 0;", "n/const x/field"),
+        ("fn F() type { var t: struct { a: u8 } = undefined; return struct { b: u8 }; }", "f:F/function a/field F/struct b/field"),
+        ("fn F() type { if (x) return u8; _ = opaque {}; return struct { b: u8 }; }", "f:F/function F/struct b/field"),
+        ("fn F() type { if (x) {} const A = struct { a: u8 }; return A; }", "f:F/function A/struct a/field"),
     ] {
         assert_eq!(list(src), want, "{src}");
     }
+    assert_eq!(
+        syms("fn C() type { return bitpack struct { c: u8 }; }")[1].3,
+        "bitpack struct { c: u8 }"
+    );
     for src in [
         "fn f(x: T) switch (T) { u8 => u8, else => T } { return x; }",
         "fn f() blk: { break :blk u8; } { return 1; }",
