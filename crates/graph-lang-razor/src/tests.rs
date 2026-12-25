@@ -530,6 +530,50 @@ fn directives() {
     }
 }
 
+/// A directive ends at its last token that is no comment, and never in one.
+#[test]
+fn comments_and_quotes_in_directives() {
+    let one = |line: &str, name: &str, text: &str| {
+        let s = syms(&format!("{line}\n<p id=\"z\"></p>\n"));
+        assert_eq!(names(&s), [name, "z"], "{line}");
+        assert_eq!(s[0].3, text, "{line}");
+    };
+    one("@page \"/a\\\"//b\"", "/a\\\"//b", "@page \"/a\\\"//b\"");
+    one("@page \"/a\" /* b */", "/a", "@page \"/a\"");
+    // A comment in the middle is a blank, or nothing before `,` or `>`.
+    one("@inject Foo /* a */ Baz", "Baz", "@inject Foo /* a */ Baz");
+    one("@inject Foo/* a */Baz // c", "Baz", "@inject Foo/* a */Baz");
+    let list = "@model List<A /* k */, B /* l */>";
+    one(list, "List<A, B>", list);
+    one("@model /* k */ A /* b */ // c", "A", "@model /* k */ A");
+    one("@model A '\"' // \"x", "A '\"'", "@model A '\"'");
+    one(
+        "@using /* a */ X /* b */ = C;",
+        "X",
+        "@using /* a */ X /* b */ = C;",
+    );
+    one("@model A /* open", "A /* open", "@model A /* open");
+    // Only a comment, or no name: no symbol, and the file keeps the others.
+    for line in [
+        "@inject A b '\"' \"x // y\"",
+        "@inject Foo // x",
+        "@model // x",
+        "@model /* a */ /* b */",
+        "@page // x",
+        "@page /* x */",
+    ] {
+        assert_eq!(n(&format!("{line}\n<p id=\"z\"></p>\n")), ["z"], "{line}");
+    }
+    // Strings and comments of a line end with it.
+    let src = "@using A /* b\n<p id='c'></p>*/\n@using D\n@{ /* } */ }<p id='e'></p>";
+    assert_eq!(n(src), ["A /* b", "c", "D", "e"]);
+    assert_eq!(comments(src), ["/* } */"]);
+    // In an attribute, as in a block.
+    let src = "<p @onclick=\"F('`', /* ` */ ' \" id='a'>x</p>";
+    assert_eq!(comments(src), ["/* ` */"]);
+    assert_eq!(literals(src), ["'`'", "'a'"]);
+}
+
 /// A backquote or a quote that does not close in the C# of a directive or
 /// its attribute.
 #[test]
@@ -564,6 +608,18 @@ fn components_are_not_html_elements() {
         n("@if (x) { <Style>@if (y) { <Link><p id='a'></p></Link> }</Style> }<p id='b'></p>"),
         ["a", "b"]
     );
+    // Capitals only, or no capital first: HTML, with an end tag in any case.
+    let s = syms("<SCRIPT id=\"s\">var a = \"<p id='no'></p>\";</SCRIPT><FORM action=\"x\"><P id='a'></p></form><script>'<p id=\"no\">'</SCRIPT><tEmplate></tEmplate><INPUT><B id='b'></b>");
+    assert_eq!(names(&s), ["s", "FORM", "a", "script", "tEmplate", "b"]);
+    assert_eq!(s[0].2, "script");
+    assert!(find(&s, "FORM").3.ends_with("</form>"));
+    assert_eq!(
+        n("@{ <SCRIPT>if (a) { '<p id=\"no\">' }</script><BR><DIV id='a'></div> }<p id='b'></p>"),
+        ["SCRIPT", "a", "b"]
+    );
+    // A component does not end the element of its name, nor the reverse.
+    let s = syms("<form id='f'><Form id='g'></form></Form>");
+    assert_eq!(find(&s, "f").3, "<form id='f'><Form id='g'></form>");
     // The elements themselves.
     let s = syms("<title><p id='a'></p></title><style>x</style><template><b id='c'></b></template><input><form></form>");
     assert_eq!(names(&s), ["style", "template", "c", "form"]);
@@ -712,6 +768,15 @@ const RUNS: &[(&str, &str, &str)] = &[
     ("@code {\n", "#if a\n{", "}"),
     ("@code {\n", "#if a\n{\n#else\n{\n#endif\n", "}"),
     ("@code {\n", "#else\n", "}"),
+    ("", "@model a /* b\n", "*/"),
+    ("@model A ", "/* a */ ", ""),
+    ("@model A ", "/*", ""),
+    ("@model A ", "\\\"", ""),
+    ("@model A ", "'\"'`", ""),
+    ("@model A ", "$\"{", ""),
+    ("<p @a=\"", "'`/*", "\">"),
+    ("", "<p @a='\"\\'>", ""),
+    ("", "<TITLE></title>", ""),
     ("", "@a.", ""),
     ("@a", ".b", ""),
     ("", "@a(", ""),
@@ -1001,6 +1066,24 @@ proptest! {
         0..60,
     )) {
         let src: String = parts.concat();
+        check(&src, &RazorExtractor.extract(&src));
+    }
+
+    /// Directive lines with strings, characters, comments and backquotes, and
+    /// the same in the attributes of an element.
+    #[test]
+    fn directive_soup(lines in proptest::collection::vec((
+        "(@page|@model|@using|@inject|@attribute|@inherits|@typeparam|@addTagHelper|<p @onclick=\"|<p @onclick='|<p @bind=\"a|<p id='a'>|@code \\{|@if \\(x\\) \\{)",
+        proptest::collection::vec(
+            "( | | |A|b|List<|>|,|;|=|\\[|\\]|\\(|\\)|\\{|\\}|\\.|\"|\"|\"|'|'\"'|'\\\\''|\\\\\"|\\\\|//|//|/\\* k \\*/|/\\*|\\*/|`|`|\\$\"|\\$\"\\{|@\"|\"\"\"|@\\*|\\*@|@|\"/a\\\\\"//b\"|\"x // y\"|\"a`b\"|\u{a0}|\u{e9}|\u{feff})",
+            0..9,
+        ),
+        "(\n|\n|\r\n|\">\n|'></p>\n|\\}\n|)",
+    ), 0..5)) {
+        let src: String = lines
+            .iter()
+            .map(|(word, parts, end)| format!("{word} {}{end}", parts.concat()))
+            .collect();
         check(&src, &RazorExtractor.extract(&src));
     }
 

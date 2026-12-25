@@ -56,7 +56,8 @@ pub(crate) struct Seg {
 /// What a region of the file declares.
 #[derive(Clone, Debug)]
 pub(crate) enum Decl {
-    /// A directive line: its word, its extent and where its text starts.
+    /// A directive line: its word, its extent and where its text starts
+    /// (with the comments in it).
     Line {
         word: &'static str,
         start: usize,
@@ -137,13 +138,13 @@ struct Lexer<'a> {
 }
 
 /// Elements that have no end tag.
-pub(crate) const VOID: &[&str] = &[
+const VOID: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
     "track", "wbr",
 ];
 
 /// Elements that hold text only.
-pub(crate) const RAW: &[&str] = &["script", "style", "textarea", "title"];
+const RAW: &[&str] = &["script", "style", "textarea", "title"];
 
 /// Words after an `@` that start a statement.
 const STATEMENTS: &[&str] = &[
@@ -183,14 +184,21 @@ fn is_name_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b':' | b'.') || c >= 0x80
 }
 
-/// Where the `//` or `/*` comment in the C# line `b` starts, not in a string
-/// (`"http://x"`).
-fn comment_start(b: &[u8]) -> Option<usize> {
-    let mut quoted = false;
-    b.iter().enumerate().position(|(k, &c)| {
-        quoted ^= c == b'"';
-        !quoted && c == b'/' && matches!(b.get(k + 1), Some(b'/' | b'*'))
-    })
+/// Whether the tag `name` is that of a component: a capital, and not all of
+/// it capitals (`<Title>`, but not `<TITLE>`).
+pub(crate) fn is_component(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.contains(|c: char| c.is_ascii_lowercase())
+}
+
+/// Whether two tags have the same name.
+fn same_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) && is_component(a) == is_component(b)
+}
+
+/// Whether `name` is that of one of the HTML elements `names`.
+fn is_one_of(name: &str, names: &[&str]) -> bool {
+    names.iter().any(|n| same_name(n, name))
 }
 
 impl<'a> Lexer<'a> {
@@ -209,19 +217,25 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// C# with no markup in it. A backquote outside a string is a token of
-    /// its own, as in a block: the tokenizer would pair it with a later one.
+    /// C# with no markup in it, in the same pieces as in a block. Its strings
+    /// and comments end with it.
     fn line(&mut self, start: usize, end: usize) {
-        let (mut from, mut quoted) = (start, false);
-        for i in start..end {
-            quoted ^= self.b[i] == b'"';
-            if self.b[i] == b'`' && !quoted {
-                self.push(from, i, Kind::Code);
-                self.one(i, i + 1, TokenClass::Punctuation);
-                from = i + 1;
+        let (src, b, no_block_comment) = (self.src, self.b, self.no_block_comment);
+        (self.src, self.b) = (&src[..end], &b[..end]);
+        self.no_block_comment = usize::MAX;
+        let (mut gap, mut i) = (start, start);
+        while i < end {
+            match self.literal(i) {
+                Some((to, class)) => {
+                    self.push(gap, i, Kind::Code);
+                    self.one(i, to, class);
+                    (gap, i) = (to, to);
+                }
+                None => i += 1,
             }
         }
-        self.push(from, end, Kind::Code);
+        self.push(gap, end, Kind::Code);
+        (self.src, self.b, self.no_block_comment) = (src, b, no_block_comment);
     }
 
     fn one(&mut self, start: usize, end: usize, class: TokenClass) {
@@ -320,7 +334,7 @@ impl<'a> Lexer<'a> {
                     let closing = self.at(i + 1) == b'/';
                     let name = self.tag_name(i + 1 + usize::from(closing));
                     if let Some(r) = raw {
-                        if !closing || name != r {
+                        if !closing || !same_name(name, r) {
                             i += 1;
                             continue;
                         }
@@ -348,8 +362,8 @@ impl<'a> Lexer<'a> {
                         i += 1;
                         continue;
                     };
-                    let empty = self.b[end - 2] == b'/' || VOID.contains(&name);
-                    if !closing && !empty && RAW.contains(&name) {
+                    let empty = self.b[end - 2] == b'/' || is_one_of(name, VOID);
+                    if !closing && !empty && is_one_of(name, RAW) {
                         raw = Some(name);
                     }
                     i = end;
@@ -360,8 +374,8 @@ impl<'a> Lexer<'a> {
                         // A void element is never open: tested first, since
                         // a search that finds nothing costs the whole stack
                         // (any other name then ends this attempt).
-                        if !VOID.contains(&name) {
-                            match open.iter().rposition(|o| o.eq_ignore_ascii_case(name)) {
+                        if !is_one_of(name, VOID) {
+                            match open.iter().rposition(|o| same_name(o, name)) {
                                 Some(p) => open.truncate(p),
                                 None => return Err(i),
                             }
@@ -587,10 +601,15 @@ impl<'a> Lexer<'a> {
         let text = self.src.get(after..end).unwrap_or_default();
         end = after + text.trim_end_matches(is_blank).len();
         let text = end - text.trim_matches(is_blank).len();
-        let comment = comment_start(&self.b[text..end]);
         let ok = match *known {
             "using" => blank && self.at(text) != b'(' && text < end,
-            "page" => text == end || matches!(self.b[text], b'"' | b'@') || comment == Some(0),
+            "page" => {
+                let rest = &self.b[text..end];
+                [&b"\""[..], b"@", b"//", b"/*"]
+                    .iter()
+                    .any(|p| rest.starts_with(p))
+                    || text == end
+            }
             "attribute" => self.at(text) == b'[',
             "addTagHelper" | "removeTagHelper" | "tagHelperPrefix" => blank,
             // `@model is a word` in text: the directive has a type.
@@ -602,18 +621,11 @@ impl<'a> Lexer<'a> {
         self.one(i, i + 1, TokenClass::Punctuation);
         self.one(i + 1, after, TokenClass::Keyword);
         self.line(text, end);
-        // The directive ends before a comment.
-        let code = comment.map_or(end, |p| text + p);
-        let code = self.src.get(text..code).unwrap_or_default();
-        let code = match code.trim_end_matches(is_blank).len() {
-            0 => after,
-            len => text + len,
-        };
         self.out.decls.push(Decl::Line {
             word: known,
             start: i,
             text,
-            end: code,
+            end,
         });
         Some(end)
     }
@@ -731,35 +743,7 @@ impl<'a> Lexer<'a> {
         while i < n {
             let c = self.b[i];
             let next = self.at(i + 1);
-            let special = match c {
-                b'"' | b'$' | b'@' => match self.string(i, 0) {
-                    Some(end) => Some((end, TokenClass::Literal)),
-                    None if c == b'"' => Some((i + 1, TokenClass::Punctuation)),
-                    None => None,
-                },
-                b'\'' => Some(match self.character(i) {
-                    Some(end) => (end, TokenClass::Literal),
-                    None => (i + 1, TokenClass::Punctuation),
-                }),
-                b'`' => Some((i + 1, TokenClass::Punctuation)),
-                b'/' if next == b'/' => {
-                    let line = self.src.get(i..self.line_end(i)).unwrap_or_default();
-                    Some((i + line.trim_end().len(), TokenClass::Comment))
-                }
-                b'/' if next == b'*' => {
-                    let close = (i < self.no_block_comment)
-                        .then(|| find(self.b, i + 2, b"*/"))
-                        .flatten();
-                    Some(match close {
-                        Some(p) => (p + 2, TokenClass::Comment),
-                        None => {
-                            self.no_block_comment = self.no_block_comment.min(i);
-                            (i + 1, TokenClass::Punctuation)
-                        }
-                    })
-                }
-                _ => None,
-            };
+            let special = self.literal(i);
             if let Some((end, class)) = special {
                 self.push(gap, i, Kind::Code);
                 self.one(i, end, class);
@@ -886,6 +870,40 @@ impl<'a> Lexer<'a> {
         }
         self.block = block;
         end
+    }
+
+    /// The string, character, comment or lone quote of C# at `i`: its end.
+    fn literal(&mut self, i: usize) -> Option<(usize, TokenClass)> {
+        let (c, next) = (self.b[i], self.at(i + 1));
+        match c {
+            b'"' | b'$' | b'@' => match self.string(i, 0) {
+                Some(end) => Some((end, TokenClass::Literal)),
+                None if c == b'"' => Some((i + 1, TokenClass::Punctuation)),
+                None => None,
+            },
+            b'\'' => Some(match self.character(i) {
+                Some(end) => (end, TokenClass::Literal),
+                None => (i + 1, TokenClass::Punctuation),
+            }),
+            b'`' => Some((i + 1, TokenClass::Punctuation)),
+            b'/' if next == b'/' => {
+                let line = self.src.get(i..self.line_end(i)).unwrap_or_default();
+                Some((i + line.trim_end().len(), TokenClass::Comment))
+            }
+            b'/' if next == b'*' => {
+                let close = (i < self.no_block_comment)
+                    .then(|| find(self.b, i + 2, b"*/"))
+                    .flatten();
+                Some(match close {
+                    Some(p) => (p + 2, TokenClass::Comment),
+                    None => {
+                        self.no_block_comment = self.no_block_comment.min(i);
+                        (i + 1, TokenClass::Punctuation)
+                    }
+                })
+            }
+            _ => None,
+        }
     }
 
     /// End of the character literal at `i`: not empty, on one line.

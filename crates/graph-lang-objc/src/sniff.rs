@@ -10,7 +10,8 @@
 //!    or can start nothing else (`#import`, `@interface`, `typedef`,
 //!    `static`, `extern "C"`, `- (`). A `# word` with a space is a
 //!    directive when what follows is no sentence (`# pragma mark`,
-//!    `# if defined(X)`, `# define X`), else a comment of Octave.
+//!    `# if defined(X)`, `# define X`); `# if x` and the like do not decide,
+//!    and any other is a comment of Octave.
 //! 2. Otherwise a line that starts with such a directive or `@` word does,
 //!    or a first declaration that reads as a C function (`T f(...) {`).
 use crate::lex::{block_comment, line_comment};
@@ -141,20 +142,40 @@ fn is_directive(s: &str) -> bool {
         }
         // After a space, only what is no English sentence: a name in
         // capitals or with a `__`, and the forms below.
-        "define" | "undef" | "if" | "error" | "warning" if is_macro(word(rest)) => true,
+        "define" | "undef" => is_macro(word(rest)),
         "if" => {
             let test = rest.trim_start_matches(['!', '(', ' ', '\t']);
             let of = test
                 .strip_prefix("defined")
                 .map(|t| t.trim_start_matches([' ', '\t']));
             // `# if defined(x)`, `# if defined X`.
-            of.is_some_and(|t| t.starts_with('(') || is_macro(word(t))) || is_macro(word(test))
+            of.is_some_and(|t| t.starts_with('(') || is_condition(t)) || is_condition(test)
         }
         "line" => body.len() == after.len() && rest.starts_with(|c: char| c.is_ascii_digit()),
         "ifdef" | "ifndef" => !word(rest).is_empty(),
         "pragma" => PRAGMAS.contains(&word(rest)),
         _ => false,
     }
+}
+
+/// `None` when the `#` starting `s` stands before the word of a directive,
+/// else `Some(false)`.
+fn may_be_directive(s: &str) -> Option<bool> {
+    let w = word(s[1..].trim_start_matches([' ', '\t']));
+    let known = [
+        "define", "undef", "if", "ifdef", "ifndef", "pragma", "error", "warning", "include",
+        "import", "line",
+    ];
+    (!known.contains(&w)).then_some(false)
+}
+
+/// Whether a condition starts with a macro, not with words (`A is set`).
+fn is_condition(s: &str) -> bool {
+    let name = word(s);
+    is_macro(name)
+        && !s[name.len()..]
+            .trim_start_matches([' ', '\t'])
+            .starts_with(|c: char| c.is_alphabetic())
 }
 
 /// What the first thing in the file says, or `None`.
@@ -188,7 +209,14 @@ fn first_says(src: &str) -> Option<bool> {
     let s = src.get(i..)?;
     let c = s.chars().next()?;
     match c {
-        '#' => return Some(is_directive(s)),
+        // `# define kFoo 1` or `# if you like`: later lines tell.
+        '#' => {
+            return if is_directive(s) {
+                Some(true)
+            } else {
+                may_be_directive(s)
+            }
+        }
         '@' => return Some(AT_WORDS.contains(&word(&s[1..]))),
         '-' | '+' => return Some(s[1..].trim_start_matches([' ', '\t']).starts_with('(')),
         ';' => return None,

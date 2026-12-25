@@ -50,10 +50,9 @@
 //! `@protocol P;` forward declarations and C prototypes; a method declared
 //! by a macro (`RCT_EXPORT_METHOD(...)`) is not one; a file whose first
 //! line could be of another language and that has no directive, no `@` word
-//! and no C function up front is taken for that language, as is one that
-//! starts with a directive with a space after its `#` that could be a
-//! sentence (`# define the_name 1`, `# if x`); those of the C
-//! extractor (only the first declarator of `int a, b;`, for one).
+//! and no C function up front is taken for that language (a directive with a
+//! space after its `#` that could be a sentence, `# define the_name 1`, does
+//! not count); those of the C extractor (only the first declarator of `int a, b;`, for one).
 use graph_core::scan::{mark_keywords, span_between};
 use graph_core::tokenizer::{self, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};

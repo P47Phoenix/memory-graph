@@ -18,8 +18,9 @@
 //! | `@inject ICart Cart` | Variable | `inject` | `Cart` |
 //! | members in `@code { }`, `@functions { }` | as in C# | as in C# | as in C# |
 //!
-//! Names of elements are lowercase: `<Title>`, `<Form>` or `<Input>` is a
-//! component, with a symbol only for its `id`.
+//! A tag whose name starts with a capital and has a lowercase letter
+//! (`<Title>`, `<Form>`, `<Input>`) is a component, with a symbol only for
+//! its `id`; any other is HTML, in either case (`<FORM>`).
 //!
 //! Spans of elements follow the HTML scanner's rule, those of members the C#
 //! scanner's. A section runs from its `@` through its `}`, a directive to
@@ -132,7 +133,12 @@ impl Extractor for RazorExtractor {
             i += run.len();
         }
         symbols.extend(elements);
-        symbols.extend(lexed.decls.iter().filter_map(|d| declaration(source, d)));
+        symbols.extend(
+            lexed
+                .decls
+                .iter()
+                .filter_map(|d| declaration(source, d, &tokens)),
+        );
         for s in &mut symbols {
             locate(&tokens, &mut s.span);
         }
@@ -216,12 +222,12 @@ fn markup(source: &str, lexed: &Lexed, out: &mut Vec<(TokenDecl, u32)>) -> Vec<S
         for t in &mut tokens {
             t.span = bytes(start + t.span.start as usize, start + t.span.end as usize);
         }
-        // `<Title>`, `<Input>` and `<Template>` are components, not the HTML
-        // elements: out of the way of the HTML scanner, which ignores case.
+        // `<Title>` is a component, not the HTML element: out of the way of
+        // the HTML scanner, which ignores case.
         let components: Vec<usize> = (1..tokens.len())
             .filter(|&i| {
                 let after = &tokens[i - 1].text;
-                (after == "<" || after == "/") && is_component(&tokens[i].text)
+                (after == "<" || after == "/") && lex::is_component(&tokens[i].text)
             })
             .collect();
         for &i in &components {
@@ -234,17 +240,6 @@ fn markup(source: &str, lexed: &Lexed, out: &mut Vec<(TokenDecl, u32)>) -> Vec<S
         split(source, lexed, &holes, tokens, out);
     }
     elements
-}
-
-/// Whether the tag `name` is that of an element with a rule of its own but
-/// for its case.
-fn is_component(name: &str) -> bool {
-    name.starts_with(|c: char| c.is_ascii_uppercase())
-        && lex::VOID
-            .iter()
-            .chain(lex::RAW)
-            .chain(&["form", "template"])
-            .any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// The HTML rule; an id that is blank or has code in it names nothing.
@@ -375,8 +370,42 @@ fn members(lexed: &Lexed, tokens: &[TokenDecl], segs: &[u32]) -> Vec<SymbolDecl>
         .collect()
 }
 
+/// The text of the directive line from `from` to `to`, a comment in it read
+/// as a blank, and where its last token that is no comment ends.
+fn without_comments(
+    source: &str,
+    tokens: &[TokenDecl],
+    from: usize,
+    to: usize,
+) -> Option<(String, usize)> {
+    let at = |p: usize| tokens.partition_point(|t| (t.span.start as usize) < p);
+    let mut text = String::new();
+    let mut end = None;
+    let mut comment = false;
+    for t in &tokens[at(from)..at(to)] {
+        if t.class == TokenClass::Comment {
+            comment = true;
+            continue;
+        }
+        match end {
+            Some(_) if comment => {
+                // `List<A /* a */, B>`
+                if !t.text.starts_with([',', '.', ';', ')', ']', '>']) {
+                    text.push(' ');
+                }
+            }
+            Some(end) => text.push_str(source.get(end..t.span.start as usize)?),
+            None => {}
+        }
+        comment = false;
+        text.push_str(&t.text);
+        end = Some(t.span.end as usize);
+    }
+    Some((text, end?))
+}
+
 /// The symbol of a section or a directive that names something.
-fn declaration(source: &str, d: &Decl) -> Option<SymbolDecl> {
+fn declaration(source: &str, d: &Decl, tokens: &[TokenDecl]) -> Option<SymbolDecl> {
     let symbol = |name: String, kind, lang: &str, start, end| {
         (!name.is_empty())
             .then(|| SymbolDecl::new(name, kind, Some(lang.to_string()), bytes(start, end)))
@@ -392,7 +421,8 @@ fn declaration(source: &str, d: &Decl) -> Option<SymbolDecl> {
             end,
         } => (*word, *start, *text, *end),
     };
-    let text = source.get(text..end)?.trim_end_matches(';').trim_end();
+    let (text, end) = without_comments(source, tokens, text, end)?;
+    let text = text.trim_end_matches(';').trim_end();
     let join = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     match word {
         "page" => {

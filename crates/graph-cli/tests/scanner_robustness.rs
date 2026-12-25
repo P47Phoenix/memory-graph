@@ -693,3 +693,66 @@ fn line_col(src: &str, at: usize) -> (u32, u32) {
     }
     (line, col)
 }
+
+/// Every Razor file the extractor reads passes the store's span validation
+/// (#449): a directive that ended inside a token cost the file all its
+/// symbols. Generated files, mostly directive lines; fixed seed.
+#[test]
+fn generated_razor_files_pass_the_span_validation() {
+    #[rustfmt::skip]
+    let pieces = [
+        "\n", "\n", "\n", " ", " ", "\r\n", "@page ", "@model ", "@using ", "@inject ",
+        "\n@page ", "\n@model ", "\n@using ", "\n@inject ", "\n@attribute ", "\n@inherits ",
+        "A", "b", "List<", ">", ",", ";", "=", "(", ")", "[", "]", "{", "}",
+        "\"", "\"", "'", "'\"'", "'\\''", "\\\"", "`", "//", "/* k */", "/*", "*/", "$\"", "$\"{", "@\"", "\"\"\"",
+        "\"/a\\\"//b\"", "\"x // y\"", "\"a`b\"", "@*", "*@", "@code {", "@functions {", "int c;", "void F() {",
+        "@section S {", "@if (x) {", "@{", "<p id=\"z\">", "</p>", "<p @onclick=\"", "<b ", "<Title>", "</Title>",
+        "<title>", "</TITLE>", "<SCRIPT id=\"s\">", "</script>", "<br>", "\u{e9}", "\u{a0}", "\u{feff}",
+    ];
+    let mut seed = 0x449_u64;
+    let mut next = |n: usize| {
+        // xorshift64
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as usize % n
+    };
+    let mut files = vec![
+        "@page \"/a\\\"//b\"\n<p id=\"z\"></p>\n".to_string(),
+        "@inject A b '\"' \"x // y\"\n<p id=\"z\"></p>\n".to_string(),
+    ];
+    for _ in 0..6000 {
+        let n = 1 + next(24);
+        let mut src: String = (0..n).map(|_| pieces[next(pieces.len())]).collect();
+        src.push_str("\n<p id=\"z\"></p>\n");
+        files.push(src);
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store =
+        graph_store::open_store(&dir.path().join("g.redb"), graph_cli::shipped_extractors())
+            .expect("open store");
+    let names: Vec<String> = (0..files.len()).map(|i| format!("{i}.cshtml")).collect();
+    let batch: Vec<graph_store::BatchFile<'_>> = files
+        .iter()
+        .zip(&names)
+        .map(|(src, path)| graph_store::BatchFile {
+            path,
+            bytes: src.as_bytes(),
+            language: None,
+            origin: None,
+            encoding: None,
+            strict_encoding: false,
+        })
+        .collect();
+    let stats = store
+        .index_batch("o", "r", &batch, Default::default())
+        .expect("index");
+    let mut symbols = 0;
+    for (st, src) in stats.into_iter().zip(&files) {
+        let st = st.unwrap_or_else(|e| panic!("{e}: {src:?}"));
+        assert_eq!(st.language, "razor");
+        assert_eq!(st.span_warning, None, "{src:?}");
+        symbols += st.symbols;
+    }
+    assert!(symbols > files.len(), "{symbols}");
+}
