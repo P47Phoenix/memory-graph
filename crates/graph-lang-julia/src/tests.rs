@@ -779,7 +779,7 @@ fn types_and_constants() {
 fn nothing_goes_past_the_end_of_its_block() {
     for (code, want) in [
         ("module M\n@foo x end function g end", vec!["M"]),
-        ("module M\n@foo x = end a function g end", vec!["M", "g"]),
+        ("module M\n@foo x = end a function g end", vec!["M"]),
         ("module M\nconst a::T end = 1", vec!["M"]),
         ("module M\nf(x)::T end = 1", vec!["M"]),
         ("module M\nf(x) where T end = 1", vec!["M"]),
@@ -806,10 +806,21 @@ fn declarations_after_a_condition() {
         ("@static if c(1) struct T a::Int end else mutable struct U end end", "T/struct a/field U/struct"),
         ("if a == 1 mutable struct T end end\nif c const x = 1 end\nif c[end] function f end end", "T/struct x/const f:f/function"),
         ("if c abstract type T end end\nif c macro m() end end", "T/abstract_type f:m/macro"),
+        ("let x = function f(y) y end\nend\nf(x) = 1", "f:f/function"),
+        // Prose, as in files of expected output.
+        ("if c\nend\nnot a valid function name\nfailed to expand macro. This\nx struct T end", ""),
         ("x = if c struct T end end\nx = y ? function () 1 end : 2\nif c do struct T end end end", ""),
     ] {
         assert_eq!(list(src), want, "{src}");
     }
+    assert_eq!(
+        find(&syms("let\nglobal @inline function f(x) end\nend"), "f").3,
+        "global @inline function f(x) end"
+    );
+    assert_eq!(
+        syms("global @a\nfunction f(x) end")[0].3,
+        "function f(x) end"
+    );
     let s = syms("if a mutable struct T end end");
     assert_eq!(s[0].3, "mutable struct T end");
 }
@@ -951,7 +962,7 @@ fn type_is_a_name() {
 #[test]
 fn globals_and_main() {
     for (src, want) in [
-        ("let\n  global f(x) = 1\n  global function g(x) 1 end\n  global function h end\n  global a, b\n  global c = 1\n  global d\nend\nglobal i(x)::T = 1\nglobal j(x)\nk(x) = 1", "f:f/function f:g/function f:h/function f:i/function f:k/function"),
+        ("let\n  global f(x) = 1\n  global function g(x) 1 end\n  global function h end\n  global a, b\n  global c = 1\n  global d\n  global @inline function m(x) end\n  global @inline n(x) = 1\n  global @a\n  function o end\nend\nglobal i(x)::T = 1\nglobal j(x)\nk(x) = 1", "f:f/function f:g/function f:h/function f:m/function f:n/function f:o/function f:i/function f:k/function"),
         ("function @main(args)\n  1\nend\n@main(args) = 1\nfunction (@main)(args) end\n(@main)(args) = 1\n@main(args)\n@main\nfunction @foo(x) end\nf(x) = 1", "f:main/function f:main/function f:main/function f:main/function f:f/function"),
     ] {
         assert_eq!(list(src), want, "{src}");
@@ -1040,6 +1051,8 @@ fn deep_nesting_is_bounded() {
 
 /// `(before, repeated, after)`: long runs of one shape.
 const RUNS: &[(&str, &str, &str)] = &[
+    ("", "global @a ", "@b(1)"),
+    ("", "global @a\n", "@b(1)\n"),
     ("", "@a\n", "@a(x)\n"),
     ("", "@a + begin ", ""),
     ("", "@a + try ", ""),

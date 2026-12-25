@@ -238,6 +238,7 @@ pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
         keyword: vec![false; n],
         body: 0,
         no_assign: 0,
+        condition: 0,
         out: Vec::new(),
     };
     s.blocks();
@@ -272,6 +273,8 @@ struct Scanner<'a> {
     /// Every `where` or return type that starts before it has no `=`: a scan
     /// for one failed there.
     no_assign: usize,
+    /// The line of the last block keyword that a condition may follow.
+    condition: u32,
     out: Vec<SymbolDecl>,
 }
 
@@ -515,11 +518,11 @@ impl Scanner<'_> {
     /// Whether a declaration follows the condition of its block on the same
     /// line: `if c struct T end end`.
     fn follows_condition(&self, c: usize) -> bool {
-        (matches!(
-            self.word(c),
-            "function" | "macro" | "struct" | "const" | "abstract" | "primitive"
-        ) || (self.text(c) == "mutable" && self.word(c + 1) == "struct"))
-            && self.word(c - 1) != "end"
+        self.toks[c].span.start_line == self.condition
+            && (matches!(
+                self.word(c),
+                "function" | "macro" | "struct" | "const" | "abstract" | "primitive"
+            ) || (self.text(c) == "mutable" && self.word(c + 1) == "struct"))
             && self.operand(c - 1)
     }
 
@@ -624,11 +627,21 @@ impl Scanner<'_> {
                 next
             }
             // Their declarations are at the level of the block.
-            "if" | "for" | "while" | "let" | "begin" | "try" | "typegroup" => p + 1,
+            "if" | "for" | "while" | "let" | "begin" | "try" | "typegroup" => {
+                self.condition = self.toks[p].span.start_line;
+                p + 1
+            }
             "const" if inside == Ctx::Module => self.constant(start, p + 1),
             "global" if self.word(p + 1) == "const" => self.constant(start, p + 2),
-            "global" if self.word(p + 1) == "function" => self.long_form(start, p + 1, inside),
-            "global" => self.short_form(start, p + 1, inside).unwrap_or(p + 1),
+            "global" => {
+                // `global @inline function f`.
+                let k = self.macros(p + 1).map_or(p + 1, |x| x.0);
+                if self.word(k) == "function" && !self.new_line(k) {
+                    self.long_form(start, k, inside)
+                } else {
+                    self.short_form(start, k, inside).unwrap_or(p + 1)
+                }
+            }
             "const" => self.field(start, p + 1),
             "" if self.text(p) == "mutable" && self.word(p + 1) == "struct" => {
                 self.structure(start, p + 1, ctx)
