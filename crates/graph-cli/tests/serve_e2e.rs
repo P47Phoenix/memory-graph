@@ -45,6 +45,7 @@ fn cmd() -> Command {
         .env_remove("MEMORY_GRAPH_READ_DEADLINE")
         .env_remove("MEMORY_GRAPH_TESTING_STALL_WRITES_AFTER")
         .env_remove("MEMORY_GRAPH_TESTING_WITHHOLD_LEADER")
+        .env_remove("MEMORY_GRAPH_TESTING_FAIL_BEFORE_APPLY")
         .env_remove("MEMORY_GRAPH_WORKER_THREADS")
         .env_remove("TOKIO_WORKER_THREADS")
         .env("MEMORY_GRAPH_LOCK_WAIT_MS", "300");
@@ -1833,4 +1834,77 @@ fn reference_mode_warns_about_its_risks_at_start() {
             );
         }
     }
+}
+
+/// Issue #443: the real `memory-graph serve` whose Raft core stops on an
+/// error (the test-only `MEMORY_GRAPH_TESTING_FAIL_BEFORE_APPLY` failpoint
+/// fails an apply with an I/O error) does not linger answering SERVING: it
+/// reports NOT_SERVING, shuts down and exits with code 1, naming the cause.
+#[test]
+fn serve_exits_1_when_its_raft_core_stops() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("g.redb");
+    let mut c = cmd();
+    c.env("MEMORY_GRAPH_TESTING_FAIL_BEFORE_APPLY", "6")
+        .args(["serve", "--db"])
+        .arg(&db)
+        .arg("--listen")
+        .arg("127.0.0.1:0");
+    // Kill the server if an assertion fails first: a leaked child would
+    // hold the test's output pipes open.
+    struct Kill(common::readiness::ServeProcess);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            if matches!(self.0.child.try_wait(), Ok(None)) {
+                let _ = self.0.child.kill();
+                let _ = self.0.child.wait();
+            }
+        }
+    }
+    let mut guard = Kill(start_serve(c, StartOptions::default()));
+    let s = &mut guard.0;
+    let addr = s.addr.clone();
+    let mut failed = false;
+    for i in 0..10 {
+        let f = d.path().join(format!("f{i}.rs"));
+        std::fs::write(&f, format!("fn f{i}() {{}}\n")).unwrap();
+        let o = run(&[
+            "--server",
+            &addr,
+            "--write-deadline",
+            "2s",
+            "index-file",
+            "--org",
+            "o",
+            "--repo",
+            "r",
+            f.to_str().unwrap(),
+        ]);
+        if !o.status.success() {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed, "the failpoint fired");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(st) = s.child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(Instant::now() < deadline, "serve is still running");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(1), "{status:?}");
+    // Every stderr line, up to the end of the pipe.
+    let mut lines = Vec::new();
+    while let Ok(l) = s.stderr.recv_timeout(Duration::from_secs(10)) {
+        lines.push(l);
+    }
+    let err = lines.join("\n");
+    assert!(err.contains("the Raft core stopped"), "{err}");
+    assert!(err.contains("failpoint"), "{err}");
+    assert!(
+        err.contains("test-only fault injection is on (MEMORY_GRAPH_TESTING_FAIL_BEFORE_APPLY)"),
+        "{err}"
+    );
 }

@@ -381,13 +381,35 @@ fn strict_refusal(path: &str, encoding: &'static Encoding) -> StoreError {
 /// span; when the tokens are invalid too, the file is rejected. An
 /// extractor that degraded the file itself (#245, see
 /// [`graph_core::Extractor::extract_noted`]) is reported the same way.
+///
+/// An extractor that panics fails only its file (issue #443, as `index`
+/// did since #82): the panic is caught around the extractor call alone, and
+/// the file gets [`crate::extractor_panic_refusal`] in its slot. Nothing
+/// else is caught: a panic in decoding, the fingerprint pre-check, the
+/// layout or the commit still propagates. Every write path extracts here
+/// (prepare, `index_batch`, and the commit of a file that changed since it
+/// was prepared), so a server's Raft apply contains it the same way, and
+/// every replica and every replay of an entry reaches the same outcome.
+/// That rests on one assumption: an extractor's panic, like its output, is
+/// a pure function of the source and the extractor version. An extractor
+/// that keeps state across calls (a poisoned lock, a cache) could break it,
+/// and so could running out of stack or memory, which aborts the process
+/// and cannot be caught; this needs unwinding (never `panic = "abort"`).
 pub(crate) fn extract_checked(
     registry: &Registry,
     path: &str,
     lang: &str,
     src: &str,
 ) -> (Prepared, Option<String>) {
-    let (ex, note) = registry.extract_noted(lang, src);
+    let (ex, note) = match extract_contained(registry, lang, src) {
+        Ok(r) => r,
+        Err(msg) => {
+            return (
+                Prepared::Rejected(crate::extractor_panic_refusal(path, &msg)),
+                None,
+            )
+        }
+    };
     let Err(StoreError::InvalidSpan(why)) = validate_spans(&ex) else {
         let warning = note.map(|n| {
             format!(
@@ -414,6 +436,27 @@ pub(crate) fn extract_checked(
         registry.version(lang)
     );
     (Prepared::Extracted(tokens_only), Some(warning))
+}
+
+/// Off only in tests ([`crate::testing_contain_extractor_panics`]).
+pub(crate) static CONTAIN_EXTRACTOR_PANICS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// `registry.extract_noted`, with a panic in it caught and returned as its
+/// message (see [`extract_checked`]). The registry and source are only
+/// read, so nothing of this side is left half-changed by the unwind.
+fn extract_contained(
+    registry: &Registry,
+    lang: &str,
+    src: &str,
+) -> std::result::Result<(Extraction, Option<String>), String> {
+    if !CONTAIN_EXTRACTOR_PANICS.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(registry.extract_noted(lang, src));
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.extract_noted(lang, src)
+    }))
+    .map_err(|p| crate::panic_message(&*p))
 }
 
 /// The committing half, inside the caller's write transaction: re-run the
@@ -1195,6 +1238,155 @@ mod tests {
                 symbols: vec![],
                 tokens: vec![],
             }
+        }
+    }
+
+    /// Language `vboom`: panics on every source.
+    struct Boom;
+    impl Extractor for Boom {
+        fn language(&self) -> &str {
+            "vboom"
+        }
+        fn extract(&self, _: &str) -> Extraction {
+            panic!("testing: extractor panic")
+        }
+    }
+
+    /// Issue #443: only the extractor call is contained. An extractor's
+    /// panic is its file's refusal; a panic elsewhere in `prepare_file`
+    /// (here the fingerprint pre-check, which reads the store) propagates.
+    #[test]
+    fn only_an_extractor_panic_is_contained() {
+        let mut r = Registry::default();
+        r.register(Box::new(Boom));
+        let f = BatchFile {
+            path: "a.x",
+            bytes: b"text",
+            language: Some("vboom"),
+            ..Default::default()
+        };
+        let opts = IndexOptions::default();
+        let p = prepare_file(&r, "o", "r", &f, &opts, |_, _, _| Ok(false)).unwrap();
+        let Prepared::Rejected(e) = p.work else {
+            panic!("not refused");
+        };
+        assert_eq!(
+            crate::extractor_panic_reason(&e, "a.x"),
+            Some("extractor panicked: testing: extractor panic")
+        );
+        assert_eq!(
+            e.to_string(),
+            "rejected: `a.x`: extractor panicked: testing: extractor panic"
+        );
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prepare_file(&r, "o", "r", &f, &opts, |_, _, _| {
+                panic!("testing: store panic")
+            })
+        }));
+        let p = caught.err().expect("a store-side panic propagates");
+        assert_eq!(crate::panic_message(&*p), "testing: store panic");
+    }
+
+    /// Language `vany`: panics with a non-string payload, or with the
+    /// source text as the message.
+    struct PanicsWith;
+    impl Extractor for PanicsWith {
+        fn language(&self) -> &str {
+            "vany"
+        }
+        fn extract(&self, src: &str) -> Extraction {
+            if src == "any" {
+                std::panic::panic_any(7u32)
+            }
+            panic!("{src}")
+        }
+    }
+
+    /// Issue #443 (QA): a non-string payload has a fixed reason, and a
+    /// message is printable on one line (control characters, ANSI escapes
+    /// and bidi overrides escaped) and bounded, the same on every call.
+    #[test]
+    fn panic_reasons_are_printable_bounded_and_never_empty() {
+        let mut r = Registry::default();
+        r.register(Box::new(PanicsWith));
+        let reason = |src: &str| {
+            let f = BatchFile {
+                path: "a.x",
+                bytes: src.as_bytes(),
+                language: Some("vany"),
+                ..Default::default()
+            };
+            let opts = IndexOptions::default();
+            let p = prepare_file(&r, "o", "r", &f, &opts, |_, _, _| Ok(false)).unwrap();
+            let Prepared::Rejected(e) = p.work else {
+                panic!("not refused");
+            };
+            crate::extractor_panic_reason(&e, "a.x")
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            reason("any"),
+            "extractor panicked: (non-string panic payload)"
+        );
+        let hostile = "a\nb\r\x1b[31mred\u{202e}c\td\u{200e}\u{200f}\u{61c}e\\u{a}";
+        let r1 = reason(hostile);
+        assert_eq!(
+            r1,
+            "extractor panicked: a\\u{a}b\\u{d}\\u{1b}[31mred\\u{202e}c\\u{9}d\
+             \\u{200e}\\u{200f}\\u{61c}e\\\\u{a}"
+        );
+        assert!(!r1.chars().any(char::is_control), "{r1:?}");
+        assert_eq!(reason(hostile), r1, "deterministic");
+        let long = "é".repeat(2000);
+        let r2 = reason(&long);
+        assert_eq!(r2, format!("extractor panicked: {}...", "é".repeat(512)));
+        assert_eq!(
+            reason(&"é".repeat(512)),
+            format!("extractor panicked: {}", "é".repeat(512))
+        );
+    }
+
+    /// Issue #443 (review): the reason is read for the file's own path
+    /// only, so a hostile path that contains the marker neither misparses
+    /// nor makes another error, or another file's refusal, look like one.
+    #[test]
+    fn extractor_panic_reasons_are_recognised_only_in_their_shape() {
+        let hostile = "a/b`: extractor panicked: c.x";
+        let e = crate::extractor_panic_refusal(hostile, "boom: x");
+        assert_eq!(
+            crate::extractor_panic_reason(&e, hostile),
+            Some("extractor panicked: boom: x")
+        );
+        // (Asked for a prefix of the hostile path, the free-text message is
+        // ambiguous by construction; callers only ask for the path of the
+        // file the error belongs to, so that is never asked.)
+        let e = crate::extractor_panic_refusal("a.x", "m");
+        assert_eq!(
+            crate::extractor_panic_reason(&e, "a.x"),
+            Some("extractor panicked: m")
+        );
+        assert_eq!(
+            crate::extractor_panic_reason(&e, "b.x"),
+            None,
+            "another file"
+        );
+        for other in [
+            // A refusal that names the path but is about something else.
+            StoreError::Rejected("`a.x`: is binary".into()),
+            StoreError::Rejected("extractor panicked: x".into()),
+            StoreError::Rejected("`a.x` extractor panicked: x".into()),
+            // The path in backquotes, but not at the start.
+            StoreError::Rejected("x `a.x`: extractor panicked: y".into()),
+            StoreError::Rejected("a.x`: extractor panicked: y".into()),
+            StoreError::InvalidSpan("`a.x`: extractor panicked: x".into()),
+            StoreError::Storage("`a.x`: extractor panicked: x".into()),
+        ] {
+            assert_eq!(
+                crate::extractor_panic_reason(&other, "a.x"),
+                None,
+                "{other:?}"
+            );
         }
     }
 

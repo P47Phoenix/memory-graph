@@ -69,6 +69,10 @@ pub const CASES: &[(&str, Case)] = &[
     ("describe_matches_scan", describe_matches_scan),
     ("invalid_span_slots", invalid_span_slots),
     (
+        "extractor_panic_fails_its_file",
+        extractor_panic_fails_its_file,
+    ),
+    (
         "invalid_symbol_spans_keep_tokens",
         invalid_symbol_spans_keep_tokens,
     ),
@@ -1073,6 +1077,185 @@ pub fn run_invalid_symbol_span_differential(a: &dyn Store, b: &dyn Store) {
             );
         }
     }
+    run_differential(a, b);
+}
+
+/// What [`PanicsOn`] panics with.
+pub const EXTRACTOR_PANIC_MESSAGE: &str = "conformance: extractor panic";
+
+/// Language `conf-panic` (extension `.panic`): plain tokens, except that it
+/// panics on a source containing `PANIC`, and on any source at all while
+/// its switch is on (the commit-time extraction case).
+struct PanicsOn(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Extractor for PanicsOn {
+    fn language(&self) -> &str {
+        "conf-panic"
+    }
+    fn extensions(&self) -> &[&str] {
+        &["panic"]
+    }
+    fn version(&self) -> String {
+        "conf-panic-1".into()
+    }
+    fn extract(&self, src: &str) -> Extraction {
+        if src.contains("PANIC") || self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!("{}", EXTRACTOR_PANIC_MESSAGE);
+        }
+        plain(src)
+    }
+}
+
+/// The extractors [`run_extractor_panic_differential`] needs (and a server
+/// test indexing a file whose extractor panics): language `conf-panic`,
+/// extension `.panic`, which panics on any source containing `PANIC`.
+pub fn panicking_extractors() -> Vec<Box<dyn Extractor>> {
+    vec![Box::new(PanicsOn(Default::default()))]
+}
+
+/// The batch [`run_extractor_panic_differential`] indexes: four files, the
+/// second and fourth of which panic their extractor.
+pub fn extractor_panic_batch() -> Vec<(String, Vec<u8>)> {
+    [
+        ("a.panic", "alpha beta"),
+        ("b.panic", "PANIC here"),
+        ("c.panic", "gamma delta"),
+        ("d.panic", "and PANIC again"),
+    ]
+    .iter()
+    .map(|(p, s)| (p.to_string(), s.as_bytes().to_vec()))
+    .collect()
+}
+
+/// Issue #443 (#82): a file whose extractor panics fails alone, on every
+/// write path, with the same per-file refusal (`extractor_panic_refusal`):
+/// the batch, a prepared commit, one whose extraction happens at commit
+/// time, and the single-file `index_bytes`. The other files are stored, a
+/// stored copy of the failing file is left as it was, and the store stays
+/// consistent. Against a server this is the Raft apply containing it.
+fn extractor_panic_fails_its_file(h: &Harness) {
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s = (h.open)(vec![Box::new(PanicsOn(std::sync::Arc::clone(&armed)))]).expect("open");
+    let d = IndexOptions::default();
+    let reason = format!("extractor panicked: {EXTRACTOR_PANIC_MESSAGE}");
+    let panicked = |r: &Result<crate::IngestStats, StoreError>, path: &str| match r {
+        Err(e) => {
+            assert_eq!(
+                crate::extractor_panic_reason(e, path),
+                Some(reason.as_str()),
+                "{e}"
+            );
+            assert!(e.to_string().contains(&format!("`{path}`")), "{e}");
+        }
+        Ok(st) => panic!("{path}: stored {st:?}"),
+    };
+    s.index_bytes("o", "r", "old.panic", b"old text", None)
+        .unwrap();
+    let batch = extractor_panic_batch();
+    let mut files: Vec<BatchFile<'_>> = batch
+        .iter()
+        .map(|(p, b)| BatchFile {
+            path: p,
+            bytes: b,
+            ..Default::default()
+        })
+        .collect();
+    files.push(BatchFile {
+        path: "old.panic",
+        bytes: b"PANIC now",
+        ..Default::default()
+    });
+    // A hostile path that contains the refusal's own marker.
+    files.push(BatchFile {
+        path: "x`: extractor panicked: y.panic",
+        bytes: b"PANIC too",
+        ..Default::default()
+    });
+    let out = s.index_batch("o", "r", &files, d.clone()).unwrap();
+    assert_eq!(out.len(), 6, "one outcome per input, in order");
+    for i in [0, 2] {
+        assert!(out[i].is_ok(), "{i}: {:?}", out[i]);
+    }
+    for i in [1, 3, 4, 5] {
+        panicked(&out[i], files[i].path);
+    }
+    // The same through prepare + commit, into another repo.
+    let p = prepare_all(&*s, "p", &files, d.clone());
+    let prepared = s.index_prepared("o", "p", p, d.clone()).unwrap();
+    assert_eq!(
+        out.iter().map(stats_proj).collect::<Vec<_>>(),
+        prepared.iter().map(stats_proj).collect::<Vec<_>>(),
+        "prepared and batch agree, failures included"
+    );
+    for repo in ["r", "p"] {
+        for ok in ["a.panic", "c.panic"] {
+            assert!(s.file_tokens("o", repo, ok).unwrap().is_some(), "{ok}");
+        }
+        for bad in ["b.panic", "d.panic"] {
+            assert!(s.file_tokens("o", repo, bad).unwrap().is_none(), "{bad}");
+        }
+    }
+    let old = s.file_tokens("o", "r", "old.panic").unwrap().unwrap();
+    assert_eq!(old[0].name, "old", "a failing re-index left the old copy");
+    assert_eq!(s.count_nodes(NodeKind::File).unwrap(), 5);
+    assert_eq!(
+        s.describe(None, None).unwrap(),
+        s.describe_by_scan(None, None).unwrap()
+    );
+    // Prepared unchanged, changed by commit time, so extracted inside the
+    // commit, where the extractor now panics: the same refusal.
+    let p = prepare_all(&*s, "r", &[bf_lang("a.panic", b"alpha beta")], d.clone());
+    s.index_bytes("o", "r", "a.panic", b"alpha CHANGED", None)
+        .unwrap();
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = s.index_prepared("o", "r", p, d.clone()).unwrap();
+    panicked(&out[0], "a.panic");
+    // The single-file path answers it as its error.
+    let e = s
+        .index_bytes("o", "r", "solo.panic", b"x", None)
+        .unwrap_err();
+    assert_eq!(
+        crate::extractor_panic_reason(&e, "solo.panic"),
+        Some(reason.as_str())
+    );
+    armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    let toks = s.file_tokens("o", "r", "a.panic").unwrap().unwrap();
+    assert_eq!(toks[1].name, "CHANGED", "the commit-time failure kept it");
+    assert!(s.file_tokens("o", "r", "solo.panic").unwrap().is_none());
+    // Every write still works afterwards.
+    s.index_bytes("o", "r", "after.panic", b"fine", None)
+        .unwrap();
+    assert_eq!(
+        s.describe(None, None).unwrap(),
+        s.describe_by_scan(None, None).unwrap()
+    );
+}
+
+fn bf_lang<'a>(path: &'a str, bytes: &'a [u8]) -> BatchFile<'a> {
+    BatchFile {
+        path,
+        bytes,
+        origin: Some(ORIGIN_DIRECTORY),
+        ..Default::default()
+    }
+}
+
+/// Issue #443: two stores opened with [`panicking_extractors`] (an embedded
+/// store and a server, say) index [`extractor_panic_batch`] identically:
+/// the same per-file outcomes, refusals included, and the same answers.
+pub fn run_extractor_panic_differential(a: &dyn Store, b: &dyn Store) {
+    let batch = extractor_panic_batch();
+    let files: Vec<BatchFile<'_>> = batch.iter().map(|(p, b)| bf_lang(p, b)).collect();
+    let mut outs = Vec::new();
+    for s in [a, b] {
+        let out = s
+            .index_batch("o", "r", &files, IndexOptions::default())
+            .unwrap();
+        let out: Vec<String> = out.iter().map(stats_proj).collect();
+        let fails = out.iter().filter(|o| o.starts_with("Err(")).count();
+        assert_eq!(fails, 2, "{out:?}");
+        outs.push(out);
+    }
+    assert_eq!(outs[0], outs[1]);
     run_differential(a, b);
 }
 

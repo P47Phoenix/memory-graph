@@ -591,6 +591,19 @@ fn flush_batch(
                 let reason = format!("invalid span: {reason}");
                 t.failed.push((rel, reason));
             }
+            // #82, #443: the store contains an extractor panic as this
+            // file's refusal, the same from an embedded store and a server.
+            // The store names the file by its normalized path.
+            Err(e)
+                if graph_store::extractor_panic_reason(&e, &graph_core::normalize_path(&rel))
+                    .is_some() =>
+            {
+                let path = graph_core::normalize_path(&rel);
+                let reason = graph_store::extractor_panic_reason(&e, &path)
+                    .unwrap_or_default()
+                    .to_string();
+                t.failed.push((rel, reason));
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -712,7 +725,11 @@ fn read_and_prepare(
 }
 
 /// `read_and_prepare` with any panic turned into a per-file failure, so one
-/// bad file (an extractor that panics) neither wedges nor aborts the run.
+/// bad file neither wedges nor aborts the run. Since #443 the store itself
+/// contains an extractor panic (the file's slot gets
+/// [`graph_store::extractor_panic_refusal`], reported by `flush_batch` with
+/// the same text, as for `--server`); this net is kept for any other panic
+/// while reading or preparing a file.
 /// This relies on unwinding: building with `panic = "abort"` would undo #82.
 /// The default panic hook still prints its one `thread ... panicked` line
 /// to stderr for such a file; that is kept, as the backtrace pointer.
@@ -733,11 +750,7 @@ fn work(
             Item::File(rel, _, _) => rel.clone(),
             Item::Skip { what, .. } => what.clone(),
         };
-        let msg = e
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_default();
+        let msg = graph_store::panic_message(&*e);
         Ok(Outcome::Failed(what, format!("extractor panicked: {msg}")))
     })
 }

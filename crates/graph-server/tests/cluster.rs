@@ -4154,3 +4154,267 @@ fn a_minority_leader_write_is_not_extended_past_its_deadline() {
     let bound = deadline + window.mul_f64(1.5) + Duration::from_millis(1500);
     assert!(took < bound, "took {took:?}, bound {bound:?}");
 }
+
+/// Issue #443: the per-file outcomes of indexing the panicking batch
+/// ([`graph_store::conformance::extractor_panic_batch`]) into `o/<repo>`:
+/// files 1 and 3 fail with the extractor-panic refusal, the rest store.
+fn index_panic_batch(s: &dyn Store, repo: &str) -> Vec<String> {
+    let batch = graph_store::conformance::extractor_panic_batch();
+    let files: Vec<BatchFile<'_>> = batch
+        .iter()
+        .map(|(p, b)| BatchFile {
+            path: p,
+            bytes: b,
+            origin: Some(ORIGIN_DIRECTORY),
+            ..Default::default()
+        })
+        .collect();
+    let out = s
+        .index_batch("o", repo, &files, IndexOptions::default())
+        .unwrap();
+    let reason = format!(
+        "extractor panicked: {}",
+        graph_store::conformance::EXTRACTOR_PANIC_MESSAGE
+    );
+    for (i, r) in out.iter().enumerate() {
+        match r {
+            Err(e) => {
+                assert!([1, 3].contains(&i), "{i}: {e}");
+                assert_eq!(
+                    graph_store::extractor_panic_reason(e, &batch[i].0),
+                    Some(reason.as_str())
+                );
+            }
+            Ok(_) => assert!(![1, 3].contains(&i), "{i} stored"),
+        }
+    }
+    out.iter()
+        .map(|r| match r {
+            Ok(st) => format!("ok {} {} {}", st.path, st.tokens, st.replaced),
+            Err(e) => format!("err {e}"),
+        })
+        .collect()
+}
+
+/// The embedded store a replica must equal after the #443 tests' writes.
+fn panic_oracle(dir: &Path) -> Box<dyn Store> {
+    graph_store::open_store(
+        &dir.join("oracle.redb"),
+        graph_store::conformance::panicking_extractors(),
+    )
+    .unwrap()
+}
+
+fn assert_core_runs(tb: &ClusterTestbed) {
+    for id in tb.ids() {
+        let m = tb.node(id).raft().unwrap().metrics();
+        assert!(m.running_state.is_ok(), "node {id}: {:?}", m.running_state);
+    }
+}
+
+/// Issue #443: a file whose extractor panics, indexed through the leader
+/// and through a follower, fails alone with the same refusal as in an
+/// embedded store; every node applies the entry, stores the same files and
+/// answers alike. A follower that crashed with the entry in its log but not
+/// applied replays it cleanly, so does every node after a kill and restart,
+/// and a learner that joins afterwards catches up through the log.
+#[test]
+fn an_extractor_panic_fails_its_file_on_every_replica_and_replays_cleanly() {
+    let mut tb = ClusterTestbed::new(3, graph_store::conformance::panicking_extractors());
+    tb.form();
+    let leader = tb.leader();
+    let follower = tb.ids().into_iter().find(|&i| i != leader).unwrap();
+    let crashed = tb
+        .ids()
+        .into_iter()
+        .find(|&i| i != leader && i != follower)
+        .unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let oracle = panic_oracle(d.path());
+
+    let via_leader = index_panic_batch(&tb.client(leader), "r");
+    let via_follower = index_panic_batch(&tb.client(follower), "r2");
+    assert_eq!(via_leader, index_panic_batch(oracle.as_ref(), "r"));
+    assert_eq!(via_follower, index_panic_batch(oracle.as_ref(), "r2"));
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    assert_core_runs(&tb);
+    for id in tb.ids() {
+        assert_eq!(
+            summary(&tb.client(id)),
+            summary(oracle.as_ref()),
+            "node {id}"
+        );
+    }
+
+    // A follower that stopped with the entry committed in its log and not
+    // applied (the state an older binary's panic left) replays it.
+    let target = tb.leader_last_log_index() + 1;
+    tb.node_mut(crashed).stop();
+    tb.node_mut(crashed).config_mut().testing.fail_before_apply = Some(target);
+    tb.node_mut(crashed).restart();
+    tb.wait_applied(target - 1, CLUSTER_WAIT);
+    let c = tb.client(tb.leader());
+    index_panic_batch(&c, "r3");
+    index_panic_batch(oracle.as_ref(), "r3");
+    assert_eq!(c.applied_index().load(Ordering::SeqCst), target);
+    tb.node(crashed).wait_fatal(CLUSTER_WAIT);
+    assert_eq!(tb.node(crashed).applied_index(), target - 1, "not applied");
+    tb.node_mut(crashed).kill();
+    tb.node_mut(crashed).config_mut().testing.fail_before_apply = None;
+    tb.node_mut(crashed).restart();
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    assert_core_runs(&tb);
+    for id in tb.ids() {
+        assert_eq!(
+            summary(&tb.client(id)),
+            summary(oracle.as_ref()),
+            "node {id}"
+        );
+    }
+
+    // Kill and restart every node, one at a time.
+    for id in tb.ids() {
+        tb.node_mut(id).kill();
+        tb.node_mut(id).restart();
+        tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    }
+    assert_core_runs(&tb);
+    for id in tb.ids() {
+        assert_eq!(
+            summary(&tb.client(id)),
+            summary(oracle.as_ref()),
+            "node {id}"
+        );
+        run_differential(oracle.as_ref(), &replica(&tb, id));
+    }
+
+    // A learner joining now replays the whole log, the panicking entries
+    // included (nothing was snapshotted and purged).
+    let leader = tb.leader();
+    let m = tb.node(leader).raft().unwrap().metrics();
+    assert!(m.purged.is_none(), "the log is whole: {:?}", m.purged);
+    let cfg = tb.node_config(4, InitMode::Uninitialized);
+    tb.add_node(4, cfg, graph_store::conformance::panicking_extractors())
+        .unwrap();
+    tb.client(leader)
+        .admin_add_learner(4, &tb.node(4).endpoint(), true)
+        .unwrap();
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    assert_eq!(
+        tb.node(4).raft().unwrap().snapshots_installed(),
+        0,
+        "log path"
+    );
+    assert_core_runs(&tb);
+    assert_eq!(summary(&tb.client(4)), summary(oracle.as_ref()));
+    run_differential(oracle.as_ref(), &tb.client(4));
+}
+
+/// Issue #443, the snapshot path: after a panicking file's entry was
+/// snapshotted and the log purged past it, a learner joins through
+/// `InstallSnapshot` and agrees with every other node and an embedded store.
+#[test]
+fn a_learner_installs_a_snapshot_taken_after_an_extractor_panic() {
+    let mut tb = ClusterTestbed::with_config(
+        3,
+        graph_store::conformance::panicking_extractors(),
+        |_, c| c.raft = Some(snappy()),
+    );
+    tb.form();
+    let d = tempfile::tempdir().unwrap();
+    let oracle = panic_oracle(d.path());
+    let c = tb.client(tb.leader());
+    index_panic_batch(&c, "r");
+    index_panic_batch(oracle.as_ref(), "r");
+    let panicked_at = c.applied_index().load(Ordering::SeqCst);
+    // One entry per file: enough to snapshot and purge past that entry.
+    for i in 0..20 {
+        let (p, b) = small_file(i);
+        let deadline = Instant::now() + CLUSTER_WAIT;
+        loop {
+            match c.index_bytes("o", "s", &p, &b, None) {
+                Ok(_) => break,
+                Err(e @ StoreError::NoLeader { .. }) => {
+                    assert!(Instant::now() < deadline, "write {i}: {e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("write {i}: {e}"),
+            }
+        }
+        oracle.index_bytes("o", "s", &p, &b, None).unwrap();
+    }
+    let leader = tb.leader();
+    let raft = tb.node(leader).raft().unwrap().raft.clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        raft.wait(Some(CLUSTER_WAIT))
+            .metrics(
+                |m| m.purged.is_some_and(|p| p.index > panicked_at),
+                "the leader purged past the panicking entry",
+            )
+            .await
+            .unwrap()
+    });
+    let cfg = tb.node_config(4, InitMode::Uninitialized);
+    tb.add_node(4, cfg, graph_store::conformance::panicking_extractors())
+        .unwrap();
+    tb.client(leader)
+        .admin_add_learner(4, &tb.node(4).endpoint(), true)
+        .unwrap();
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    assert!(
+        tb.node(4).raft().unwrap().snapshots_installed() >= 1,
+        "the learner caught up through InstallSnapshot"
+    );
+    assert_core_runs(&tb);
+    for id in tb.ids() {
+        assert_eq!(
+            summary(&tb.client(id)),
+            summary(oracle.as_ref()),
+            "node {id}"
+        );
+    }
+    run_differential(oracle.as_ref(), &tb.client(4));
+}
+
+/// Issue #443: `serve` (`run_blocking_with`) whose Raft core stops on an
+/// error (here an I/O failpoint in the apply) does not linger as a node
+/// that answers SERVING and applies nothing: it shuts down and returns the
+/// error, so the process exits non-zero.
+#[test]
+fn serve_ends_with_an_error_when_its_raft_core_stops() {
+    let d = tempfile::tempdir().unwrap();
+    let mut cfg = ServeConfig::new(d.path().join("g.redb"), "127.0.0.1:0".parse().unwrap());
+    cfg.shutdown_grace = Duration::from_secs(5);
+    cfg.testing.fail_before_apply = Some(6);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        graph_server::run_blocking_with(cfg, exts(), move |r| {
+            tx.send(r.addr).unwrap();
+        })
+    });
+    let addr = rx.recv_timeout(CLUSTER_WAIT).expect("serving");
+    let mut ccfg = graph_client::ClientConfig::new(addr.to_string());
+    ccfg.write_deadline = Duration::from_secs(5);
+    let c = RemoteStore::connect(ccfg).unwrap();
+    let mut failed = false;
+    for i in 0..10 {
+        let (p, b) = small_file(i);
+        if c.index_bytes("o", "r", &p, &b, None).is_err() {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed, "the failpoint fired");
+    let t0 = Instant::now();
+    while !t.is_finished() {
+        assert!(t0.elapsed() < CLUSTER_WAIT, "serve is still running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let e = t.join().unwrap().unwrap_err().to_string();
+    assert!(e.contains("the Raft core stopped"), "{e}");
+    assert!(e.contains("failpoint"), "{e}");
+}
