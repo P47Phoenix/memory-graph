@@ -866,9 +866,9 @@ fn rust_symbols_grains_end_to_end() {
     let db = d.path().join("g").to_string_lossy().into_owned();
     let rs = d.path().join("lib.rs");
     std::fs::write(&rs, "struct S;\nimpl S {\n    fn a(&self) { foo(); foo(); }\n    fn b(&self) { foo(); }\n}\nfn free() { foo(); }\n").unwrap();
-    let zig = d.path().join("m.zig");
-    std::fs::write(&zig, "pub fn main() void { foo(); }\n").unwrap();
-    for (o, f) in [("o1", &rs), ("o2", &zig)] {
+    let odin = d.path().join("m.odin");
+    std::fs::write(&odin, "pub fn main() void { foo(); }\n").unwrap();
+    for (o, f) in [("o1", &rs), ("o2", &odin)] {
         let (ok, out, err) = run(&[
             "--db",
             &db,
@@ -948,7 +948,7 @@ fn rust_symbols_grains_end_to_end() {
             ("lib.rs".into(), Some("S::a".into()), 2, Some("fn".into())),
             ("lib.rs".into(), Some("S::b".into()), 1, Some("fn".into())),
             ("lib.rs".into(), Some("free".into()), 1, Some("fn".into())),
-            ("m.zig".into(), None, 1, None),
+            ("m.odin".into(), None, 1, None),
         ]
     );
     assert_eq!(m[0]["grain"], "method");
@@ -972,7 +972,7 @@ fn rust_symbols_grains_end_to_end() {
             ("lib.rs".into(), None, 1, None),
             // the impl block is the class container of a and b
             ("lib.rs".into(), Some("S".into()), 3, Some("impl".into())),
-            ("m.zig".into(), None, 1, None),
+            ("m.odin".into(), None, 1, None),
         ]
     );
     assert_eq!(c[0]["grain"], "class");
@@ -2214,7 +2214,7 @@ fn polyglot_repo_is_described_and_filters_are_validated() {
         "#!/usr/bin/env python3\nprint('hi')\n",
     )
     .unwrap();
-    std::fs::write(root.join("build.zig"), "pub fn main() void {}\n").unwrap();
+    std::fs::write(root.join("main.odin"), "pub fn main() void {}\n").unwrap();
     std::fs::write(root.join("Makefile"), "all:\n\techo hi\n").unwrap();
     let db = d.path().join("g").to_string_lossy().into_owned();
     let (ok, out, err) = run(&[
@@ -2233,7 +2233,7 @@ fn polyglot_repo_is_described_and_filters_are_validated() {
     assert!(ok);
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
     let langs = &v["repos"][0]["languages"];
-    for l in ["rust", "python", "zig", "make"] {
+    for l in ["rust", "python", "odin", "make"] {
         assert!(langs[l]["files"].as_u64().unwrap() >= 1, "{l}: {langs}");
     }
     let kinds = langs["rust"]["symbol_kinds"].as_object().unwrap();
@@ -2246,7 +2246,7 @@ fn polyglot_repo_is_described_and_filters_are_validated() {
     ] {
         assert!(kinds.contains_key(k), "{k} in {kinds:?}");
     }
-    assert!(langs["zig"]["symbols"] == 0);
+    assert!(langs["odin"]["symbols"] == 0);
     // --kind accepts generic and language-specific names.
     let count = |args: &[&str]| -> usize {
         let mut a = vec!["--db", &db, "symbols", "--json"];
@@ -2285,7 +2285,7 @@ fn polyglot_repo_is_described_and_filters_are_validated() {
         "--kind",
         "struct",
         "--language",
-        "zig",
+        "odin",
     ]);
     assert!(!ok);
     let (ok, out, _) = run(&["--db", &db, "describe"]);

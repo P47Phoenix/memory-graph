@@ -773,6 +773,15 @@ fn types_and_constants() {
 
 /// Declarations are found in every block that may hold them at the top
 /// level, in a module or not.
+/// A macro alone on its line is no part of the declaration on the next, and
+/// a literal word before a macro's block does not hide the block.
+#[test]
+fn macros_before_declarations() {
+    let s = syms("@foo\nf(x) = 1\n@foo a true begin\n  g(x) = 1\nend\ntypegroup mutable struct S\n  a\nend end\nh(x) = 1");
+    assert_eq!(names(&s), ["f", "g", "S", "a", "h"]);
+    assert_eq!(find(&s, "f").3, "f(x) = 1");
+}
+
 #[test]
 fn top_level_blocks() {
     let decls = "f(x) = 1\nfunction g(x) end\nstruct S\n  a\nend\nconst c = 1\nmacro m() end\nabstract type T end\n";
