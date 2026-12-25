@@ -834,7 +834,9 @@ fn generated_zig_nim_and_julia_files_pass_the_span_validation() {
         "\nmutable struct R\n", "\n  a::Int", "\n  b", "\nabstract type A end", "\nprimitive type P 8 end", "\nconst c = ", "\nconst d, e", "\n@enum E a b = 1 ", "\n@enum E begin\n",
         "\n@inline ", "\nBase.@kwdef ", "\n@testset \"x\" begin\n", "\nif x\n", "\nelse\n", "\nlet y = 1\n", " do z\n", " begin ", "quote ", "\nend\n", "\nend\n", " end ", " end", "a[end]", "a[",
         "[x for x in y if z]", "(", ")", "]", ", ", ";", "\n", "\n", " ", " + ", "=", "::T", "x'", "'a'", "'\"'", "\"s$(f(\"b\", 'c'))\"", "\"\"\"\n\"d\"\n\"\"\"", "r\"\\\"$(\"i", "`c $x`",
-        "# \"c\n", "#= \" #= =# =#", ":end", ":(x)", "v!", "\u{2207}", "\u{2218}", "2x", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
+        "# \"c\n", "#= \" #= =# =#", ":end", ":(x)", "v!", "\u{2207}", "\u{2218}", "2x",
+        "\u{2202}end", "v!end", "\u{2207}end\n", "end\u{2032}", "\n@a\n", "\n@a :b ", "\n@a(x)\n", "\ntype isa T\n", "\ntype in ", "\ntype A\n", "\ntype ", "\nglobal f(x) = ", "\nglobal function g",
+        "\nconst V{T} = ", "\nconst \u{2245} = ", "\nfunction @main(a)", "\n@main(a) = ", "typegroup\n", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
     ];
     for (ext, lang, pieces, after) in [
         ("zig", "zig", &zig[..], "\npub const z = 1;\n"),

@@ -627,6 +627,9 @@ impl Scanner<'_> {
                         p = end;
                         continue;
                     }
+                } else {
+                    // No line of the list is the start of another one.
+                    next = next.max(k.min(hi));
                 }
                 break;
             }

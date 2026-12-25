@@ -648,6 +648,7 @@ fn functions() {
         ("f(x) == y\nf(x) => y\nf(x) += 1\nf(x) .= 1\nf(x) ≤ 1\nf(x).a = 1\nf(x)[1] = 1\nf(x), b = 1\nf (x) = 1\nx = f(y)\na[f(x)] = 1\nf(x)::T\nf(x) where T\nf.(x) = 1\n:(f(x)) = 1\n$f(x) = 1\n-x(y) = 1\n(x, y) = 1\n(a)(b) = 1\nf(x) <= 1\nf(x) != 1\nf(x)::T <= 3\nf(x)::T += 3\nf(x)::T == 3\nf(x) |> g(y) = 1\nx + f(y) = 1", ""),
         ("f(x)::T,\nf(x)::T,\ng(x) = 1\nh(x)::T = 1", "f:g/function f:h/function"),
         ("f(x)\n= 1\ng(x) = 1", "f:g/function"),
+        ("f(x)\nf(x)::\n= 1\ng(x)::T = 1\nh(x) where T = 1", "f:g/function f:h/function"),
         // Local ones.
         ("function f(x)\n  g(y) = 1\n  function h(z) end\n  const c = 1\n  struct S end\nend", "f:f/function"),
         ("f(x) = begin\n  g(y) = 1\nend\nf(x) = let\n  g(y) = 1\nend\nh(x) = map(x) do y\n  g(y) = 1\nend", "f:f/function f:f/function f:h/function"),
@@ -744,7 +745,9 @@ fn types_and_constants() {
         ("typegroup\n  struct A\n    b::B\n  end\n  \"doc\"\n  mutable struct B end\nend\nf(x) = 1\ntypegroup struct C end end\n@eval typegroup\n \"d\"\n struct D end\nend\ntypegroup = 3\nif typegroup end\ng(x) = 1", "A/struct b/field B/struct f:f/function C/struct D/struct f:g/function"),
         ("@eval Base module A\n  b(x) = 1\nend\n@eval A const b = 1\n@eval A mutable struct S\n  a\nend\n@eval A abstract type T end\n@eval A macro m() end\n@foo a where b\n@foo x return y\nc(x) = 1", "A/module f:b/function b/const S/struct a/field T/abstract_type f:m/macro f:c/function"),
         // Before Julia 0.6.
-        ("type A\n  a::Int\nend\nimmutable B a end\nabstract C\nf(x) = 1", "A/struct a/field B/struct a/field f:f/function"),
+        ("type A\n  a::Int\nend\nimmutable B; b; end\nabstract C\ntype M{T<:Real} <: N.O{T} # c\n  c::T\nend\ntype P end\ntype Q <: R; end\nf(x) = 1", "A/struct a/field B/struct b/field M/struct c/field P/struct Q/struct f:f/function"),
+        // Aliases with parameters and operators.
+        ("const V{T} = Array{T, 1}\nconst M{T<:Real,\n  N}::Type = 1\nconst a, W{T} = 1, 2\nconst ≅ = isequal\nconst .. = 1; const ∘ = 2\nconst X{T}\nconst x = 1\nconst ≥ = >=\n\nf(x) = 1\nconst ⊕ = ∘\nf(x) = 1\nconst p = +\nf(x) = +\nf(x) = 1 +\n  2\nconst q =\n  1\nconst r = a.b' *\n f(x) = 1\nconst ∈ = in\n∉(x, y) = !∈(x, y)\nconst s = a in\n b", "V/const M/const a/const W/const ≅/const ../const ∘/const x/const ≥/const f:f/function ⊕/const f:f/function p/const f:f/function f:f/function q/const r/const ∈/const f:∉/function s/const"),
         ("@enum A b c\n@enum A::Int8 b=1 c=-2 d = f(x, 1) e\n@enum A begin\n  b\n  c = 0x1 # d\n  d; e\nend\n@enum(A, b, c = 2)\nf(x) = 1", "A/enum b/enum_value c/enum_value A/enum b/enum_value c/enum_value d/enum_value e/enum_value A/enum b/enum_value c/enum_value d/enum_value e/enum_value A/enum b/enum_value c/enum_value f:f/function"),
         // Constants.
         ("const a = 1; const b = 2\nconst c::Int = 3\nconst d, e = 1, 2\nglobal const g = 1\nconst global h = 1\n@m const i = 1", "a/const b/const c/const d/const e/const g/const h/const i/const"),
@@ -771,8 +774,6 @@ fn types_and_constants() {
     assert_eq!(find(&s, "E").3, "@enum E x = -1 y=1<<2 z");
 }
 
-/// Declarations are found in every block that may hold them at the top
-/// level, in a module or not.
 /// In broken code too, nothing starts in a block and ends after it.
 #[test]
 fn nothing_goes_past_the_end_of_its_block() {
@@ -797,6 +798,124 @@ fn macros_before_declarations() {
     assert_eq!(find(&s, "f").3, "f(x) = 1");
 }
 
+/// The arguments of a macro are on its line, but for its brackets.
+#[test]
+fn macro_arguments() {
+    for (src, want) in [
+        ("@nospecialize\n@inline f(x) = 1", "f=@inline f(x) = 1"),
+        ("@a @b\n@a\n\nf(x) = 1", "f=f(x) = 1"),
+        ("@doc\n\"d\" f(x) = 1", "f=f(x) = 1"),
+        ("@doc\nraw\"d\" f(x) = 1", ""),
+        ("@a(\n1) f(x) = 1", "f=@a(\n1) f(x) = 1"),
+        ("@a x + begin\n  f(x) = 1\nend\ng(x) = 1", "g=g(x) = 1"),
+        ("Base.@constprop :aggressive f(x) = 1", "f=Base.@constprop :aggressive f(x) = 1"),
+        ("@assume_effects :total !:nothrow @inline @b(1) g(x::T) where T = 1", "g=@assume_effects :total !:nothrow @inline @b(1) g(x::T) where T = 1"),
+        ("@a :b @c\nf(x) = 1\n@a :b @c(1)\n@a :b @enum E a\n@a :b @c function g(x) end", "f=f(x) = 1 g=@a :b @c function g(x) end"),
+        ("@assume_effects :total !:nothrow g(x::T) where T = 1", "g=@assume_effects :total !:nothrow g(x::T) where T = 1"),
+        ("@memoize Dict{Any, M.B} f(x) = 1\n@memoize LRU(maxsize = 1) g(x) = 1\n@eval Base.C h(x) = 1", "f=@memoize Dict{Any, M.B} f(x) = 1 g=@memoize LRU(maxsize = 1) g(x) = 1 h=@eval Base.C h(x) = 1"),
+        ("@a !\n@b f(x) = 1\n@a ! :b f(x) = 1", "f=@b f(x) = 1"),
+        // Lists of variables, and what is no definition.
+        ("@variables t x(t) = 1\n@a :b c\n@a :b f(x)\n@a T + f(x) = 1\n@a T\nf(x) = 1", "f=f(x) = 1"),
+        ("struct S\n  @a :b S(x) = new(x)\n  @a c::Int\nend", "S=struct S\n  @a :b S(x) = new(x)\n  @a c::Int\nend S=@a :b S(x) = new(x) c=@a c::Int"),
+    ] {
+        let got: Vec<String> = syms(src).iter().map(|s| format!("{}={}", s.0, s.3)).collect();
+        assert_eq!(got.join(" "), want, "{src}");
+    }
+}
+
+/// A reserved word is no keyword where it is a part of a name.
+#[test]
+fn reserved_words_in_names() {
+    for name in [
+        "∂end", "∇end", "v!end", "a!!end", "∂for!", "end′", "if∇x", "end!", "∂!end",
+    ] {
+        let src = format!("f(x) = 1\nmutable struct R\n  a::Int\n  {name}::Int\nend\n{name}(x) = 1\ng(x) = {name}\nh(x) = 1");
+        assert_eq!(
+            names(&syms(&src)),
+            ["f", "R", "a", name, name, "g", "h"],
+            "{src}"
+        );
+    }
+    // These end.
+    for src in [
+        "struct R a::Int; end; f(x) = 1",
+        "function R(x) a = b' end; f(x) = 1",
+        "struct R\n a # !\nend\nf(x) = 1",
+    ] {
+        assert_eq!(syms(src).last().unwrap().0, "f", "{src}");
+    }
+    assert_eq!(list("f(x) = if!x\ng(x) = 1"), "f:f/function f:g/function");
+}
+
+/// `type` and `immutable` are names since Julia 0.6.
+#[test]
+fn type_is_a_name() {
+    let s = syms("module M\nfunction f(type)\n  type end\ng(x) = 1\nend\nh(x) = 1");
+    assert_eq!(names(&s), ["M", "f", "g", "h"]);
+    // `typegroup` opens a block after a macro too.
+    let s = syms("module M\n@eval typegroup\nstruct D end\nend\nf(x) = 1\nend");
+    assert_eq!(names(&s), ["M", "D", "f"]);
+    assert!(s[0].3.ends_with("f(x) = 1\nend"));
+    for line in [
+        "type isa DataType && return 1",
+        "type in (1, 2) || throw(1)",
+        "type = 1",
+        "type.x = 1",
+        "type(x)",
+        "type, b = 1, 2",
+        "type == x",
+        "type ? a : b",
+        "type |> f",
+        "type",
+        "type::Int = 3",
+        "type[1] = 2",
+        "type ∈ x",
+        "type => 1",
+        "type += 1",
+        "type' * 2",
+        "type \\ 2",
+        "type{T}",
+        "type; a",
+        "type # c",
+        "type isa\n  DataType",
+        "type in\n  (1, 2)",
+        "type A => B",
+        "type A = 1",
+        "type A.b c",
+        "type where T",
+        "type {\n1}",
+        "type A{\nT}",
+        "abstract\ntype isa Int",
+        "primitive\ntype = 2",
+        "abstract = 1",
+        "typegroup = 1",
+        "x = typegroup\n\"d\"",
+    ] {
+        for word in ["type", "immutable"] {
+            let line = line.replace("type ", &format!("{word} "));
+            let src = format!("module Big\nfunction check(type)\n  {line}\nend\n{line}\nconst AFTER = 1\nend\nlast(x) = 1");
+            let s = syms(&src);
+            assert_eq!(names(&s), ["Big", "check", "AFTER", "last"], "{src}");
+            assert!(
+                s[0].3.ends_with("AFTER = 1\nend") && s[1].3.ends_with(&format!("{line}\nend")),
+                "{src}"
+            );
+        }
+    }
+}
+
+#[test]
+fn globals_and_main() {
+    for (src, want) in [
+        ("let\n  global f(x) = 1\n  global function g(x) 1 end\n  global function h end\n  global a, b\n  global c = 1\n  global d\nend\nglobal i(x)::T = 1\nglobal j(x)\nk(x) = 1", "f:f/function f:g/function f:h/function f:i/function f:k/function"),
+        ("function @main(args)\n  1\nend\n@main(args) = 1\nfunction (@main)(args) end\n(@main)(args) = 1\n@main(args)\n@main\nfunction @foo(x) end\nf(x) = 1", "f:main/function f:main/function f:main/function f:main/function f:f/function"),
+    ] {
+        assert_eq!(list(src), want, "{src}");
+    }
+}
+
+/// Declarations are found in every block that may hold them at the top
+/// level, in a module or not.
 #[test]
 fn top_level_blocks() {
     let decls = "f(x) = 1\nfunction g(x) end\nstruct S\n  a\nend\nconst c = 1\nmacro m() end\nabstract type T end\n";
@@ -877,6 +996,22 @@ fn deep_nesting_is_bounded() {
 
 /// `(before, repeated, after)`: long runs of one shape.
 const RUNS: &[(&str, &str, &str)] = &[
+    ("", "@a\n", "@a(x)\n"),
+    ("", "@a + begin ", ""),
+    ("", "@a + try ", ""),
+    ("", "@a :b ", "f(x) = 1"),
+    ("", "@a :b begin ", ""),
+    ("const a = a", "!", "\nb = 1"),
+    ("a", "!end", ""),
+    ("", "type A{", ""),
+    ("", "(begin\ntype A{ )\n", ""),
+    ("", "global f(x)::T ", ""),
+    ("", "f(x)::\n", "=#"),
+    ("a = ", "+", "\nb"),
+    ("", "\n@m !", ""),
+    ("", "a = +\n", ""),
+    ("", "@a :b @c ", "@d(x)"),
+    ("const ", "a{T}, ", ""),
     ("", "\"", ""),
     ("", "\"\\\"", ""),
     ("\"", "\\\"", ""),
@@ -1047,7 +1182,44 @@ const PIECES: &[&str] = &[
     "∇",
     "∘",
     "quote ",
+    "@a",
+    "@a ",
+    "@a(x)",
+    "@a(x) ",
+    "@a :b ",
+    "@a T ",
+    "a",
+    "a ",
+    "f(x) ",
+    "f(x) = 1",
+    "a,",
+    "a{T}",
+    "const a{T} ",
+    "type A{",
+    "type A{T} <: ",
+    "type isa ",
+    "global f(x) ",
+    "∂end",
+    "v!end",
+    "try ",
+    "+ ",
+    "@main(x) ",
+    "\"d\" ",
 ];
+
+/// What a run of pieces may stand in.
+const HEADS: &[&str] = &[
+    "",
+    "struct S\n",
+    "module M\n",
+    "const a",
+    "@enum E begin\n",
+    "@a ",
+    "f(x) = ",
+    "function f(",
+];
+
+const HEADS_OF_RUNS: (&str, &str) = ("const a = a", "\nb = 1");
 
 /// Extracts `src` on its own thread and returns how long it took, failing
 /// after 20 s: a quadratic regression (minutes on 1 MB in a debug build)
@@ -1145,6 +1317,85 @@ fn pairs_timing() {
     println!("pairs: {}, slow: {slow}", 2 * PIECES.len() * PIECES.len());
 }
 
+/// Prints every shape of up to four parts that is slower than linear (run
+/// with `--release -- --ignored --nocapture shapes_timing`): in each context
+/// of `HEADS`, `A...A B`, `AB...AB` and, at the top level, `ABC...ABC`, each
+/// piece as it is and on a line of its own. What a scan looks for in vain
+/// may need a context to start it and a last part to fail it. 32 KB take 2
+/// to 5 ms; a slow shape is one that takes over 25 ms, and over 6 times that
+/// for 4 times the size.
+#[test]
+#[ignore]
+fn shapes_timing() {
+    type Extract = fn(&str) -> Extraction;
+    let scanners: &[Extract] = &[|s| JuliaExtractor.extract(s)];
+    let lines: Vec<String> = PIECES
+        .iter()
+        .flat_map(|p| [p.to_string(), format!("{p}\n"), format!("  {p}\n")])
+        .collect();
+    let time = |scan: Extract, (head, unit, tail): (&str, &str, &str), kb: usize| {
+        let src = run_of(kb * 1024, (head, unit, tail));
+        let t = std::time::Instant::now();
+        scan(&src);
+        t.elapsed().as_secs_f64() * 1000.0
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let slow = std::sync::atomic::AtomicUsize::new(0);
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let shape = |parts: (&str, &str, &str)| {
+        for &scan in scanners {
+            count.fetch_add(1, relaxed);
+            let least = |kb: usize| {
+                (0..4)
+                    .map(|_| time(scan, parts, kb))
+                    .fold(f64::MAX, f64::min)
+            };
+            if time(scan, parts, 32) > 25.0 && least(32) > 25.0 && least(128) > 6.0 * least(32) {
+                slow.fetch_add(1, relaxed);
+                println!("{:.0} -> {:.0} ms  {parts:?}", least(32), least(128));
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| loop {
+                let at = next.fetch_add(1, relaxed);
+                let Some(a) = lines.get(at) else { break };
+                for b in &lines {
+                    for head in HEADS {
+                        shape((head, a, b));
+                        shape((head, &format!("{a}{b}"), ""));
+                    }
+                }
+                let Some(a) = PIECES.get(at) else { continue };
+                for b in PIECES {
+                    for c in PIECES {
+                        shape(("", &format!("{a}{b}{c}"), ""));
+                    }
+                }
+            });
+        }
+    });
+    println!("shapes: {count:?}, slow: {slow:?}");
+}
+
+/// No function calls itself once per token: long runs of each piece, alone
+/// and in a declaration, on a small stack.
+#[test]
+fn runs_need_no_stack() {
+    for p in PIECES {
+        for (head, tail) in [("", ""), HEADS_OF_RUNS] {
+            let src = format!("{head}{}{tail}", p.repeat(10_000));
+            let h = std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || JuliaExtractor.extract(&src).tokens.len())
+                .unwrap();
+            assert!(h.join().is_ok(), "{p:?}");
+        }
+    }
+}
+
 #[test]
 fn metadata() {
     assert_eq!(JuliaExtractor.language(), "julia");
@@ -1190,7 +1441,7 @@ proptest! {
     /// Declaration soup.
     #[test]
     fn declaration_soup(parts in proptest::collection::vec(
-        "(function f\\(x\\)|function |function g end|macro m\\(\\)|f\\(x\\) = |f\\(x::T\\)::T where \\{T\\} = |Base\\.:\\+\\(a, b\\) = |Base\\.show\\(|\\(f::Foo\\)\\(x\\) = |struct S|mutable struct |abstract type A end|primitive type |module M|baremodule |quote |begin |let |let x = 1|if x|elseif y|else|for i in 1:n|while |try|catch e|finally| do y|end|end|end|end|return |const c = |const a, b|const a::Int |f\\(x\\)::Int |global |@inline |Base\\.@kwdef |@enum E |@enum E begin|@doc \"d\" |@t\\(x\\) |a\\[|a\\[end|begin:end|\\[x for |\\(x if | for x in y|x' |'a'|'|\"\\$\\(|\\$\\(|\"s\\\\\"\"|\"|\"\"\"|r\"\\\\\"|`|:end|:\\(|:|x\\.end|::Int|name|a::T|v!|∇|∘|\\+|=|=>|==|,|;|\\(|\\(|\\)|\\)|\\]|\\{|\\}|#=|=#|# c|2x|1\\.5e-3|é|\u{a0}|\u{feff}|\u{2028}|\u{85}|\r|\n|\n|\n|\n| | | )",
+        "(function f\\(x\\)|function |function g end|macro m\\(\\)|f\\(x\\) = |f\\(x::T\\)::T where \\{T\\} = |Base\\.:\\+\\(a, b\\) = |Base\\.show\\(|\\(f::Foo\\)\\(x\\) = |struct S|mutable struct |abstract type A end|primitive type |module M|baremodule |quote |begin |let |let x = 1|if x|elseif y|else|for i in 1:n|while |try|catch e|finally| do y|end|end|end|end|return |const c = |const a, b|const a::Int |const a\\{T\\} = |const ≅ = |@main\\(x\\) = |function @main\\(x\\) |@a |@a :b |@a T |@a\\(x\\)\n|global f\\(x\\) = |global function f|type A\n|type A\\{T\\} <: B |type isa |\ntype in |immutable |typegroup |∂end|v!end|∇|end′|!|f\\(x\\)::Int |global |@inline |Base\\.@kwdef |@enum E |@enum E begin|@doc \"d\" |@t\\(x\\) |a\\[|a\\[end|begin:end|\\[x for |\\(x if | for x in y|x' |'a'|'|\"\\$\\(|\\$\\(|\"s\\\\\"\"|\"|\"\"\"|r\"\\\\\"|`|:end|:\\(|:|x\\.end|::Int|name|a::T|v!|∇|∘|\\+|=|=>|==|,|;|\\(|\\(|\\)|\\)|\\]|\\{|\\}|#=|=#|# c|2x|1\\.5e-3|é|\u{a0}|\u{feff}|\u{2028}|\u{85}|\r|\n|\n|\n|\n| | | )",
         0..60,
     )) {
         let src: String = parts.concat();

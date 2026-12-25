@@ -19,7 +19,7 @@
 //! | `@enum T a b` | Type | `enum` |
 //! | a value of an `@enum` | Constant | `enum_value` |
 //! | a field of a `struct` | Variable | `field` |
-//! | `const x = ...` | Constant | `const` |
+//! | `const x = ...`, `const V{T} = ...` | Constant | `const` |
 //!
 //! A function added to another module (`Base.show(io, x) = ...`,
 //! `function Base.:+(a, b)`) is named by its last segment (`show`, `+`): the
@@ -44,7 +44,7 @@
 //!
 //! Known limits: a name made by a macro (`@eval $f(x) = ...`) and an infix
 //! definition (`a + b = ...`) are not symbols; neither are globals that are
-//! not `const`. Fields and types of Julia before 0.6 (`type T`,
+//! not `const`. `function @main(args)` is named `main`. Fields and types of Julia before 0.6 (`type T`,
 //! `immutable T`) are found, its one-line `abstract T` is not.
 use graph_core::scan::{code_index, mark_keywords, span_between};
 use graph_core::tokenizer::{TokenizerOptions, TOKENIZER_VERSION};
@@ -133,7 +133,11 @@ impl Extractor for JuliaExtractor {
             symbols(&tokens)
         };
         mark_keywords(&mut tokens, KEYWORDS, |t, i| {
-            is_escaped(i, |k| t.get(k), |a, b| t[a].span.end == t[b].span.start)
+            is_escaped(
+                i,
+                |k| t.get(k),
+                |a, b| t.get(b).is_some_and(|b| t[a].span.end == b.span.start),
+            )
         });
         Extraction {
             symbols,
@@ -145,7 +149,7 @@ impl Extractor for JuliaExtractor {
 
 /// Whether the word at `i` is a plain name for what stands next to it: a
 /// field (`x.end`), a macro (`@if`), a symbol (`:end`, but not the range
-/// `1:end`) or the start of a longer name (`export!`).
+/// `1:end`) or a part of a longer name (`export!`, `∂end`, `v!end`).
 fn is_escaped<'t>(
     i: usize,
     tok: impl Fn(usize) -> Option<&'t TokenDecl>,
@@ -155,8 +159,22 @@ fn is_escaped<'t>(
     if text(i + 1) == "!" && adjacent(i, i + 1) && !(text(i + 2) == "=" && adjacent(i + 1, i + 2)) {
         return true;
     }
+    if adjacent(i, i + 1) && tok(i + 1).is_some_and(word_mark) {
+        return true;
+    }
     if i == 0 || !adjacent(i - 1, i) {
         return false;
+    }
+    // `∂end`, `v!end`, but not `!end`.
+    let mut k = i - 1;
+    while text(k) == "!" && k > 0 && adjacent(k - 1, k) {
+        k -= 1;
+    }
+    if tok(k).is_some_and(|t| {
+        word_mark(t)
+            || (k + 1 < i && matches!(t.class, TokenClass::Identifier | TokenClass::Keyword))
+    }) {
+        return true;
     }
     let before = i > 1 && adjacent(i - 2, i - 1);
     match text(i - 1) {
@@ -288,7 +306,11 @@ impl Scanner<'_> {
     }
 
     /// Whether the token at `c` ends a value.
-    fn operand(&self, c: usize) -> bool {
+    fn operand(&self, mut c: usize) -> bool {
+        // `f!`
+        while self.text(c) == "!" && c > 0 && self.adjacent(c - 1, c) {
+            c -= 1;
+        }
         let t = self.toks[c];
         match t.class {
             TokenClass::Literal => true,
@@ -297,8 +319,6 @@ impl Scanner<'_> {
             }
             _ => match t.text.as_str() {
                 ")" | "]" | "}" => true,
-                // `f!`
-                "!" => c > 0 && self.adjacent(c - 1, c) && self.operand(c - 1),
                 _ => word_mark(t),
             },
         }
@@ -352,7 +372,10 @@ impl Scanner<'_> {
                     let escaped = is_escaped(
                         c,
                         |k| toks.get(k).copied(),
-                        |a, b| toks[a].span.end == toks[b].span.start,
+                        |a, b| {
+                            toks.get(b)
+                                .is_some_and(|b| toks[a].span.end == b.span.start)
+                        },
                     );
                     if escaped {
                         continue;
@@ -371,21 +394,20 @@ impl Scanner<'_> {
                         | "baremodule" | "quote" | "let" | "while" | "try" | "do" => true,
                         "abstract" | "primitive" => {
                             self.text(c + 1) == "type"
+                                && !self.new_line(c + 1)
                                 && self.class(c + 2) == Some(TokenClass::Identifier)
                         }
                         // Julia 1.14; a name in other places.
                         "typegroup" => {
-                            matches!(
-                                self.text(c + 1),
-                                "struct" | "mutable" | "abstract" | "primitive" | "@"
-                            ) || self.text(c + 1).starts_with('"')
+                            (self.new_line(c) || self.text(c - 1) == ";" || self.operand(c - 1))
+                                && (matches!(
+                                    self.text(c + 1),
+                                    "struct" | "mutable" | "abstract" | "primitive" | "@"
+                                ) || self.text(c + 1).starts_with('"'))
                         }
                         // Before Julia 0.6: `type T ... end`.
                         "type" | "immutable" => {
-                            block
-                                && self.new_line(c)
-                                && self.class(c + 1) == Some(TokenClass::Identifier)
-                                && !self.new_line(c + 1)
+                            block && self.new_line(c) && self.old_type_header(c)
                         }
                         _ => {
                             self.keyword[c] = KEYWORDS.contains(&w);
@@ -400,6 +422,61 @@ impl Scanner<'_> {
                 _ => {}
             }
         }
+    }
+
+    /// Whether the line that starts with the `type` or `immutable` at `c` is
+    /// the header of a type of Julia before 0.6: `type T`, `type T{A} <: B`.
+    /// Both words are names today, and only `in`, `isa` and `where` may
+    /// follow a name (`type isa DataType && return`).
+    fn old_type_header(&self, c: usize) -> bool {
+        let same_line = |k: usize| k < self.toks.len() && !self.new_line(k);
+        let name = |k: usize| {
+            same_line(k)
+                && self.class(k) == Some(TokenClass::Identifier)
+                && !matches!(self.text(k), "in" | "isa")
+                && !KEYWORDS.contains(&self.text(k))
+        };
+        // Past `{...}` on the line, or `None`: its closer is not known yet.
+        let params = |mut k: usize| {
+            if self.text(k) != "{" || !self.adjacent(k - 1, k) {
+                return Some(k);
+            }
+            let mut depth = 0usize;
+            while same_line(k) {
+                match self.text(k) {
+                    "{" => depth += 1,
+                    "}" => depth -= 1,
+                    _ => {}
+                }
+                k += 1;
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            None
+        };
+        let mut k = c + 1;
+        if !name(k) {
+            return false;
+        }
+        let Some(next) = params(k + 1) else {
+            return false;
+        };
+        k = next;
+        if same_line(k + 1) && self.text(k) == "<" && self.text(k + 1) == ":" {
+            k += 2;
+            while name(k) {
+                let Some(next) = params(k + 1) else {
+                    return false;
+                };
+                k = next;
+                if self.text(k) != "." {
+                    break;
+                }
+                k += 1;
+            }
+        }
+        !same_line(k) || matches!(self.text(k), ";" | "end")
     }
 
     fn push(&mut self, name: String, kind: SymbolKind, lang: &str, first: usize, last: usize) {
@@ -455,6 +532,12 @@ impl Scanner<'_> {
         {
             return self.statement(start + 1, ctx);
         }
+        // `@main(args) = ...` defines `main`, it is no call.
+        if self.is_main(start) {
+            if let Some(next) = self.short_form(start, start, inside) {
+                return next;
+            }
+        }
         let Some((p, is_enum)) = self.macros(start) else {
             return self.skip(start);
         };
@@ -471,6 +554,11 @@ impl Scanner<'_> {
         }
         if let Some(next) = self.short_form(start, p, inside) {
             return next;
+        }
+        if p > start {
+            if let Some(next) = self.after_arguments(start, p, inside) {
+                return next;
+            }
         }
         if inside == Ctx::Struct {
             return self.field(start, p);
@@ -527,6 +615,8 @@ impl Scanner<'_> {
             "if" | "for" | "while" | "let" | "begin" | "try" | "typegroup" => p + 1,
             "const" if inside == Ctx::Module => self.constant(start, p + 1),
             "global" if self.word(p + 1) == "const" => self.constant(start, p + 2),
+            "global" if self.word(p + 1) == "function" => self.long_form(start, p + 1, inside),
+            "global" => self.short_form(start, p + 1, inside).unwrap_or(p + 1),
             "const" => self.field(start, p + 1),
             "" if self.text(p) == "mutable" && self.word(p + 1) == "struct" => {
                 self.structure(start, p + 1, ctx)
@@ -541,27 +631,80 @@ impl Scanner<'_> {
     /// expression.
     fn block_argument(&self, p: usize) -> Option<usize> {
         let mut k = p;
-        while k < self.toks.len()
-            && self.text(k) != ";"
-            && !self.closes_outer(k)
-            && !(k > p && self.new_line(k))
-        {
+        while k < self.toks.len() && self.text(k) != ";" && !(k > p && self.new_line(k)) {
             match self.word(k) {
                 "" | "true" | "false" => k = self.skip(k),
-                _ if k > p && self.operand(k - 1) => {
-                    return Some(k);
-                }
-                _ => k = self.skip(k),
+                _ if k > p && self.operand(k - 1) => return Some(k),
+                // Part of an expression, and so is what follows.
+                _ => return None,
             }
         }
         None
     }
 
+    /// The short-form function that is the last argument of the macro call
+    /// whose arguments start at `p`, after symbols (`@constprop :aggressive
+    /// f(x) = 1`) or the names of types and modules (`@memoize Dict f(x) =
+    /// 1`). Any other word may well be the first of a list of variables
+    /// (`@variables t x(t) = 1`).
+    fn after_arguments(&mut self, start: usize, p: usize, inside: Ctx) -> Option<usize> {
+        let mut k = p;
+        loop {
+            // `!:nothrow`
+            if self.text(k) == "!" && self.text(k + 1) == ":" && self.adjacent(k, k + 1) {
+                k += 1;
+            }
+            if self.text(k) == "@" {
+                // `@constprop :none @inline f(x) = 1`.
+                let (next, _) = self.macros(k)?;
+                if next == k {
+                    return None;
+                }
+                k = next;
+            } else {
+                k = self.plain_argument(k)?;
+            }
+            if k >= self.toks.len() || self.new_line(k) {
+                return None;
+            }
+            if let Some(next) = self.short_form(start, k, inside) {
+                return Some(next);
+            }
+        }
+    }
+
+    /// The position after the symbol, type or module at `k`.
+    fn plain_argument(&self, mut k: usize) -> Option<usize> {
+        if self.text(k) == ":" && self.adjacent(k, k + 1) {
+            return Some(self.name(k + 1)?.1);
+        }
+        loop {
+            let (name, next) = self.name(k)?;
+            if !name.starts_with(char::is_uppercase) {
+                return None;
+            }
+            k = self.after_params(next);
+            if self.text(k) != "." {
+                break;
+            }
+            k += 1;
+        }
+        if self.text(k) == "(" && self.adjacent(k - 1, k) {
+            k = self.skip(k);
+        }
+        Some(k)
+    }
+
     /// The position after the macros at `p` (`@inline`, `Base.@kwdef`, `@doc
     /// "..."`) that a declaration may follow, and whether the last one is
     /// `@enum`. `None` if a macro call in brackets makes up the statement.
-    fn macros(&self, mut p: usize) -> Option<(usize, bool)> {
+    fn macros(&self, start: usize) -> Option<(usize, bool)> {
+        let mut p = start;
         loop {
+            // The arguments of a macro are on its line.
+            if p > start && self.new_line(p) {
+                return Some((p, false));
+            }
             let mut q = p;
             while self.class(q) == Some(TokenClass::Identifier)
                 && !self.keyword[q]
@@ -603,6 +746,7 @@ impl Scanner<'_> {
             // `@doc "..." f(x) = 1`, `@doc raw"..." f(x) = 1`.
             if self.class(p) == Some(TokenClass::Identifier)
                 && !self.keyword[p]
+                && !self.new_line(p)
                 && self.class(p + 1) == Some(TokenClass::Literal)
                 && self.adjacent(p, p + 1)
             {
@@ -674,6 +818,13 @@ impl Scanner<'_> {
     /// The name of the function declared at `p`, the type it is called on
     /// for `(f::Foo)(x)`, and the position after it and its type parameters.
     fn function_name(&self, p: usize) -> Option<(String, Option<String>, usize)> {
+        // `@main(args)`, `(@main)(args)`.
+        if self.is_main(p) {
+            return Some(("main".into(), None, p + 2));
+        }
+        if self.text(p) == "(" && self.is_main(p + 1) && self.closes[p] == Some(p + 3) {
+            return Some(("main".into(), None, p + 4));
+        }
         let mut k = p;
         // `Base.Broadcast.show`, `Base.:+`.
         loop {
@@ -708,6 +859,11 @@ impl Scanner<'_> {
         let (name, next) = self.operator(k)?;
         // `:(...)` is a quoted expression.
         (name != ":").then_some((name, None, next))
+    }
+
+    /// Whether `@main`, the entry point of a program, is at `p`.
+    fn is_main(&self, p: usize) -> bool {
+        self.text(p) == "@" && self.adjacent(p, p + 1) && self.text(p + 1) == "main"
     }
 
     /// The type in `f::Foo{T}`, `::Foo` or `::Type{Foo}`, in `[lo, hi)`.
@@ -787,7 +943,8 @@ impl Scanner<'_> {
         }
         let mut k = self.closes[open]? + 1;
         let typed = self.text(k) == ":" && self.text(k + 1) == ":";
-        if typed || self.word(k) == "where" {
+        let typed = typed || self.word(k) == "where";
+        if typed {
             // The return type and `where` clauses, up to the `=`.
             if k < self.no_assign {
                 return None;
@@ -803,10 +960,10 @@ impl Scanner<'_> {
                 k = self.skip(k);
             }
         }
-        if k >= self.toks.len() {
-            self.no_assign = k;
-        }
-        if !self.assigns(k) || self.new_line(k) {
+        if k >= self.toks.len() || !self.assigns(k) || self.new_line(k) {
+            if typed {
+                self.no_assign = k;
+            }
             return None;
         }
         let last = self.statement_end(k + 1);
@@ -821,6 +978,18 @@ impl Scanner<'_> {
             && !(self.adjacent(k - 1, k) && self.class(k - 1) == Some(TokenClass::Operator))
     }
 
+    /// Whether the token at `c` is (a part of) an operator.
+    fn symbolic(&self, c: usize) -> bool {
+        let t = self.toks[c];
+        match t.class {
+            TokenClass::Operator => t.text != "@",
+            TokenClass::Punctuation => {
+                matches!(t.text.as_str(), ":" | "\\") || (!t.text.is_ascii() && !word_mark(t))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the line that ends with the token at `c` goes on on the next:
     /// it ends with a `,`, an operator or an operator-like word.
     fn goes_on(&self, c: usize) -> bool {
@@ -831,6 +1000,12 @@ impl Scanner<'_> {
             && self.adjacent(c - 1, c)
             && !self.operand(c - 2)
             && self.text(c - 2) != ":";
+        // An operator as the whole value: `const ≥ = >=`.
+        let mut first = c;
+        while first > 0 && self.adjacent(first - 1, first) && self.symbolic(first - 1) {
+            first -= 1;
+        }
+        let quoted = quoted || (first > 1 && self.assigns(first - 1));
         match t.class {
             TokenClass::Operator => t.text != "@" && !quoted && !self.operand(c),
             TokenClass::Punctuation => match t.text.as_str() {
@@ -838,10 +1013,11 @@ impl Scanner<'_> {
                 "\\" => !quoted,
                 _ => !t.text.is_ascii() && !word_mark(t) && !quoted,
             },
-            // Not the field `x.in`.
+            // Not the field `x.in`, or the function (`const ∈ = in`).
             TokenClass::Identifier => {
                 matches!(t.text.as_str(), "where" | "in" | "isa")
                     && !(c > 0 && self.adjacent(c - 1, c))
+                    && !(c > 1 && self.assigns(c - 1))
             }
             _ => false,
         }
@@ -877,7 +1053,10 @@ impl Scanner<'_> {
     fn constant(&mut self, start: usize, p: usize) -> usize {
         let mut names = Vec::new();
         let mut k = p + usize::from(self.word(p) == "global");
-        while let Some((name, next)) = self.name(k) {
+        // `const ≅ = isequal`.
+        while let Some((name, next)) = self.name(k).or_else(|| self.operator(k)) {
+            // `const Vec{T} = Array{T, 1}`.
+            let next = self.after_params(next);
             names.push((name, k, next - 1));
             k = next;
             if self.text(k) != "," {

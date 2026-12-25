@@ -656,6 +656,9 @@ fn bom_crlf_unicode_and_odd_whitespace() {
 
 /// `(before, repeated, after)`: long runs of one shape.
 const RUNS: &[(&str, &str, &str)] = &[
+    ("type T = object\n", "  a,\n", ""),
+    ("type T = tuple\n", "  a,\n", ""),
+    ("type T = object\n", "  a, b\n", ""),
     ("", "\"", ""),
     ("", "\"\\\"", ""),
     ("\"", "\\\"", ""),
@@ -828,7 +831,53 @@ const PIECES: &[&str] = &[
     "var ",
     "\ntask t, ",
     "é",
+    "a,",
+    "a, ",
+    "a*",
+    "a: int",
+    "of a: ",
+    "case a: int",
+    "object",
+    "proc a",
+    " = object",
+    "a = 1",
+    "import a",
 ];
+
+/// What a run of pieces may stand in.
+const HEADS: &[&str] = &[
+    "",
+    "type T = object\n",
+    "type T = tuple\n",
+    "type T = enum\n",
+    "type T = concept x\n",
+    "type\n",
+    "const\n",
+    "let ",
+    "proc f(",
+];
+
+const HEADS_OF_RUNS: (&str, &str) = ("let a = a", "\nlet b = 1");
+
+/// Names over several lines, with a type or (broken code) without one.
+#[test]
+fn field_names_over_lines() {
+    for (body, want) in [
+        (
+            "  a,\n  b,\n  c: int\n  d: int",
+            vec!["T", "a", "b", "c", "d"],
+        ),
+        ("  a,\n  b\n  d: int", vec!["T", "d"]),
+        (
+            "  a,\n  case b: int\n  of 1: c: int\n  d: int",
+            vec!["T", "b", "c", "d"],
+        ),
+        ("  a,\n  b,", vec!["T"]),
+    ] {
+        let src = format!("type T = object\n{body}\n");
+        assert_eq!(names(&syms(&src)), want, "{src}");
+    }
+}
 
 /// Shapes that decide where a declaration ends or whose level it is.
 #[test]
@@ -952,6 +1001,85 @@ fn pairs_timing() {
         }
     }
     println!("pairs: {}, slow: {slow}", 2 * PIECES.len() * PIECES.len());
+}
+
+/// Prints every shape of up to four parts that is slower than linear (run
+/// with `--release -- --ignored --nocapture shapes_timing`): in each context
+/// of `HEADS`, `A...A B`, `AB...AB` and, at the top level, `ABC...ABC`, each
+/// piece as it is and on a line of its own. What a scan looks for in vain
+/// may need a context to start it and a last part to fail it. 32 KB take 2
+/// to 5 ms; a slow shape is one that takes over 25 ms, and over 6 times that
+/// for 4 times the size.
+#[test]
+#[ignore]
+fn shapes_timing() {
+    type Extract = fn(&str) -> Extraction;
+    let scanners: &[Extract] = &[|s| NimExtractor.extract(s)];
+    let lines: Vec<String> = PIECES
+        .iter()
+        .flat_map(|p| [p.to_string(), format!("{p}\n"), format!("  {p}\n")])
+        .collect();
+    let time = |scan: Extract, (head, unit, tail): (&str, &str, &str), kb: usize| {
+        let src = run_of(kb * 1024, (head, unit, tail));
+        let t = std::time::Instant::now();
+        scan(&src);
+        t.elapsed().as_secs_f64() * 1000.0
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let slow = std::sync::atomic::AtomicUsize::new(0);
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let shape = |parts: (&str, &str, &str)| {
+        for &scan in scanners {
+            count.fetch_add(1, relaxed);
+            let least = |kb: usize| {
+                (0..4)
+                    .map(|_| time(scan, parts, kb))
+                    .fold(f64::MAX, f64::min)
+            };
+            if time(scan, parts, 32) > 25.0 && least(32) > 25.0 && least(128) > 6.0 * least(32) {
+                slow.fetch_add(1, relaxed);
+                println!("{:.0} -> {:.0} ms  {parts:?}", least(32), least(128));
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| loop {
+                let at = next.fetch_add(1, relaxed);
+                let Some(a) = lines.get(at) else { break };
+                for b in &lines {
+                    for head in HEADS {
+                        shape((head, a, b));
+                        shape((head, &format!("{a}{b}"), ""));
+                    }
+                }
+                let Some(a) = PIECES.get(at) else { continue };
+                for b in PIECES {
+                    for c in PIECES {
+                        shape(("", &format!("{a}{b}{c}"), ""));
+                    }
+                }
+            });
+        }
+    });
+    println!("shapes: {count:?}, slow: {slow:?}");
+}
+
+/// No function calls itself once per token: long runs of each piece, alone
+/// and in a declaration, on a small stack.
+#[test]
+fn runs_need_no_stack() {
+    for p in PIECES {
+        for (head, tail) in [("", ""), HEADS_OF_RUNS] {
+            let src = format!("{head}{}{tail}", p.repeat(10_000));
+            let h = std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || NimExtractor.extract(&src).tokens.len())
+                .unwrap();
+            assert!(h.join().is_ok(), "{p:?}");
+        }
+    }
 }
 
 #[test]
