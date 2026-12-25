@@ -779,7 +779,7 @@ fn types_and_constants() {
 fn nothing_goes_past_the_end_of_its_block() {
     for (code, want) in [
         ("module M\n@foo x end function g end", vec!["M"]),
-        ("module M\n@foo x = end a function g end", vec!["M"]),
+        ("module M\n@foo x = end a function g end", vec!["M", "g"]),
         ("module M\nconst a::T end = 1", vec!["M"]),
         ("module M\nf(x)::T end = 1", vec!["M"]),
         ("module M\nf(x) where T end = 1", vec!["M"]),
@@ -798,6 +798,44 @@ fn macros_before_declarations() {
     assert_eq!(find(&s, "f").3, "f(x) = 1");
 }
 
+/// A block's condition and its first declaration on one line.
+#[test]
+fn declarations_after_a_condition() {
+    for (src, want) in [
+        ("if c struct T end end\nf(x) = 1", "T/struct f:f/function"),
+        ("@static if c(1) struct T a::Int end else mutable struct U end end", "T/struct a/field U/struct"),
+        ("if a == 1 mutable struct T end end\nif c const x = 1 end\nif c[end] function f end end", "T/struct x/const f:f/function"),
+        ("if c abstract type T end end\nif c macro m() end end", "T/abstract_type f:m/macro"),
+        ("x = if c struct T end end\nx = y ? function () 1 end : 2\nif c do struct T end end end", ""),
+    ] {
+        assert_eq!(list(src), want, "{src}");
+    }
+    let s = syms("if a mutable struct T end end");
+    assert_eq!(s[0].3, "mutable struct T end");
+}
+
+/// No interpolation in a string with a prefix, and where some spans end.
+#[test]
+fn review_mutants() {
+    for src in [
+        "f(x) = raw\"$(\"\ng(x) = 1",
+        "f(x) = r\"\"\"$(\"\"\"\ng(x) = 1",
+        "const a = raw\"$(x\"\ng(x) = 1",
+    ] {
+        assert!(!JuliaExtractor.extract(src).has_errors, "{src}");
+        assert_eq!(syms(src).last().unwrap().3, "g(x) = 1", "{src}");
+    }
+    let s = syms("@enum(T, a, b)\nf(x) = 1");
+    assert_eq!(
+        (find(&s, "T").3.as_str(), find(&s, "b").3.as_str()),
+        ("@enum(T, a, b)", "b")
+    );
+    assert_eq!(
+        syms("f(x) = x isa\n  Int\ng(x) = 1")[0].3,
+        "f(x) = x isa\n  Int"
+    );
+}
+
 /// The arguments of a macro are on its line, but for its brackets.
 #[test]
 fn macro_arguments() {
@@ -814,6 +852,7 @@ fn macro_arguments() {
         ("@assume_effects :total !:nothrow g(x::T) where T = 1", "g=@assume_effects :total !:nothrow g(x::T) where T = 1"),
         ("@memoize Dict{Any, M.B} f(x) = 1\n@memoize LRU(maxsize = 1) g(x) = 1\n@eval Base.C h(x) = 1", "f=@memoize Dict{Any, M.B} f(x) = 1 g=@memoize LRU(maxsize = 1) g(x) = 1 h=@eval Base.C h(x) = 1"),
         ("@a !\n@b f(x) = 1\n@a ! :b f(x) = 1", "f=@b f(x) = 1"),
+        ("@a @ x\n@a :b @ f(x) = 1\n@a @(1)\nf(x) = 1", "f=f(x) = 1"),
         // Lists of variables, and what is no definition.
         ("@variables t x(t) = 1\n@a :b c\n@a :b f(x)\n@a T + f(x) = 1\n@a T\nf(x) = 1", "f=f(x) = 1"),
         ("struct S\n  @a :b S(x) = new(x)\n  @a c::Int\nend", "S=struct S\n  @a :b S(x) = new(x)\n  @a c::Int\nend S=@a :b S(x) = new(x) c=@a c::Int"),
@@ -856,6 +895,11 @@ fn type_is_a_name() {
     let s = syms("module M\n@eval typegroup\nstruct D end\nend\nf(x) = 1\nend");
     assert_eq!(names(&s), ["M", "D", "f"]);
     assert!(s[0].3.ends_with("f(x) = 1\nend"));
+    let s = syms("module M\ntypegroup mutable struct D end end\nf(x) = 1\nend");
+    assert!(
+        names(&s) == ["M", "D", "f"] && s[0].3.ends_with("f(x) = 1\nend"),
+        "{s:?}"
+    );
     for line in [
         "type isa DataType && return 1",
         "type in (1, 2) || throw(1)",

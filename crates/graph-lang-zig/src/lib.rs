@@ -572,7 +572,7 @@ impl Scanner<'_> {
                 }
                 "const"
                     if self.is_name(c + 1, hi)
-                        && c > lo
+                        && c > 0
                         && self.depth < MAX_DEPTH
                         && matches!(self.text(c - 1, hi), "{" | "}" | ";" | "comptime") =>
                 {

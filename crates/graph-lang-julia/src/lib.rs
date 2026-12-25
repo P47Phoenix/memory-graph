@@ -498,6 +498,7 @@ impl Scanner<'_> {
             }
             let starts = self.new_line(c)
                 || c == self.body
+                || self.follows_condition(c)
                 || self.text(c - 1) == ";"
                 || matches!(
                     self.word(c - 1),
@@ -509,6 +510,17 @@ impl Scanner<'_> {
                 self.skip(c)
             };
         }
+    }
+
+    /// Whether a declaration follows the condition of its block on the same
+    /// line: `if c struct T end end`.
+    fn follows_condition(&self, c: usize) -> bool {
+        (matches!(
+            self.word(c),
+            "function" | "macro" | "struct" | "const" | "abstract" | "primitive"
+        ) || (self.text(c) == "mutable" && self.word(c + 1) == "struct"))
+            && self.word(c - 1) != "end"
+            && self.operand(c - 1)
     }
 
     /// The position after the token at `c` with the bracket group or block

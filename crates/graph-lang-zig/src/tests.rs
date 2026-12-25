@@ -835,6 +835,28 @@ const HEADS: &[&str] = &[
 
 const HEADS_OF_RUNS: (&str, &str) = ("const a = a", ";\nconst b = 1;");
 
+/// In a function returning `type`: the first statement is one like the
+/// others, and an argument after a call is still an argument.
+#[test]
+fn statements_and_arguments_of_type_functions() {
+    let s = syms("pub fn L1(comptime T: type) type {\n    const Node = struct { next: T };\n    return struct { head: Node };\n}");
+    let want = [
+        ("L1", "function"),
+        ("Node", "struct"),
+        ("next", "field"),
+        ("L1", "struct"),
+        ("head", "field"),
+    ];
+    assert_eq!(
+        s.iter()
+            .map(|s| (s.0.as_str(), s.2.as_str()))
+            .collect::<Vec<_>>(),
+        want
+    );
+    let s = syms("fn F() type {\n    return Wrap(g(1), struct { a: u8 });\n}");
+    assert_eq!(s.iter().filter(|s| s.0 == "F").count(), 1, "{s:?}");
+}
+
 /// Containers that are not what a constant or function stands for, and
 /// braces that are not the body.
 #[test]

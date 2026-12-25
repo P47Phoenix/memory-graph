@@ -594,14 +594,26 @@ impl Scanner<'_> {
         let mut j = self.line_from(lo);
         while self.line_pos(j) < hi {
             let start = self.lines[j].pos;
-            let line_end = self.line_pos(j + 1).min(hi);
+            let mut line_end = self.line_pos(j + 1).min(hi);
             let mut p = start;
             let mut next = line_end;
             loop {
                 match self.text(p, line_end) {
-                    // The branch's fields may follow on its line.
+                    // The branch's fields may follow on its line, and its
+                    // labels or condition go on after a `,` or an operator.
                     "of" | "when" | "elif" | "else" => {
-                        match self.find(p, line_end, &[":"]) {
+                        let mut colon = self.find(p, line_end, &[":"]);
+                        while colon.is_none()
+                            && line_end < hi
+                            && (self.text(line_end - 1, hi) == "," || self.operator(line_end - 1))
+                        {
+                            let more = line_end;
+                            j += 1;
+                            line_end = self.line_pos(j + 1).min(hi);
+                            colon = self.find(more, line_end, &[":"]);
+                        }
+                        next = next.max(line_end);
+                        match colon {
                             Some(c) => p = c + 1,
                             None => break,
                         }
@@ -611,7 +623,8 @@ impl Scanner<'_> {
                     _ => {}
                 }
                 let (names, k) = self.names(p, hi);
-                if self.text(k, hi) == ":" {
+                // `a: int`, `a = 1`.
+                if matches!(self.text(k, hi), ":" | "=") {
                     // Its type runs through the lines nested in it, but a
                     // `case` field heads a block of its own.
                     let own = self.line_from(k + 1);
@@ -654,6 +667,14 @@ impl Scanner<'_> {
         let mut p = lo;
         let mut j = self.line_from(lo + 1);
         while p < hi {
+            // `a b c`: the commas are optional.
+            if let Some((name, next)) = self.name(p, hi) {
+                if self.name(next, hi).is_some() {
+                    self.push(name, SymbolKind::Constant, "enum_value", p, next - 1);
+                    p = next;
+                    continue;
+                }
+            }
             // The value ends at a `,` or at the next line, unless its line
             // ends with an operator.
             let mut c = p;

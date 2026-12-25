@@ -656,6 +656,10 @@ fn bom_crlf_unicode_and_odd_whitespace() {
 
 /// `(before, repeated, after)`: long runs of one shape.
 const RUNS: &[(&str, &str, &str)] = &[
+    ("type T = object\n", "  of a,\n", ""),
+    ("type T = object\n", "  of a,\n", "  b: c"),
+    ("type T = enum\n", "a ", ""),
+    ("type T = enum\n", "a `", ""),
     ("type T = object\n", "  a,\n", ""),
     ("type T = tuple\n", "  a,\n", ""),
     ("type T = object\n", "  a, b\n", ""),
@@ -858,6 +862,23 @@ const HEADS: &[&str] = &[
 ];
 
 const HEADS_OF_RUNS: (&str, &str) = ("let a = a", "\nlet b = 1");
+
+/// Defaults without a type, labels over several lines, values without commas.
+#[test]
+fn fields_and_values_of_other_shapes() {
+    for (src, want) in [
+        ("type A = object\n  n* = 32\n  a, b = 1\n  c {.x.} = f(\n    1)\n  d: int", vec!["A", "n", "a", "b", "c", "d"]),
+        ("type A = object\n  case k: K\n  of k1,\n    k2:\n    x: int\n  of k3, k4,\n     k5: y: int\n  else: z: int\n  w: int", vec!["A", "k", "x", "y", "z", "w"]),
+        ("type A = object\n  case k: K\n  of k1,\n    k2: nil\n  of k3,\n    k4: discard\n  of k5: x: int", vec!["A", "k", "x"]),
+        ("type A = object\n  when a or\n      b:\n    x: int\n  y: int", vec!["A", "x", "y"]),
+        ("type A = object\n  of a,\n  b,\nlet c = 1", vec!["A", "c"]),
+        ("type E = enum\n  fA fB, fC\n  fD = 2, fE\n  `f F` fG\nlet c = 1", vec!["E", "fA", "fB", "fC", "fD", "fE", "fF", "fG", "c"]),
+    ] {
+        assert_eq!(names(&syms(src)), want, "{src}");
+    }
+    let s = syms("type A = object\n  n* = 32\n  m: int");
+    assert_eq!(s[1].3, "n* = 32");
+}
 
 /// Names over several lines, with a type or (broken code) without one.
 #[test]
