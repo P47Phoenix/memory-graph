@@ -20,6 +20,16 @@
 //! as a `StorageError`: it stops the node rather than let one replica
 //! silently diverge; a restart replays from the marker.
 //!
+//! An extractor that panics on a file of an `IndexChunk` (issue #443) fails
+//! that file only, exactly as an embedded `index` does: the store catches
+//! the panic around the extractor call and the file's slot of the entry's
+//! response is the same refusal (`graph_store::extractor_panic_refusal`);
+//! the other files are stored and the marker moves. The outcome depends
+//! only on the entry's bytes and the extractor set (an extractor's panic is
+//! as deterministic as its output), so every replica and every replay
+//! agrees, and a log that an older binary could not apply replays cleanly.
+//! Any other panic in the apply still stops the node.
+//!
 //! Snapshots live in a [`SnapshotDir`] (`snapshots/snap-<term>-<index>.redb`
 //! plus a `.meta`; see that module for the crash-safety argument):
 //! `build_snapshot` = `export_snapshot` (one read transaction, so the copy
@@ -369,6 +379,23 @@ impl StoreStateMachine {
                 if super::profile::enabled() {
                     super::profile::record_apply(decode, prepare, t_commit.elapsed());
                 }
+                // Issue #443: a contained extractor panic, on every replica
+                // that applies the entry (a structured line, beside the
+                // default panic hook's).
+                for (r, f) in results.iter().zip(&c.files) {
+                    let Err(e) = r else { continue };
+                    let path = graph_core::normalize_path(&f.path);
+                    if let Some(reason) = graph_store::extractor_panic_reason(e, &path) {
+                        tracing::warn!(
+                            index = marker.index,
+                            org = %c.org,
+                            repo = %c.repo,
+                            path = %path,
+                            reason,
+                            "extractor panicked; the file failed and the entry applied"
+                        );
+                    }
+                }
                 Ok(LogResponse::Index(
                     results
                         .into_iter()
@@ -443,11 +470,15 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         let gate = self.testing_apply_gate.clone();
         let stall = self.stall.clone();
         // Parsing and committing block; keep them off the runtime workers.
-        tokio::task::spawn_blocking(move || {
+        // On a thread with the extractor stack (issue #443): a chunk of one
+        // file, a one-CPU node and a commit-time re-extraction all parse on
+        // this thread, and must have the stack the parallel prepare threads
+        // have (`EXTRACT_STACK_BYTES`), or a deep file would abort one node
+        // and not another.
+        on_extract_stack(move || {
             Self::apply_all_with(&slot, entries, fp, &obs, gate.as_ref(), &stall)
         })
         .await
-        .map_err(|e| sm_err(std::io::Error::other(format!("apply task: {e}"))))?
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
@@ -539,6 +570,37 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
     }
 }
 
+/// Run `f` on a new thread with `graph_core::EXTRACT_STACK_BYTES` of stack
+/// (inside the caller's tokio runtime context) and await its result. A
+/// panic in `f` is an error, as a `spawn_blocking` task's would be. A
+/// thread the OS refuses is an error too, which stops the node (a restart
+/// retries): falling back to a thread with a smaller stack could make this
+/// node's outcome differ from its peers'.
+async fn on_extract_stack<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, StorageError> + Send + 'static,
+) -> Result<T, StorageError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let rt = tokio::runtime::Handle::current();
+    std::thread::Builder::new()
+        .name("apply".into())
+        .stack_size(graph_core::EXTRACT_STACK_BYTES)
+        .spawn(move || {
+            let _rt = rt.enter();
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+        })
+        .map_err(|e| sm_err(std::io::Error::other(format!("apply thread: {e}"))))?;
+    match rx.await {
+        Ok(Ok(r)) => r,
+        Ok(Err(p)) => Err(sm_err(std::io::Error::other(format!(
+            "apply task: panicked with message {:?}",
+            graph_store::panic_message(&*p)
+        )))),
+        Err(_) => Err(sm_err(std::io::Error::other(
+            "apply task: ended without a result",
+        ))),
+    }
+}
+
 /// How many threads prepare one `IndexChunk`'s files: the machine's
 /// parallelism (issue #406). The outcome never depends on it.
 fn prepare_threads() -> usize {
@@ -579,7 +641,10 @@ fn prepare_chunk(
 /// threads, results in file order, the first error in file order. Every
 /// file is prepared even after an early error (only wasted work: the entry
 /// is refused either way). A panic in `one` propagates, as on the serial
-/// path. `spawnable` is a test seam: spawns past it fail as an OS refusal
+/// path: an extractor's panic never reaches here (the store contains it as
+/// that file's refusal, issue #443), so what does is a bug outside the
+/// extractors, and stopping the node is the safe answer to it.
+/// `spawnable` is a test seam: spawns past it fail as an OS refusal
 /// would (`usize::MAX` in production). A failed spawn never fails the
 /// apply: the threads already started do the work, or with none, the files
 /// are prepared serially on this thread.
@@ -905,7 +970,11 @@ mod tests {
 
     /// Issue #406: a panic while preparing one file, on a worker thread,
     /// propagates out of the apply as a panic (as on the serial path): it is
-    /// neither swallowed nor turned into an entry refusal.
+    /// neither swallowed nor turned into an entry refusal. Since #443 this
+    /// is a panic from outside the extractors (here the per-file step
+    /// itself panics, as a bug in decoding or the store would): only an
+    /// extractor's panic is contained, by the store, as its file's refusal
+    /// (`an_extractor_panic_fails_its_file_alone_at_every_thread_count`).
     #[test]
     fn a_panicking_prepare_propagates_at_every_thread_count() {
         let files = named(&["a", "b", "boom", "c", "d", "e", "f", "g"]);
@@ -913,7 +982,7 @@ mod tests {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 prepare_files(&files, threads, usize::MAX, |f| {
                     if f.path == "boom" {
-                        panic!("testing: extractor panic");
+                        panic!("testing: a panic outside the extractor");
                     }
                     fake_one(f)
                 })
@@ -921,10 +990,311 @@ mod tests {
             let p = r.expect_err(&format!("threads {threads}: no panic"));
             assert_eq!(
                 p.downcast_ref::<&str>(),
-                Some(&"testing: extractor panic"),
+                Some(&"testing: a panic outside the extractor"),
                 "threads {threads}"
             );
         }
+    }
+
+    /// Language `boom` (`.boom`): panics on a source containing `PANIC`.
+    struct Boom;
+    impl graph_core::Extractor for Boom {
+        fn language(&self) -> &str {
+            "boom"
+        }
+        fn extensions(&self) -> &[&str] {
+            &["boom"]
+        }
+        fn extract(&self, src: &str) -> graph_core::Extraction {
+            assert!(!src.contains("PANIC"), "testing: extractor panic");
+            graph_core::Extraction {
+                symbols: vec![],
+                tokens: graph_core::tokenizer::tokenize(src),
+                has_errors: false,
+            }
+        }
+    }
+
+    /// 40 `.boom` files, of which 5, 23 and 31 panic the extractor; 6 is
+    /// a second copy of 5's path that does not.
+    fn boom_chunk() -> pb::log_command::IndexChunk {
+        chunk_of(
+            (0..40)
+                .map(|i| pb::FileBytes {
+                    path: format!("src/f{}.boom", if i == 6 { 5 } else { i }),
+                    bytes: if [5, 23, 31].contains(&i) {
+                        format!("x{i} PANIC")
+                    } else {
+                        format!("x{i} fine")
+                    }
+                    .into_bytes(),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+    }
+
+    /// Issue #443: an extractor that panics on files of an `IndexChunk`
+    /// fails those files alone, whatever the thread count: the same
+    /// per-file outcomes in file order (the refusal in each panicking
+    /// file's slot), the same store contents, and the entry applies with
+    /// the marker moved; nothing propagates.
+    #[test]
+    fn an_extractor_panic_fails_its_file_alone_at_every_thread_count() {
+        let mut runs = Vec::new();
+        for threads in [1, 2, 8, 64] {
+            let d = tempfile::tempdir().unwrap();
+            let db = d.path().join("g.redb");
+            let ex: Vec<Arc<dyn graph_core::Extractor>> = vec![Arc::new(Boom)];
+            let slot = StoreSlot::open(&db, ex, None, Duration::from_secs(900)).unwrap();
+            let out = slot
+                .with_store(|s| {
+                    let p = prepare_chunk(s, &boom_chunk(), threads)?;
+                    let r = s.index_prepared_marked(
+                        "o",
+                        "r",
+                        p,
+                        IndexOptions::default(),
+                        marker_of(&log_id(1)),
+                        None,
+                    )?;
+                    let r: Vec<_> = r.into_iter().map(|r| format!("{r:?}")).collect();
+                    let infos = graph_store::StoreRead::describe(s, Some("o"), None)?;
+                    let marker = s.raft_marker()?.map(|m| m.index);
+                    Ok::<_, StoreError>((r, format!("{infos:?}"), marker))
+                })
+                .unwrap();
+            runs.push((threads, out));
+        }
+        let (_, (r1, infos1, marker1)) = &runs[0];
+        assert_eq!(*marker1, Some(1), "the entry applied");
+        let failed: Vec<usize> = (0..r1.len())
+            .filter(|&i| r1[i].contains("extractor panicked: testing: extractor panic"))
+            .collect();
+        assert_eq!(failed, [5, 23, 31], "{r1:?}");
+        assert!(r1[6].starts_with("Ok("), "{}", r1[6]);
+        for (threads, out) in &runs[1..] {
+            assert_eq!(&out.0, r1, "threads {threads}");
+            assert_eq!(&out.1, infos1, "threads {threads}");
+        }
+    }
+
+    /// Language `deep`: recurses ~8 MiB deep before answering, more stack
+    /// than a default 2 MiB thread has and less than `EXTRACT_STACK_BYTES`.
+    struct Deep;
+    impl graph_core::Extractor for Deep {
+        fn language(&self) -> &str {
+            "deep"
+        }
+        fn extensions(&self) -> &[&str] {
+            &["deep"]
+        }
+        fn extract(&self, src: &str) -> graph_core::Extraction {
+            #[inline(never)]
+            fn down(n: u32) -> u64 {
+                let frame = std::hint::black_box([n as u8; 8192]);
+                if n == 0 {
+                    0
+                } else {
+                    down(n - 1) + u64::from(frame[n as usize % 8192])
+                }
+            }
+            std::hint::black_box(down(1000));
+            graph_core::Extraction {
+                symbols: vec![],
+                tokens: graph_core::tokenizer::tokenize(src),
+                has_errors: false,
+            }
+        }
+    }
+
+    fn chunk_entry(index: u64, repo: &str, n: usize) -> Entry {
+        let mut c = chunk_of(
+            (0..n)
+                .map(|i| pb::FileBytes {
+                    path: format!("f{i}.deep"),
+                    bytes: format!("x{i}").into_bytes(),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        c.repo = repo.into();
+        let cmd = pb::LogCommand {
+            cmd: Some(pb::log_command::Cmd::IndexChunk(c)),
+        };
+        Entry {
+            log_id: log_id(index),
+            payload: EntryPayload::Normal(super::super::types::LogRequest::new(&cmd)),
+        }
+    }
+
+    /// Issue #443 (review): every extraction in the apply has the extractor
+    /// stack, so a file that needs more than a default thread's stack is
+    /// stored alike from a one-file chunk (prepared serially on the apply's
+    /// own thread), from a many-file chunk (prepared on the parallel prepare
+    /// threads) and when re-extracted inside the commit, instead of aborting
+    /// the node on one path and not another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_extraction_in_the_apply_has_the_extractor_stack() {
+        let d = tempfile::tempdir().unwrap();
+        let ex: Vec<Arc<dyn graph_core::Extractor>> = vec![Arc::new(Deep)];
+        let slot =
+            StoreSlot::open(&d.path().join("g.redb"), ex, None, Duration::from_secs(900)).unwrap();
+        let snaps = Arc::new(SnapshotDir::open(&d.path().join("snapshots"), "h").unwrap());
+        let mut sm = StoreStateMachine::new(Arc::clone(&slot), snaps);
+        let out = sm
+            .apply(vec![chunk_entry(1, "one", 1), chunk_entry(2, "many", 8)])
+            .await
+            .unwrap();
+        for r in &out {
+            let LogResponse::Index(files) = r else {
+                panic!("{out:?}")
+            };
+            assert!(files.iter().all(|f| f.is_ok()), "{out:?}");
+        }
+        // Prepared unchanged (stored), changed by commit time: the commit
+        // extracts it, on the same thread.
+        let same = |index| chunk_entry(index, "one", 1);
+        let mut changed = chunk_entry(3, "one", 1);
+        if let EntryPayload::Normal(req) = &mut changed.payload {
+            let mut cmd = req.decode().unwrap();
+            if let Some(pb::log_command::Cmd::IndexChunk(c)) = &mut cmd.cmd {
+                c.files.insert(
+                    0,
+                    pb::FileBytes {
+                        path: "f0.deep".into(),
+                        bytes: b"changed".to_vec(),
+                        ..Default::default()
+                    },
+                );
+            }
+            *req = super::super::types::LogRequest::new(&cmd);
+        }
+        let out = sm.apply(vec![changed, same(4)]).await.unwrap();
+        assert!(
+            matches!(&out[0], LogResponse::Index(f) if f.iter().all(|r| r.is_ok())),
+            "{out:?}"
+        );
+        let files = slot
+            .with_store(|s| graph_store::StoreRead::count_nodes(s, graph_core::NodeKind::File))
+            .unwrap();
+        assert_eq!(files, 9);
+    }
+
+    /// Issue #443 (review): a contained panic is logged as one structured
+    /// warning per file by the apply (path, entry index, reason), on every
+    /// replica, beside the default panic hook's line.
+    #[test]
+    fn a_contained_panic_is_logged_with_its_path_and_entry() {
+        use std::sync::Mutex;
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let _guard = crate::testing::second_dispatcher();
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || w.clone())
+            .finish();
+        let d = tempfile::tempdir().unwrap();
+        let ex: Vec<Arc<dyn graph_core::Extractor>> = vec![Arc::new(Boom)];
+        let slot =
+            StoreSlot::open(&d.path().join("g.redb"), ex, None, Duration::from_secs(900)).unwrap();
+        let cmd = pb::LogCommand {
+            cmd: Some(pb::log_command::Cmd::IndexChunk(boom_chunk())),
+        };
+        let entry = Entry {
+            log_id: log_id(7),
+            payload: EntryPayload::Normal(super::super::types::LogRequest::new(&cmd)),
+        };
+        tracing::subscriber::with_default(sub, || {
+            StoreStateMachine::apply_all(&slot, vec![entry], NO_FP, &Default::default(), None)
+                .unwrap();
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let warned: Vec<serde_json::Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| {
+                v["fields"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("extractor panicked"))
+            })
+            .collect();
+        let paths: Vec<&str> = warned
+            .iter()
+            .map(|v| v["fields"]["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            ["src/f5.boom", "src/f23.boom", "src/f31.boom"],
+            "{text}"
+        );
+        for v in &warned {
+            assert_eq!(v["level"], "WARN");
+            assert_eq!(v["fields"]["index"], 7);
+            assert_eq!(
+                v["fields"]["reason"],
+                "extractor panicked: testing: extractor panic"
+            );
+        }
+    }
+
+    /// Issue #443, through `apply` itself (prepare threads from the
+    /// machine): the entry's response carries the refusals in their slots,
+    /// the other files are stored and the marker moves; a second apply of
+    /// the same entry (a replay) is skipped and changes nothing.
+    #[test]
+    fn an_entry_with_a_panicking_file_applies_and_replays_as_a_skip() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("g.redb");
+        let ex: Vec<Arc<dyn graph_core::Extractor>> = vec![Arc::new(Boom)];
+        let slot = StoreSlot::open(&db, ex, None, Duration::from_secs(900)).unwrap();
+        let cmd = pb::LogCommand {
+            cmd: Some(pb::log_command::Cmd::IndexChunk(boom_chunk())),
+        };
+        let entry = Entry {
+            log_id: log_id(1),
+            payload: EntryPayload::Normal(super::super::types::LogRequest::new(&cmd)),
+        };
+        let apply = |e: Entry| {
+            StoreStateMachine::apply_all(&slot, vec![e], NO_FP, &Default::default(), None).unwrap()
+        };
+        let out = apply(entry.clone());
+        let LogResponse::Index(results) = &out[0] else {
+            panic!("{out:?}");
+        };
+        let failed: Vec<usize> = (0..results.len())
+            .filter(|&i| results[i].is_err())
+            .collect();
+        assert_eq!(failed, [5, 23, 31]);
+        let e = results[5].clone().unwrap_err().into_error();
+        assert_eq!(
+            graph_store::extractor_panic_reason(&e, "src/f5.boom"),
+            Some("extractor panicked: testing: extractor panic"),
+            "{e}"
+        );
+        let files = || {
+            slot.with_store(|s| graph_store::StoreRead::count_nodes(s, graph_core::NodeKind::File))
+                .unwrap()
+        };
+        assert_eq!(files(), 37, "the other 37 paths are stored");
+        assert_eq!(
+            slot.with_store(|s| s.raft_marker()).unwrap().unwrap().index,
+            1
+        );
+        assert!(matches!(apply(entry)[0], LogResponse::Skipped));
+        assert_eq!(files(), 37);
     }
 
     /// Issue #406: a refused spawn never fails the apply: with some threads
