@@ -970,7 +970,11 @@ impl Scanner<'_> {
         let constant = self.word(k, "const");
         if constant || k > modifiers {
             // `Const` may come before more modifiers (`Const Public`, rare).
-            return self.fields(first, k + usize::from(constant), constant);
+            k += usize::from(constant);
+            while constant && self.one_of(k, MODIFIERS).is_some() {
+                k += 1;
+            }
+            return self.fields(first, k, constant);
         }
         k + 1
     }
@@ -1067,7 +1071,10 @@ impl Scanner<'_> {
                 // A line that declares ends any statement, however it ended.
                 let new = self.declares(c) || self.word(c, "end") || self.punct(c, "<");
                 let query = query && self.one_of(c, QUERY).is_some();
-                if new || !(self.goes_on(c) || query) {
+                // `a >` and `From`, whose `{` stands on the next line. (Not in
+                // `goes_on`: a line after `<Attribute>` starts anew.)
+                let more = c > start && self.punct(c - 1, ">") || self.punct(c, "{");
+                if new || !(self.goes_on(c) || query || more) {
                     break;
                 }
             }

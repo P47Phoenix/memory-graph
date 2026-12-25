@@ -18,6 +18,9 @@
 //! | `@inject ICart Cart` | Variable | `inject` | `Cart` |
 //! | members in `@code { }`, `@functions { }` | as in C# | as in C# | as in C# |
 //!
+//! Names of elements are lowercase: `<Title>`, `<Form>` or `<Input>` is a
+//! component, with a symbol only for its `id`.
+//!
 //! Spans of elements follow the HTML scanner's rule, those of members the C#
 //! scanner's. A section runs from its `@` through its `}`, a directive to
 //! the end of its line or a comment on it. `@code` itself is no symbol, so its members are at
@@ -37,13 +40,13 @@
 //!
 //! Known limits: an id computed by code gives no name (`id="row-@n"`);
 //! when the branches of an `#if` in `@code` each open a brace that is closed
-//! once, the members after it are missed, as in a C# file; elements inside a `<script>` (an `x-template` included) are text;
+//! once, the members after it are missed, as in a C# file;
+//! elements inside a `<script>` (an `x-template` included) are text;
 //! variables in blocks and expressions, `@page` with no route and the other
 //! directives (`@inherits`, `@layout`, `@attribute`, ...) are tokens only; a
 //! component attribute with no `@` in its value (`Items="cart.Items"`) is one
 //! string, since only the component's type tells code from text; component
-//! tags (`<CartRow>`) are not references; a component with the lowercase name
-//! of a void element is taken for it; Visual Basic views (`.vbhtml`) are not
+//! tags (`<CartRow>`) are not references; Visual Basic views (`.vbhtml`) are not
 //! claimed.
 use graph_core::tokenizer::{tokenize_with, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, Span, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -167,9 +170,11 @@ fn code_tokens(source: &str, s: &Seg, k: u32, out: &mut Vec<(TokenDecl, u32)>) {
             k,
         )),
         Kind::Code => out.extend(tokenize_with(text, CSHARP_TOKENIZER).into_iter().map(|t| {
-            let (a, b) = (t.span.start as usize, t.span.end as usize);
-            let span = bytes(s.start + a, s.start + b);
-            (TokenDecl { span, ..t }, k)
+            // A string that does not close may end in blanks.
+            let text = t.text.trim_end_matches(is_blank).to_string();
+            let start = s.start + t.span.start as usize;
+            let span = bytes(start, start + text.len());
+            (TokenDecl { span, text, ..t }, k)
         })),
     }
 }
@@ -211,10 +216,35 @@ fn markup(source: &str, lexed: &Lexed, out: &mut Vec<(TokenDecl, u32)>) -> Vec<S
         for t in &mut tokens {
             t.span = bytes(start + t.span.start as usize, start + t.span.end as usize);
         }
+        // `<Title>`, `<Input>` and `<Template>` are components, not the HTML
+        // elements: out of the way of the HTML scanner, which ignores case.
+        let components: Vec<usize> = (1..tokens.len())
+            .filter(|&i| {
+                let after = &tokens[i - 1].text;
+                (after == "<" || after == "/") && is_component(&tokens[i].text)
+            })
+            .collect();
+        for &i in &components {
+            tokens[i].text.push('.');
+        }
         elements.extend(scan_elements(&tokens, &[], element));
+        for &i in &components {
+            tokens[i].text.pop();
+        }
         split(source, lexed, &holes, tokens, out);
     }
     elements
+}
+
+/// Whether the tag `name` is that of an element with a rule of its own but
+/// for its case.
+fn is_component(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && lex::VOID
+            .iter()
+            .chain(lex::RAW)
+            .chain(&["form", "template"])
+            .any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// The HTML rule; an id that is blank or has code in it names nothing.

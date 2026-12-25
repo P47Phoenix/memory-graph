@@ -297,6 +297,11 @@ fn look_alikes_keep_their_tokens() {
         "# pragma is not a word\nx = 1\n",
         "# undef\nx = 1\n",
         "extern \"x\"\n",
+        "#!/usr/bin/env octave\n1;\n# if x\n",
+        "#line of text\nx = 1\n",
+        "more off\nformat long\n#if (x > 2)\nx = [1 2 3];\nstruct foo { a b }\n",
+        "FOO ;test\n S X=1\n #define X 1\n",
+        "DISP \"x\"\nx = 1\n",
         "#!/usr/bin/octave\nx = 1\n",
         "1;\nfunction f\nend\n",
         "clear all; close all\n",
@@ -348,6 +353,11 @@ fn objective_c_is_recognized() {
         "extern \"C\" {\nint f(void);\n}\n",
         "extern \"C\" int foo(void);\n",
         "extern \"C++\" { }\n",
+        "#line 1 \"x\"\n",
+        "MODULE_ID \"x\"\n#import <a.h>\n",
+        "void /* c */ f(void) {\n}\n",
+        "#!/usr/bin/env runner\n#import <a.h>\n",
+        "#!/usr/bin/env runner\nint f(void) { }\n",
         "#pragma once\n",
         "\u{feff}// c\n/* d */\n\n#import <A.h>\n",
         "// a \\\n x = 1\n@class A;\n",
@@ -656,6 +666,39 @@ fn at_expressions_in_c_code() {
     // The words between members.
     let s = syms("@interface A {\n}\n@public int x;\n@optional\n- (void)a;\n@protocol P;\n@required @property int b;\n@end");
     assert!(names(&s).ends_with(&["a", "b"]), "{s:?}");
+}
+
+/// A macro alone on its line before an `@` word names nothing.
+#[test]
+fn macros_before_at_words() {
+    for src in [
+        "NS_ASSUME_NONNULL_BEGIN\n@class Foo;",
+        "MY_BEGIN_DECLS\n@import UIKit;",
+        "Begin\n@class Foo, Bar;\n@protocol P;",
+        "FOO\n@compatibility_alias A B;",
+        "FOO(x)\n@class A;",
+        "extern \"C\" {\nMY_BEGIN\n@class A;\n}",
+        "@implementation Z\nMY_BEGIN\n@class A;\n@end",
+    ] {
+        let src = format!("{HEAD}{src}\nint f(void) {{ }}\nstatic id x = @[ (Foo *)a, id y ];");
+        let mut s = n(&src);
+        s.retain(|x| x != "Z");
+        assert_eq!(s, ["f", "x"], "{src}");
+    }
+}
+
+/// Where spans end.
+#[test]
+fn ends_of_spans() {
+    let s = syms("@interface A\n@property (nonatomic) int a, b;\n@property id c API(x(1));\nMACRO(x)\n- (void)m;\n@end\nint z;");
+    assert_eq!(names(&s), ["A", "a", "b", "c", "m", "z"]);
+    assert!(find(&s, "A").3.ends_with("- (void)m;\n@end"));
+    assert_eq!(find(&s, "c").3, "@property id c API(x(1));");
+    assert!(find(&s, "b").3.ends_with("b;"), "{s:?}");
+    assert_eq!(find(&s, "m").3, "- (void)m;");
+    let s = syms("@implementation A\nMACRO(x)\n- (void)m { }\nMACRO(y)\n+ (void)k { }\n@end");
+    assert_eq!(names(&s), ["A", "m", "k"]);
+    assert_eq!(find(&s, "k").3, "+ (void)k { }");
 }
 
 #[test]

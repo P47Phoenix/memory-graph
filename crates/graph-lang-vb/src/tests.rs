@@ -540,6 +540,55 @@ fn xml_literals() {
 }
 
 #[test]
+fn more_xml_and_attributes() {
+    // An attribute of the file is no part of the class after it.
+    let s = syms("<Assembly: A(\"x\")>\nClass C\nEnd Class\n<Module: B>\n<D>\nClass E\nEnd Class");
+    assert_eq!(names(&s), ["C", "E"]);
+    assert_eq!(find(&s, "C").3, "Class C\nEnd Class");
+    assert_eq!(find(&s, "E").3, "<D>\nClass E\nEnd Class");
+    // An end tag that does not match: no XML, so the quote is a comment.
+    for src in ["x = <a>it</b> ' c</a", "x = <a><b></a></b> ' c"] {
+        assert_eq!(comments(src), [&src[src.find('\'').unwrap()..]], "{src}");
+    }
+    // After a call, a comparison.
+    assert_eq!(comments("If f(x)<y ' it's </y>"), ["' it's </y>"]);
+    assert_eq!(comments("If f(x)<y>it's</y> ' c"), ["'s</y> ' c"]);
+    assert_eq!(comments("z = <y>it's</y> ' c"), ["' c"]);
+}
+
+#[test]
+fn quotes_and_comments_in_odd_places() {
+    // A comment after a continuation.
+    let s = members("Dim a = 1 + _ ' it's Dim q\n 2\nDim b = 3");
+    assert_eq!(names(&s), ["a", "b"]);
+    assert_eq!(find(&s, "a").3, "Dim a = 1 + _ ' it's Dim q\n 2");
+    // A quote that does not close, in a branch that is not compiled.
+    let s = members("#If False Then\nit is \"open\n#End If\nDim a = \"b\"\nSub F()\nEnd Sub");
+    assert_eq!(names(&s), ["a", "F"]);
+}
+
+#[test]
+fn a_typed_lambda_in_a_function() {
+    let s = members("Function A() As Integer\n Dim f = Function(x As Integer) As Integer\n   Return x\n  End Function\n Dim g = Async Function(x) As Task(Of Integer)\n   Return x\n  End Function\n Return 1\nEnd Function\nDim z = 1");
+    assert_eq!(names(&s), ["A", "z"]);
+    assert!(find(&s, "A").3.ends_with("Return 1\nEnd Function"));
+}
+
+#[test]
+fn fields_over_several_lines() {
+    let s = members("Dim a = 1 >\n 0\nDim b As New List(Of Integer) From\n {1,\n 2}\nDim c = New D With\n {.E = 1}\nDim d = <x/>\n<A>\nDim e = 1\nConst Public F = 2\nConst G = 1, H = 2");
+    assert_eq!(names(&s), ["a", "b", "c", "d", "e", "F", "G", "H"]);
+    assert_eq!(find(&s, "a").3, "Dim a = 1 >\n 0");
+    assert!(find(&s, "b").3.ends_with("2}"));
+    assert!(find(&s, "c").3.ends_with("1}"));
+    assert_eq!(find(&s, "d").3, "Dim d = <x/>");
+    assert_eq!(find(&s, "e").3, "<A>\nDim e = 1");
+    assert_eq!(find(&s, "F").3, "Const Public F = 2");
+    // An enum member after an attribute starts anew.
+    assert_eq!(n("Enum A\n<B>\nC\n<D> E\nEnd Enum"), ["A", "C", "E"]);
+}
+
+#[test]
 fn members_without_a_body() {
     use SymbolKind::*;
     let s = members("MustOverride Function A(x As Integer) As Integer\nProtected MustOverride Property B As Integer\nPublic Event C(sender As Object)\nPublic Shared Event D As EventHandler\nPrivate Delegate Sub E(x As Integer)\nPrivate Declare Unicode Function F Lib \"x\" Alias \"y\" (a As Integer) As Integer\nReadOnly Property G As Integer = 5\nSub H()\nEnd Sub");

@@ -527,7 +527,7 @@ impl Marks {
     }
 }
 
-/// The `@` words that stand between the members of a block (`@protocol`,
+/// The `@` words that stand between declarations (`@protocol`,
 /// also an expression, is told apart by the name after it).
 const MEMBER_WORDS: &[&str] = &[
     "property",
@@ -688,11 +688,12 @@ impl ObjcScanner<'_> {
             }
             // Not the `@` of an expression (`@"a"`, `@[a]`, `@(1)`,
             // `@selector(a)`, `@protocol(P)`): that is part of the C code.
-            if inside && self.member_word(c) {
+            if self.member_word(c) {
                 self.c_code(from, c);
-                c = if self.at(c, "property") {
+                c = if inside && self.at(c, "property") {
                     self.property(c, hi)
                 } else if [
+                    "property",
                     "synthesize",
                     "dynamic",
                     "class",
@@ -715,8 +716,8 @@ impl ObjcScanner<'_> {
         self.c_code(from, hi);
     }
 
-    /// Whether an `@` word at `c` is a statement of a block, not part of
-    /// an expression.
+    /// Whether an `@` word at `c` is a statement, not part of an
+    /// expression.
     fn member_word(&self, c: usize) -> bool {
         MEMBER_WORDS.iter().any(|w| self.at(c, w)) || self.at(c, "protocol") && self.is_ident(c + 2)
     }

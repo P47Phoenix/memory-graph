@@ -348,6 +348,17 @@ impl Scanner<'_> {
                     }
                     continue;
                 }
+                // A name alone on its line before an `@` word (a macro such
+                // as `NS_ASSUME_NONNULL_BEGIN`).
+                _ if c + 1 < hi
+                    && self.text(c + 1) == "@"
+                    && self.new_line(c + 1)
+                    && self.is_ident(c)
+                    && (c == lo || self.new_line(c)) =>
+                {
+                    c += 1;
+                    continue;
+                }
                 // A macro invocation alone on its line (`MACRO(args)` or a
                 // bare `MACRO` followed by another macro), as used for
                 // pragmas and export markers: not part of the next

@@ -3,9 +3,10 @@
 //! FreeMind and groff, and an extractor cannot yet claim an extension
 //! depending on the content (#437).
 //!
-//! 1. The first character or word after blanks and C comments decides when
-//!    it can start no Objective-C file (`%`, `(*`, `:-`, `function`,
-//!    `classdef`, `x =`, `[a, b] =`, `Foo[`, `# prose`, `##`, `$(`, `<map`),
+//! 1. The first character or word after a `#!` line, blanks and C comments
+//!    decides when it can start no Objective-C file (`%`, `(*`, `:-`,
+//!    `function`, `classdef`, `more off`, `x =`, `[a, b] =`, `Foo[`,
+//!    `# prose`, `##`, `$(`, `<map`, `LABEL ;comment`),
 //!    or can start nothing else (`#import`, `@interface`, `typedef`,
 //!    `static`, `extern "C"`, `- (`). A `# word` with a space is a
 //!    directive when what follows is no sentence (`# pragma mark`,
@@ -51,6 +52,11 @@ const FOREIGN: &[&str] = &[
     "parfor",
     "pkg",
     "return",
+    "more",
+    "format",
+    "disp",
+    "figure",
+    "addpath",
     "implement",
     "include",
     "intrinsic",
@@ -144,6 +150,7 @@ fn is_directive(s: &str) -> bool {
             // `# if defined(x)`, `# if defined X`.
             of.is_some_and(|t| t.starts_with('(') || is_macro(word(t))) || is_macro(word(test))
         }
+        "line" => body.len() == after.len() && rest.starts_with(|c: char| c.is_ascii_digit()),
         "ifdef" | "ifndef" => !word(rest).is_empty(),
         "pragma" => PRAGMAS.contains(&word(rest)),
         _ => false,
@@ -170,6 +177,11 @@ fn first_says(src: &str) -> Option<bool> {
                 None => return Some(true),
             }
         } else {
+            // The line a script starts with says nothing.
+            if i == 0 && trimmed.starts_with("#!") {
+                i = line_comment(b, i);
+                continue;
+            }
             break;
         }
     }
@@ -189,15 +201,26 @@ fn first_says(src: &str) -> Option<bool> {
     }
     let after = s[w.len()..].trim_start_matches([' ', '\t']);
     if C_WORDS.contains(&w)
-        && after.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '*' | '<'))
+        && (after.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '*' | '<'))
+            || after.starts_with("/*")
+            || after.starts_with("//"))
     {
         return Some(true);
     }
     if w == "extern" && (after.starts_with("\"C\"") || after.starts_with("\"C++\"")) {
         return Some(true);
     }
-    if after.starts_with("::") {
+    // `MODULE_ID "x"`, a macro.
+    if after.starts_with("::") || after.starts_with('"') && is_macro(w) {
         return None;
+    }
+    // `LABEL ;comment` of MUMPS.
+    if after.len() < s.len() - w.len()
+        && after
+            .strip_prefix(';')
+            .is_some_and(|t| t.starts_with(|c: char| !c.is_whitespace()))
+    {
+        return Some(false);
     }
     if after.starts_with([
         '=', '[', '.', ':', '\'', '"', '%', '@', ',', '/', '!', '?', '&',

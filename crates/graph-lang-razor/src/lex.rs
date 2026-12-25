@@ -137,13 +137,13 @@ struct Lexer<'a> {
 }
 
 /// Elements that have no end tag.
-const VOID: &[&str] = &[
+pub(crate) const VOID: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
     "track", "wbr",
 ];
 
 /// Elements that hold text only.
-const RAW: &[&str] = &["script", "style", "textarea", "title"];
+pub(crate) const RAW: &[&str] = &["script", "style", "textarea", "title"];
 
 /// Words after an `@` that start a statement.
 const STATEMENTS: &[&str] = &[
@@ -207,6 +207,21 @@ impl<'a> Lexer<'a> {
                 block: self.block,
             });
         }
+    }
+
+    /// C# with no markup in it. A backquote outside a string is a token of
+    /// its own, as in a block: the tokenizer would pair it with a later one.
+    fn line(&mut self, start: usize, end: usize) {
+        let (mut from, mut quoted) = (start, false);
+        for i in start..end {
+            quoted ^= self.b[i] == b'"';
+            if self.b[i] == b'`' && !quoted {
+                self.push(from, i, Kind::Code);
+                self.one(i, i + 1, TokenClass::Punctuation);
+                from = i + 1;
+            }
+        }
+        self.push(from, end, Kind::Code);
     }
 
     fn one(&mut self, start: usize, end: usize, class: TokenClass) {
@@ -305,7 +320,7 @@ impl<'a> Lexer<'a> {
                     let closing = self.at(i + 1) == b'/';
                     let name = self.tag_name(i + 1 + usize::from(closing));
                     if let Some(r) = raw {
-                        if !closing || !name.eq_ignore_ascii_case(r) {
+                        if !closing || name != r {
                             i += 1;
                             continue;
                         }
@@ -431,7 +446,7 @@ impl<'a> Lexer<'a> {
         if self.b[close] != q {
             return Some(j);
         }
-        self.push(j + 1, close, Kind::Code);
+        self.line(j + 1, close);
         Some(close + 1)
     }
 
@@ -586,7 +601,7 @@ impl<'a> Lexer<'a> {
         }
         self.one(i, i + 1, TokenClass::Punctuation);
         self.one(i + 1, after, TokenClass::Keyword);
-        self.push(text, end, Kind::Code);
+        self.line(text, end);
         // The directive ends before a comment.
         let code = comment.map_or(end, |p| text + p);
         let code = self.src.get(text..code).unwrap_or_default();

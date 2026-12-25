@@ -530,6 +530,69 @@ fn directives() {
     }
 }
 
+/// A backquote or a quote that does not close in the C# of a directive or
+/// its attribute.
+#[test]
+fn odd_quotes_in_directives() {
+    for blank in [" ", "\t", "\u{a0}", " \n "] {
+        let src = format!("<p @onclick=\"a`{blank}\">x</p>");
+        assert_eq!(
+            texts(&src)[4..],
+            ["=", "\"", "a", "`", "\"", ">", "x", "<", "/", "p", ">"][..],
+            "{src}"
+        );
+        run(&format!("<p @onclick='a \"b{blank}'>x</p>"));
+        run(&format!("<p @onclick='a \"b{blank}c`{blank}'>x</p>"));
+    }
+    assert_eq!(
+        n("@model A`1\n@using B` \n@inject C` d"),
+        ["A`1", "B`", "d"]
+    );
+    assert_eq!(texts("@model A` b c"), ["@", "model", "A", "`", "b", "c"]);
+    assert!(texts("@page \"/a`b\"").contains(&"\"/a`b\"".to_string()));
+}
+
+/// Components named as HTML elements but for the case.
+#[test]
+fn components_are_not_html_elements() {
+    let s = syms("<Template Context=\"c\"><p id='a'></p></Template><Title><p id='b'></p></Title><Style>it <p id='c'></p></Style><Form id='d'><Input><p id='e'></p></Input></Form><Script/>");
+    assert_eq!(names(&s), ["a", "b", "c", "d", "e"]);
+    assert!(s.iter().all(|x| x.2 == "element"));
+    assert!(find(&s, "d").3.ends_with("</Form>"));
+    assert!(texts("<Title>x</Title>").contains(&"Title".to_string()));
+    assert_eq!(
+        n("@if (x) { <Style>@if (y) { <Link><p id='a'></p></Link> }</Style> }<p id='b'></p>"),
+        ["a", "b"]
+    );
+    // The elements themselves.
+    let s = syms("<title><p id='a'></p></title><style>x</style><template><b id='c'></b></template><input><form></form>");
+    assert_eq!(names(&s), ["style", "template", "c", "form"]);
+}
+
+#[test]
+fn statements_and_strings_in_code() {
+    // `catch ... when`.
+    let s = n("@try { <p id='a'>it's</p> } catch (E e) when (e.F(\"}\")) { <p id='b'>it's</p> } finally { <p id='c'></p> } it's <p id='d'></p>");
+    assert_eq!(s, ["a", "b", "c", "d"]);
+    // The `;` after `while (x)` is code.
+    let src = "@do { <p id='a'>it's</p> } while (x);<p id='b'>it's</p>";
+    assert_eq!(n(src), ["a", "b"]);
+    assert!(
+        code(src).iter().any(|c| c.ends_with(';')),
+        "{:?}",
+        code(src)
+    );
+    // `{{` opens no hole.
+    let src = "@{ var a = $\"{{\"; var b = $\"{{{c}}}\"; <p id='a'></p> }<p id='b'></p>";
+    assert_eq!(n(src), ["a", "b"]);
+    assert_eq!(texts(src).iter().filter(|t| t.starts_with('$')).count(), 2);
+    // An HTML comment as a statement.
+    let src = "@{ <!-- it's } <p id='x'> --> F(\"}\"); <p id='a'></p> }<p id='b'></p>";
+    assert_eq!(n(src), ["a", "b"]);
+    assert_eq!(comments(src), ["<!-- it's } <p id='x'> -->"]);
+    assert!(texts(src).contains(&"\"}\"".to_string()));
+}
+
 #[test]
 fn sections() {
     let s = syms("<p id='a'>@section A{ {x} <b id='b'>} }@section B\n{\n<c id='c'> @if (x) { <i id='d'>}</i> } </c>\n}</p>");
