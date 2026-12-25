@@ -364,10 +364,12 @@ fn raw_text_and_void_elements_in_code() {
             "@if (x) {{ <script id=\"s\">{body}</script> y(); }}<i id='z'></i>"
         ));
         assert_eq!(s, ["s", "z"], "{body}");
-        let s = n(&format!(
-            "@if (x) {{ <div id=\"d\"><script>{body}</script></div> y(); }}<i id='z'></i>"
-        ));
-        assert_eq!(s, ["d", "script", "z"], "{body}");
+        let src = format!(
+            "@if (x) {{ <div id=\"d\"><script>{body}</script>it's</div> y(\"a b\"); }}<i id='z'></i>"
+        );
+        // The code goes on after the element.
+        assert!(literals(&src).contains(&"\"a b\"".to_string()), "{body}");
+        assert_eq!(n(&src), ["d", "script", "z"], "{body}");
     }
     // A void element, and one that closes itself, end with their tag: the
     // rest is code.
@@ -836,6 +838,15 @@ fn runs_timing() {
             t[2] / t[1].max(0.01),
             t[3] / t[2].max(0.01),
         );
+    }
+}
+
+/// The fixture cut at every character: a file can end in any state.
+#[test]
+fn every_prefix_of_the_fixture() {
+    for at in (0..=CART.len()).filter(|&at| CART.is_char_boundary(at)) {
+        let src = &CART[..at];
+        check(src, &RazorExtractor.extract(src));
     }
 }
 

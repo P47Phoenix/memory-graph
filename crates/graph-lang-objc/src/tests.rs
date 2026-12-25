@@ -865,6 +865,15 @@ fn runs_timing() {
     }
 }
 
+/// The fixture cut at every character: a file can end in any state.
+#[test]
+fn every_prefix_of_the_fixture() {
+    for at in (0..=SHAPES.len()).filter(|&at| SHAPES.is_char_boundary(at)) {
+        let src = &SHAPES[..at];
+        check(src, &ObjcExtractor.extract(src));
+    }
+}
+
 #[test]
 fn metadata() {
     assert_eq!(ObjcExtractor.language(), "objc");

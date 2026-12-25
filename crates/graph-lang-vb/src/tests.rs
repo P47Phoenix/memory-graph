@@ -870,6 +870,15 @@ fn regions_queries_and_xml_operands() {
     assert_eq!(k, ["Dim", "Dim", "Dim"]);
 }
 
+/// The fixture cut at every character: a file can end in any state.
+#[test]
+fn every_prefix_of_the_fixture() {
+    for at in (0..=SHAPES.len()).filter(|&at| SHAPES.is_char_boundary(at)) {
+        let src = &SHAPES[..at];
+        check(src, &VbExtractor.extract(src));
+    }
+}
+
 #[test]
 fn metadata() {
     assert_eq!(VbExtractor.language(), "vb");
