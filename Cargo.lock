@@ -1320,6 +1320,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-lang-objc"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
 name = "graph-lang-perl"
 version = "0.1.0"
 dependencies = [
@@ -1353,6 +1361,14 @@ dependencies = [
 
 [[package]]
 name = "graph-lang-r"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-razor"
 version = "0.1.0"
 dependencies = [
  "graph-core",
@@ -1430,6 +1446,14 @@ version = "0.1.0"
 dependencies = [
  "graph-core",
  "graph-lang-javascript",
+ "proptest",
+]
+
+[[package]]
+name = "graph-lang-vb"
+version = "0.1.0"
+dependencies = [
+ "graph-core",
  "proptest",
 ]
 
