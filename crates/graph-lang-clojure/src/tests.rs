@@ -371,10 +371,7 @@ fn definitions() {
         list("(extend-type #?(:clj String :cljs string) P (m [x] 1) (n [x] 2))"),
         "m:m/method m:n/method"
     );
-    assert_eq!(
-        list("(extend-protocol #?(:clj P :cljs Q) String (m [x] 1))(def #?(:clj a) 1)"),
-        "m:m/method"
-    );
+    assert_eq!(list("(extend-protocol #?(:clj P :cljs Q) String (m [x] 1))(defrecord #?(:clj A) [x] P (n [x] 1))"), "m:m/method");
     // macrovich
     assert_eq!(
         list("(macros/deftime (defmacro m [] 1) (defn- f [] 2))(macros/usetime (def a 1))(deftime noon 12)(usetime b)"),

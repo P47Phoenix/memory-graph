@@ -255,6 +255,13 @@ impl Scanner<'_> {
         self.text(c) == "-" && self.text(c + 1) == ">" && self.t.adjacent(c, c + 1)
     }
 
+    /// Whether the `<` of an object type (`< m : int >`) is at `c`, not that
+    /// of a preprocessor's version test (`##V<5##`).
+    fn opens_object(&self, c: usize) -> bool {
+        let next = self.t.toks.get(c + 1);
+        self.text(c) == "<" && next.is_some_and(|t| t.class != TokenClass::Literal)
+    }
+
     /// Whether the type in `[c, hi)` is that of a function: it has an arrow
     /// outside brackets and object types (`< m : a -> b >`).
     fn is_arrow_type(&self, mut c: usize, hi: usize) -> bool {
@@ -265,7 +272,7 @@ impl Scanner<'_> {
                     return true;
                 }
                 c += 1;
-            } else if self.text(c) == "<" {
+            } else if self.opens_object(c) {
                 objects += 1;
             } else if self.text(c) == ">" {
                 objects = objects.saturating_sub(1);
@@ -545,7 +552,7 @@ impl Scanner<'_> {
             let mut objects = 0usize;
             while c < close && (self.text(c) != ";" || objects > 0) {
                 match self.text(c) {
-                    "<" => objects += 1,
+                    "<" if self.opens_object(c) => objects += 1,
                     ">" if !self.arrow(c - 1) => objects = objects.saturating_sub(1),
                     _ => {}
                 }
@@ -568,7 +575,7 @@ impl Scanner<'_> {
                     last,
                 );
             }
-            c = next.max(c + 1);
+            c += 1;
         }
     }
 }

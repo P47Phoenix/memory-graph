@@ -459,7 +459,7 @@ impl Scanner<'_> {
         ];
         let next = c + 1;
         match self.text(next) {
-            "{" | "[" | "#" | "'" => true,
+            "{" | "[" | "#" => true,
             "?" => !self.op(next, "?="),
             "<" => self.op(next, "<<"),
             word => self.toks.get(next).is_some_and(|t| match t.class {

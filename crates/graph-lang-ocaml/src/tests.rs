@@ -580,6 +580,11 @@ fn types() {
         list("type a = [ `A | `B ] type b = (int) type c = (int * int) type d = [ | `A ]"),
         "a/type b/type c/type d/type"
     );
+    assert_eq!(list("type t = {\n##V<5## a : int;\n##V>=5## b : int;\n c : < m : a; n : b >; d : int }\nval f :\n##V<5## int -> int"), "t/type c/field d/field f:f/val");
+    assert_eq!(
+        list("type t = {\n##V<5## a : int;\n b : int; c : < m : a; n : b >; d : int }"),
+        "t/type b/field c/field d/field"
+    );
     // An attribute after the `;` belongs to the field before it.
     let s =
         syms("type t = { a : int; [@default 0] b : string; [@x] [@y] mutable c : u; d : v; [@z] }");
@@ -662,7 +667,7 @@ fn classes() {
 
 #[test]
 fn interfaces() {
-    assert_eq!(list("val i : < m : int -> int > val j : < m : a -> b; n : c > -> d val k : (a -> b) t val l : < m : < n : a -> b > >"), "i/val f:j/val k/val l/val");
+    assert_eq!(list("val i : < m : int -> int > val j : < m : a -> b; n : c > -> d val k : (a -> b) t val l : < m : < n : a -> b > > val m : < m : a -> b -> c >"), "i/val f:j/val k/val l/val m/val");
     assert_eq!(
         list("open A\nval a : int\nval f : int -> int [@@x]\nval ( + ) : int -> int\nval g : (int -> int) list\nval h : a:(int) -> ?b:int -> unit\nval i : < m : int -> int >\nval%x j : int\nexternal k : int -> int = \"k\" \"l\"\nexception E\ntype t\nval l : t\nmodule M : sig val m : int end\nmodule N := O\nclass c : int -> object method n : int end\nmodule type S\ninclude S with type t := t\nval z : int"),
         "a/val f:f/val f:+/val g/val f:h/val i/val j/val f:k/external E/exception t/type l/val M/module m/val N/module c/class m:n/method S/module_type z/val"
@@ -699,6 +704,10 @@ fn directives() {
     assert_eq!(
         list("let a =\n#12\n  let b = 1 in b\nlet c =\r\n# 1 \"x\" let y\r\n  let d = 1 in d"),
         "a/let c/let"
+    );
+    assert_eq!(
+        syms("let a =\n#12\n  let b = 1 in b")[0].3,
+        "let a =\n#12\n  let b = 1 in b"
     );
     // Neither is one: not at the start of a line, no line number.
     assert_eq!(
