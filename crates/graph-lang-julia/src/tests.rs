@@ -825,6 +825,60 @@ fn declarations_after_a_condition() {
     assert_eq!(s[0].3, "mutable struct T end");
 }
 
+/// `x(t) = 0.0` is a variable with a default in these macros.
+#[test]
+fn symbolic_variables() {
+    for m in VARIABLE_MACROS {
+        for at in ["", "M.", "A.B."] {
+            for args in [
+                "x(t) = 0.0",
+                "t x(t) = 0.0 y(t) = 1, [unit = u]",
+                "X(t) Y(t) = 1.0",
+                "(x(t))[1:3] = 0.0",
+                "x(t) = 0.0,\n  y(t) = 1",
+                "begin\n  x(t) = 0.0\n  y(t) = 1, [a = 1]\nend",
+                "model begin\n  x(t) = 0.0\nend",
+                "",
+            ] {
+                let src = format!("{at}@{m} {args}\nf(x) = 1\nbegin {at}@{m} {args} end\ng(x) = 1");
+                assert_eq!(list(&src), "f:f/function f:g/function", "{src}");
+            }
+            let src = format!("{at}@{m}(x(t) = 0.0)\n{at}@{m}(begin\n  x(t) = 0.0\nend)\nf(x) = 1");
+            assert_eq!(list(&src), "f:f/function", "{src}");
+        }
+    }
+    for (src, want) in [
+        (
+            "@inline f(x) = 1\nBase.@inline g(x) = 1",
+            "f:f/function f:g/function",
+        ),
+        (
+            "@memoize Dict f(x) = 1\n@memoize A.B{C} g(x) = 1",
+            "f:f/function f:g/function",
+        ),
+        ("@variables x(t) = 0; f(x) = 1", "f:f/function"),
+        ("variables(t) = 1\nx.variables = 2", "f:variables/function"),
+        (
+            "macro variables(xs...)\nend\nfunction parameters(x) end",
+            "f:variables/macro f:parameters/function",
+        ),
+        // Any other macro: a capitalized call may be a variable as well.
+        ("@m X(t) Y(t) = 1.0\n@m LRU(a=1) f(x) = 1", ""),
+        (
+            "global @variables x(t) = 1\n@a :b @variables x(t) = 1\n@a T M.@variables x(t) = 1",
+            "",
+        ),
+        (
+            "@mtkmodel M begin\n  @parameters begin\n    a(t) = 1\n  end\n  f(x) = 1\nend",
+            "f:f/function",
+        ),
+        // Documented limits.
+        ("if c f(x) = 1 end", ""),
+    ] {
+        assert_eq!(list(src), want, "{src}");
+    }
+}
+
 /// No interpolation in a string with a prefix, and where some spans end.
 #[test]
 fn review_mutants() {
@@ -861,7 +915,7 @@ fn macro_arguments() {
         ("@assume_effects :total !:nothrow @inline @b(1) g(x::T) where T = 1", "g=@assume_effects :total !:nothrow @inline @b(1) g(x::T) where T = 1"),
         ("@a :b @c\nf(x) = 1\n@a :b @c(1)\n@a :b @enum E a\n@a :b @c function g(x) end", "f=f(x) = 1 g=@a :b @c function g(x) end"),
         ("@assume_effects :total !:nothrow g(x::T) where T = 1", "g=@assume_effects :total !:nothrow g(x::T) where T = 1"),
-        ("@memoize Dict{Any, M.B} f(x) = 1\n@memoize LRU(maxsize = 1) g(x) = 1\n@eval Base.C h(x) = 1", "f=@memoize Dict{Any, M.B} f(x) = 1 g=@memoize LRU(maxsize = 1) g(x) = 1 h=@eval Base.C h(x) = 1"),
+        ("@memoize Dict{Any, M.B} f(x) = 1\n@memoize LRU(maxsize = 1) g(x) = 1\n@eval Base.C h(x) = 1", "f=@memoize Dict{Any, M.B} f(x) = 1 h=@eval Base.C h(x) = 1"),
         ("@a !\n@b f(x) = 1\n@a ! :b f(x) = 1", "f=@b f(x) = 1"),
         ("@a @ x\n@a :b @ f(x) = 1\n@a @(1)\nf(x) = 1", "f=f(x) = 1"),
         // Lists of variables, and what is no definition.
@@ -1051,6 +1105,10 @@ fn deep_nesting_is_bounded() {
 
 /// `(before, repeated, after)`: long runs of one shape.
 const RUNS: &[(&str, &str, &str)] = &[
+    ("", "@variables ", "x(t) = 1"),
+    ("", "@variables x(t) = 1,\n", ""),
+    ("", "@variables begin\n", "x(t) = 1"),
+    ("", "@a T @variables ", ""),
     ("", "global @a ", "@b(1)"),
     ("", "global @a\n", "@b(1)\n"),
     ("", "@a\n", "@a(x)\n"),
@@ -1188,6 +1246,7 @@ const RUNS: &[(&str, &str, &str)] = &[
 
 /// Pieces that open, continue or close a form, for [`pairs_timing`].
 const PIECES: &[&str] = &[
+    "@variables ",
     "\"",
     "\"\"\"",
     "\\\"",
@@ -1498,7 +1557,7 @@ proptest! {
     /// Declaration soup.
     #[test]
     fn declaration_soup(parts in proptest::collection::vec(
-        "(function f\\(x\\)|function |function g end|macro m\\(\\)|f\\(x\\) = |f\\(x::T\\)::T where \\{T\\} = |Base\\.:\\+\\(a, b\\) = |Base\\.show\\(|\\(f::Foo\\)\\(x\\) = |struct S|mutable struct |abstract type A end|primitive type |module M|baremodule |quote |begin |let |let x = 1|if x|elseif y|else|for i in 1:n|while |try|catch e|finally| do y|end|end|end|end|return |const c = |const a, b|const a::Int |const a\\{T\\} = |const ≅ = |@main\\(x\\) = |function @main\\(x\\) |@a |@a :b |@a T |@a\\(x\\)\n|global f\\(x\\) = |global function f|type A\n|type A\\{T\\} <: B |type isa |\ntype in |immutable |typegroup |∂end|v!end|∇|end′|!|f\\(x\\)::Int |global |@inline |Base\\.@kwdef |@enum E |@enum E begin|@doc \"d\" |@t\\(x\\) |a\\[|a\\[end|begin:end|\\[x for |\\(x if | for x in y|x' |'a'|'|\"\\$\\(|\\$\\(|\"s\\\\\"\"|\"|\"\"\"|r\"\\\\\"|`|:end|:\\(|:|x\\.end|::Int|name|a::T|v!|∇|∘|\\+|=|=>|==|,|;|\\(|\\(|\\)|\\)|\\]|\\{|\\}|#=|=#|# c|2x|1\\.5e-3|é|\u{a0}|\u{feff}|\u{2028}|\u{85}|\r|\n|\n|\n|\n| | | )",
+        "(function f\\(x\\)|function |function g end|macro m\\(\\)|f\\(x\\) = |f\\(x::T\\)::T where \\{T\\} = |Base\\.:\\+\\(a, b\\) = |Base\\.show\\(|\\(f::Foo\\)\\(x\\) = |struct S|mutable struct |abstract type A end|primitive type |module M|baremodule |quote |begin |let |let x = 1|if x|elseif y|else|for i in 1:n|while |try|catch e|finally| do y|end|end|end|end|return |const c = |const a, b|const a::Int |const a\\{T\\} = |const ≅ = |@main\\(x\\) = |function @main\\(x\\) |@a |@a :b |@a T |@variables |M\\.@variables begin\n|x\\(t\\) = 1 |@a\\(x\\)\n|global f\\(x\\) = |global function f|type A\n|type A\\{T\\} <: B |type isa |\ntype in |immutable |typegroup |∂end|v!end|∇|end′|!|f\\(x\\)::Int |global |@inline |Base\\.@kwdef |@enum E |@enum E begin|@doc \"d\" |@t\\(x\\) |a\\[|a\\[end|begin:end|\\[x for |\\(x if | for x in y|x' |'a'|'|\"\\$\\(|\\$\\(|\"s\\\\\"\"|\"|\"\"\"|r\"\\\\\"|`|:end|:\\(|:|x\\.end|::Int|name|a::T|v!|∇|∘|\\+|=|=>|==|,|;|\\(|\\(|\\)|\\)|\\]|\\{|\\}|#=|=#|# c|2x|1\\.5e-3|é|\u{a0}|\u{feff}|\u{2028}|\u{85}|\r|\n|\n|\n|\n| | | )",
         0..60,
     )) {
         let src: String = parts.concat();

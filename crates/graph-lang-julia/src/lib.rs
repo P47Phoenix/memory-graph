@@ -44,8 +44,12 @@
 //!
 //! Known limits: a name made by a macro (`@eval $f(x) = ...`) and an infix
 //! definition (`a + b = ...`) are not symbols; neither are globals that are
-//! not `const`. `function @main(args)` is named `main`. Fields and types of Julia before 0.6 (`type T`,
-//! `immutable T`) are found, its one-line `abstract T` is not.
+//! not `const`, a short form on the line of its block's condition (`if c f(x)
+//! = 1 end`) and one after a call as the argument of a macro (`@memoize
+//! LRU(maxsize=1) f(x) = 1`). The symbolic variables of a few macros
+//! (`@variables x(t) = 0.0`) look like short forms and are skipped.
+//! `function @main(args)` is named `main`. Fields and types of Julia before
+//! 0.6 (`type T`, `immutable T`) are found, its one-line `abstract T` is not.
 use graph_core::scan::{code_index, mark_keywords, span_between};
 use graph_core::tokenizer::{TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -61,6 +65,33 @@ pub const JULIA_TOKENIZER: TokenizerOptions = TokenizerOptions {
     no_block_slash_comments: true,
     ..TokenizerOptions::DEFAULT
 };
+
+/// The macros of ModelingToolkit.jl, Symbolics.jl and Catalyst.jl that
+/// declare symbolic variables: in `@variables x(t) = 0.0` (or a `begin ...
+/// end` block of such lines) `x(t)` is a variable that depends on `t`, with a
+/// default, and no function, though it reads as one. JuMP.jl has a
+/// `@variables` too, whose block holds no functions either.
+const VARIABLE_MACROS: &[&str] = &[
+    "variables",
+    "parameters",
+    "constants",
+    "independent_variables",
+    "discretes",
+    "brownians",
+    "brownian",
+    "poissonians",
+    "species",
+];
+
+/// What the last macro before a declaration is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// `@enum`
+    Enum,
+    /// One of [`VARIABLE_MACROS`].
+    Variables,
+    Other,
+}
 
 /// Every `lang_kind` the extractor emits.
 pub const LANG_KINDS: &[&str] = &[
@@ -553,7 +584,7 @@ impl Scanner<'_> {
                 return next;
             }
         }
-        let Some((p, is_enum)) = self.macros(start) else {
+        let Some((p, macro_kind)) = self.macros(start) else {
             return self.skip(start);
         };
         // Nothing follows the macros on their line, or in what encloses them.
@@ -561,8 +592,11 @@ impl Scanner<'_> {
         if p > start && (p >= hi || self.new_line(p)) {
             return p;
         }
-        if is_enum {
-            return self.enumeration(start, p);
+        match macro_kind {
+            Last::Enum => return self.enumeration(start, p),
+            // Past the whole list, or the `begin ... end` around it.
+            Last::Variables => return self.statement_end(p) + 1,
+            Last::Other => {}
         }
         if let Some(next) = self.declaration(start, p, ctx) {
             return next;
@@ -635,7 +669,10 @@ impl Scanner<'_> {
             "global" if self.word(p + 1) == "const" => self.constant(start, p + 2),
             "global" => {
                 // `global @inline function f`.
-                let k = self.macros(p + 1).map_or(p + 1, |x| x.0);
+                let k = match self.macros(p + 1) {
+                    Some((k, Last::Other)) => k,
+                    _ => p + 1,
+                };
                 if self.word(k) == "function" && !self.new_line(k) {
                     self.long_form(start, k, inside)
                 } else {
@@ -670,8 +707,8 @@ impl Scanner<'_> {
     /// The short-form function that is the last argument of the macro call
     /// whose arguments start at `p`, after symbols (`@constprop :aggressive
     /// f(x) = 1`) or the names of types and modules (`@memoize Dict f(x) =
-    /// 1`). Any other word may well be the first of a list of variables
-    /// (`@variables t x(t) = 1`).
+    /// 1`). Any other argument, a call such as `X(t)` included, may well be
+    /// the first of a list of variables (`@m X(t) Y(t) = 1`).
     fn after_arguments(&mut self, start: usize, p: usize, inside: Ctx) -> Option<usize> {
         let mut k = p;
         loop {
@@ -681,11 +718,10 @@ impl Scanner<'_> {
             }
             if self.text(k) == "@" {
                 // `@constprop :none @inline f(x) = 1`.
-                let (next, _) = self.macros(k)?;
-                if next == k {
-                    return None;
+                match self.macros(k)? {
+                    (next, Last::Other) if next > k => k = next,
+                    _ => return None,
                 }
-                k = next;
             } else {
                 k = self.plain_argument(k)?;
             }
@@ -714,21 +750,18 @@ impl Scanner<'_> {
             }
             k += 1;
         }
-        if self.text(k) == "(" && self.adjacent(k - 1, k) {
-            k = self.skip(k);
-        }
         Some(k)
     }
 
     /// The position after the macros at `p` (`@inline`, `Base.@kwdef`, `@doc
-    /// "..."`) that a declaration may follow, and whether the last one is
-    /// `@enum`. `None` if a macro call in brackets makes up the statement.
-    fn macros(&self, start: usize) -> Option<(usize, bool)> {
+    /// "..."`) that a declaration may follow, and what the last one is.
+    /// `None` if a macro call in brackets makes up the statement.
+    fn macros(&self, start: usize) -> Option<(usize, Last)> {
         let mut p = start;
         loop {
             // The arguments of a macro are on its line.
             if p > start && self.new_line(p) {
-                return Some((p, false));
+                return Some((p, Last::Other));
             }
             let mut q = p;
             while self.class(q) == Some(TokenClass::Identifier)
@@ -747,7 +780,7 @@ impl Scanner<'_> {
                 || self.class(q + 1) != Some(TokenClass::Identifier)
                 || !self.adjacent(q, q + 1)
             {
-                return Some((p, false));
+                return Some((p, Last::Other));
             }
             q += 1;
             while self.text(q + 1) == "."
@@ -756,10 +789,13 @@ impl Scanner<'_> {
             {
                 q += 2;
             }
-            let is_enum = self.text(q) == "enum";
             p = q + 1;
-            if is_enum {
-                return Some((p, true));
+            let name = self.text(q);
+            if name == "enum" {
+                return Some((p, Last::Enum));
+            }
+            if VARIABLE_MACROS.contains(&name) {
+                return Some((p, Last::Variables));
             }
             // `@deprecate(f, g)`, `@m(x) function f`.
             if self.text(p) == "(" && self.adjacent(q, p) {

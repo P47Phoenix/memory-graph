@@ -836,7 +836,7 @@ fn generated_zig_nim_and_julia_files_pass_the_span_validation() {
         "[x for x in y if z]", "(", ")", "]", ", ", ";", "\n", "\n", " ", " + ", "=", "::T", "x'", "'a'", "'\"'", "\"s$(f(\"b\", 'c'))\"", "\"\"\"\n\"d\"\n\"\"\"", "r\"\\\"$(\"i", "`c $x`",
         "# \"c\n", "#= \" #= =# =#", ":end", ":(x)", "v!", "\u{2207}", "\u{2218}", "2x",
         "\u{2202}end", "v!end", "\u{2207}end\n", "end\u{2032}", "\n@a\n", "\n@a :b ", "\n@a(x)\n", "\ntype isa T\n", "\ntype in ", "\ntype A\n", "\ntype ", "\nglobal f(x) = ", "\nglobal function g",
-        "\nconst V{T} = ", "\nconst \u{2245} = ", "\nfunction @main(a)", "\n@main(a) = ", "typegroup\n", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
+        "\nconst V{T} = ", "\nconst \u{2245} = ", "\nfunction @main(a)", "\n@main(a) = ", "typegroup\n", "\n@variables ", "\nM.@variables begin\n", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
     ];
     for (ext, lang, pieces, after) in [
         ("zig", "zig", &zig[..], "\npub const z = 1;\n"),
