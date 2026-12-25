@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4688a47eaa78414554648b79b5b89f0d5a4af303849cce06597e54ee92029b25 # shrinks to at = 977, noise = "."
+cc 7dedd6fe0d2b57f43da6cbc4448af4d86ecfa9ddca63ef4a46324cfffa371dbb # shrinks to a = 852, len = 6
+cc 2dd992dcfc126b102675467bbfd932efa757278472bc464c1e157b721424f52c # shrinks to parts = ["struct S", "@t(x) ", "end", "\"", "\"", "const c = ", "\"\"\"", "\"\"\""]

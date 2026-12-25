@@ -665,7 +665,8 @@ impl Scanner<'_> {
             }
             if let Some((name, next)) = self.name(p, c) {
                 if matches!(self.text(next, c), "" | "=" | "{") {
-                    self.push(name, SymbolKind::Constant, "enum_value", p, c - 1);
+                    let last = self.last(p, c);
+                    self.push(name, SymbolKind::Constant, "enum_value", p, last);
                 }
             }
             p = if self.text(c, hi) == "," {

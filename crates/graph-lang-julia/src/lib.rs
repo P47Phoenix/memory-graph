@@ -458,49 +458,16 @@ impl Scanner<'_> {
         let Some((p, is_enum)) = self.macros(start) else {
             return self.skip(start);
         };
-        if p > start && (p >= self.toks.len() || self.new_line(p)) {
+        // Nothing follows the macros on their line, or in what encloses them.
+        let hi = ctx.last().map_or(self.toks.len(), |x| x.0);
+        if p > start && (p >= hi || self.new_line(p)) {
             return p;
         }
         if is_enum {
             return self.enumeration(start, p);
         }
-        match self.word(p) {
-            "function" | "macro" => return self.long_form(start, p, inside),
-            "struct" | "type" | "immutable" => return self.structure(start, p, ctx),
-            "abstract" | "primitive" => {
-                let lang = match self.word(p) {
-                    "abstract" => "abstract_type",
-                    _ => "primitive_type",
-                };
-                if let Some((name, next)) = self.name(p + 2) {
-                    let last = self.closes[p].unwrap_or(next - 1);
-                    self.push(name, SymbolKind::Type, lang, start, last);
-                    return last + 1;
-                }
-                return p + 1;
-            }
-            "module" | "baremodule" => {
-                let lang = self.word(p).to_string();
-                if let Some((name, next)) = self.name(p + 1) {
-                    let last = self.closes[p].unwrap_or(next - 1);
-                    self.push(name, SymbolKind::Module, &lang, start, last);
-                    if let Some(end) = self.closes[p] {
-                        ctx.push((end, Ctx::Module));
-                    }
-                    return next;
-                }
-                return p + 1;
-            }
-            // Their declarations are at the level of the block.
-            "if" | "for" | "while" | "let" | "begin" | "try" | "typegroup" => return p + 1,
-            "const" if inside == Ctx::Module => return self.constant(start, p + 1),
-            "global" if self.word(p + 1) == "const" => return self.constant(start, p + 2),
-            "const" => return self.field(start, p + 1),
-            "" => {}
-            _ => return self.skip(p),
-        }
-        if self.text(p) == "mutable" && self.word(p + 1) == "struct" {
-            return self.structure(start, p + 1, ctx);
+        if let Some(next) = self.declaration(start, p, ctx) {
+            return next;
         }
         if let Some(next) = self.short_form(start, p, inside) {
             return next;
@@ -508,28 +475,76 @@ impl Scanner<'_> {
         if inside == Ctx::Struct {
             return self.field(start, p);
         }
-        // `@testset "a" verbose = true begin`, `@memoize Dict function f`.
+        // `@testset "a" verbose = true begin`, `@memoize Dict function f`,
+        // `@eval Base module M`.
         if p > start {
             if let Some(k) = self.block_argument(p) {
-                return match self.word(k) {
-                    "function" => self.long_form(start, k, inside),
-                    "struct" => self.structure(start, k, ctx),
-                    _ => k + 1,
-                };
+                if let Some(next) = self.declaration(start, k, ctx) {
+                    return next;
+                }
             }
         }
         self.skip(p).max(start + 1)
     }
 
-    /// The block that is the last argument of the macro call whose arguments
-    /// start at `p`, on the same line and not part of an expression.
+    /// What the keyword at `p` declares, for the statement at `start`;
+    /// returns where to go on, or `None` if there is no keyword.
+    fn declaration(
+        &mut self,
+        start: usize,
+        p: usize,
+        ctx: &mut Vec<(usize, Ctx)>,
+    ) -> Option<usize> {
+        let inside = ctx.last().map_or(Ctx::Module, |&(_, c)| c);
+        Some(match self.word(p) {
+            "function" | "macro" => self.long_form(start, p, inside),
+            "struct" | "type" | "immutable" => self.structure(start, p, ctx),
+            w @ ("abstract" | "primitive") => {
+                let lang = match w {
+                    "abstract" => "abstract_type",
+                    _ => "primitive_type",
+                };
+                let Some((name, next)) = self.name(p + 2) else {
+                    return Some(p + 1);
+                };
+                let last = self.closes[p].unwrap_or(next - 1);
+                self.push(name, SymbolKind::Type, lang, start, last);
+                last + 1
+            }
+            w @ ("module" | "baremodule") => {
+                let lang = w.to_string();
+                let Some((name, next)) = self.name(p + 1) else {
+                    return Some(p + 1);
+                };
+                let last = self.closes[p].unwrap_or(next - 1);
+                self.push(name, SymbolKind::Module, &lang, start, last);
+                if let Some(end) = self.closes[p] {
+                    ctx.push((end, Ctx::Module));
+                }
+                next
+            }
+            // Their declarations are at the level of the block.
+            "if" | "for" | "while" | "let" | "begin" | "try" | "typegroup" => p + 1,
+            "const" if inside == Ctx::Module => self.constant(start, p + 1),
+            "global" if self.word(p + 1) == "const" => self.constant(start, p + 2),
+            "const" => self.field(start, p + 1),
+            "" if self.text(p) == "mutable" && self.word(p + 1) == "struct" => {
+                self.structure(start, p + 1, ctx)
+            }
+            "" => return None,
+            _ => self.skip(p),
+        })
+    }
+
+    /// The block or declaration that is the last argument of the macro call
+    /// whose arguments start at `p`, on the same line and not part of an
+    /// expression.
     fn block_argument(&self, p: usize) -> Option<usize> {
         let mut k = p;
         while k < self.toks.len() && self.text(k) != ";" && !(k > p && self.new_line(k)) {
             match self.word(k) {
-                "function" | "struct" | "begin" | "for" | "while" | "let" | "if" | "try"
-                    if k > p && self.operand(k - 1) =>
-                {
+                "" | "end" | "true" | "false" => k = self.skip(k),
+                _ if k > p && self.operand(k - 1) => {
                     return Some(k);
                 }
                 _ => k = self.skip(k),
@@ -545,6 +560,7 @@ impl Scanner<'_> {
         loop {
             let mut q = p;
             while self.class(q) == Some(TokenClass::Identifier)
+                && !self.keyword[q]
                 && self.text(q + 1) == "."
                 && self.adjacent(q + 1, q + 2)
             {
@@ -582,6 +598,7 @@ impl Scanner<'_> {
             }
             // `@doc "..." f(x) = 1`, `@doc raw"..." f(x) = 1`.
             if self.class(p) == Some(TokenClass::Identifier)
+                && !self.keyword[p]
                 && self.class(p + 1) == Some(TokenClass::Literal)
                 && self.adjacent(p, p + 1)
             {

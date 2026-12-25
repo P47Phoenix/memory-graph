@@ -381,8 +381,7 @@ impl Scanner<'_> {
 
     /// `test "name" { ... }` or `test name { ... }`, keyword at `k`.
     fn test(&mut self, start: usize, k: usize, hi: usize) -> usize {
-        let named =
-            k + 1 < hi && (self.tok(k + 1).class == TokenClass::Literal || self.is_name(k + 1, hi));
+        let named = self.text(k + 1, hi).starts_with('"') || self.is_name(k + 1, hi);
         let open = if named { k + 2 } else { k + 1 };
         if self.text(open, hi) != "{" {
             return k + 1;
