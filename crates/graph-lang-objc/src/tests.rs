@@ -624,9 +624,15 @@ fn cpp_declarations() {
             ("last", Variable, "variable"),
         ]
     );
-    // One C++ form is enough to read a file as C++.
-    let s = syms("#import <a.h>\nint A::area() { return 1; }\nclass B;");
-    assert_eq!(find(&s, "area").2, "method");
+    // One C++ form is enough to read a file as C++ (`using` is C++ only).
+    for one in [
+        "int A::area() { return 1; }",
+        "template <class T> T f(T a) {}",
+    ] {
+        let s = syms(&format!("#import <a.h>\n{one}\nusing X = int;"));
+        assert_eq!(names(&s).last(), Some(&"X"), "{one}");
+    }
+    assert!(h("int f(int a) { return a ? b : c; }\nusing X = int;") == ["f"]);
     let s = syms("#import <a.h>\nstruct P { public: int a; };");
     assert_eq!(names(&s), ["P", "a"]);
 }

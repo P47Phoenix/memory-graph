@@ -396,6 +396,8 @@ fn await_foreach() {
     assert_eq!(n(src), ["p", "z"]);
     let k = of_class(src, TokenClass::Keyword);
     assert!(k.contains(&"foreach".to_string()), "{k:?}");
+    let src = "@await foreach (var a in b) { x(\"a b\"); }<i id='z'></i>";
+    assert!(literals(src).contains(&"\"a b\"".to_string()));
     // `@await F()` is an expression.
     let src = "@await F() { it's }<i id='z'></i>";
     assert_eq!(n(src), ["z"]);

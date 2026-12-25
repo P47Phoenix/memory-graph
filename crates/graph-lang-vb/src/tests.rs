@@ -845,23 +845,22 @@ fn regions_queries_and_xml_operands() {
     assert_eq!(names(&s), ["C", "a", "b", "d", "e"]);
     // XML literals: after a keyword that takes an operand, not after a
     // member of that name; names with multi-byte letters.
-    let xml = |code: &str| {
-        syms(&format!(
-            "Class C\nFunction F()\n{code}\nEnd Function\nSub G()\nEnd Sub\nEnd Class"
-        ))
-        .len()
-    };
-    assert_eq!(xml("Return <a>\nEnd Function\nEnd Class\nit's</a>"), 3);
-    assert_eq!(
-        xml("Return <\u{c0}\u{c0}>\nEnd Function\nEnd Class\n</\u{c0}\u{c0}>"),
-        3
-    );
-    assert_eq!(
-        run("Class C\nDim a = b.Return <c>.d</c>\nEnd Class")
-            .symbols
-            .len(),
-        2
-    );
+    for code in [
+        "Return <a>\nEnd Function\nEnd Class\nit's</a>",
+        "Return <\u{c0}\u{c0}>\nEnd Function\nEnd Class\n</\u{c0}\u{c0}>",
+    ] {
+        let src =
+            format!("Class C\nFunction F()\n{code}\nEnd Function\nSub G()\nEnd Sub\nEnd Class");
+        let s = syms(&src);
+        assert_eq!(names(&s), ["C", "F", "G"]);
+        assert_eq!(find(&s, "C").3, src);
+    }
+    let s = syms("Class C\nDim a = b.Return <c>.d</c>\nEnd Class");
+    assert_eq!(names(&s), ["C", "a"]);
+    // Code in a literal is code.
+    let src = "Dim a = <x><%= If(b, \"c d\\\", e) %></x>";
+    assert_eq!(of_class(src, TokenClass::Keyword), ["Dim", "If"]);
+    assert!(literals(src).contains(&"\"c d\\\"".to_string()));
     // Words in the text of each literal are no keywords.
     let k = of_class(
         "Dim a = <x>Class</x>\nDim b = <x>Class</x>\nDim c = <x>Class</x>",

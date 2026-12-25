@@ -267,7 +267,7 @@ impl Extractor for VbExtractor {
             symbols(source, &lexed)
         };
         let lex::Lexed {
-            mut tokens, xml, ..
+            mut tokens, markup, ..
         } = lexed;
         // An escaped name (`[Class]`), a member (`x.Select`, `d!Date`) and
         // the text of an XML literal are no keywords.
@@ -275,10 +275,10 @@ impl Extractor for VbExtractor {
         let in_xml: Vec<bool> = tokens
             .iter()
             .map(|t| {
-                while xml.get(at).is_some_and(|r| r.1 <= t.span.start as usize) {
+                while markup.get(at).is_some_and(|r| r.1 <= t.span.start as usize) {
                     at += 1;
                 }
-                xml.get(at).is_some_and(|r| r.0 <= t.span.start as usize)
+                markup.get(at).is_some_and(|r| r.0 <= t.span.start as usize)
             })
             .collect();
         mark_keywords_ignore_case(&mut tokens, KEYWORDS, |t, i| {

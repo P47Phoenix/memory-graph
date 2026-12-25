@@ -50,6 +50,8 @@ pub struct Lexed {
     pub error: bool,
     /// Byte ranges of the XML literals, in order.
     pub xml: Vec<(usize, usize)>,
+    /// Byte ranges of their markup, without the embedded code, in order.
+    pub markup: Vec<(usize, usize)>,
     /// Byte ranges of the branches that are never compiled, in order.
     pub disabled: Vec<(usize, usize)>,
 }
@@ -88,6 +90,12 @@ pub fn tokenize(src: &str) -> Lexed {
     Lexed {
         tokens: assemble(src, &lx.regions),
         error: lx.error,
+        markup: lx
+            .regions
+            .iter()
+            .filter(|r| matches!(r.2, Kind::Markup))
+            .map(|r| (r.0, r.1))
+            .collect(),
         xml: lx.xml,
         disabled: lx.disabled,
     }
