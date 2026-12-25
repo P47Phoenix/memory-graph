@@ -16,6 +16,7 @@
 use graph_core::scan::span_between;
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
+use std::collections::{HashMap, HashSet};
 
 pub struct HtmlExtractor;
 
@@ -103,6 +104,11 @@ pub fn scan_elements(
 ) -> Vec<SymbolDecl> {
     // (lowercased name, start-tag token index, start-tag end index, symbol slot)
     let mut stack: Vec<(String, usize, usize, Option<usize>)> = Vec::new();
+    // How many of each name are on the stack, and the raw-text names with no
+    // close tag ahead: with these no tag is looked for in vain twice, which
+    // keeps the scan linear.
+    let mut open: HashMap<String, usize> = HashMap::new();
+    let mut never_closed: HashSet<String> = HashSet::new();
     let mut out: Vec<SymbolDecl> = Vec::new();
     let span = |a: usize, b: usize| span_between(&tokens[a].span, &tokens[b].span);
     let mut i = 0;
@@ -119,12 +125,18 @@ pub fn scan_elements(
         // End tag: `<` `/` name ... `>`.
         if let Some(close) = end_tag(tokens, i, opaque) {
             let (name, end) = close;
-            if let Some(pos) = stack.iter().rposition(|e| e.0 == name) {
+            if open.get(&name).is_some_and(|&n| n > 0) {
                 // Unmatched inner tags keep their start-tag spans.
-                stack.truncate(pos + 1);
-                let (_, start, _, slot) = stack.pop().unwrap();
-                if let Some(s) = slot {
-                    out[s].span = span(start, end);
+                while let Some((inner, start, _, slot)) = stack.pop() {
+                    if let Some(n) = open.get_mut(&inner) {
+                        *n -= 1;
+                    }
+                    if inner == name {
+                        if let Some(s) = slot {
+                            out[s].span = span(start, end);
+                        }
+                        break;
+                    }
                 }
             }
             i = end + 1;
@@ -151,7 +163,11 @@ pub fn scan_elements(
         }
         if RAW_TEXT.contains(&lower.as_str()) {
             // Jump to the matching close tag, if any; else treat as unclosed.
-            let mut j = i;
+            let mut j = if never_closed.contains(&lower) {
+                tokens.len()
+            } else {
+                i
+            };
             while j < tokens.len() {
                 if let Some(k) = skip_opaque(tokens, j, opaque) {
                     j = k;
@@ -173,9 +189,11 @@ pub fn scan_elements(
             if j >= tokens.len() {
                 i = tag.end + 1;
                 // Unclosed raw-text element: keep scanning after its start tag.
+                never_closed.insert(lower);
             }
             continue;
         }
+        *open.entry(lower.clone()).or_default() += 1;
         stack.push((lower, tag.start, tag.end, slot));
     }
     out

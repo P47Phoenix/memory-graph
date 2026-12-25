@@ -1,0 +1,73 @@
+@page "/cart/{Id:int}"
+@page "/basket"
+@using Shop.Data
+@using static System.Math
+@using D = Shop.Drawing
+@model Shop.Data.Cart<Item>
+@inject ILogger<Cart> Log
+@inject   NavigationManager Nav  @* note *@
+@attribute [Authorize(Roles = "admin")]
+@{
+    ViewData["Title"] = "Cart's";
+    var s = $"{(Id > 1 ? "}" : "{")} it's";
+    char c = '"';
+    /* } */ // }
+    <p id="in-block">a } b</p>
+}
+
+@* <div id="no"> @{ *@
+<!-- <div id="no2"> @x -->
+<div id="main" class="btn @Kind @(Active ? "on" : "off")" @onclick="Save" @onclick:preventDefault>
+    mail me@example.com or @@handle, @Model.Items[0]?.Name.ToString("N2").
+    @if (Items.Count < 3 && x > "}".Length)
+    {
+        <ul id="list">
+            @foreach (var item in Items)
+            {
+                <li id="row-@item.Id">@item.Name</li>
+                @:text } with 'quotes @item.Price
+                <text>} more</text>
+                <input id="qty" value="@item.Qty">
+            }
+        </ul>
+    }
+    else if (y) { <br /> } else { <b id="none">none</b> }
+    <CartRow Items="items" OnSave="@(() => Save("a"))" @bind-Value="qty" @bind-Value:event="oninput" />
+    <form id="pay" method="post"><script>if (a<b) { x = "@Url.Action("Pay")"; }</script></form>
+</div>
+
+@section Scripts {
+    <script id="js">
+        function f() { return { a: 1 }; }
+    </script>
+    <style>.a { color: red }</style>
+}
+
+@functions {
+    int Twice(int n) => n * 2;
+}
+
+@code {
+    [Parameter] public int Id { get; set; }
+    private List<Item> items = new();
+    const string Raw = """
+        { "not": "code } </div>
+        """;
+    RenderFragment row = @<li id="frag">@Twice(2)</li>;
+
+    protected override async Task OnInitializedAsync()
+    {
+        items = await Load(Id);
+        if (items.Count > 0) { Log.LogInformation($"{items.Count} it's"); }
+    }
+
+    void Render(RenderTreeBuilder b)
+    {
+        <div id="inner"><span id="deep">@items.Count</span></div>
+        @:<em id="line">x
+    }
+
+    enum Kinds { A, B = 2 }
+    class Row { public string Name; }
+}
+<p id="last">end</p>

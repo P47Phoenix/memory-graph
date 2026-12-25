@@ -335,6 +335,35 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    /// Nor does knowing which `<` of an enum initializer never closes.
+    #[test]
+    fn unclosed_angles_do_not_change_enum_members(
+        parts in proptest::collection::vec("(A|B = |a|b|int|new|\\.|<|<|>|>|,|\\?|\\[|\\]|\\(|\\)|1|\\+|\\}|\\{|enum F \\{)", 0..40),
+    ) {
+        let src = format!("enum E {{ X = {} }} class Z {{ }}", parts.join(" "));
+        let ex: &dyn Extractor = &CSharpExtractor;
+        prop_assert_eq!(ex.extract(&src).symbols, without_memo(ex, &src), "{}", src);
+    }
+}
+
+/// An initializer that reads as ever deeper generic arguments stays linear.
+#[test]
+fn unclosed_generic_initializers_are_linear() {
+    for unit in ["a<", "a.", "a.a<", "a<b, "] {
+        let src = format!("enum E {{ A = {}< }}", unit.repeat(1_048_576 / unit.len()));
+        let start = std::time::Instant::now();
+        CSharpExtractor.extract(&src);
+        let took = start.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "{unit}: {took:?}"
+        );
+    }
+}
+
 /// #143: reserved words are classed `keyword`; a contextual keyword (`var`)
 /// and a verbatim identifier (`@class`) stay identifiers.
 #[test]

@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 graph-core = { path = "../graph-core" }
+graph-lang-csharp = { path = "../graph-lang-csharp" }
+graph-lang-html = { path = "../graph-lang-html" }
 
 [dev-dependencies]
 proptest.workspace = true

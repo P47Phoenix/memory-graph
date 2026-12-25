@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9c60af067b4d1cf8015e788730c1ce52d4b402699e7f8a7cefa025775aba86c0 # shrinks to src = "<a\"é\t"
+cc 2e2462a5d8a3e100f3b3142738da68a2ac489615fb603a3a9095ce5ab4ce5483 # shrinks to a = 1049, len = 52
+cc b4d5694f1231c99881485eb3d79a08713cc166284c2311a9973188fc5650fe8c # shrinks to at = 446, noise = "\""
+cc 0936ed6319ba467ac379e92dbdca076f8195912ba8be44cb8fda14460345f5f5 # shrinks to parts = ["<!--", "#if X", "@page \"/a\"\n"]
+cc c3595b4de8f4065cfb6c1d19df68ceeb2310bd7b242e3669f41f3ca5ce01d3d3 # shrinks to at = 38, noise = "\u{feff}"
+cc 47a0beac53e7ee2868af569f6453dedb8333446e3db195390fc9c91ac68edbfb # shrinks to parts = ["@{", "/*", "\r", "\"", "}", "#if X"]
+cc 3631c2ed5ea0592a5646b0574d79f8cb995ee67f05c495e2256ac9972c2eec69 # shrinks to at = 2032, noise = "\t"

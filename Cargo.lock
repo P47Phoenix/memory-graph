@@ -1372,6 +1372,8 @@ name = "graph-lang-razor"
 version = "0.1.0"
 dependencies = [
  "graph-core",
+ "graph-lang-csharp",
+ "graph-lang-html",
  "proptest",
 ]
 
