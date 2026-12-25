@@ -541,9 +541,13 @@ impl Scanner<'_> {
     /// expression.
     fn block_argument(&self, p: usize) -> Option<usize> {
         let mut k = p;
-        while k < self.toks.len() && self.text(k) != ";" && !(k > p && self.new_line(k)) {
+        while k < self.toks.len()
+            && self.text(k) != ";"
+            && !self.closes_outer(k)
+            && !(k > p && self.new_line(k))
+        {
             match self.word(k) {
-                "" | "end" | "true" | "false" => k = self.skip(k),
+                "" | "true" | "false" => k = self.skip(k),
                 _ if k > p && self.operand(k - 1) => {
                     return Some(k);
                 }
@@ -789,7 +793,10 @@ impl Scanner<'_> {
                 return None;
             }
             while k < self.toks.len() && !self.assigns(k) {
-                if matches!(self.text(k), "," | ";") || (self.new_line(k) && !self.goes_on(k - 1)) {
+                if matches!(self.text(k), "," | ";")
+                    || self.closes_outer(k)
+                    || (self.new_line(k) && !self.goes_on(k - 1))
+                {
                     self.no_assign = k;
                     return None;
                 }
@@ -845,11 +852,8 @@ impl Scanner<'_> {
     fn statement_end(&self, c: usize) -> usize {
         let mut k = c;
         while k < self.toks.len() {
-            if matches!(self.text(k), ";" | ")" | "]" | "}")
-                || matches!(
-                    self.word(k),
-                    "end" | "else" | "elseif" | "catch" | "finally"
-                )
+            if self.text(k) == ";"
+                || self.closes_outer(k)
                 || (self.new_line(k) && !self.goes_on(k - 1))
             {
                 break;
@@ -857,6 +861,16 @@ impl Scanner<'_> {
             k = self.skip(k);
         }
         k - 1
+    }
+
+    /// Whether `k`, met on the way through a statement, ends what the
+    /// statement is in: a statement never goes past it.
+    fn closes_outer(&self, k: usize) -> bool {
+        matches!(self.text(k), ")" | "]" | "}")
+            || matches!(
+                self.word(k),
+                "end" | "else" | "elseif" | "catch" | "finally"
+            )
     }
 
     /// `const a = ...` or `const a, b = ...`, its first name at `p`.
@@ -876,6 +890,7 @@ impl Scanner<'_> {
             while k < self.toks.len()
                 && !self.assigns(k)
                 && self.text(k) != ";"
+                && !self.closes_outer(k)
                 && !(self.new_line(k) && !self.goes_on(k - 1))
             {
                 k = self.skip(k);

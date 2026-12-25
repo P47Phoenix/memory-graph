@@ -773,6 +773,20 @@ fn types_and_constants() {
 
 /// Declarations are found in every block that may hold them at the top
 /// level, in a module or not.
+/// In broken code too, nothing starts in a block and ends after it.
+#[test]
+fn nothing_goes_past_the_end_of_its_block() {
+    for (code, want) in [
+        ("module M\n@foo x end function g end", vec!["M"]),
+        ("module M\nconst a::T end = 1", vec!["M"]),
+        ("module M\nf(x)::T end = 1", vec!["M"]),
+        ("module M\nf(x) where T end = 1", vec!["M"]),
+    ] {
+        let s = syms(code);
+        assert_eq!(names(&s), want, "{code}");
+    }
+}
+
 /// A macro alone on its line is no part of the declaration on the next, and
 /// a literal word before a macro's block does not hide the block.
 #[test]
@@ -1175,7 +1189,7 @@ proptest! {
     /// Declaration soup.
     #[test]
     fn declaration_soup(parts in proptest::collection::vec(
-        "(function f\\(x\\)|function |function g end|macro m\\(\\)|f\\(x\\) = |f\\(x::T\\)::T where \\{T\\} = |Base\\.:\\+\\(a, b\\) = |Base\\.show\\(|\\(f::Foo\\)\\(x\\) = |struct S|mutable struct |abstract type A end|primitive type |module M|baremodule |quote |begin |let |let x = 1|if x|elseif y|else|for i in 1:n|while |try|catch e|finally| do y|end|end|end|end|return |const c = |const a, b|global |@inline |Base\\.@kwdef |@enum E |@enum E begin|@doc \"d\" |@t\\(x\\) |a\\[|a\\[end|begin:end|\\[x for |\\(x if | for x in y|x' |'a'|'|\"\\$\\(|\\$\\(|\"s\\\\\"\"|\"|\"\"\"|r\"\\\\\"|`|:end|:\\(|:|x\\.end|::Int|name|a::T|v!|∇|∘|\\+|=|=>|==|,|;|\\(|\\(|\\)|\\)|\\]|\\{|\\}|#=|=#|# c|2x|1\\.5e-3|é|\u{a0}|\u{feff}|\u{2028}|\u{85}|\r|\n|\n|\n|\n| | | )",
+        "(function f\\(x\\)|function |function g end|macro m\\(\\)|f\\(x\\) = |f\\(x::T\\)::T where \\{T\\} = |Base\\.:\\+\\(a, b\\) = |Base\\.show\\(|\\(f::Foo\\)\\(x\\) = |struct S|mutable struct |abstract type A end|primitive type |module M|baremodule |quote |begin |let |let x = 1|if x|elseif y|else|for i in 1:n|while |try|catch e|finally| do y|end|end|end|end|return |const c = |const a, b|const a::Int |f\\(x\\)::Int |global |@inline |Base\\.@kwdef |@enum E |@enum E begin|@doc \"d\" |@t\\(x\\) |a\\[|a\\[end|begin:end|\\[x for |\\(x if | for x in y|x' |'a'|'|\"\\$\\(|\\$\\(|\"s\\\\\"\"|\"|\"\"\"|r\"\\\\\"|`|:end|:\\(|:|x\\.end|::Int|name|a::T|v!|∇|∘|\\+|=|=>|==|,|;|\\(|\\(|\\)|\\)|\\]|\\{|\\}|#=|=#|# c|2x|1\\.5e-3|é|\u{a0}|\u{feff}|\u{2028}|\u{85}|\r|\n|\n|\n|\n| | | )",
         0..60,
     )) {
         let src: String = parts.concat();
