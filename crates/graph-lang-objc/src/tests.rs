@@ -630,9 +630,10 @@ fn cpp_declarations() {
         "template <class T> T f(T a) {}",
     ] {
         let s = syms(&format!("#import <a.h>\n{one}\nusing X = int;"));
-        assert_eq!(names(&s).last(), Some(&"X"), "{one}");
+        assert_eq!(find(&s, "X").2, "using", "{one}");
     }
-    assert!(h("int f(int a) { return a ? b : c; }\nusing X = int;") == ["f"]);
+    let s = syms("#import <a.h>\nint f(int a) { return a ? b : c; }\nusing X = int;");
+    assert_eq!(find(&s, "X").2, "variable");
     let s = syms("#import <a.h>\nstruct P { public: int a; };");
     assert_eq!(names(&s), ["P", "a"]);
 }
