@@ -31,10 +31,14 @@
 //! identically, D5; an upgradable older format is upgraded in place when
 //! the installed store opens), and only then hands the file to
 //! openraft (`Raft::install_full_snapshot`), whose state machine swaps the
-//! store under the slot's write lock.
+//! store under the slot's write lock. Until that hand-off the temp file goes
+//! with the RPC, also when the sender gives up in the middle (it stepped
+//! down, its connection dropped). After it the file outlives the RPC: a task
+//! of its own waits for openraft's answer, and removes the file if openraft
+//! did not install it.
 use crate::disk::DiskGuard;
 use crate::paths::{ClusterIdentity, CLUSTER_ID_HEADER, EXTRACTORS_HASH_HEADER};
-use crate::raft::snapshot_dir::{hex, SnapshotDir};
+use crate::raft::snapshot_dir::{hex, SnapshotDir, TempFile};
 use crate::raft::types::{SnapshotFile, SnapshotMeta};
 use crate::raft::{wire, TypeConfig};
 use graph_proto::pb;
@@ -94,6 +98,14 @@ fn bad(e: impl std::fmt::Display) -> Status {
 
 fn disk_full(e: graph_store::StoreError) -> Status {
     Status::resource_exhausted(e.to_string())
+}
+
+/// Whether the Raft core has ended: it said so in its metrics, or it
+/// panicked and dropped them.
+fn core_stopped(raft: &Raft<TypeConfig>) -> bool {
+    let rx = raft.metrics();
+    let stopped = rx.borrow().running_state.is_err();
+    stopped || rx.has_changed().is_err()
 }
 
 impl RaftService {
@@ -195,6 +207,12 @@ impl RaftService {
         span: &tracing::Span,
     ) -> Result<Response<pb::InstallSnapshotResponse>, Status> {
         self.check_headers(&req, true)?;
+        // A core that stopped takes no snapshot. `serve` exits on it, but a
+        // server started as a library runs on, and the leader retries: each
+        // received file would stay (see the end of this function).
+        if core_stopped(&self.raft) {
+            return Err(Status::unavailable("raft: the Raft core has stopped"));
+        }
         self.obs.note_heard_from_leader();
         let mut stream = req.into_inner();
         let header = match stream.next().await {
@@ -221,16 +239,19 @@ impl RaftService {
             last_membership: wire::membership_from_json(&header.membership_json).map_err(bad)?,
             snapshot_id: header.snapshot_id,
         };
-        let path = self.snapshots.incoming_path();
+        // Removed on every way out of here, a dropped future included (the
+        // sender went away, issue #453).
+        let incoming = TempFile::new(self.snapshots.incoming_path());
+        let path = incoming.path();
         // Counted in every other check (a write, a build, a second install)
         // until this install is done. It counts 2 * size minus what the
         // received file holds so far, so it shrinks as the file grows; during
         // the swap (the staged copy is another file) it counts the received
         // file's half again, an over-count: the safe direction.
-        let _reserved = self.disk.reserve(&path, header.size.saturating_mul(2));
+        let reserved = self.disk.reserve(path, header.size.saturating_mul(2));
         let io = |e: std::io::Error| Status::internal(format!("writing the snapshot: {e}"));
         let received = async {
-            let mut file = std::fs::File::create(&path).map_err(io)?;
+            let mut file = std::fs::File::create(path).map_err(io)?;
             let mut h = Sha256::new();
             let mut n = 0u64;
             while let Some(msg) = stream.next().await {
@@ -260,20 +281,39 @@ impl RaftService {
             Ok(())
         }
         .await;
-        if let Err(e) = received {
-            let _ = std::fs::remove_file(&path);
-            return Err(e);
-        }
-        let snapshot = Snapshot {
-            meta,
-            snapshot: Box::new(SnapshotFile { path: path.clone() }),
+        received?;
+        // From here the file is openraft's to install, whether or not the
+        // sender still waits. If it goes away, tonic drops this future: the
+        // cleanup below would never run and leave a refused file behind
+        // (issue #453), while a guard could remove the file under a running
+        // install, which would stop the node. So the rest runs in its own
+        // task, to its end.
+        let path = incoming.keep();
+        let raft = self.raft.clone();
+        let snapshots = Arc::clone(&self.snapshots);
+        let install = async move {
+            let _reserved = reserved;
+            let snapshot = Snapshot {
+                meta,
+                snapshot: Box::new(SnapshotFile { path: path.clone() }),
+            };
+            snapshots.note_handed_over();
+            let r = raft.install_full_snapshot(vote, snapshot).await;
+            // openraft ignores a snapshot older than what it has, without
+            // calling install: never leave the file behind. An error only
+            // says that the core stopped (a shutdown): its state machine
+            // worker is not waited for and may still be installing this
+            // file, so it stays. Then, as after a panic here, the next start
+            // removes it (`SnapshotDir::open`) if the install did not take it.
+            if r.is_ok() && path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            r
         };
-        let r = self.raft.install_full_snapshot(vote, snapshot).await;
-        // openraft ignores a snapshot older than what it has, without
-        // calling install: never leave the file behind.
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-        }
+        use tracing::Instrument;
+        let r = tokio::spawn(install.in_current_span())
+            .await
+            .map_err(|e| Status::internal(format!("snapshot install task: {e}")))?;
         let resp = r.map_err(|e| Status::unavailable(format!("raft: {e}")))?;
         Ok(Response::new(pb::InstallSnapshotResponse {
             vote: Some(wire::vote_to_pb(&resp.vote)),

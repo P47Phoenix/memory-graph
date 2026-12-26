@@ -336,6 +336,8 @@ pub struct SnapshotDir {
     /// summed when a build ends.
     stall_warnings: std::sync::Arc<AtomicU64>,
     stall_resumes: std::sync::Arc<AtomicU64>,
+    /// Received snapshots handed to openraft (tests).
+    handed_over: AtomicU64,
 }
 
 /// The running builds' latest progress, by build id.
@@ -485,6 +487,14 @@ impl TempFile {
 
     pub fn path(&self) -> &Path {
         &self.0
+    }
+
+    /// Give up ownership: the file stays, and whoever takes the returned
+    /// path removes it.
+    pub fn keep(mut self) -> PathBuf {
+        let path = std::mem::take(&mut self.0);
+        std::mem::forget(self);
+        path
     }
 }
 
@@ -819,6 +829,7 @@ impl SnapshotDir {
             stall_warn: std::sync::Mutex::new(super::build_stall::DEFAULT_SNAPSHOT_STALL_WARN),
             stall_warnings: Default::default(),
             stall_resumes: Default::default(),
+            handed_over: AtomicU64::new(0),
         })
     }
 
@@ -1224,6 +1235,17 @@ impl SnapshotDir {
     #[doc(hidden)]
     pub fn stall_resumes(&self) -> u64 {
         self.stall_resumes.load(Ordering::SeqCst)
+    }
+
+    /// Received snapshots handed to openraft to install, since start
+    /// (whether or not it installed them; tests).
+    #[doc(hidden)]
+    pub fn handed_over(&self) -> u64 {
+        self.handed_over.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn note_handed_over(&self) {
+        self.handed_over.fetch_add(1, Ordering::SeqCst);
     }
 
     /// A fresh temp path for a snapshot being received.
