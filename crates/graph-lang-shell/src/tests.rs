@@ -729,16 +729,15 @@ fn an_escaped_parameter_opens_no_group() {
         "\\$a",
         "\\${\"a\"\\}",
     ] {
-        assert_eq!(
-            functions(&format!("f() {{ echo {arg}; }}\ng() {{ :; }}\n")),
-            ["f", "g"],
-            "{arg}"
-        );
-        assert_eq!(
-            functions(&format!("f() {{\n echo {arg}\n}}\ng() {{ :; }}\n")),
-            ["f", "g"],
-            "{arg}"
-        );
+        for f in [
+            format!("f() {{ echo {arg}; }}"),
+            format!("f() {{\n echo {arg}\n}}"),
+        ] {
+            let src = format!("{f}\ng() {{ :; }}\n");
+            assert_eq!(functions(&src), ["f", "g"], "{arg}");
+            // To its own `}`, not to one of the argument.
+            assert_eq!(syms(&src)[0].3, f, "{arg}");
+        }
     }
 }
 
