@@ -31,9 +31,11 @@
 //! identically, D5; an upgradable older format is upgraded in place when
 //! the installed store opens), and only then hands the file to
 //! openraft (`Raft::install_full_snapshot`), whose state machine swaps the
-//! store under the slot's write lock. The temp file goes with the RPC: also
-//! when the sender gives up in the middle (it stepped down, its connection
-//! dropped), which ends the handler at whatever it is waiting for.
+//! store under the slot's write lock. Until that hand-off the temp file goes
+//! with the RPC, also when the sender gives up in the middle (it stepped
+//! down, its connection dropped). After it the file outlives the RPC: a task
+//! of its own waits for openraft's answer, and removes the file if openraft
+//! did not install it.
 use crate::disk::DiskGuard;
 use crate::paths::{ClusterIdentity, CLUSTER_ID_HEADER, EXTRACTORS_HASH_HEADER};
 use crate::raft::snapshot_dir::{hex, SnapshotDir, TempFile};
@@ -96,6 +98,14 @@ fn bad(e: impl std::fmt::Display) -> Status {
 
 fn disk_full(e: graph_store::StoreError) -> Status {
     Status::resource_exhausted(e.to_string())
+}
+
+/// Whether the Raft core has ended: it said so in its metrics, or it
+/// panicked and dropped them.
+fn core_stopped(raft: &Raft<TypeConfig>) -> bool {
+    let rx = raft.metrics();
+    let stopped = rx.borrow().running_state.is_err();
+    stopped || rx.has_changed().is_err()
 }
 
 impl RaftService {
@@ -197,6 +207,12 @@ impl RaftService {
         span: &tracing::Span,
     ) -> Result<Response<pb::InstallSnapshotResponse>, Status> {
         self.check_headers(&req, true)?;
+        // A core that stopped takes no snapshot. `serve` exits on it, but a
+        // server started as a library runs on, and the leader retries: each
+        // received file would stay (see the end of this function).
+        if core_stopped(&self.raft) {
+            return Err(Status::unavailable("raft: the Raft core has stopped"));
+        }
         self.obs.note_heard_from_leader();
         let mut stream = req.into_inner();
         let header = match stream.next().await {
@@ -282,8 +298,12 @@ impl RaftService {
             };
             let r = raft.install_full_snapshot(vote, snapshot).await;
             // openraft ignores a snapshot older than what it has, without
-            // calling install: never leave the file behind.
-            if path.exists() {
+            // calling install: never leave the file behind. An error only
+            // says that the core stopped (a shutdown): its state machine
+            // worker is not waited for and may still be installing this
+            // file, so it stays. Then, as after a panic here, the next start
+            // removes it (`SnapshotDir::open`) if the install did not take it.
+            if r.is_ok() && path.exists() {
                 let _ = std::fs::remove_file(&path);
             }
             r

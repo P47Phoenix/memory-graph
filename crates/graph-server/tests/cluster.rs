@@ -1196,6 +1196,179 @@ fn an_abandoned_snapshot_stream_leaves_no_temp_file() {
     writer.join().unwrap().unwrap();
     assert_eq!(node.snapshots_installed(), 0);
     assert_eq!(tb.client(1).count_nodes(NodeKind::File).unwrap(), 2);
+
+    // 3. The Raft core has stopped but the server runs on (as a library's
+    //    may): refused before anything is received, however often it is
+    //    tried. An answer from a stopped core removes no file (see
+    //    `a_stop_leaves_a_running_install_its_file`), so they would pile up.
+    rt.block_on(node.raft.shutdown()).unwrap();
+    for _ in 0..2 {
+        let st = rt.block_on(send(true)).unwrap().unwrap_err();
+        assert_eq!(st.code(), tonic::Code::Unavailable, "{st:?}");
+        assert_eq!(snapshot_temps(&node), Vec::<String>::new());
+    }
+}
+
+/// A real snapshot of node 1 sent to node 2 (a node outside the cluster),
+/// whose install is held at the slot's gate, and whose sender went away.
+struct AbandonedInstall {
+    tb: ClusterTestbed,
+    /// Node 2.
+    node: graph_server::raft::node::RaftNode,
+    /// The snapshot's id.
+    sent: String,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+fn abandoned_install() -> AbandonedInstall {
+    use graph_proto::pb;
+    use graph_server::raft::wire;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+    let tb = ClusterTestbed::with_config(2, exts(), move |id, c| {
+        if id == 2 {
+            let held = Arc::clone(&held);
+            c.install_gate = Some(Arc::new(move || {
+                // Only the first install waits.
+                let first = held.lock().unwrap().take();
+                if let Some((entered, release)) = first {
+                    entered.send(()).unwrap();
+                    let _ = release.recv_timeout(CLUSTER_WAIT);
+                }
+            }));
+        }
+    });
+    let c = tb.client(1);
+    c.index_bytes("o", "r", "a.rs", b"fn a() {}", None).unwrap();
+    c.admin_trigger_snapshot(None).unwrap();
+    let me = c.admin_status().unwrap();
+    let from = tb.node(1).raft().unwrap().clone();
+    let (side, path) = from.snapshots.current().expect("node 1's snapshot");
+    let node = tb.node(2).raft().unwrap().clone();
+    let header = pb::InstallSnapshotRequest {
+        msg: Some(pb::install_snapshot_request::Msg::Header(
+            pb::InstallSnapshotHeader {
+                vote: Some(pb::RaftVote {
+                    term: me.current_term,
+                    node_id: 1,
+                    committed: true,
+                }),
+                last_log_id: side.last_log_id.as_ref().map(wire::log_id_to_pb),
+                membership_json: wire::membership_to_json(&side.membership),
+                snapshot_id: side.snapshot_id.clone(),
+                store_format_version: side.store_format_version,
+                extractors_hash: side.extractors_hash.clone(),
+                size: side.size,
+                sha256: side.sha256.clone(),
+            },
+        )),
+    };
+    let mut msgs = vec![header];
+    msgs.extend(
+        std::fs::read(path)
+            .unwrap()
+            .chunks(1 << 20)
+            .map(|b| pb::InstallSnapshotRequest {
+                msg: Some(pb::install_snapshot_request::Msg::Chunk(b.to_vec())),
+            }),
+    );
+    let peer = PeerHeaders {
+        cluster: me.cluster_id.clone(),
+        hash: me.extractors_hash.clone(),
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ch = rt.block_on(async {
+        tonic::transport::Endpoint::from_shared(format!("http://{}", tb.node(2).endpoint()))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap()
+    });
+    let stranger = PeerHeaders {
+        hash: String::new(),
+        ..peer.clone()
+    };
+    let mut probe = pb::raft_client::RaftClient::with_interceptor(ch.clone(), stranger);
+    let mut sender = pb::raft_client::RaftClient::with_interceptor(ch, peer);
+    let call = rt.spawn(async move { sender.install_snapshot(tokio_stream::iter(msgs)).await });
+    entered_rx
+        .recv_timeout(CLUSTER_WAIT)
+        .expect("node 2 is installing the snapshot");
+    call.abort();
+    // The reset went first on this connection, so once these are answered
+    // node 2 has seen it. (Refused for their headers: the core answers
+    // nothing during an install.)
+    rt.block_on(async {
+        for _ in 0..10 {
+            probe.vote(pb::VoteRequest::default()).await.unwrap_err();
+        }
+    });
+    AbandonedInstall {
+        sent: side.snapshot_id,
+        tb,
+        node,
+        release,
+    }
+}
+
+/// Issue #453: once openraft installs a received snapshot, its file is not
+/// the RPC's any more. A sender that goes away then neither takes the file
+/// from under the install (which would stop the node) nor leaves it behind.
+#[test]
+fn an_install_whose_sender_went_away_completes() {
+    let _w = watchdog("an_install_whose_sender_went_away_completes", TEST_LIMIT);
+    let a = abandoned_install();
+    let node = &a.node;
+    assert_eq!(snapshot_temps(node).len(), 1, "the file being installed");
+    assert_eq!(node.disk.reservations(), 1, "its space is still reserved");
+    a.release.send(()).unwrap();
+    poll_until("the install to end", || node.disk.reservations() == 0);
+    assert_eq!(node.snapshots_installed(), 1);
+    assert_eq!(snapshot_temps(node), Vec::<String>::new());
+    assert_eq!(node.snapshots.current().unwrap().0.snapshot_id, a.sent);
+    assert!(
+        node.metrics().running_state.is_ok(),
+        "the Raft core runs on"
+    );
+    assert_eq!(a.tb.client(2).count_nodes(NodeKind::File).unwrap(), 1);
+}
+
+/// Issue #453: a stop does not wait for a running install, only for the Raft
+/// core, so openraft answers with an error while the install still needs the
+/// received file. It must keep it: the install completes, and the next start
+/// has the snapshot instead of copying the store again.
+#[test]
+fn a_stop_leaves_a_running_install_its_file() {
+    let _w = watchdog("a_stop_leaves_a_running_install_its_file", TEST_LIMIT);
+    let AbandonedInstall {
+        mut tb,
+        node,
+        sent,
+        release,
+    } = abandoned_install();
+    // The stop itself waits for the store, which the install holds.
+    let releaser = std::thread::spawn(move || {
+        poll_until("openraft's answer", || node.disk.reservations() == 0);
+        assert!(node.metrics().running_state.is_err(), "the core stopped");
+        let temps = snapshot_temps(&node);
+        release.send(()).unwrap();
+        poll_until("the install to end", || node.snapshots_installed() == 1);
+        (temps, snapshot_temps(&node))
+    });
+    tb.node_mut(2).stop();
+    let (during, after) = releaser.join().unwrap();
+    assert_eq!(during.len(), 1, "the file being installed: {during:?}");
+    assert_eq!(after, Vec::<String>::new());
+    tb.node_mut(2).restart();
+    let node = tb.node(2).raft().unwrap();
+    assert_eq!(node.snapshots.current().unwrap().0.snapshot_id, sent);
+    assert_eq!(node.snapshots.built(), 0, "nothing copied at the start");
+    assert_eq!(tb.client(2).count_nodes(NodeKind::File).unwrap(), 1);
 }
 
 #[test]
