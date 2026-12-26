@@ -4307,7 +4307,7 @@ fn an_extractor_panic_fails_its_file_on_every_replica_and_replays_cleanly() {
     );
     assert_core_runs(&tb);
     assert_eq!(summary(&tb.client(4)), summary(oracle.as_ref()));
-    run_differential(oracle.as_ref(), &tb.client(4));
+    run_differential(oracle.as_ref(), &replica(&tb, 4));
 }
 
 /// Issue #443, the snapshot path: after a panicking file's entry was
@@ -4377,7 +4377,7 @@ fn a_learner_installs_a_snapshot_taken_after_an_extractor_panic() {
             "node {id}"
         );
     }
-    run_differential(oracle.as_ref(), &tb.client(4));
+    run_differential(oracle.as_ref(), &replica(&tb, 4));
 }
 
 /// Issue #443: `serve` (`run_blocking_with`) whose Raft core stops on an
