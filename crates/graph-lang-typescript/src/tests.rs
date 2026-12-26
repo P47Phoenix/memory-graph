@@ -1033,6 +1033,9 @@ fn class_members_are_no_declarations() {
         ("class C { x = {} enum E { a } }", &["C", "x"]),
         ("class C { x = {}\n enum E\n { a } }", &["C", "x", "E"]),
         ("class C { module 'm' { } y }", &["C", "y"]),
+        // Decorators.
+        ("class C { @type a = (), b }", &["C", "a"]),
+        ("class C { @module b { } @enum c() {} }", &["C", "c"]),
         // A type alias there is one, and no member starts in its type.
         ("class C { type A = get export }", &["C", "A", "export"]),
         ("class C { type A<B> = static export; c }", &["C", "A", "export", "c"]),

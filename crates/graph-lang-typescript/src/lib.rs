@@ -219,8 +219,9 @@ impl Scanner<'_> {
                 let class = class_ends.contains(&self.tok(end).span.end);
                 groups.push((end, class, enum_ends.contains(&end)));
             }
-            // `a.type`, `x.module`: member accesses, not declarations.
-            if c > 0 && matches!(self.text(c - 1), "." | "?.") {
+            // `a.type`, `@module`: a member access and a decorator, not
+            // declarations.
+            if c > 0 && matches!(self.text(c - 1), "." | "?." | "@") {
                 continue;
             }
             // `class type ...`, `function module(...)`: a declared name, not
