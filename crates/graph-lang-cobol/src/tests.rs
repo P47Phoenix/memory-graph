@@ -677,7 +677,7 @@ fn keywords_in_a_fixed_format_program() {
     );
     assert!(CobolExtractor
         .version()
-        .starts_with("cobol-scan-1+kw1+dw4+tok"));
+        .starts_with("cobol-scan-1+kw1+dw4+deep1+tok"));
 }
 
 /// A fixed sample of the list (so dropping a word from `KEYWORDS` fails).
@@ -863,6 +863,27 @@ proptest! {
         for s in &ex.symbols {
             prop_assert!(src.is_char_boundary(s.span.start as usize));
             prop_assert!(src.is_char_boundary(s.span.end as usize));
+        }
+    }
+}
+
+/// At most `MAX_DEPTH` symbols nest, and what follows a deeper nest is found, in
+/// the right declaration (#463).
+#[test]
+fn symbols_nest_to_a_limit() {
+    for (open, close) in [("       PROGRAM-ID. a.\n", "       END PROGRAM a.\n")] {
+        for n in [MAX_DEPTH - 2, MAX_DEPTH - 1, MAX_DEPTH, 3 * MAX_DEPTH] {
+            let src = format!(
+                "       PROGRAM-ID. outer.\n{}{}       PROGRAM-ID. w.\n       END PROGRAM w.\n       END PROGRAM outer.\n       PROGRAM-ID. z.\n",
+                open.repeat(n),
+                close.repeat(n)
+            );
+            let s = syms(&src);
+            let count = |name: &str| s.iter().filter(|x| x.0 == name).count();
+            assert_eq!(count("a"), n.min(MAX_DEPTH - 1), "{open:?} {n}");
+            let text = |name: &str| &s.iter().find(|x| x.0 == name).expect(name).3;
+            assert!(text("outer").contains(text("w").as_str()), "{open:?} {n}");
+            assert!(!text("outer").contains(text("z").as_str()), "{open:?} {n}");
         }
     }
 }

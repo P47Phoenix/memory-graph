@@ -229,7 +229,7 @@ fn keywords_are_classed_keyword() {
     assert_eq!(class("function"), [TokenClass::Identifier], "prose");
     assert_eq!(class("for"), [TokenClass::Keyword]);
     assert_eq!(class("next"), [TokenClass::Keyword]);
-    assert!(RExtractor.version().starts_with("r-scan-2+kw1+tok"));
+    assert!(RExtractor.version().starts_with("r-scan-2+kw1+deep1+tok"));
 }
 
 fn classes_of(toks: &[TokenDecl], text: &str) -> Vec<TokenClass> {
@@ -255,4 +255,25 @@ fn r_at_escape() {
     assert_eq!(classes_of(&toks, "if"), [TokenClass::Identifier]);
     let toks = RExtractor.extract("x @ if\n").tokens;
     assert_eq!(classes_of(&toks, "if"), [TokenClass::Keyword]);
+}
+
+/// At most `MAX_DEPTH` symbols nest, and what follows a deeper nest is found, in
+/// the right declaration (#463).
+#[test]
+fn symbols_nest_to_a_limit() {
+    for (open, close) in [("a <- function() { ", "}; "), ("setClass(\"a\", ", "); ")] {
+        for n in [MAX_DEPTH - 2, MAX_DEPTH - 1, MAX_DEPTH, 3 * MAX_DEPTH] {
+            let src = format!(
+                "outer <- function() {{ {}{}w <- function() 1 }}\nz <- function() 2",
+                open.repeat(n),
+                close.repeat(n)
+            );
+            let s = syms(&src);
+            let count = |name: &str| s.iter().filter(|x| x.0 == name).count();
+            assert_eq!(count("a"), n.min(MAX_DEPTH - 1), "{open:?} {n}");
+            let text = |name: &str| &s.iter().find(|x| x.0 == name).expect(name).3;
+            assert!(text("outer").contains(text("w").as_str()), "{open:?} {n}");
+            assert!(!text("outer").contains(text("z").as_str()), "{open:?} {n}");
+        }
+    }
 }

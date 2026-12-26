@@ -70,7 +70,8 @@ impl Extractor for AsmExtractor {
         // named directive (`section db 1`) (#200). `cmt1`: AT&T trailing `#`
         // and ARM32 `@` comments (#197); `cmt2`: no symbol ends inside one
         // (#252).
-        format!("asm-scan-1+kw2+cmt2+tok{TOKENIZER_VERSION}")
+        // `deep1`: symbols nest to `MAX_DEPTH` at most (#463).
+        format!("asm-scan-1+kw2+cmt2+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -1065,8 +1066,14 @@ fn clip_to_comments(syms: Vec<SymbolDecl>, tokens: &[TokenDecl]) -> Vec<SymbolDe
     no_partial_overlap(out)
 }
 
+/// Declarations nested in this many others or more are not reported (#463):
+/// the store's work for a symbol grows with its depth. What follows the nest
+/// is.
+pub const MAX_DEPTH: usize = 64;
+
 /// Drop any symbol whose span partially overlaps an earlier-kept one (the
-/// store requires spans to nest or be disjoint).
+/// store requires spans to nest or be disjoint), and any nested in
+/// [`MAX_DEPTH`] others.
 fn no_partial_overlap(mut syms: Vec<SymbolDecl>) -> Vec<SymbolDecl> {
     syms.sort_by(|a, b| {
         a.span
@@ -1080,7 +1087,7 @@ fn no_partial_overlap(mut syms: Vec<SymbolDecl>) -> Vec<SymbolDecl> {
         while open.last().is_some_and(|&e| e <= s.span.start) {
             open.pop();
         }
-        if open.last().is_some_and(|&e| s.span.end > e) {
+        if open.len() >= MAX_DEPTH || open.last().is_some_and(|&e| s.span.end > e) {
             continue;
         }
         open.push(s.span.end);

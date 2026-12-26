@@ -1,18 +1,19 @@
 //! Pins the extractor versions bumped by PR #150 (#72, #127, #145): their
 //! token or symbol output changed, so indexed files must be re-extracted.
-//! `+kw1` (#143): reserved words are classed `keyword`.
+//! `+kw1` (#143): reserved words are classed `keyword`. `+deep1` (#463):
+//! symbols nest to a limit (for Rust, #245: see its entry).
 
 #[test]
 fn bumped_extractor_versions_are_pinned() {
     let extractors = graph_cli::shipped_extractors();
     for (lang, prefix) in [
-        ("aspx", "aspx-scan-2+kw1+cb1+em1+tok"),
-        ("cobol", "cobol-scan-1+kw1+dw4+tok"),
-        ("asm", "asm-scan-1+kw2+cmt2+tok"),
-        ("typescript", "typescript-scan-5+kw1+em1+tok"),
-        ("python", "python-scan-2+kw1+tok"),
+        ("aspx", "aspx-scan-2+kw1+cb1+em1+deep1+tok"),
+        ("cobol", "cobol-scan-1+kw1+dw4+deep1+tok"),
+        ("asm", "asm-scan-1+kw2+cmt2+deep1+tok"),
+        ("typescript", "typescript-scan-5+kw1+em1+deep1+tok"),
+        ("python", "python-scan-2+kw1+deep1+tok"),
         ("csharp", "csharp-scan-1+kw1+em1+tok"),
-        ("javascript", "javascript-scan-1+kw1+tok"),
+        ("javascript", "javascript-scan-1+kw1+deep1+tok"),
         ("java", "java-scan-1+kw1+em1+tok"),
         ("go", "go-scan-2+kw1+tok"),
         ("c", "c-scan-1+kw1+em1+tok"),
@@ -21,9 +22,9 @@ fn bumped_extractor_versions_are_pinned() {
         ("haskell", "haskell-scan-1+kw1+tok"),
         ("fsharp", "fsharp-scan-1+kw1+tok"),
         ("gdscript", "gdscript-scan-2+kw1+tok"),
-        ("r", "r-scan-2+kw1+tok"),
+        ("r", "r-scan-2+kw1+deep1+tok"),
         ("sql", "sql-scan-2+kw1+tok"),
-        ("shell", "shell-scan-2+kw1+tok"),
+        ("shell", "shell-scan-2+kw1+deep1+tok"),
         ("elixir", "elixir-scan-1+kw1+tok"),
         ("rpg", "rpg-scan-2+kw1+tok"),
         // #411: Terraform and HCL symbols.
@@ -62,14 +63,15 @@ fn bumped_extractor_versions_are_pinned() {
         ("gradle", "gradle-scan-1+tok"),
         ("powershell", "powershell-scan-1+tok"),
         // #449: Razor, Visual Basic and Objective-C symbols.
-        ("razor", "razor-scan-1+tok"),
+        ("html", "html-scan-1+deep1+tok"),
+        ("razor", "razor-scan-1+deep1+tok"),
         ("vb", "vb-scan-1+tok"),
         ("objc", "objc-scan-1+tok"),
         // #456: Zig (and ZON), Nim and Julia symbols.
         ("zig", "zig-scan-1+tok"),
         ("zon", "zon-scan-1+tok"),
         ("nim", "nim-scan-1+tok"),
-        ("julia", "julia-scan-1+tok"),
+        ("julia", "julia-scan-1+deep1+tok"),
         // #461: Erlang, Clojure (and EDN) and OCaml symbols.
         ("erlang", "erlang-scan-1+tok"),
         ("clojure", "clojure-scan-1+tok"),

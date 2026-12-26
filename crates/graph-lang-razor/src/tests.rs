@@ -740,8 +740,8 @@ fn deep_nesting_is_bounded() {
     assert_eq!(nest(10), 10);
     // Past the bound the rest is still markup.
     assert_eq!(nest(40), 40);
-    // On this 2 MiB thread.
-    assert_eq!(nest(20_000), 20_000);
+    // On this 2 MiB thread. The symbols have a limit of their own.
+    assert_eq!(nest(20_000), graph_lang_html::MAX_DEPTH);
     for deep in [
         "@a(",
         "@{",
@@ -1042,7 +1042,9 @@ fn every_prefix_of_the_fixture() {
 fn metadata() {
     assert_eq!(RazorExtractor.language(), "razor");
     assert_eq!(RazorExtractor.extensions(), ["cshtml", "razor"]);
-    assert!(RazorExtractor.version().starts_with("razor-scan-1+tok"));
+    assert!(RazorExtractor
+        .version()
+        .starts_with("razor-scan-1+deep1+tok"));
 }
 
 /// Proptest cases: `PROPTEST_CASES` if set, else 512.
@@ -1114,5 +1116,35 @@ proptest! {
         let src = format!("{}{}", &CART[..a], &CART[b.max(a)..]);
         check(&src, &RazorExtractor.extract(&src));
         check(&CART[..a], &RazorExtractor.extract(&CART[..a]));
+    }
+}
+
+/// At most `graph_lang_html::MAX_DEPTH` symbols nest, and what follows a deeper nest is found, in
+/// the right declaration (#463).
+#[test]
+fn symbols_nest_to_a_limit() {
+    for (open, close) in [("<div id=\"a\">", "</div>")] {
+        for n in [
+            graph_lang_html::MAX_DEPTH - 2,
+            graph_lang_html::MAX_DEPTH - 1,
+            graph_lang_html::MAX_DEPTH,
+            3 * graph_lang_html::MAX_DEPTH,
+        ] {
+            let src = format!(
+                "<div id=\"outer\">{}{}<p id=\"w\"></p></div><p id=\"z\"></p>",
+                open.repeat(n),
+                close.repeat(n)
+            );
+            let s = syms(&src);
+            let count = |name: &str| s.iter().filter(|x| x.0 == name).count();
+            assert_eq!(
+                count("a"),
+                n.min(graph_lang_html::MAX_DEPTH - 1),
+                "{open:?} {n}"
+            );
+            let text = |name: &str| &s.iter().find(|x| x.0 == name).expect(name).3;
+            assert!(text("outer").contains(text("w").as_str()), "{open:?} {n}");
+            assert!(!text("outer").contains(text("z").as_str()), "{open:?} {n}");
+        }
     }
 }

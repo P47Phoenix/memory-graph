@@ -36,18 +36,43 @@ impl Extractor for HtmlExtractor {
     }
 
     fn version(&self) -> String {
-        format!("html-scan-1+tok{TOKENIZER_VERSION}")
+        // `deep1`: symbols nest to `MAX_DEPTH` at most (#463).
+        format!("html-scan-1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
         let tokens = tokenize_with(source, HTML_TOKENIZER);
-        let symbols = scan_elements(&tokens, &[], html_symbol);
+        let mut symbols = scan_elements(&tokens, &[], html_symbol);
+        cap_nesting(&mut symbols);
         Extraction {
             symbols,
             tokens,
             has_errors: false,
         }
     }
+}
+
+/// Declarations nested in this many others or more are not reported (#463):
+/// the store's work for a symbol grows with its depth. What follows the nest
+/// is.
+pub const MAX_DEPTH: usize = 64;
+
+/// Drops the symbols nested in [`MAX_DEPTH`] others, and keeps the order.
+/// `syms` must be in source order, an enclosing symbol before what it
+/// contains.
+pub fn cap_nesting(syms: &mut Vec<SymbolDecl>) {
+    // Ends of the symbols around the current one.
+    let mut open: Vec<u32> = Vec::new();
+    syms.retain(|s| {
+        while open.last().is_some_and(|&end| end <= s.span.start) {
+            open.pop();
+        }
+        let keep = open.len() < MAX_DEPTH;
+        if keep {
+            open.push(s.span.end);
+        }
+        keep
+    });
 }
 
 /// The HTML rule: `(name, lang_kind)` for a start tag, or `None`.

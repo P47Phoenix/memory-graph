@@ -55,7 +55,7 @@
 use graph_core::scan::span_between;
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
-use graph_lang_html::{html_symbol, scan_elements, Tag};
+use graph_lang_html::{cap_nesting, html_symbol, scan_elements, Tag};
 
 pub struct AspxExtractor;
 
@@ -81,7 +81,8 @@ impl Extractor for AspxExtractor {
         // `keyword` (#143). `cb1`: `<% %>` blocks of C# pages are C# tokens
         // with keywords and `local` symbols (#72). `em1`: enum members in
         // server script blocks are symbols (#269).
-        format!("aspx-scan-2+kw1+cb1+em1+tok{TOKENIZER_VERSION}")
+        // `deep1`: symbols nest to a limit (#463).
+        format!("aspx-scan-2+kw1+cb1+em1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -103,6 +104,8 @@ fn extraction(tokens: Vec<TokenDecl>, mut symbols: Vec<SymbolDecl>) -> Extractio
     symbols.extend(server_blocks(&tokens));
     symbols.extend(scan_elements(&tokens, &[("<%", "%>")], aspx_symbol));
     symbols.sort_by_key(|s| (s.span.start, std::cmp::Reverse(s.span.end)));
+    // Elements, and the C# in them.
+    cap_nesting(&mut symbols);
     Extraction {
         symbols,
         tokens,

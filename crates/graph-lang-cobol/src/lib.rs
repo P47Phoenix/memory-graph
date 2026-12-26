@@ -175,7 +175,8 @@ impl Extractor for CobolExtractor {
         // `dw3`: and a digit-led section header (`100A SECTION.`, #268).
         // `dw4`: all-digit headers (`100 SECTION.`, `100.`), words continued
         // across a `-` indicator line, tab-indented lines (#285).
-        format!("cobol-scan-1+kw1+dw4+tok{TOKENIZER_VERSION}")
+        // `deep1`: symbols nest to `MAX_DEPTH` at most (#463).
+        format!("cobol-scan-1+kw1+dw4+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -890,8 +891,14 @@ fn paragraph_ok(src: &str, code: &[&TokenDecl], c: usize, free: bool) -> bool {
     }
 }
 
+/// Declarations nested in this many others or more are not reported (#463):
+/// the store's work for a symbol grows with its depth. What follows the nest
+/// is.
+pub const MAX_DEPTH: usize = 64;
+
 /// Drop any symbol whose span partially overlaps an earlier-kept one (the
-/// store requires spans to nest or be disjoint).
+/// store requires spans to nest or be disjoint), and any nested in
+/// [`MAX_DEPTH`] others.
 fn no_partial_overlap(mut syms: Vec<SymbolDecl>) -> Vec<SymbolDecl> {
     syms.sort_by(|a, b| {
         a.span
@@ -905,7 +912,7 @@ fn no_partial_overlap(mut syms: Vec<SymbolDecl>) -> Vec<SymbolDecl> {
         while open.last().is_some_and(|&e| e <= s.span.start) {
             open.pop();
         }
-        if open.last().is_some_and(|&e| s.span.end > e) {
+        if open.len() >= MAX_DEPTH || open.last().is_some_and(|&e| s.span.end > e) {
             continue;
         }
         open.push(s.span.end);

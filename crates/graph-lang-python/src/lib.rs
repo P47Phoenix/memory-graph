@@ -41,7 +41,8 @@ impl Extractor for PythonExtractor {
 
     fn version(&self) -> String {
         // `kw1`: reserved words are classed `keyword` (#143).
-        format!("python-scan-2+kw1+tok{TOKENIZER_VERSION}")
+        // `deep1`: symbols nest to `MAX_DEPTH` at most (#463).
+        format!("python-scan-2+kw1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -167,6 +168,11 @@ fn has_syntax_errors(
     block_expected
 }
 
+/// Declarations nested in this many others or more are not reported (#463):
+/// the store's work for a symbol grows with its depth. What follows the nest
+/// is.
+pub const MAX_DEPTH: usize = 64;
+
 fn scan(tokens: &[TokenDecl], code: &[usize], lines: &[std::ops::Range<usize>]) -> Vec<SymbolDecl> {
     let text = |c: usize| tokens[code[c]].text.as_str();
     let is_ident = |c: usize| tokens[code[c]].class == TokenClass::Identifier;
@@ -208,18 +214,20 @@ fn scan(tokens: &[TokenDecl], code: &[usize], lines: &[std::ops::Range<usize>]) 
             } else {
                 (SymbolKind::Function, "function")
             };
-            out.push(SymbolDecl {
-                owner: None,
-                name: text(c + 1).to_string(),
-                kind,
-                lang_kind: Some(lang.into()),
-                span: span(start, end),
-            });
+            if open.len() < MAX_DEPTH {
+                out.push(SymbolDecl {
+                    owner: None,
+                    name: text(c + 1).to_string(),
+                    kind,
+                    lang_kind: Some(lang.into()),
+                    span: span(start, end),
+                });
+            }
             open.push((end, class));
             continue;
         }
         // Assignments: `name = ...` or `name: T = ...`.
-        if !is_ident(s) || s + 1 >= line.end {
+        if open.len() >= MAX_DEPTH || !is_ident(s) || s + 1 >= line.end {
             continue;
         }
         let eq = (s + 1..line.end).find(|&e| {

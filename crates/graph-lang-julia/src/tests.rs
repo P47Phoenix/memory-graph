@@ -1516,7 +1516,9 @@ fn runs_need_no_stack() {
 fn metadata() {
     assert_eq!(JuliaExtractor.language(), "julia");
     assert_eq!(JuliaExtractor.extensions(), ["jl"]);
-    assert!(JuliaExtractor.version().starts_with("julia-scan-1+tok"));
+    assert!(JuliaExtractor
+        .version()
+        .starts_with("julia-scan-1+deep1+tok"));
 }
 
 /// The fixture cut at every character: a file can end in any state.
@@ -1579,5 +1581,26 @@ proptest! {
         let src = format!("{}{}", &SHAPES[..a], &SHAPES[b.max(a)..]);
         check(&src, &JuliaExtractor.extract(&src));
         check(&SHAPES[..a], &JuliaExtractor.extract(&SHAPES[..a]));
+    }
+}
+
+/// At most `MAX_DEPTH` symbols nest, and what follows a deeper nest is found, in
+/// the right declaration (#463).
+#[test]
+fn symbols_nest_to_a_limit() {
+    for (open, close) in [("module a\n", "\nend\n"), ("struct a\n", "\nend\n")] {
+        for n in [MAX_DEPTH - 2, MAX_DEPTH - 1, MAX_DEPTH, 3 * MAX_DEPTH] {
+            let src = format!(
+                "module outer\n{}{}\nw(x) = 1\nend\nz(x) = 2\n",
+                open.repeat(n),
+                close.repeat(n)
+            );
+            let s = syms(&src);
+            let count = |name: &str| s.iter().filter(|x| x.0 == name).count();
+            assert_eq!(count("a"), n.min(MAX_DEPTH - 1), "{open:?} {n}");
+            let text = |name: &str| &s.iter().find(|x| x.0 == name).expect(name).3;
+            assert!(text("outer").contains(text("w").as_str()), "{open:?} {n}");
+            assert!(!text("outer").contains(text("z").as_str()), "{open:?} {n}");
+        }
     }
 }

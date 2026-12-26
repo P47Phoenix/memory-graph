@@ -69,7 +69,8 @@ impl Extractor for RExtractor {
 
     fn version(&self) -> String {
         // `kw1`: reserved words are classed `keyword` (#143).
-        format!("r-scan-2+kw1+tok{TOKENIZER_VERSION}")
+        // `deep1`: symbols nest to `MAX_DEPTH` at most (#463).
+        format!("r-scan-2+kw1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -220,8 +221,14 @@ pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
     out
 }
 
+/// Declarations nested in this many others or more are not reported (#463):
+/// the store's work for a symbol grows with its depth. What follows the nest
+/// is.
+pub const MAX_DEPTH: usize = 64;
+
 /// Keeps symbols whose spans nest or are disjoint (drops a later-starting
-/// symbol that would partially overlap an earlier one on odd input).
+/// symbol that would partially overlap an earlier one on odd input), and
+/// those nested in [`MAX_DEPTH`] others.
 fn drop_overlaps(mut syms: Vec<SymbolDecl>) -> Vec<SymbolDecl> {
     syms.sort_by_key(|s| (s.span.start, std::cmp::Reverse(s.span.end)));
     let mut open: Vec<u32> = Vec::new();
@@ -230,7 +237,7 @@ fn drop_overlaps(mut syms: Vec<SymbolDecl>) -> Vec<SymbolDecl> {
         while open.last().is_some_and(|&e| e <= s.span.start) {
             open.pop();
         }
-        if open.last().is_some_and(|&e| s.span.end > e) {
+        if open.len() >= MAX_DEPTH || open.last().is_some_and(|&e| s.span.end > e) {
             continue;
         }
         open.push(s.span.end);

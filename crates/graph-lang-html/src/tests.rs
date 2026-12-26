@@ -257,3 +257,32 @@ fn unmatched_tags_are_linear() {
         );
     }
 }
+
+/// At most `MAX_DEPTH` symbols nest, and what follows a deeper nest is found, in
+/// the right declaration (#463).
+#[test]
+fn symbols_nest_to_a_limit() {
+    for (open, close) in [("<div id=\"a\">", "</div>"), ("<form id=\"a\">", "</form>")] {
+        for n in [MAX_DEPTH - 2, MAX_DEPTH - 1, MAX_DEPTH, 3 * MAX_DEPTH] {
+            let src = format!(
+                "<div id=\"outer\">{}{}<p id=\"w\"></p></div><p id=\"z\"></p>",
+                open.repeat(n),
+                close.repeat(n)
+            );
+            let s = syms(&src);
+            let count = |name: &str| s.iter().filter(|x| x.0 == name).count();
+            assert_eq!(count("a"), n.min(MAX_DEPTH - 1), "{open:?} {n}");
+            let text = |name: &str| &s.iter().find(|x| x.0 == name).expect(name).2;
+            assert!(text("outer").contains(text("w").as_str()), "{open:?} {n}");
+            assert!(!text("outer").contains(text("z").as_str()), "{open:?} {n}");
+        }
+    }
+}
+
+/// Elements left open span their start tag only, so any number of them nest
+/// in nothing.
+#[test]
+fn unclosed_elements_do_not_count_as_nesting() {
+    let src = "<p id=\"a\">".repeat(3 * MAX_DEPTH) + "<b id=\"z\"></b>";
+    assert_eq!(syms(&src).len(), 3 * MAX_DEPTH + 1);
+}

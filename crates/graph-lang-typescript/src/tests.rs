@@ -537,7 +537,7 @@ fn keywords_are_classed_keyword() {
     assert_eq!(class("import"), [TokenClass::Identifier]);
     assert!(TypeScriptExtractor
         .version()
-        .starts_with("typescript-scan-5+kw1+em1+tok"));
+        .starts_with("typescript-scan-5+kw1+em1+deep1+tok"));
 }
 
 /// Review of #164: interface and type-literal members with reserved names
@@ -893,4 +893,31 @@ fn decorated_members_review_regressions() {
     // The parameter decorator does not hide the next method.
     let s = syms("class C { m(@inject() x: number) {} n() {} }");
     assert_eq!(find(&s, "n").3, "n() {}");
+}
+
+/// At most `MAX_DEPTH` symbols nest, and what follows a deeper nest is found, in
+/// the right declaration (#463).
+#[test]
+fn symbols_nest_to_a_limit() {
+    for (open, close) in [
+        ("namespace a { ", "} "),
+        ("interface a { b: { ", "} } "),
+        ("type a = { b: ", "}; "),
+        ("function a() { ", "} "),
+        ("const a = () => { ", "}; "),
+    ] {
+        for n in [MAX_DEPTH - 2, MAX_DEPTH - 1, MAX_DEPTH, 3 * MAX_DEPTH] {
+            let src = format!(
+                "namespace outer {{ {}{}enum w {{ b }} }} type z = 1;",
+                open.repeat(n),
+                close.repeat(n)
+            );
+            let s = syms(&src);
+            let count = |name: &str| s.iter().filter(|x| x.0 == name).count();
+            assert_eq!(count("a"), n.min(MAX_DEPTH - 1), "{open:?} {n}");
+            let text = |name: &str| &s.iter().find(|x| x.0 == name).expect(name).3;
+            assert!(text("outer").contains(text("w").as_str()), "{open:?} {n}");
+            assert!(!text("outer").contains(text("z").as_str()), "{open:?} {n}");
+        }
+    }
 }

@@ -231,7 +231,7 @@ fn well_nested_detects_partial_overlap() {
 fn version_is_pinned() {
     assert!(AspxExtractor
         .version()
-        .starts_with("aspx-scan-2+kw1+cb1+em1+tok"));
+        .starts_with("aspx-scan-2+kw1+cb1+em1+deep1+tok"));
 }
 
 #[test]
@@ -360,7 +360,7 @@ fn keywords_only_in_csharp_server_scripts() {
     );
     assert!(AspxExtractor
         .version()
-        .starts_with("aspx-scan-2+kw1+cb1+em1+tok"));
+        .starts_with("aspx-scan-2+kw1+cb1+em1+deep1+tok"));
     // No directive language (VB, the default): `<% %>` stays unclassed.
     let toks = AspxExtractor.extract("<% if (x) { int n = 0; } %>").tokens;
     assert!(toks.iter().all(|t| t.class != TokenClass::Keyword));
@@ -471,4 +471,37 @@ fn code_blocks_of_vb_pages_unchanged() {
     // A C# script's own `language` does not make the page's blocks C#.
     let src = "<script runat=\"server\" language=\"C#\"> int F; </script><% int n = 0; %>";
     assert!(syms(src).iter().all(|x| x.0 != "n"));
+}
+
+/// At most `graph_lang_html::MAX_DEPTH` symbols nest, and what follows a deeper nest is found, in
+/// the right declaration (#463).
+#[test]
+fn symbols_nest_to_a_limit() {
+    for (open, close) in [
+        ("<div id=\"a\">", "</div>"),
+        ("<asp:Panel runat=\"server\" id=\"a\">", "</asp:Panel>"),
+    ] {
+        for n in [
+            graph_lang_html::MAX_DEPTH - 2,
+            graph_lang_html::MAX_DEPTH - 1,
+            graph_lang_html::MAX_DEPTH,
+            3 * graph_lang_html::MAX_DEPTH,
+        ] {
+            let src = format!(
+                "<div id=\"outer\">{}{}<p id=\"w\"></p></div><p id=\"z\"></p>",
+                open.repeat(n),
+                close.repeat(n)
+            );
+            let s = syms(&src);
+            let count = |name: &str| s.iter().filter(|x| x.0 == name).count();
+            assert_eq!(
+                count("a"),
+                n.min(graph_lang_html::MAX_DEPTH - 1),
+                "{open:?} {n}"
+            );
+            let text = |name: &str| &s.iter().find(|x| x.0 == name).expect(name).2;
+            assert!(text("outer").contains(text("w").as_str()), "{open:?} {n}");
+            assert!(!text("outer").contains(text("z").as_str()), "{open:?} {n}");
+        }
+    }
 }

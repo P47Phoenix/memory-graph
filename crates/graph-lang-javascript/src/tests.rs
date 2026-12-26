@@ -272,7 +272,7 @@ fn keywords_are_classed_keyword() {
     );
     assert!(JavaScriptExtractor
         .version()
-        .starts_with("javascript-scan-1+kw1+tok"));
+        .starts_with("javascript-scan-1+kw1+deep1+tok"));
 }
 
 /// Review of #164: `default:` in a switch body is the keyword; reserved
@@ -341,4 +341,34 @@ fn keyword_classing_edge_cases() {
     );
     assert_eq!(classes("for (const k in o) {}", "for"), [K]);
     assert_eq!(classes("export default f;", "default"), [K]);
+}
+
+/// At most `MAX_SYMBOL_DEPTH` symbols nest, and what follows a deeper nest is found, in
+/// the right declaration (#463).
+#[test]
+fn symbols_nest_to_a_limit() {
+    for (open, close) in [
+        ("function a() { ", "} "),
+        ("const a = function () { ", "}; "),
+        ("const a = () => { ", "}; "),
+    ] {
+        for n in [
+            MAX_SYMBOL_DEPTH - 2,
+            MAX_SYMBOL_DEPTH - 1,
+            MAX_SYMBOL_DEPTH,
+            3 * MAX_SYMBOL_DEPTH,
+        ] {
+            let src = format!(
+                "function outer() {{ {}{}function w() {{}} }} function z() {{}}",
+                open.repeat(n),
+                close.repeat(n)
+            );
+            let s = syms(&src);
+            let count = |name: &str| s.iter().filter(|x| x.0 == name).count();
+            assert_eq!(count("a"), n.min(MAX_SYMBOL_DEPTH - 1), "{open:?} {n}");
+            let text = |name: &str| &s.iter().find(|x| x.0 == name).expect(name).3;
+            assert!(text("outer").contains(text("w").as_str()), "{open:?} {n}");
+            assert!(!text("outer").contains(text("z").as_str()), "{open:?} {n}");
+        }
+    }
 }

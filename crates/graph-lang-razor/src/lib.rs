@@ -52,7 +52,7 @@
 use graph_core::tokenizer::{tokenize_with, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, Span, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
 use graph_lang_csharp::{mark_csharp_keywords, member_symbols, CSHARP_TOKENIZER};
-use graph_lang_html::{html_symbol, scan_elements, Tag, HTML_TOKENIZER};
+use graph_lang_html::{cap_nesting, html_symbol, scan_elements, Tag, HTML_TOKENIZER};
 
 mod lex;
 
@@ -107,7 +107,8 @@ impl Extractor for RazorExtractor {
     }
 
     fn version(&self) -> String {
-        format!("razor-scan-1+tok{TOKENIZER_VERSION}")
+        // `deep1`: symbols nest to a limit (#463).
+        format!("razor-scan-1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -143,6 +144,7 @@ impl Extractor for RazorExtractor {
             locate(&tokens, &mut s.span);
         }
         symbols.sort_by_key(|s| (s.span.start, std::cmp::Reverse(s.span.end)));
+        cap_nesting(&mut symbols);
         Extraction {
             symbols,
             tokens,
