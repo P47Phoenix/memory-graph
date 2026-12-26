@@ -606,7 +606,7 @@ impl Scanner<'_> {
         }
         let start = self.start_of(kw, lo);
         if self.declared(start, kw) && !self.at(open, hi, "{") {
-            return self.signature(name, "function", start, open, hi, out);
+            return self.signature((name, name + 1), "function", start, open, hi, out);
         }
         if self.ts && open < hi && self.text(open) == ";" {
             // `declare function f(): T;` or an overload signature.

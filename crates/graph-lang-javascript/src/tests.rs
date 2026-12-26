@@ -583,6 +583,10 @@ fn flow_declarations() {
             "class",
         ),
         ("declare namespace A {}", "A", "namespace"),
+        ("component $A() {}", "$A", "component"),
+        ("component A$B<T>(a: T) renders C {}", "A$B", "component"),
+        ("declare component $A(a: T);", "$A", "component"),
+        ("hook useA$b(): T {}", "useA$b", "hook"),
         ("declare export opaque type A: B;", "A", "opaque_type"),
         ("interface A { m(): void; +a: T }", "A", "interface"),
         (
@@ -790,6 +794,10 @@ fn flow_needs_a_sign_of_it() {
         "// @flow\n",
         "/**\n * Copyright\n *\n * @flow strict-local\n */\n'use strict';\n",
         "/* @noflow */",
+        "'use strict'; // @flow\n",
+        "'use strict';\n\n/** @flow */\n",
+        "#!/usr/bin/env node\n// c\n'use strict'\n\"use client\";;\n// @flow\n",
+        "import type\n  from from 'b';\n",
         "#!/usr/bin/env node\n// c\n/* @flow */\n",
         "\u{feff}// @flow\n",
         "a();\nimport type B from 'b';\n",
@@ -814,6 +822,23 @@ fn flow_needs_a_sign_of_it() {
         "export opaque type C super D = E;\n",
         "declare module.exports: T;\n",
         "export component C() {}\n",
+        "import type {A1, B, C, D, E, F, G} from './t'\n",
+        "import type {A1, B, C, D, E, F,} from './t'\n",
+        "import type {A1 as B, C as D, E as F, G as H} from './t'\n",
+        "import typeof {A1, B, C, D, E, F, G, H, I} from './t'\n",
+        "import type X, {A1, B, C, D, E, F, G, H, I} from './t'\n",
+        "export default component C() {}\n",
+        "export default hook useC() {}\n",
+        "import {type C} from 'c';\n",
+        "import {c, typeof D} from 'c';\n",
+        "import type, {type C} from 'c';\n",
+        "import c, {d as e, type $F as G} from 'c';\n",
+        "import {type as as b, type D} from 'c';\n",
+        "declare export * from 'c';\n",
+        "declare export {c} from 'c';\n",
+        "const c = <T>(x: T): T => x;\nexport type D = E;\n",
+        "const c = <T: D = E>(x: T): Array<T> => x;\nexport type D = E;\n",
+        "type C = <T>(x: T) => T;\nimport type D from 'd';\n",
         "declare function g(a: T): U;\n",
         "declare const b: C;\n",
         "declare let b: C;\n",
@@ -843,7 +868,12 @@ fn flow_needs_a_sign_of_it() {
     for no_sign in [
         "",
         "// a@flowers.example @flow_x @flows\n",
-        "'use strict'; // @flow\n",
+        "'use strict' + a; // @flow\n",
+        "a; // @flow\n",
+        "`a`; // @flow\n",
+        "import type\n  from 'x';\n",
+        "import typeof\nfrom 'x';\n",
+        "import type\n, {b} from 'x';\n",
         "const a = '@flow';\n",
         "import type from 'b';\n",
         "import type, {b} from 'b';\n",
@@ -854,7 +884,22 @@ fn flow_needs_a_sign_of_it() {
         "import a, {b} from 'b';\n",
         "declare class {}\n",
         "declare module a b\n",
+        "declare module.a\n",
         "export type\n",
+        "export default component\nC();\n",
+        "export default hook;\n",
+        "import {type as b} from 'c';\n",
+        "import {type, typeof as b, c as type, d} from 'c';\n",
+        "import {type$a, type$} from 'c';\n",
+        "import c, {type} from 'c';\n",
+        "import * as type from 'c';\n",
+        "import {type\n",
+        "declare\nexport {c};\n",
+        "a = <p>(b)\n  export type C = d\n</p>;\n",
+        "<p>\n  export type C = d\n</p>;\n",
+        "a = <p>(b): c\n  export type C = d\n</p>;\n",
+        "a = b ? <p>(c): d</p> : e => f;\ng = <p>\n  export type C = d\n</p>;\n",
+        "a = <p>(b) {c => d}\n  export type C = d\n</p>;\n",
         "export hook\n(a);\n",
         "export {type};\n",
         "export const type = 1;\n",
@@ -966,6 +1011,10 @@ fn bodies_of_components_and_hooks_are_read() {
         assert_eq!(kinds_of(&s)[1..], ["g", "h", "D", "m", "after"], "{head}");
         assert!(s[0].3.ends_with("\n}"), "{head}");
     }
+    // Without a sign the first `{` after `class` is the body, as it was.
+    let src = "class A extends B<{a: T}> { m() {} }";
+    assert_eq!(syms(src)[0].3, "class A extends B<{a: T}");
+    assert_eq!(flow_syms(src)[0].3, src);
     let src = "class A { m(a: T): U {}\n n<T>() {}\n o() {} }";
     assert_eq!(kinds_of(&syms(src)), ["A", "o"]);
     assert_eq!(kinds_of(&flow_syms(src)), ["A", "m", "n", "o"]);
@@ -996,6 +1045,115 @@ fn failed_scans_are_linear() {
         let took = time(400_000);
         assert!(took < 5.0, "{unit:?}: {took} s");
     }
+}
+
+/// A remembered type end is the one a new scan finds, for every start, whether
+/// or not it is an arrow's return type, and long scans are remembered.
+#[test]
+fn remembered_type_ends_are_right() {
+    let long = "a | ".repeat(40);
+    for src in [
+        format!("{long}b => {long}c"),
+        format!("{long}(b: T) => {long}c\nd()"),
+        format!("{long}b\n{long}c"),
+        format!("{}b; {long}", "a.b<c>[] & ".repeat(20)),
+        format!("{long}b => c => {long}d) e"),
+    ] {
+        let tokens = JavaScriptExtractor.extract(&src).tokens;
+        let code: Vec<usize> = (0..tokens.len()).collect();
+        let closes = code_close_table(&tokens, &code);
+        let scanner = || Scanner {
+            tokens: &tokens,
+            code: &code,
+            ts: false,
+            flow: true,
+            depth: Cell::new(0),
+            closes: Some(&closes),
+            memos: Memos::default(),
+        };
+        let hi = code.len();
+        let calls: Vec<_> = (0..hi)
+            .flat_map(|c| [(c, hi, false), (c, hi, true), (c, hi - 1, false)])
+            .collect();
+        MEMO.with(|m| m.set(false));
+        let plain = scanner();
+        let ends: Vec<_> = calls
+            .iter()
+            .map(|&(c, hi, arrow)| plain.flow_type_end(c, hi, arrow))
+            .collect();
+        MEMO.with(|m| m.set(true));
+        // From the front the first scan fills the memo, from the back the
+        // short ones come first.
+        let order: Vec<usize> = (0..calls.len()).collect();
+        for order in [order.clone(), order.into_iter().rev().collect()] {
+            let s = scanner();
+            for i in order {
+                let (c, hi, arrow) = calls[i];
+                assert_eq!(
+                    s.flow_type_end(c, hi, arrow),
+                    ends[i],
+                    "{src}: {:?}",
+                    calls[i]
+                );
+            }
+            assert!(s.memos.flow_types.borrow().len() > 32, "{src}");
+        }
+        // Every step of a long scan is remembered.
+        let s = scanner();
+        s.flow_type_end(0, hi, false);
+        assert!(s.memos.flow_types.borrow().len() > 32, "{src}");
+    }
+}
+
+/// Where a method with types can start in a class of a Flow file.
+#[test]
+fn flow_members_start_where_a_member_can() {
+    for (body, want) in [
+        ("@a b(): T {}", &["b"][..]),
+        ("@a async b(): T {}", &["b"]),
+        ("@a @c b(): T {}", &["b"]),
+        ("@a\n b(): T {}", &["b"]),
+        ("x = a++\n b(): T {}", &["b"]),
+        ("x = a--\n b(): T {}", &["b"]),
+        ("x = [a]\n b(): T {}", &["b"]),
+        ("x = a\n b(): T {}", &["b"]),
+        ("x = 1\n b(): T {}", &["b"]),
+        ("x: A<B>\n b(): T {}", &["b"]),
+        ("x: *\n b(): T {}", &["b"]),
+        ("function(): T {}\n b(): T {}", &["function", "b"]),
+        ("b(): T {} c(): T {} static d<U>(): T {}", &["b", "c", "d"]),
+        ("x: T; b(): T {}", &["b"]),
+        ("@@b(): T {}", &["b"]),
+        ("static function(): T {}", &["function"]),
+        ("x = a\n function(): T {}", &["function"]),
+        // No members, or operands.
+        ("x: T, b(): U {}", &[]),
+        // Only names are read, as in plain JavaScript.
+        ("'b'(): T {}\n 1(): T {}\n [c](): T {}", &[]),
+        ("x = a ? c+\n b(c) : {} {}", &[]),
+        ("x = function (a): T {}", &[]),
+        ("x = async function (a): T {}", &[]),
+        // (with a `{}` after them, so that only where they start tells.)
+        ("x = a ?\n b(c) : {} {}", &[]),
+        ("x = a ? !\n b(c) : {} {}", &[]),
+        ("x = a ? +\n b(c) : {} {}", &[]),
+        ("x = a ? c +\n b(c) : {} {}", &[]),
+        ("x = a ? c + +\n b(c) : {} {}", &[]),
+        ("x = a ? c + -\n b(c) : {} {}", &[]),
+        ("x = a ? c *\n b(c) : {} {}", &[]),
+        ("x = a ?\n function (a): T {} : b", &[]),
+    ] {
+        let s = flow_syms(&format!("class A {{ {body}\n z() {{}} }}"));
+        let names = kinds_of(&s);
+        assert_eq!(names[1..names.len() - 1], *want, "{body}");
+        assert_eq!(
+            (names[0].as_str(), names.last().unwrap().as_str()),
+            ("A", "z"),
+            "{body}"
+        );
+    }
+    let s = flow_syms("declare class A { a: T, b(): U, @@iterator(): V; @@c: T }");
+    assert_eq!(kinds_of(&s), ["A", "b", "iterator"]);
 }
 
 /// Where a type stops when nothing separates it from what follows.
@@ -1041,6 +1199,10 @@ fn a_flow_type_ends_before_the_next_statement() {
         ("import('b').C", "\nc()"),
         ("keyof { a: T }", "\nc()"),
         ("renders { a: T }", "\nc()"),
+        ("renders (B | C)", "\nc()"),
+        ("renders 'b'", "\nc()"),
+        ("component() renders (B | C)", "\nc()"),
+        ("component() renders 'b'", "\nc()"),
         ("component<T>(a: T)", "\nc()"),
         ("component<T>(a: T) renders {}", "\nc()"),
         ("hook <T>(a: T) => B", "\nc()"),
@@ -1049,11 +1211,28 @@ fn a_flow_type_ends_before_the_next_statement() {
         ("new", "\nc()"),
         ("typeof is", "\nc()"),
         ("typeof as | B", "\nc()"),
+        ("(a: T) => asserts a is B", "\nc()"),
+        ("asserts B", "\nc()"),
+        ("readonly B[]", "\nc()"),
+        ("infer B", "\nc()"),
+        ("infer", "\nB"),
+        ("B in C", "\nc()"),
+        ("B as C", "\nc()"),
+        ("B", "\nin(c)"),
+        ("B |", "\nenum C {}"),
+        ("B |", "\nenum {"),
+        ("B |", "\nconst c = 1"),
+        ("B |", "\nimport {c} from 'd'"),
+        ("B |", " => c"),
+        ("B", "\nimport(c)"),
+        ("B", "\nnew (c)"),
+        ("keyof", "\n{ c }"),
+        ("renders", "\n{ c }"),
     ] {
         let src = format!("type A = {ty}{next}");
         let s = flow_syms(&src);
         let want = match ty {
-            "keyof" => "type A = keyof is c;".to_string(),
+            "keyof" if next == " is c;\nd()" => "type A = keyof is c;".to_string(),
             _ => format!("type A = {ty}"),
         };
         assert_eq!(s.len(), 1, "{src}: {s:?}");
