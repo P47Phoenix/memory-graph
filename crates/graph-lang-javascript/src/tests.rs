@@ -748,6 +748,7 @@ fn plain_javascript_is_not_flow() {
         "interface 'A' { }",
         "interface in foo\n{ }",
         "interface instanceof foo\n{ }",
+        "a$interface A { }",
         "interface to the { name }",
         "hook in (a) { b }",
         "component instanceof (a) { b }",
@@ -781,7 +782,7 @@ fn plain_javascript_is_not_flow() {
 #[test]
 fn flow_needs_a_sign_of_it() {
     let decl = "function f(a: T): U {}\ntype A = B;\n";
-    for sign in [
+    let signs = [
         "// @flow\n",
         "/**\n * Copyright\n *\n * @flow strict-local\n */\n'use strict';\n",
         "/* @noflow */",
@@ -808,7 +809,27 @@ fn flow_needs_a_sign_of_it() {
         "declare class $N {}\n",
         "export opaque type C super D = E;\n",
         "declare module.exports: T;\n",
-    ] {
+        "export component C() {}\n",
+        "declare function g(a: T): U;\n",
+        "declare const b: C;\n",
+        "declare let b: C;\n",
+        "declare enum C {}\n",
+        "declare type C = D;\n",
+        "declare opaque type C;\n",
+        "declare interface C {}\n",
+        "declare hook useC(): D;\n",
+        "declare export var b: C;\n",
+        "export component C<T>() {}\n",
+        "export hook useC() {}\n",
+        "declare component C();\n",
+        "export interface C extends D {}\n",
+        "a<b;c()<d;e[0]<f;\ndeclare var b: C;\n",
+    ];
+    for sign in signs {
+        // Cut short anywhere, it is read without a fault.
+        for (i, _) in sign.char_indices() {
+            syms(&sign[..i]);
+        }
         let names: Vec<_> = kinds_of(&syms(&format!("{sign}{decl}")));
         assert!(
             names.contains(&"f".into()) && names.contains(&"A".into()),
@@ -824,6 +845,12 @@ fn flow_needs_a_sign_of_it() {
         "import type, {b} from 'b';\n",
         "import {type} from 'b';\n",
         "import types from 'b';\n",
+        "import a from 'b';\n",
+        "import a, {b} from 'b';\n",
+        "declare class {}\n",
+        "declare module a b\n",
+        "export type\n",
+        "export hook\n(a);\n",
         "export {type};\n",
         "export const type = 1;\n",
         "declare\nclass C {}\n",
