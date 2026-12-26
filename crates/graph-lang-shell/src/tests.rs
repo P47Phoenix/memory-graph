@@ -680,6 +680,68 @@ fn nested_value_lists() {
     }
 }
 
+/// `\` at the end of a word joins it to the start of the next line.
+#[test]
+fn a_continuation_within_a_word() {
+    let vars = |src: &str| -> Vec<(String, String)> {
+        syms(src).into_iter().map(|s| (s.0, s.3)).collect()
+    };
+    let own = |s: &[(&str, &str)]| -> Vec<(String, String)> {
+        s.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    };
+    for nl in ["\n", "\r\n"] {
+        let a = format!("export A=a\\{nl}b");
+        assert_eq!(vars(&format!("{a} C\n")), own(&[("A", &a), ("C", "C")]));
+        let a = format!("export A=a\\{nl}\\{nl}b");
+        assert_eq!(vars(&format!("{a} C\n")), own(&[("A", &a), ("C", "C")]));
+        // A space on either side ends the word.
+        for gap in [
+            format!(" \\{nl}"),
+            format!("\\{nl} "),
+            format!("\\{nl} \\{nl}"),
+            format!(" \\{nl}\\{nl}"),
+        ] {
+            assert_eq!(
+                vars(&format!("export A=a{gap}b C\n")),
+                own(&[("A", "export A=a"), ("b", "b"), ("C", "C")]),
+                "{gap:?}"
+            );
+        }
+        assert_eq!(functions(&format!("f\\{nl}g() {{ :; }}\n")), ["fg"]);
+    }
+}
+
+/// The `{` of an escaped `\${` opens no group.
+#[test]
+fn an_escaped_parameter_opens_no_group() {
+    for arg in [
+        "\\${",
+        "\\${ ;",
+        "\\${a",
+        "\\${a\\}",
+        "\\${\\${",
+        "\\${a}",
+        "\\${a:-b}",
+        "\\${}",
+        "a\\${b}c",
+        "\\$a",
+        "\\${\"a\"\\}",
+    ] {
+        assert_eq!(
+            functions(&format!("f() {{ echo {arg}; }}\ng() {{ :; }}\n")),
+            ["f", "g"],
+            "{arg}"
+        );
+        assert_eq!(
+            functions(&format!("f() {{\n echo {arg}\n}}\ng() {{ :; }}\n")),
+            ["f", "g"],
+            "{arg}"
+        );
+    }
+}
+
 /// Look-aheads that fail, or that end late, are not repeated (#470 review).
 #[test]
 fn look_aheads_are_linear() {

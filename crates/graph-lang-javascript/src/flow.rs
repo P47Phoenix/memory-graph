@@ -98,7 +98,9 @@ impl Scanner<'_> {
         };
         let declares = |k: usize| match word(k) {
             "type" => named(k + 1, &["=", "<"]),
-            "opaque" => word(k + 1) == "type" && named(k + 2, &["=", "<", ":", ";"]),
+            "opaque" => {
+                word(k + 1) == "type" && named(k + 2, &["=", "<", ":", ";", "super", "extends"])
+            }
             "interface" => named(k + 1, &["{", "<", "extends"]),
             "component" | "hook" => named(k + 1, &["(", "<"]),
             _ => false,
@@ -136,7 +138,7 @@ impl Scanner<'_> {
                 "class" => named(c + 2, &["{", "<", "extends", "mixins", "implements"]),
                 "function" => named(c + 2, &["(", "<"]),
                 "var" | "let" | "const" => named(c + 2, &[":", ";"]),
-                "enum" => named(c + 2, &["{"]),
+                "enum" | "namespace" => named(c + 2, &["{"]),
                 "module" => {
                     c + 3 < hi
                         && (self.text(c + 3) == "{"
@@ -229,7 +231,7 @@ impl Scanner<'_> {
         let word = self.text(kw);
         if !matches!(
             word,
-            "type" | "opaque" | "interface" | "component" | "hook" | "module"
+            "type" | "opaque" | "interface" | "component" | "hook" | "module" | "namespace"
         ) || kw + 2 >= hi
             || !self.same_line(kw + 1)
             // `type$a`, `$type` are names.
@@ -293,7 +295,11 @@ impl Scanner<'_> {
                 self.push(out, name, SymbolKind::Function, word, (start, close));
                 Some(end + 1)
             }
-            "module" if declared && self.text(kw + 2) == "{" => {
+            "module" | "namespace"
+                if declared
+                    && self.text(kw + 2) == "{"
+                    && (word == "module" || self.is_ident(kw + 1)) =>
+            {
                 let name = self.tok(kw + 1);
                 let text = match name.class {
                     TokenClass::Identifier => name.text.as_str(),
@@ -307,7 +313,7 @@ impl Scanner<'_> {
                     owner: None,
                     name: text.to_string(),
                     kind: SymbolKind::Module,
-                    lang_kind: Some("module".into()),
+                    lang_kind: Some(word.into()),
                     span: span_between(&self.tok(start).span, &self.tok(close).span),
                 });
                 Some(kw + 3)
@@ -350,8 +356,13 @@ impl Scanner<'_> {
         if self.at(c, hi, "<") {
             c = self.angle_close(c, hi)? + 1;
         }
-        if opaque && self.at(c, hi, ":") {
-            c = self.flow_type_end(c + 1, hi, false);
+        // `: Super`, or `super Lower extends Upper`.
+        while opaque && [":", "super", "extends"].iter().any(|w| self.at(c, hi, w)) {
+            let end = self.flow_type_end(c + 1, hi, false);
+            if end == c + 1 {
+                break;
+            }
+            c = end;
         }
         if self.at(c, hi, "=") && !self.is_arrow(c, hi) {
             let end = self.flow_type_end(c + 1, hi, false);
@@ -552,7 +563,16 @@ impl Scanner<'_> {
         let next = self.text(c + 1);
         // `component(...) renders T`, `hook (x) => T`.
         if matches!(self.text(c), "component" | "hook") {
-            return next == "(";
+            // `component<T>(...)` too.
+            return next == "("
+                || next == "<"
+                    && self
+                        .angle_close(c + 1, hi)
+                        .is_some_and(|p| self.at(p + 1, hi, "(") && self.same_line(p + 1));
+        }
+        // `keyof {...}`, `renders {}`: neither names a type a body follows.
+        if next == "{" && matches!(self.text(c), "keyof" | "renders") && self.same_line(c + 1) {
+            return true;
         }
         // `typeof is` is about a value, whatever its name.
         let infix = INFIX_WORDS.contains(&next) && self.text(c) != "typeof";

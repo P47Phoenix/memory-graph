@@ -139,6 +139,10 @@ impl Walk<'_> {
                 self.masks.push(i);
                 if c.is_ascii_punctuation() && c != b'_' {
                     self.masks.push(i + 1);
+                    if c == b'$' && self.lone_brace(i + 2) {
+                        self.masks.push(i + 2);
+                        return i + 3;
+                    }
                     i + 2
                 } else if c.is_ascii_whitespace() && self.b.get(i + 2) == Some(&b'#') {
                     // `\ #` is one word, not the start of a comment.
@@ -150,6 +154,16 @@ impl Walk<'_> {
                 }
             }
         }
+    }
+
+    /// Whether a `{` at `i`, after `\$`, is one that its word does not close:
+    /// a character like any other, not the start of a group.
+    fn lone_brace(&self, i: usize) -> bool {
+        self.b.get(i) == Some(&b'{')
+            && self.b[i + 1..]
+                .iter()
+                .find(|&&c| c == b'}' || c.is_ascii_whitespace() || b"\\\"'`;&|()<>{".contains(&c))
+                != Some(&b'}')
     }
 
     /// Whether the `#` at `i` starts a comment: only at the start of a word.

@@ -663,7 +663,9 @@ impl Scanner<'_> {
     /// `class Name [extends X] {...}` and its methods.
     fn class(&self, kw: usize, lo: usize, hi: usize, out: &mut Vec<SymbolDecl>) -> Option<usize> {
         let name = kw + 1;
-        if name >= hi || !self.is_ident(name) {
+        // `declare class $Name`: the tokenizer splits off the `$`.
+        let libdef = |c| self.text(c) == "$" && self.declared(self.start_of(kw, lo), kw);
+        if name >= hi || !(self.is_ident(name) || libdef(name)) {
             return None;
         }
         // The body is the first `{` after the heritage clause, skipping whole

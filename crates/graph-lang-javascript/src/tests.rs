@@ -438,6 +438,11 @@ fn flow_function_headers() {
         "T extends U ? V : W",
         "interface {a: T}",
         "component(ref: T) renders U",
+        "component<T>(ref: T)",
+        "component<T>(ref: T) renders U",
+        "hook <T>(x: T) => void",
+        "keyof {a: 1}",
+        "renders {a: 1}",
         "hook (x: T) => U",
         "renders? T",
         "(A | B)",
@@ -559,6 +564,25 @@ fn flow_declarations() {
         ("opaque type A = B;", "A", "opaque_type"),
         ("export opaque type A<T>: B<T> = C;", "A", "opaque_type"),
         ("declare opaque type A;", "A", "opaque_type"),
+        ("opaque type A super B = C;", "A", "opaque_type"),
+        ("opaque type A super B extends C = D;", "A", "opaque_type"),
+        (
+            "export opaque type A<T>\n  super B<T>\n  extends C\n  = D;",
+            "A",
+            "opaque_type",
+        ),
+        (
+            "declare export opaque type A extends C;",
+            "A",
+            "opaque_type",
+        ),
+        ("declare class $A {}", "$A", "class"),
+        (
+            "declare export class $A$B<T> extends $C { a: T }",
+            "$A$B",
+            "class",
+        ),
+        ("declare namespace A {}", "A", "namespace"),
         ("declare export opaque type A: B;", "A", "opaque_type"),
         ("interface A { m(): void; +a: T }", "A", "interface"),
         (
@@ -693,6 +717,8 @@ fn plain_javascript_is_not_flow() {
         "module 'm' { }",
         "a = module\n'm'\n{ }",
         "declare module '' { }",
+        "declare namespace 'm' { }",
+        "namespace N { }",
         "f(a) type B = 1;",
         "function f(a) : ",
         "function f(a);",
@@ -778,6 +804,9 @@ fn flow_needs_a_sign_of_it() {
         "declare export default T;\n",
         "export declare class C {}\n",
         "declare module 'm' {}\n",
+        "declare namespace N {}\n",
+        "declare class $N {}\n",
+        "export opaque type C super D = E;\n",
         "declare module.exports: T;\n",
     ] {
         let names: Vec<_> = kinds_of(&syms(&format!("{sign}{decl}")));
@@ -801,6 +830,9 @@ fn flow_needs_a_sign_of_it() {
         "declare = b;\n",
         "declare.class.b;\n",
         "a.declare; f(declare, module);\n",
+        "a(() => {\n  declare class C {}\n});\n",
+        "function g() {\n  import type B from 'b';\n}\n",
+        "[\nexport type C = D\n];\n",
         "var declare, module = 1;\n",
         "const a = <p>\n  export type T of\n  import type {b} from\n  declare class C\n</p>;\n",
         "const a = <p>\n  declare class C {b}\n  type A = b\n</p>;\n",
@@ -861,6 +893,11 @@ fn plain_classes_and_jsx_text_read_as_before() {
         ),
         ("class A { x = a ?\n f(b) : c\n g() {} }", &["A", "g"]),
         ("class A { x = a +\n f(b) \n g() {} }", &["A", "g"]),
+        (
+            "class Pager { first = this.wrap ? next(0) : this.index < this.total\n render() { return 1 }\n reset() { return 2 }\n last = this.index > 0\n close() {} }",
+            &["Pager", "render", "reset", "close"],
+        ),
+        ("class Q3 { x = a ? f(b) : typeof {}\n y() {} }", &["Q3", "y"]),
         ("class A { x = a < b\n g() {}\n y = c > (d) }", &["A", "g"]),
     ] {
         assert_eq!(kinds_of(&syms(src)), want, "{src}");
@@ -878,6 +915,27 @@ fn plain_classes_and_jsx_text_read_as_before() {
             "{src}: {names:?}"
         );
     }
+}
+
+/// Declarations inside a component's or hook's body, and none of a type in a
+/// file without a sign of Flow.
+#[test]
+fn bodies_of_components_and_hooks_are_read() {
+    let body =
+        "{\n  function g(a: T): U {}\n  const h = (a: T): U => a;\n  class D { m(): T {} }\n}";
+    for head in [
+        "component A(a: T) renders B ",
+        "component A() ",
+        "hook useA(a: T): U ",
+        "export default hook useA<T>() ",
+    ] {
+        let s = flow_syms(&format!("{head}{body}\nfunction after() {{}}\n"));
+        assert_eq!(kinds_of(&s)[1..], ["g", "h", "D", "m", "after"], "{head}");
+        assert!(s[0].3.ends_with("\n}"), "{head}");
+    }
+    let src = "class A { m(a: T): U {}\n n<T>() {}\n o() {} }";
+    assert_eq!(kinds_of(&syms(src)), ["A", "o"]);
+    assert_eq!(kinds_of(&flow_syms(src)), ["A", "m", "n", "o"]);
 }
 
 /// A look-ahead that comes to nothing is not repeated from the next line.
@@ -948,6 +1006,12 @@ fn a_flow_type_ends_before_the_next_statement() {
         ("new () => B", "\nc()"),
         ("new <T>(a: T) => B", "\nc()"),
         ("import('b').C", "\nc()"),
+        ("keyof { a: T }", "\nc()"),
+        ("renders { a: T }", "\nc()"),
+        ("component<T>(a: T)", "\nc()"),
+        ("component<T>(a: T) renders {}", "\nc()"),
+        ("hook <T>(a: T) => B", "\nc()"),
+        ("component<T>", "\n(c)"),
         ("typeof import('b')", "\nc()"),
         ("new", "\nc()"),
         ("typeof is", "\nc()"),

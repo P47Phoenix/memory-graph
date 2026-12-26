@@ -103,25 +103,47 @@ pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
     drop_overlaps(s.out)
 }
 
-/// The tokens that are neither comments nor line continuations, and for each
-/// whether a continuation joins its line to the token before it.
-fn code_index(tokens: &[TokenDecl]) -> (Vec<usize>, Vec<bool>) {
+/// How line continuations join a token to the one before it.
+#[derive(Clone, Copy, PartialEq)]
+enum Join {
+    No,
+    /// They are on one line.
+    Line,
+    /// They are one word: `a\` and, at the start of the next line, `b`.
+    Word,
+}
+
+/// The tokens that are neither comments nor line continuations, and how a
+/// continuation joins each to the token before it.
+fn code_index(tokens: &[TokenDecl]) -> (Vec<usize>, Vec<Join>) {
     let (mut code, mut joined) = (Vec::new(), Vec::new());
     // Last line of the last code token, and the line a continuation joins to it.
     let (mut last, mut next) = (None, None);
+    // Where the word of that token goes on: at its end, or after a `\` there
+    // at the start of the next line.
+    let mut word_end = None;
     for (i, t) in tokens.iter().enumerate() {
         let line = t.span.start_line;
         if t.class == TokenClass::Comment {
             continue;
         }
+        let touches = |end| end == Some((line, t.span.start_col));
         let ends_line = tokens.get(i + 1).is_none_or(|n| n.span.start_line > line);
         if t.text == "\\" && ends_line {
+            word_end = touches(word_end).then_some((line + 1, 1));
             next = (last == Some(line) || next == Some(line)).then_some(line + 1);
             continue;
         }
         code.push(i);
-        joined.push(next == Some(line));
+        joined.push(if next != Some(line) {
+            Join::No
+        } else if touches(word_end) {
+            Join::Word
+        } else {
+            Join::Line
+        });
         (last, next) = (Some(t.span.end_line), None);
+        word_end = Some((t.span.end_line, t.span.end_col));
     }
     (code, joined)
 }
@@ -157,7 +179,7 @@ struct Scanner<'a> {
     tokens: &'a [TokenDecl],
     code: &'a [usize],
     /// Whether a line continuation joins each code token to the one before.
-    joined: &'a [bool],
+    joined: &'a [Join],
     out: Vec<SymbolDecl>,
     /// `{` closers, remembered between lookups.
     braces: NestedEnds,
@@ -209,13 +231,15 @@ impl Scanner<'_> {
     }
 
     fn adjacent(&self, a: usize, b: usize) -> bool {
-        b < self.code.len() && self.tok(a).span.end == self.tok(b).span.start
+        b < self.code.len()
+            && (self.tok(a).span.end == self.tok(b).span.start || self.joined[b] == Join::Word)
     }
 
     /// Whether code token `b` is on the line of the one before it, `b - 1`.
     fn same_line(&self, b: usize) -> bool {
         b < self.code.len()
-            && (self.joined[b] || self.tok(b - 1).span.end_line == self.tok(b).span.start_line)
+            && (self.joined[b] != Join::No
+                || self.tok(b - 1).span.end_line == self.tok(b).span.start_line)
     }
 
     /// A command separator or closer that ends an `export` word list.
