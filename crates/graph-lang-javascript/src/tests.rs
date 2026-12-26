@@ -1641,3 +1641,19 @@ proptest! {
         );
     }
 }
+
+/// Strings that hold the ends of a `${...}`, and a regex after `default!`,
+/// hide no declaration after them.
+#[test]
+fn minified_code_hides_nothing() {
+    for (src, want) in [
+        (
+            "const f=a=>`${a.map(k=>'`${'+k+'}`').join()}`;function g(){}function h(){}",
+            &["f", "g", "h"][..],
+        ),
+        ("export default!/a'b/.test(c);function g(){}", &["g"]),
+    ] {
+        let names: Vec<_> = syms(src).into_iter().map(|s| s.0).collect();
+        assert_eq!(names, want, "{src}");
+    }
+}

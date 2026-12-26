@@ -1117,7 +1117,6 @@ fn jsx_text_in_templates_hides_nothing() {
         "<a>http://x.y</a>",
         "<a>5\" disk</a>",
         "<a>'</a>, <b>it's</b>",
-        "<a>b // c</a>",
         "x > /[\"']/.exec(z)",
     ] {
         let src = format!(

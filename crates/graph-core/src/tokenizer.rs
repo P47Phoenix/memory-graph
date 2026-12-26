@@ -101,13 +101,14 @@ pub struct TokenizerOptions {
     /// so a backquote, brace or quote in a string, comment, regex or further
     /// template there does not end the outer literal. Still one Literal, from
     /// the first backquote through its real closing one; where no `${...}`
-    /// holds a backquote that is the token the plain rule gives. (A few
-    /// things in a `${...}` can still be misread: a regex after a `}` or `<`, a
-    /// string or comment with a `}` and then a backquote in it, and in JSX
-    /// text a backquote, or a brace between two quotes on a line.) When a
-    /// template never closes, it ends at its next unescaped backquote as
-    /// without this rule, and so do all later ones in the file (keeping
-    /// lexing linear).
+    /// holds a backquote that is the token the plain rule gives. The code is
+    /// read without a parser, so a few things there can be misread, and with
+    /// them the end of the template: a regex after a `}` or `<`, and JSX text
+    /// with a backquote, a brace, a `//` other than in `http://` and
+    /// `https://`, or a quote that is not right after a letter or digit. When
+    /// a template never closes, or a string in it does not end on its line,
+    /// the template ends at its next unescaped backquote as without this rule,
+    /// and so do all later ones in the file (keeping lexing linear).
     pub nested_templates: bool,
     /// `//` is not a line comment (Python floor division, Haskell operators,
     /// shell paths): the slashes are Operator tokens.
@@ -988,8 +989,8 @@ impl Lexer<'_> {
         let mut heads: Vec<bool> = Vec::new();
         // Whether the last thing read is a `>`.
         let mut greater = false;
-        // For `"`, `'` and `//`: up to where they are text.
-        let mut text_to = [0; 3];
+        // Where the last word or number ended, if a string cannot follow it.
+        let mut name_end = 0;
         loop {
             let c = *b.get(p)?;
             if text {
@@ -1034,27 +1035,18 @@ impl Lexer<'_> {
                     }
                     (1, false)
                 }
-                // JSX text, `<a>http://b</a>`.
-                b'/' if next == Some(b'/') && b[p - 1] == b':' => (2, false),
-                b'"' | b'\'' | b'/' if c != b'/' || next == Some(b'/') => {
-                    let text_to = &mut text_to[match c {
-                        b'"' => 0,
-                        b'\'' => 1,
-                        _ => 2,
-                    }];
-                    let read = if p < *text_to {
-                        Err(*text_to - p)
-                    } else {
-                        string_or_comment_len(&b[p..])
-                    };
-                    match read {
-                        Ok(len) => (len, c == b'/' && operand),
-                        Err(len) => {
-                            *text_to = p + len;
-                            (1, false)
-                        }
-                    }
+                // JSX text: `<p>don't</p>`, `<p>5" disk</p>`.
+                b'"' | b'\'' if p == name_end => (1, false),
+                // One left open is text too, or this is no code. The plain
+                // rule reads on: no second scan of the line is needed.
+                b'"' | b'\'' => (js_string_len(&b[p..])?, false),
+                // JSX text: `<a>http://b</a>`.
+                b'/' if next == Some(b'/')
+                    && (b[..p].ends_with(b"http:") || b[..p].ends_with(b"https:")) =>
+                {
+                    (2, false)
                 }
+                b'/' if next == Some(b'/') => (rest.find('\n').unwrap_or(rest.len()), operand),
                 b'/' if next == Some(b'*') => (rest[2..].find("*/")? + 4, operand),
                 // `a > /b/`, but not `<a>/</a>` or `<a> / </a>`.
                 b'/' if after_greater
@@ -1114,7 +1106,11 @@ impl Lexer<'_> {
                         "of" => !operand,
                         _ => OPERAND_WORDS.contains(&name),
                     };
-                    (word, operator && !after_dot)
+                    let operator = operator && !after_dot;
+                    if !operator && !STRING_WORDS.contains(&name) {
+                        name_end = p + word;
+                    }
+                    (word, operator)
                 }
                 _ => (1, true),
             };
@@ -1539,6 +1535,21 @@ const OPERAND_WORDS: &[&str] = &[
     "await",
 ];
 
+/// Other words that a string can follow without a gap.
+const STRING_WORDS: &[&str] = &[
+    "as",
+    "async",
+    "export",
+    "extends",
+    "from",
+    "get",
+    "import",
+    "is",
+    "satisfies",
+    "set",
+    "static",
+];
+
 /// Whether a `/` at `at`, after the tokens `out`, starts a regex rather than
 /// dividing: true when the last of them cannot end an operand.
 fn regex_allowed(mut out: &[TokenDecl], at: usize) -> bool {
@@ -1563,7 +1574,10 @@ fn regex_allowed(mut out: &[TokenDecl], at: usize) -> bool {
     match p.class {
         // `this.of / 2`: a member's name.
         TokenClass::Identifier => {
-            OPERAND_WORDS.contains(&p.text.as_str()) && !is_member(&out[..out.len() - 1])
+            // `export default /b/`, but not a path in JSX text: `a-default/b`.
+            let default = p.text == "default" && (p.span.end as usize) < at;
+            (default || OPERAND_WORDS.contains(&p.text.as_str()))
+                && !is_member(&out[..out.len() - 1])
         }
         TokenClass::Literal => false,
         // Not after `<` or `>`: JSX closing tags (`</div>`) and self-closing
@@ -1583,33 +1597,19 @@ fn is_member(out: &[TokenDecl]) -> bool {
     is(1, "#") || is(1, ".") && !is(2, ".")
 }
 
-/// Length of the string or `//` comment that `b`, code in a JavaScript
-/// template, starts with. As an error, how far to read it as text instead:
-/// * to the end of the line, if a string does not end on it: an apostrophe in
-///   JSX text;
-/// * to a `}` in it that a backquote follows. The two may be the end of the
-///   `${...}` and of the template, which the plain rule finds.
-fn string_or_comment_len(b: &[u8]) -> Result<usize, usize> {
-    let string = b[0] != b'/';
-    let mut brace = None;
+/// Length of the JavaScript string that `b` starts with; `None` when it does
+/// not end on its line.
+fn js_string_len(b: &[u8]) -> Option<usize> {
     let mut p = 1;
-    while let Some(&c) = b.get(p) {
-        match c {
-            b'\\' if string && b[p + 1..].starts_with(b"\r\n") => p += 2,
-            b'\\' if string => p += 1,
-            b'\n' | b'\r' if string => return Err(p),
-            b'\n' => return Ok(p),
-            b'}' => brace = brace.or(Some(p)),
-            b'`' if brace.is_some() => return Err(brace.unwrap_or(p)),
-            _ if string && c == b[0] => return Ok(p + 1),
+    loop {
+        match *b.get(p)? {
+            b'\\' if b[p + 1..].starts_with(b"\r\n") => p += 2,
+            b'\\' => p += 1,
+            b'\n' | b'\r' => return None,
+            c if c == b[0] => return Some(p + 1),
             _ => {}
         }
         p += 1;
-    }
-    if string {
-        Err(b.len())
-    } else {
-        Ok(b.len())
     }
 }
 
@@ -2886,7 +2886,6 @@ mod tests {
             "`${'a\\\n`'}`",
             "`${'a\\\r\n`'}`",
             "`${'`\\a'}`",
-            "`${'a\n + `}`}`",
             // Comments.
             "`${/* ` } */ a}`",
             "`${a // ` }\n}`",
@@ -2947,7 +2946,15 @@ mod tests {
             "`${<p>5\" disk</p>}${`c`}`",
             "`${<p>don't, 5\"</p>}${`c`}\n${'`'}`",
             "`${<a>http://b.c</a>}${`c`}`",
-            "`${<a>b // c</a>}`",
+            // Strings glued to a word or an arrow, and with a hole's ends.
+            "`${a.map(k=>'`${'+k+'}`').join()}`",
+            "`${()=>{switch(a){case'`':case\"`\":}}}`",
+            "`${a as'`'}`",
+            "`${class{static'`'(){}get'`'(){}}}`",
+            // Comments after a colon and an operator.
+            "`${() => { switch (a) { case 1://x{`\n} }}`",
+            "`${a + // c\n/`/}`",
+            "`${a // c\n/ b}/${`c`}`",
             "`${<p>it's</p> // `\n}`",
             "`${<p>5\"</p> // `\n}`",
             "`${a=>/`/}`",
@@ -2978,6 +2985,8 @@ mod tests {
             "f(a)! / b / c",
             "this.of / b / c",
             "a?.return / b / c",
+            "a.default / b / c",
+            "<p>/a-default/ b </p>",
             "this.#in / b / c",
         ] {
             assert!(!js_tokens(src).contains(&"/ b /".to_string()), "{src}");
@@ -2991,6 +3000,8 @@ mod tests {
             "of / b /",
             "...of / b /",
             "return / b /",
+            "export default / b /",
+            "export default!/ b /",
             // As minifiers write it.
             "a=>!/ b /",
             "a>!/ b /",
@@ -3017,7 +3028,8 @@ mod tests {
             ("`a\\`", &["`a\\`"]),
             ("`${'a\\", &["`${'a\\"]),
             ("`${`", &["`${`"]),
-            // An unclosed string ends at its line.
+            // An unclosed string is no code.
+            ("`${a + 'b\n} ${`c`}`", &["`${a + 'b\n} ${`", "c", "`}`"]),
             ("`${'a\n}`", &["`${'a\n}`"]),
             ("`${'a\r}`", &["`${'a\r}`"]),
             ("`${a` `b${`c`}`", &["`${a`", "`b${`", "c", "`}`"]),
@@ -3231,14 +3243,49 @@ mod tests {
     #[test]
     fn templates_and_regexes_are_linear() {
         for unit in [
-            "[/", "/[", "\\/", "[\\/", "/[\\/]\\", "(/[a]", "`", "`${", "`${`", "${`", "`${[/",
-            "`${/[", "`${'", "`${\"\\", "`${{", "`${}", "`${/*", "`${//", "`a", "`${/", "`${\n/[",
+            "[/",
+            "/[",
+            "\\/",
+            "[\\/",
+            "/[\\/]\\",
+            "(/[a]",
+            "`",
+            "`${",
+            "`${`",
+            "${`",
+            "`${[/",
+            "`${/[",
+            "`${'",
+            "`${\"\\",
+            "`${{",
+            "`${}",
+            "`${/*",
+            "`${//",
+            "`a",
+            "`${/",
+            "`${\n/[",
+            // Quotes and comments with balanced braces.
+            "//{}",
+            "{}\\\"",
+            "{}\\'",
+            "\\'\\\"//{}",
+            "//{}\n",
+            "'{}",
+            "a'{}",
+            "a'",
+            "'\\'{}",
+            "://{}",
+            "http://{}",
+            "'' ",
+            "> /[",
+            "> /{}",
         ] {
             for (before, after) in [
                 ("", ""),
                 ("[", ""),
                 ("`${", ""),
                 ("`${", "`"),
+                ("`${", "}`"),
                 ("(/[", "\n"),
             ] {
                 let src = format!("{before}{}{after}", unit.repeat(1_000_000 / unit.len()));
