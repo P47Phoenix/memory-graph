@@ -964,6 +964,12 @@ fn repeated_keywords_do_not_overlap() {
         ("class A ] { b; }", &[]),
         ("class A interface", &[]),
         ("interface A; { b: C }", &[]),
+        (
+            "const f = a => interface A export function g() {}",
+            &["f", "g"],
+        ),
+        ("interface A extends B\nclass C {}", &["C"]),
+        ("interface A interface B { c: D }", &["B"]),
         ("interface A = { b: C }", &[]),
         ("type A<B; C> = D;", &[]),
         ("interface A<B; C> { d: E }", &[]),
@@ -986,11 +992,94 @@ fn repeated_keywords_do_not_overlap() {
         "interface A extends B<(c: D) => { e: F }> { g: H }",
         "interface A<B = () => void> extends C<{ d: E }> { f: G }",
         "interface A extends B > C { d: E }",
+        "interface A extends b.class, b.import<C> { d: E }",
         "interface A extends B(C)[D] { e: F }",
         "type A<B extends () => void = () => void> = C<B>;",
         "type A = <\nconst B>(c: B) => D;",
     ] {
         assert_eq!(syms(src)[0].3, src);
+    }
+}
+
+/// #475: between the members of a class, `interface` and the like are names.
+#[test]
+fn class_members_are_no_declarations() {
+    for (src, want) in [
+        (
+            "class satisfies { async export \ninterface function g() {}export } ",
+            &["satisfies", "export", "g", "export"][..],
+        ),
+        (
+            "class export { class = interface default { } }",
+            &["export", "class"],
+        ),
+        (
+            "class component { interface I < T = ( ) > { } enum }",
+            &["component", "T"],
+        ),
+        (
+            "class A { enum\n enum B { c } }",
+            &["A", "enum"],
+        ),
+        (
+            "class A { x\n namespace\n B\n { } y() {} }",
+            &["A", "x", "namespace", "B", "y"],
+        ),
+        // The class before them lacks its `}`.
+        (
+            "module M { class C { x = {}\n enum E { a }\n interface I { }\n y; namespace N { } }",
+            &["C", "x", "E", "a", "I", "y", "N"],
+        ),
+        ("class C { x = {} enum E { a } }", &["C", "x"]),
+        ("class C { x = {}\n enum E\n { a } }", &["C", "x", "E"]),
+        // Deeper in the class they are declarations, and after it.
+        (
+            "class A { m() { interface B {} enum C { d } } x = () => { interface E {} } }\ninterface F {}",
+            &["A", "m", "B", "C", "d", "x", "E", "F"],
+        ),
+        (
+            "abstract class A { m() { class B { n() {} } interface C {} } }",
+            &["A", "m", "B", "n", "C"],
+        ),
+    ] {
+        assert_no_overlap(src);
+        let names: Vec<_> = syms(src).into_iter().map(|s| s.0).collect();
+        assert_eq!(names, want, "{src}");
+    }
+}
+
+/// Nor are they between the members of an enum, and a declaration in an
+/// initializer is part of its member.
+#[test]
+fn enum_members_are_no_declarations() {
+    for (src, want) in [
+        (
+            "enum A { static class B , () {} }",
+            &["A", "static", "B"][..],
+        ),
+        (
+            "enum A { b = class C implements D, E { f() {} }, g }",
+            &["A", "b", "C", "f", "g"],
+        ),
+        (
+            "enum A { b = function () { enum C { d, e } type F = G; }, h }",
+            &["A", "b", "C", "d", "e", "F", "h"],
+        ),
+        ("enum A { b interface C, D { } e }", &["A", "b", "D"]),
+        ("enum A { type B = C<D, E> f, g }", &["A", "type", "E", "g"]),
+        (
+            "enum A { type, module, enum }",
+            &["A", "type", "module", "enum"],
+        ),
+        // The enum before it lacks its `}`.
+        (
+            "module M { enum A {\n enum B { c } }",
+            &["A", "enum", "B", "c"],
+        ),
+    ] {
+        assert_no_overlap(src);
+        let names: Vec<_> = syms(src).into_iter().map(|s| s.0).collect();
+        assert_eq!(names, want, "{src}");
     }
 }
 
@@ -1084,4 +1173,14 @@ proptest! {
         assert_nested(&TypeScriptExtractor.extract(&src));
         prop_assert_eq!(drops(&src), 0, "{:?}", src);
     }
+}
+
+/// A `/` that divides, in a `${...}`, does not hide what follows.
+#[test]
+fn divisions_in_templates_hide_nothing() {
+    let src = "export function size(w?: number) { return `${w! / 2}px/${w}`; }\nexport class Box { draw() { return 1; } }\nexport function close() { return `\n}\n`; }\nexport function after() {}";
+    let names: Vec<_> = syms(src).into_iter().map(|s| s.0).collect();
+    assert_eq!(names, ["size", "Box", "draw", "close", "after"]);
+    let src = "const s = `${this.of / 2}/${h}`;\nfunction g() {}\nconst t = `a } b`;";
+    assert_eq!(syms(src)[0].0, "g");
 }

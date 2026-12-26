@@ -41,7 +41,7 @@ use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
 use graph_lang_javascript::{is_operand_word, keep_nested, TypeEnds};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct TypeScriptExtractor;
 
@@ -108,6 +108,12 @@ fn symbols_and_drops(tokens: &[TokenDecl]) -> (Vec<SymbolDecl>, usize) {
         types: TypeEnds::new(tokens, &code, &closes),
         generics: NestedEnds::new(),
         bodies: RefCell::default(),
+        // (The larger one of two with the same start.)
+        found: out
+            .iter()
+            .rev()
+            .map(|s| (s.span.start, s.span.end))
+            .collect(),
     };
     s.scan(&mut out);
     // The two scans are independent: should their symbols overlap, the store
@@ -131,6 +137,8 @@ struct Scanner<'a> {
     generics: NestedEnds,
     /// What [`Scanner::body_open`] found from each position.
     bodies: RefCell<HashMap<usize, Option<usize>>>,
+    /// Start and end of what the JavaScript scan found.
+    found: HashMap<u32, u32>,
 }
 
 impl Scanner<'_> {
@@ -189,10 +197,28 @@ impl Scanner<'_> {
         });
     }
 
-    /// Every TypeScript-only declaration, at any depth.
+    /// Every TypeScript-only declaration, at any depth. `out` holds what the
+    /// JavaScript scan found.
     fn scan(&self, out: &mut Vec<SymbolDecl>) {
         let hi = self.code.len();
+        let class_ends: HashSet<u32> = out
+            .iter()
+            .filter(|s| matches!(s.lang_kind.as_deref(), Some("class" | "abstract_class")))
+            .map(|s| s.span.end)
+            .collect();
+        let mut enum_ends: HashSet<usize> = HashSet::new();
+        // The ends of the groups around `c`, and whether each is the body of a
+        // class, of an enum.
+        let mut groups: Vec<(usize, bool, bool)> = Vec::new();
         for c in 0..hi {
+            while groups.last().is_some_and(|&(end, ..)| end <= c) {
+                groups.pop();
+            }
+            let (in_class, in_enum) = groups.last().map_or((false, false), |g| (g.1, g.2));
+            if let Some(end) = self.close_of(c) {
+                let class = class_ends.contains(&self.tok(end).span.end);
+                groups.push((end, class, enum_ends.contains(&end)));
+            }
             // `a.type`, `x.module`: member accesses, not declarations.
             if c > 0 && matches!(self.text(c - 1), "." | "?.") {
                 continue;
@@ -212,13 +238,31 @@ impl Scanner<'_> {
                 continue;
             }
             match self.text(c) {
+                // Between the members of a class or an enum these words are
+                // names, read as such with what follows.
+                "interface" | "enum" | "namespace" | "module"
+                    if (in_class || in_enum) && !self.stands_alone(c) => {}
+                "type" if in_enum => {}
                 "interface" => self.interface(c, hi, out),
                 "type" => self.type_alias(c, hi, out),
-                "enum" => self.enum_decl(c, hi, out),
+                "enum" => enum_ends.extend(self.enum_decl(c, hi, out)),
                 "namespace" | "module" => self.namespace(c, hi, out),
                 _ => {}
             }
         }
+    }
+
+    /// Whether `c` starts `enum A {` where a member can start: the class or
+    /// enum before it lacks its `}`, and no member ends within these three.
+    fn stands_alone(&self, c: usize) -> bool {
+        let same_line = |c: usize| self.tok(c - 1).span.end_line == self.tok(c).span.start_line;
+        c > 0
+            && (matches!(self.text(c - 1), "{" | ";") || self.text(c - 1) == "}" && !same_line(c))
+            && self.is_ident(c + 1)
+            && c + 2 < self.code.len()
+            && self.text(c + 2) == "{"
+            && same_line(c + 1)
+            && same_line(c + 2)
     }
 
     /// The `>` closing the generic list opened by the `<` at `c`, groups and
@@ -238,7 +282,8 @@ impl Scanner<'_> {
     }
 
     /// The `{` opening a body after a header starting at `c`: generic lists
-    /// and groups are skipped; `None` at `;`, `=`, a closer or the end. What
+    /// and groups are skipped; `None` at `;`, `=`, a closer, the word of the
+    /// next declaration or the end. What
     /// a scan passes has the same answer, which is remembered: a long run of
     /// `interface A ` stays linear.
     fn body_open(&self, mut c: usize, hi: usize) -> Option<usize> {
@@ -256,6 +301,13 @@ impl Scanner<'_> {
                 "<" => self.generics_close(c, hi),
                 "(" | "[" => self.close_of(c),
                 ";" | "=" | ")" | "]" | "}" => None,
+                // The next declaration, with a `{` of its own.
+                "export" | "import" | "function" | "class" | "const" | "let" | "var" | "enum"
+                | "interface"
+                    if self.text(c - 1) != "." =>
+                {
+                    None
+                }
                 _ => Some(c),
             };
             match group {
@@ -322,14 +374,13 @@ impl Scanner<'_> {
         );
     }
 
-    fn enum_decl(&self, kw: usize, hi: usize, out: &mut Vec<SymbolDecl>) {
+    /// Returns the end of the body.
+    fn enum_decl(&self, kw: usize, hi: usize, out: &mut Vec<SymbolDecl>) -> Option<usize> {
         let name = kw + 1;
         if !self.is_ident(name) || name + 1 >= hi || self.text(name + 1) != "{" {
-            return;
+            return None;
         }
-        let Some(close) = self.close_of(name + 1) else {
-            return;
-        };
+        let close = self.close_of(name + 1)?;
         let open = name + 1;
         let name = self.text(name).to_string();
         self.push(
@@ -340,6 +391,7 @@ impl Scanner<'_> {
             (self.start_of(kw), close),
         );
         self.enum_members(open + 1, close, out);
+        Some(close)
     }
 
     /// Members of an enum body in code positions `[lo, hi)`: `Name = value`
@@ -355,6 +407,17 @@ impl Scanner<'_> {
         while c < hi {
             let start = c;
             while c < hi && !matches!(self.text(c), "," | ";") {
+                // A class or function in an initializer (`class A implements
+                // B, C {}`) is part of it.
+                if let Some(&end) = self.found.get(&self.tok(c).span.start) {
+                    let next = self
+                        .code
+                        .partition_point(|&k| self.tokens[k].span.start < end);
+                    if c < next && next <= hi {
+                        c = next;
+                        continue;
+                    }
+                }
                 match self.text(c) {
                     // `x as Foo<B, C>`: the type's commas do not split.
                     "as" | "satisfies" if c > start && self.is_ident(c) => {

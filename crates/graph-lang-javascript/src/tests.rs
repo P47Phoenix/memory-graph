@@ -1586,6 +1586,13 @@ fn declarations_after_nested_templates_are_found() {
     assert_eq!(kinds_of(&syms(src)), ["a", "d", "e", "H", "i", "j"]);
     assert_eq!(find(&syms(src), "e").3, "const e = f => `${g ? `(` : ``}`;");
     assert!(syms("x = `${`function f() {}`} class A {} ${`b`}`").is_empty());
+    // A `/` that divides there does not either.
+    assert_eq!(
+        kinds_of(&syms(
+            "const s = `${this.of / 2}/${h}`;\nfunction g() {}\nconst t = `a } b`;"
+        )),
+        ["g"]
+    );
     // One that never closes reads as before.
     assert_eq!(kinds_of(&syms("x = `${`a\nfunction f() {}")), ["f"]);
 }

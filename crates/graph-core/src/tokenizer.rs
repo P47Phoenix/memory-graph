@@ -101,7 +101,9 @@ pub struct TokenizerOptions {
     /// so a backquote, brace or quote in a string, comment, regex or further
     /// template there does not end the outer literal. Still one Literal, from
     /// the first backquote through its real closing one; where no `${...}`
-    /// holds a backquote that is the token the plain rule gives. When a
+    /// holds a backquote that is the token the plain rule gives. (Two rare
+    /// things in a `${...}` can still be misread: a regex that starts right
+    /// after a `}`, `<` or `>`, and a quote in JSX text.) When a
     /// template never closes, it ends at its next unescaped backquote as
     /// without this rule, and so do all later ones in the file (keeping
     /// lexing linear).
@@ -847,10 +849,9 @@ impl Lexer<'_> {
                 (n, TokenClass::Literal)
             } else if c == '"' || c == '`' || (c == '\'' && is_char_literal(rest)) {
                 (quoted_len(rest, c), TokenClass::Literal)
-            } else if let Some(n) =
-                (opts.regex_literals && c == '/' && regex_allowed(self.out.last()))
-                    .then(|| self.regex_end(i, limit).map(|end| end - i))
-                    .flatten()
+            } else if let Some(n) = (opts.regex_literals && c == '/' && regex_allowed(&self.out))
+                .then(|| self.regex_end(i, limit).map(|end| end - i))
+                .flatten()
             {
                 (n, TokenClass::Literal)
             } else if OPERATOR_CHARS.contains(c) {
@@ -979,6 +980,11 @@ impl Lexer<'_> {
         let mut text = true;
         // In code: whether a `/` starts a regex (see `regex_allowed`).
         let mut operand = true;
+        // Whether the next word is a member's name, or (after `if` and the
+        // like) a `(` opens the head of a statement; and for each open `(`,
+        // whether it did.
+        let (mut member, mut head) = (false, false);
+        let mut heads: Vec<bool> = Vec::new();
         loop {
             let c = *b.get(p)?;
             if text {
@@ -988,7 +994,7 @@ impl Lexer<'_> {
                     b'`' => (text, operand) = (false, false),
                     b'$' if b.get(p + 1) == Some(&b'{') => {
                         holes.push(0);
-                        (text, operand) = (false, true);
+                        (text, operand, member, head) = (false, true, false, false);
                         p += 1;
                     }
                     _ => {}
@@ -998,6 +1004,11 @@ impl Lexer<'_> {
             }
             let rest = &src[p..limit];
             let next = b.get(p + 1).copied();
+            let gap = c.is_ascii_whitespace() || c == b'/' && matches!(next, Some(b'/' | b'*'));
+            let (after_dot, after_if) = (member, head);
+            if !gap {
+                (member, head) = (false, false);
+            }
             let (len, before_operand) = match c {
                 b'`' => {
                     text = true;
@@ -1026,16 +1037,41 @@ impl Lexer<'_> {
                 },
                 // `i++ / 2`: what follows a postfix operator is as before it.
                 b'+' | b'-' if next == Some(c) => (2, operand),
+                // `a! / 2`: TypeScript's non-null `!`, not the one of `!=`.
+                b'!' if next != Some(b'=') && !b[p - 1].is_ascii_whitespace() => (1, operand),
+                b'.' if rest.starts_with("...") => (3, true),
+                // `1. / 2`.
+                b'.' => {
+                    member = true;
+                    (1, false)
+                }
+                b'#' => {
+                    member = true;
+                    (1, operand)
+                }
+                b'(' => {
+                    heads.push(after_if);
+                    (1, true)
+                }
+                // `if (a) /b/.test(c)`.
+                b')' => (1, heads.pop().unwrap_or(false)),
                 b'>' if b[p - 1] == b'=' => (1, true),
-                b')' | b']' | b'<' | b'>' => (1, false),
-                _ if c.is_ascii_whitespace() => (1, operand),
+                b']' | b'<' | b'>' => (1, false),
+                _ if gap => (1, operand),
                 _ if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$') || c >= 0x80 => {
                     let word = rest
                         .find(|c: char| {
                             c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_' && c != '$'
                         })
                         .unwrap_or(rest.len());
-                    (word, OPERAND_WORDS.contains(&&rest[..word]))
+                    let name = &rest[..word];
+                    head = !after_dot && matches!(name, "if" | "while" | "for" | "with");
+                    let operator = match name {
+                        // `for (a of b)`, but not a name: `of / 2`.
+                        "of" => !operand,
+                        _ => OPERAND_WORDS.contains(&name),
+                    };
+                    (word, operator && !after_dot)
                 }
                 _ => (1, true),
             };
@@ -1460,19 +1496,40 @@ const OPERAND_WORDS: &[&str] = &[
     "await",
 ];
 
-/// Whether a `/` after `prev` (the last token) starts a regex rather than
-/// dividing: true when `prev` cannot end an operand.
-fn regex_allowed(prev: Option<&TokenDecl>) -> bool {
-    let Some(p) = prev else {
+/// Whether a `/` after the tokens `out` starts a regex rather than dividing:
+/// true when the last of them cannot end an operand.
+fn regex_allowed(mut out: &[TokenDecl]) -> bool {
+    // `a! / 2`: what follows TypeScript's non-null `!` is as before it.
+    while let [rest @ .., a, b] = out {
+        if b.text != "!" || a.span.end != b.span.start {
+            break;
+        }
+        out = &out[..rest.len() + 1];
+    }
+    let Some(p) = out.last() else {
         return true;
     };
     match p.class {
-        TokenClass::Identifier => OPERAND_WORDS.contains(&p.text.as_str()),
+        // `this.of / 2`: a member's name.
+        TokenClass::Identifier => {
+            OPERAND_WORDS.contains(&p.text.as_str()) && !is_member(&out[..out.len() - 1])
+        }
         TokenClass::Literal => false,
         // Not after `<` or `>`: JSX closing tags (`</div>`) and self-closing
         // runs (`<br/>`) are not regexes.
         _ => !matches!(p.text.as_str(), ")" | "]" | "}" | "<" | ">"),
     }
+}
+
+/// Whether the word after the tokens `out` is a member's name: after `.` or
+/// `#`, not after `...`.
+fn is_member(out: &[TokenDecl]) -> bool {
+    let is = |back: usize, text: &str| {
+        out.len()
+            .checked_sub(back)
+            .is_some_and(|k| out[k].text == text)
+    };
+    is(1, "#") || is(1, ".") && !is(2, ".")
 }
 
 /// Length of the string whose quote is `b[0]`, in the code of a JavaScript
@@ -2788,6 +2845,26 @@ mod tests {
             "`${`a` / b}/${`c`}`",
             "`${{} / b}/${`c`}`",
             "`${a++ / b}/${`c`}`",
+            // TypeScript's non-null `!`, and a prefix one.
+            "`${a! / b}/${`c`}`",
+            "`${a!! / b}/${`c`}`",
+            "`${f(a)! / b}/${`c`}`",
+            "`${!/`/.test(a)}`",
+            "`${a && !/`/.test(a)}`",
+            "`${a !== /`/}`",
+            // Names that look like operators.
+            "`${this.of / b}/${`c`}`",
+            "`${a?.in / b}/${`c`}`",
+            "`${a. /* c */ return / b}/${`c`}`",
+            "`${this.#of / b}/${`c`}`",
+            "`${of / b}/${`c`}`",
+            "`${1. / b}/${`c`}`",
+            "`${() => { for (a of /`/.b) {} }}`",
+            // The head of a statement.
+            "`${() => { if (a) /`/.test(b) }}`",
+            "`${() => { while ((a)) /* c */ /`/.test(b) }}`",
+            "`${a.if(b) / c}/${`c`}`",
+            "`${(a) / c}/${`c`}`",
             "`${a-- / b}/${`c`}`",
             "`${a /* c */ / b}/${`c`}`",
             "`${a + /`/}`",
@@ -2806,6 +2883,33 @@ mod tests {
                 ["a", "=", template, ";", "b", "`c`", "'d'"],
                 "{template}"
             );
+        }
+    }
+
+    /// The same outside templates.
+    #[test]
+    fn a_slash_after_a_non_null_or_a_member_divides() {
+        for src in [
+            "a! / b / c",
+            "a!! / b / c",
+            "f(a)! / b / c",
+            "this.of / b / c",
+            "a?.return / b / c",
+            "this.#in / b / c",
+        ] {
+            assert!(!js_tokens(src).contains(&"/ b /".to_string()), "{src}");
+        }
+        for src in [
+            "!/ b /",
+            "a = !/ b /",
+            "a = !!/ b /",
+            "return !/ b /",
+            "a != / b /",
+            "of / b /",
+            "...of / b /",
+            "return / b /",
+        ] {
+            assert!(js_tokens(src).contains(&"/ b /".to_string()), "{src}");
         }
     }
 
@@ -2883,6 +2987,65 @@ mod tests {
         })
     }
 
+    /// What a `${...}` can hold but for a backquote, with a `/` that divides
+    /// and one that starts a regex after everything that can stand before it.
+    fn plain_code() -> impl Strategy<Value = String> {
+        let operand = proptest::sample::select(
+            &[
+                "a",
+                "é",
+                "$",
+                "1",
+                "1.",
+                "1.5e+3",
+                ".5",
+                "a.of",
+                "this.in",
+                "a?.return",
+                "a.#of",
+                "of",
+                "a!",
+                "a!!",
+                "a.b!",
+                "f(a)!",
+                "a[0]!",
+                "a[0]",
+                "f()",
+                "a++",
+                "a--",
+                "'it\\'s }'",
+                "\"/* }\"",
+                "/[}/]/g",
+                "/'/",
+                "/{/.test(a)",
+                "(a as B)",
+                "f<T>(a)",
+                "{ in: /}/ }",
+                "...a",
+                "(() => { if (a) /{/.test(b); })",
+                "(() => { while (a.if(b) / 2) /}/.test(c); })",
+                "(() => { for (const a of /{/.b) c; })",
+                "(a => /}/)",
+                "typeof /}/",
+                "!/}/",
+                "a != /}/",
+                "b ? /{/ : /}/",
+                "(a satisfies B)",
+            ][..],
+        );
+        let gap = proptest::sample::select(&["", " ", " ", "\n", "/* } ' */", " // it's }\n"][..]);
+        let operator =
+            proptest::sample::select(&["/", "/", "/", "+", "-", "*", "!==", "&&", ",", "=="][..]);
+        proptest::collection::vec((operand, gap.clone(), operator, gap), 0..6).prop_map(|parts| {
+            let code = parts.iter().map(|(a, g, o, h)| {
+                // `/` and `/* */` make `//`.
+                let h = if *o == "/" || *o == "*" { " " } else { h };
+                format!("{a}{g}{o}{h}")
+            });
+            code.collect::<String>() + "e"
+        })
+    }
+
     /// The regex rule as it was: read to the end of the line, every time.
     fn regex_len(rest: &str) -> Option<usize> {
         if rest.starts_with("//") || rest.starts_with("/*") {
@@ -2911,6 +3074,23 @@ mod tests {
         fn generated_templates_are_one_token(t in template(), u in template()) {
             let src = format!("a = {t}; b({u})");
             prop_assert_eq!(js_tokens(&src), ["a", "=", &t, ";", "b", "(", &u, ")"]);
+        }
+
+        /// Where no `${...}` holds a backquote, nested templates change
+        /// nothing, in the template and after it.
+        #[test]
+        fn templates_without_nesting_are_as_with_the_plain_rule(
+            parts in proptest::collection::vec(("[a-z{}'\"/ \n]{0,4}", plain_code()), 0..5),
+            end in "[a-z{}'\"/ \n]{0,4}",
+        ) {
+            let holes: String = parts.iter().map(|(t, c)| format!("{t}${{{c}}}")).collect();
+            let src = format!("a = `{holes}{end}`; b(`}} c`, `{{`) / 2 / `'`");
+            let plain = TokenizerOptions { nested_templates: false, ..TokenizerOptions::JAVASCRIPT };
+            prop_assert_eq!(
+                tokenize_with(&src, TokenizerOptions::JAVASCRIPT),
+                tokenize_with(&src, plain),
+                "{}", src
+            );
         }
 
         /// Remembering failed scans changes no regex, in any order of asking.
