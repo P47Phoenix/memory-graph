@@ -921,3 +921,19 @@ fn symbols_nest_to_a_limit() {
         }
     }
 }
+
+/// Flow's own declarations and types (#470) are for `.js` files: nothing here
+/// reads them, and each TypeScript declaration is one symbol.
+#[test]
+fn flow_syntax_is_not_read() {
+    let names = |src: &str| syms(src).into_iter().map(|s| s.0).collect::<Vec<_>>();
+    assert_eq!(names("type A = B;\ninterface C {}\n"), ["A", "C"]);
+    assert_eq!(names("declare module 'm' { type A = B; }\n"), ["m", "A"]);
+    assert!(names("component A(b: T) { }\nhook useA(b: T) { }\nopaque type;\n").is_empty());
+    assert_eq!(
+        names("class A { m(a: T): boolean %checks { } }\n"),
+        ["A", "m"]
+    );
+    let s = syms("declare\nfunction f(): T;\n");
+    assert!(s[0].3.starts_with("declare"), "{s:?}");
+}

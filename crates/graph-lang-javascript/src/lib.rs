@@ -575,11 +575,11 @@ impl Scanner<'_> {
         }
         let params_close = self.close_of(paren).filter(|&p| p < hi)?;
         let mut open = params_close + 1;
-        if open < hi && self.text(open) == ":" {
+        if self.at(open, hi, ":") {
             open = self.return_type_end(open, hi, false);
         }
         let start = self.start_of(kw, lo);
-        if self.declared(start, kw) && !(open < hi && self.text(open) == "{") {
+        if self.declared(start, kw) && !self.at(open, hi, "{") {
             return self.signature(name, "function", start, open, hi, out);
         }
         if self.ts && open < hi && self.text(open) == ";" {
@@ -727,7 +727,7 @@ impl Scanner<'_> {
         if self.ts && self.text(eq) == "!" {
             eq += 1;
         }
-        if eq < hi && self.text(eq) == ":" {
+        if self.at(eq, hi, ":") {
             eq = self.annotation_end(eq + 1, hi, false);
         }
         if eq + 1 >= hi || self.text(eq) != "=" || self.is_arrow(eq, hi) {
@@ -749,7 +749,7 @@ impl Scanner<'_> {
             if p < hi && self.is_ident(p) {
                 p += 1;
             }
-            if p < hi && self.text(p) == "<" {
+            if self.at(p, hi, "<") {
                 p = self.angle_close(p, hi)? + 1;
             }
             if p >= hi || self.text(p) != "(" {
@@ -783,7 +783,7 @@ impl Scanner<'_> {
         } else {
             return None;
         };
-        if arrow < hi && self.text(arrow) == ":" && self.text(v) == "(" {
+        if self.at(arrow, hi, ":") && self.text(v) == "(" {
             arrow = self.return_type_end(arrow, hi, true);
         }
         if !self.is_arrow(arrow, hi) {

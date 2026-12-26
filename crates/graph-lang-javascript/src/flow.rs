@@ -17,6 +17,11 @@ const PREFIX_WORDS: &[&str] = &[
 const INFIX_WORDS: &[&str] = &["is", "extends", "renders", "in", "as"];
 
 impl Scanner<'_> {
+    /// Whether code token `c` is `text` and lies before `hi`.
+    pub(super) fn at(&self, c: usize, hi: usize, text: &str) -> bool {
+        c < hi && self.text(c) == text
+    }
+
     /// Whether code token `c` starts on the line the one before it ends on.
     fn same_line(&self, c: usize) -> bool {
         c > 0 && self.tok(c).span.start_line == self.tok(c - 1).span.end_line
@@ -101,19 +106,19 @@ impl Scanner<'_> {
                 if self.text(paren) == "<" {
                     paren = self.angle_close(paren, hi)? + 1;
                 }
-                if paren >= hi || self.text(paren) != "(" {
+                if !self.at(paren, hi, "(") {
                     return None;
                 }
                 let mut end = self.close_of(paren).filter(|&p| p < hi)? + 1;
-                if end < hi && word == "hook" && self.text(end) == ":" {
+                if word == "hook" && self.at(end, hi, ":") {
                     end = self.return_type_end(end, hi, false);
-                } else if end < hi && word == "component" && self.text(end) == "renders" {
+                } else if word == "component" && self.at(end, hi, "renders") {
                     end = self.flow_type_end(end, hi, false);
                 }
-                if declared && !(end < hi && self.text(end) == "{") {
+                if declared && !self.at(end, hi, "{") {
                     return self.signature(name, word, start, end, hi, out);
                 }
-                if end >= hi || self.text(end) != "{" {
+                if !self.at(end, hi, "{") {
                     return None;
                 }
                 let close = self.close_of(end).filter(|&p| p < hi)?;
@@ -174,13 +179,13 @@ impl Scanner<'_> {
             return None;
         }
         let mut c = name_end;
-        if c < hi && self.text(c) == "<" {
+        if self.at(c, hi, "<") {
             c = self.angle_close(c, hi)? + 1;
         }
-        if opaque && c < hi && self.text(c) == ":" {
+        if opaque && self.at(c, hi, ":") {
             c = self.flow_type_end(c + 1, hi, false);
         }
-        if c < hi && self.text(c) == "=" && !self.is_arrow(c, hi) {
+        if self.at(c, hi, "=") && !self.is_arrow(c, hi) {
             let end = self.flow_type_end(c + 1, hi, false);
             if end == c + 1 {
                 return None;
@@ -189,11 +194,7 @@ impl Scanner<'_> {
         } else if !opaque {
             return None;
         }
-        let last = if c < hi && self.text(c) == ";" {
-            c
-        } else {
-            c - 1
-        };
+        let last = if self.at(c, hi, ";") { c } else { c - 1 };
         let lang = if opaque { "opaque_type" } else { "type" };
         self.push_type(out, (name, name_end), lang, (start, last));
         Some(last + 1)
@@ -209,11 +210,7 @@ impl Scanner<'_> {
         hi: usize,
         out: &mut Vec<SymbolDecl>,
     ) -> Option<usize> {
-        let last = if end < hi && self.text(end) == ";" {
-            end
-        } else {
-            end - 1
-        };
+        let last = if self.at(end, hi, ";") { end } else { end - 1 };
         self.push(out, name, SymbolKind::Function, lang, (start, last));
         Some(last + 1)
     }
@@ -239,12 +236,12 @@ impl Scanner<'_> {
         if self.text(paren) == "<" {
             paren = self.angle_close(paren, hi)? + 1;
         }
-        if paren >= hi || self.text(paren) != "(" {
+        if !self.at(paren, hi, "(") {
             return None;
         }
         let params = self.close_of(paren).filter(|&p| p < hi)?;
         let mut end = params + 1;
-        if end < hi && self.text(end) == ":" {
+        if self.at(end, hi, ":") {
             end = self.return_type_end(end, hi, false);
             if end == params + 2 {
                 return None;
@@ -255,18 +252,14 @@ impl Scanner<'_> {
         } else {
             lang
         };
-        if end < hi && self.text(end) == "{" {
+        if self.at(end, hi, "{") {
             let close = self.close_of(end).filter(|&p| p < hi)?;
             self.push(out, name, SymbolKind::Method, lang, (start, close));
             self.scan(end + 1, close, out);
             return Some(close + 1);
         }
         if declared && end > params + 1 {
-            let last = if end < hi && self.text(end) == ";" {
-                end
-            } else {
-                end - 1
-            };
+            let last = if self.at(end, hi, ";") { end } else { end - 1 };
             self.push(out, name, SymbolKind::Method, lang, (start, last));
             return Some(last + 1);
         }
@@ -275,10 +268,10 @@ impl Scanner<'_> {
 
     /// Past a `%checks` or `%checks(...)` predicate at `c`, if one is there.
     pub(super) fn checks_end(&self, c: usize, hi: usize) -> usize {
-        if c + 1 >= hi || self.text(c) != "%" || self.text(c + 1) != "checks" {
+        if !self.at(c, hi, "%") || !self.at(c + 1, hi, "checks") {
             return c;
         }
-        if c + 2 < hi && self.text(c + 2) == "(" {
+        if self.at(c + 2, hi, "(") {
             if let Some(p) = self.close_of(c + 2).filter(|&p| p < hi) {
                 return p + 1;
             }

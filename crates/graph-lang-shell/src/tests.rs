@@ -401,6 +401,9 @@ fn line_continuations_join_lines() {
     assert_eq!(names, ["A", "B", "C"]);
     assert_eq!(find(&s, "B").3, "B=\\\"x");
     assert!(syms("env \\\n  export X=1\n").is_empty());
+    assert!(syms("env \\\r\n  export X=1\r\n").is_empty());
+    // An escaped space does not start a word, so no comment either.
+    assert_eq!(functions("a b\\ #'x\nf() { :; }' ; g() { :; }\n"), ["g"]);
     assert_eq!(functions("function \\\n  f { :; }\n"), ["f"]);
     assert_eq!(functions("f() \\\n{ :; }\n"), ["f"]);
     // The line after a comment, an empty line, a doubled backslash or an
@@ -554,6 +557,55 @@ proptest! {
     }
 }
 
+/// A quote that opens nothing does not hide the escape after it.
+#[test]
+fn escapes_are_found_after_look_alike_quotes() {
+    let after = "\ne \\\"\nf() { :; }\necho 'z'\n";
+    for before in [
+        "a=${x:-'}",
+        "a=${x:-\"}",
+        "a=${x#\\}'}",
+        "a=$$'x\\'",
+        "a=$#'x\\'",
+        "a=$'x\\'y'",
+        "a=$((1))\ncat <<E\nit's\nE",
+        "a=$((1 << 2)) <<-E\n\tit's\n\tE",
+        "cat <<\\E\nit's\nE",
+        "cat << 'E' <<F\nit's\nE\nit's\nF",
+        "cat <<E\r\nit's\r\nE",
+        "a # it's",
+        "(# it's\n)",
+        "a \\# 'it\\'",
+        "a 'x' \"it's\"",
+        "a \"$(b \"it's\")\"",
+        "a \"$(b '\"')\"",
+        "a \"$(b ')' '\"')\"",
+        "a \"$(b `\"`)\"",
+        "a \"$(b `)` \"it's\")\"",
+        "a \"$( (b) \"it's\")\"",
+        "a \"$(b \\) \"it's\")\"",
+        "a \"$(b \\\" it)'s\"",
+        "a \"\\$(b\" \"it's\"",
+        "a \"\\\"it's\"",
+        "a \"$b it's\"",
+        "a \"$(b) it's\"",
+        "a \"$(b \"c $(d \"it's\")\")\"",
+        "a `it's`",
+        "a \\'",
+        "a \\`",
+    ] {
+        assert_eq!(functions(&format!("{before}{after}")), ["f"], "{before}");
+    }
+}
+
+/// A backslash within a line, in front of a character that needs no escape,
+/// is not a line continuation: it stays part of the word.
+#[test]
+fn a_backslash_within_a_line_joins_nothing() {
+    assert!(functions("\\\u{e9}() { :; }\n").is_empty());
+    assert_eq!(functions("a \\\u{e9}\nb() { :; }\n"), ["b"]);
+}
+
 /// `{)` in a `case` is a pattern, not the start of a group.
 #[test]
 fn a_brace_pattern_does_not_open_a_group() {
@@ -614,4 +666,13 @@ fn nested_value_lists() {
     assert_eq!(names("export A=$(export B=1; c) D=2\n"), ["A", "B", "D"]);
     assert_eq!(names("export A={export B=1\n"), ["A", "B"]);
     assert_eq!(names("export export=1 readonly\n"), ["export", "readonly"]);
+    // Only a declaration word where a command starts ends the value.
+    for (src, want) in [
+        ("export A=x-export B=2\n", ["export A=x-export", "B=2"]),
+        ("export A={x-y B=2\n", ["export A={x-y", "B=2"]),
+        ("export A={export B=2\n", ["export A={", "export B=2"]),
+    ] {
+        let got: Vec<_> = syms(src).into_iter().map(|s| s.3).collect();
+        assert_eq!(got, want, "{src}");
+    }
 }
