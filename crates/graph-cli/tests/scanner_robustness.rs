@@ -658,6 +658,46 @@ fn line_soup_never_panics_and_tokens_are_exact() {
         "\u{2207}f!",
         "\u{2028}",
         "\u{85}",
+        // Erlang, Clojure and OCaml (#461).
+        "-define(A(X), case X of).\n",
+        "-record(r, {a = 1 :: b(), c}).\n",
+        "-spec f(a) -> b.\n",
+        "f('a b', $\") ->",
+        "-ifdef(T).\n",
+        "?M(x)",
+        "<<\"a\", 1:8>>",
+        "~b\"x\"",
+        "\"\"\"\n",
+        "$\\",
+        "(ns a.b\n",
+        "(defn f [x]",
+        "(defmethod m :k [",
+        "^{:a 1}",
+        "#?(:clj ",
+        "#_ ",
+        "\\( ",
+        "#\"[\"",
+        "(s/def ::a",
+        "{:a {:b [1]}}",
+        "module M = struct\n",
+        "module type S = sig\n",
+        "let rec f x = ",
+        "let ( + ) a b =",
+        "type t = A of { b : int } |",
+        "| B of 'a",
+        "class c = object (s)\n",
+        "method m = ",
+        "external e : a -> b",
+        "let%test _ = ",
+        "{id|\"|}",
+        "|id}",
+        "(* \"*)\" ",
+        "*)",
+        "x'",
+        "'\"'",
+        "[@@a]",
+        "[%%b ",
+        "struct let a = 1 end",
     ];
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = || {
@@ -784,6 +824,42 @@ fn index_generated(files: &[String], ext: &str, lang: &str) -> usize {
     symbols
 }
 
+/// The deepest nests the Erlang, Clojure, EDN and OCaml extractors can emit,
+/// through the real store (#461): its work for a symbol grows with the depth
+/// of the symbol, so without a cap on the depth 40k nested OCaml modules took
+/// 10 s in release (and blocked the other writers of a server), minutes in
+/// debug. What follows a nest is still found.
+#[test]
+fn deep_nests_are_linear_through_the_store() {
+    let n = 40_000;
+    let nest = |open: &str, middle: &str, close: &str, after: &str| {
+        format!("{}{middle}{}{after}", open.repeat(n), close.repeat(n))
+    };
+    let z = "\nlet z = 1\n";
+    #[rustfmt::skip]
+    let files = [
+        ("ocaml", "ml", nest("module M = struct ", "let a = 1 ", "end ", z)),
+        ("ocaml", "ml", nest("module F (X : S) = struct ", "type t = A ", "end ", z)),
+        ("ocaml", "ml", nest("module M = struct include struct ", "", "end end ", z)),
+        ("ocaml", "ml", nest("module M = G(struct ", "", "end) ", z)),
+        ("ocaml", "mli", nest("module type M = sig ", "val a : t ", "end ", "\nval z : t\n")),
+        ("ocaml", "ml", nest("class c = object method m = object ", "", "end end ", z)),
+        ("clojure", "clj", nest("(do (defrecord R [a] P (m [x] 1)) ", "", ")", "\n(def z 1)\n")),
+        ("clojure", "clj", nest("(deftype T [a] P (m [x] ", "1", "))", "\n(def z 1)\n")),
+        ("edn", "edn", nest("{:a ", "1", "}", "")),
+        ("erlang", "erl", nest("-record(r, {a = fun() -> begin ", "a", " end end}).\n", "z() -> ok.\n")),
+        ("erlang", "erl", format!("-module(m).\n{}", nest("-record(r, {a, b}).\n", "", "", "z() -> ok.\n"))),
+    ];
+    for (lang, ext, src) in files {
+        let shape = src[..src.len().min(40)].to_string();
+        let start = std::time::Instant::now();
+        let symbols = index_generated(&[src], ext, lang);
+        let took = start.elapsed();
+        assert!(symbols > 0, "{lang} {shape:?}");
+        assert!(took < Duration::from_secs(20), "{lang} {shape:?}: {took:?}");
+    }
+}
+
 /// Every Razor file the extractor reads passes the store's span validation
 /// (#449): a directive that ended inside a token cost the file all its
 /// symbols. Generated files, mostly directive lines; fixed seed.
@@ -846,5 +922,48 @@ fn generated_zig_nim_and_julia_files_pass_the_span_validation() {
         let files = generated(0x456, 6000, 30, pieces, after);
         let symbols = index_generated(&files, ext, lang);
         assert!(symbols > files.len(), "{lang}: {symbols}");
+    }
+}
+
+/// The same for Erlang, Clojure, EDN and OCaml (#461).
+#[test]
+fn generated_erlang_clojure_and_ocaml_files_pass_the_span_validation() {
+    #[rustfmt::skip]
+    let erlang = [
+        "-module(m).\n", "-behaviour(b).\n", "-export([f/1]).\n", "-define(A, ", "-define(B(X), case X of", "-record(r, {", "a = 1 :: b()", "'q r' = #r{a = 2}", "-type t() :: ",
+        "-opaque o(A) :: ", "-callback c(x) -> y", "-spec f(a) -> b.\n", "-spec f(a, b) -> c;", "-doc \"d\".\n", "-ifdef(X).\n", "-else.\n", "-endif.\n", "f(X) ->", "f(X, Y) when X > 1.5 ->", "\nf() -> ok",
+        "'g h'(", "'g'(X) ->", "?M(x)", "?MODULE", ";\n", ";\n", ".\n", ".\n", ".\n", ".", "..", "...", ",", ", ", "(", ")", "[", "]", "{", "}", "<<", ">>", "||", "fun ", "fun f/1", "case X of ", " end", "a@b",
+        "$\"", "$'", "$\\\\", "$\\s", "$ ", "\"a\\\"%\"", "\"\"\"\n \"x\n \"\"\"", "~b\"x\"", "~S(\\)", "'it\\'s'", "% 'c\n", "%% \"d\n", "16#ff", "1.0e-3", "1.", " ", "\n", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
+    ];
+    #[rustfmt::skip]
+    let clojure = [
+        "(ns a.b)", "\n(def x ", "\n(def ^:private y ", "\n(defn f [a] ", "\n(defn- g ([] ", "\n(defmacro m ", "\n(defmulti u ", "\n(defmethod u :k [", "\n(defmethod u [:a #{b}] ",
+        "\n(defprotocol P ", "\n(defrecord R [a ^:b c] ", "\n(deftype T ", "\n(extend-type T ", "\n(extend-protocol P nil ", "(area [this] ", "\n(s/def ::x ", "\n(defstate st ", "\n(rum/defc w < [", "\n(deftest t ",
+        "\n(do ", "\n(let [a 1] ", "\n(when-not b ", "\n(comment ", "#?(:clj ", "#?@(:cljs [", "#_", "#_ #_ ", "^", "^{:a 1} ", "^String ", "'", "`", "~", "~@", "@", "#", "#'", "#(", "#{", "#:a{", "#inst ",
+        "(", "(", ")", ")", ")", "[", "]", "{", "}", ":k ", "::a/b ", "a/b ", "/ ", "+ ", "x' ", "->x ", "1/2 ", "2r01 ", "\\a ", "\\( ", "\\\" ", "\\newline ", "\"a\\\"(\" ", "#\"[\\\"(]\" ", "; c \"\n", "#! d\n", ",", " ", "\n", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
+    ];
+    #[rustfmt::skip]
+    let edn = [
+        ":a ", ":b/c ", "{", "{", "{:x ", "}", "}", "[", "]", "#{", "(", ")", "sym ", "\"s\\\"\" ", "1 ", "nil ", "#inst \"2020\" ", "#_ ", "#_{:y 1} ", "#a/b {", "\\c ", "; d }\n", ",", "\n", "^:m ", "\u{e9} ", "\u{a0}", "\u{feff}", "\r\n",
+    ];
+    #[rustfmt::skip]
+    let ocaml = [
+        "\nlet x = ", "\nlet f a = ", "\nlet rec g = function ", "\nlet a, (b, _) = ", "\nlet ( + ) a = ", "\nlet () = ", "let y = 1 in ", "\nand z = ", "\nlet%test \"t\" = ", "\nlet[@a] w = ",
+        "\ntype t = ", "\ntype 'a u = { ", "\ntype v += ", "A of int", "| B of { a : int }", "| C", "mutable a : < m : int; ..>; ", "\nmodule M = ", "\nmodule F (X : S) = ", "\nmodule type S = ", "\nmodule _ : ", "struct ", "sig ", " end", " end", " end\n",
+        "\nexception E of ", "\nexternal e : a -> b = \"c\"", "\nval v : a -> b", "\ninclude ", "\nopen M", "\nclass c = ", "\nclass type d = ", "object (self) ", "method m = ", "method virtual n : ", "val mutable i = ", "inherit j ",
+        "begin ", "match x with ", "fun x -> ", "(module ", "with type t = u ", ";;", ";", "; ", "(", ")", "[", "]", "{", "}", "[|", "|]", "[@@a]", "[@b ", "[%%c ", "[%d]", "%lwt ", "=", ":", ".", "..", "|", ">", "`T ", "'a ", "'a'", "'\"'", "'\\''", "x' ",
+        "\"a\\\"(*\"", "{|\"|}", "{i|(*|i}", "(* \" *) \" *)", "(* '\"' (* *) *)", "1.", "1.e-3", "#if A\n", "#endif\n", "true ", "1 ", " ", "\n", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
+    ];
+    for (ext, lang, pieces, after) in [
+        ("erl", "erlang", &erlang[..], ".\nz() -> ok.\n"),
+        ("clj", "clojure", &clojure[..], "\n(def z 1)\n"),
+        ("edn", "edn", &edn[..], "\n"),
+        ("ml", "ocaml", &ocaml[..], "\nlet z = 1\n"),
+    ] {
+        let files = generated(0x461, 6000, 30, pieces, after);
+        let symbols = index_generated(&files, ext, lang);
+        // Few generated EDN files have a root map that closes.
+        let least = if lang == "edn" { 100 } else { files.len() };
+        assert!(symbols > least, "{lang}: {symbols}");
     }
 }

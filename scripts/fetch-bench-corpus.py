@@ -117,6 +117,8 @@ EXT_LANG = {
     ".ps1": "PowerShell", ".psm1": "PowerShell", ".psd1": "PowerShell",
     ".vb": "Visual Basic", ".m": "Objective-C", ".mm": "Objective-C",
     ".zig": "Zig", ".zon": "ZON", ".nim": "Nim", ".nims": "Nim", ".nimble": "Nim", ".jl": "Julia",
+    ".erl": "Erlang", ".hrl": "Erlang", ".escript": "Erlang", ".clj": "Clojure", ".cljs": "Clojure", ".cljc": "Clojure",
+    ".edn": "EDN", ".ml": "OCaml", ".mli": "OCaml",
 }
 
 def entry(t):

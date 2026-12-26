@@ -70,6 +70,11 @@ fn bumped_extractor_versions_are_pinned() {
         ("zon", "zon-scan-1+tok"),
         ("nim", "nim-scan-1+tok"),
         ("julia", "julia-scan-1+tok"),
+        // #461: Erlang, Clojure (and EDN) and OCaml symbols.
+        ("erlang", "erlang-scan-1+tok"),
+        ("clojure", "clojure-scan-1+tok"),
+        ("edn", "edn-scan-1+tok"),
+        ("ocaml", "ocaml-scan-1+tok"),
         // `+deep1` (#245): Rust nested too deep for `syn` is tokens only.
         ("rust", "rust-syn-2+kw1+deep1+em1+sb1+tok"),
     ] {

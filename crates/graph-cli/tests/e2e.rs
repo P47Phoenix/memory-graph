@@ -5783,3 +5783,248 @@ fn zig_nim_and_julia_symbols() {
         }
     }
 }
+
+/// Issue #461: Erlang, Clojure, EDN and OCaml symbols, found by `symbols`,
+/// `--grain` and `describe`. `.erl`, `.hrl` and `.escript` files are language
+/// `erlang`, `.clj`, `.cljs` and `.cljc` files `clojure`, `.ml` and `.mli`
+/// files `ocaml`; `.edn` files keep `edn`.
+#[test]
+fn erlang_clojure_and_ocaml_symbols() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("repo");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for (from, to) in [
+        (
+            "graph-lang-erlang/tests/fixtures/shapes.erl",
+            "src/shapes.erl",
+        ),
+        (
+            "graph-lang-clojure/tests/fixtures/shapes.clj",
+            "src/shapes_clj.clj",
+        ),
+        ("graph-lang-ocaml/tests/fixtures/shapes.ml", "src/shapes.ml"),
+    ] {
+        std::fs::copy(crates.join(from), root.join(to)).unwrap();
+    }
+    let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+    write("w.hrl", "-record(w_rec, {w_field = 1 :: integer()}).\n");
+    write(
+        "w.escript",
+        "#!/usr/bin/env escript\n%%! -smp\nmain(_) -> w_main().\nw_main() -> ok.\n",
+    );
+    write("w.cljs", "(ns w.cljs)\n(defn w-cljs [] 1)\n");
+    write("w.cljc", "(ns w.cljc)\n#?(:clj (defn w-cljc [] 1))\n");
+    write(
+        "deps.edn",
+        "{:paths [\"src\"]\n :aliases {:w-dev {:extra-paths [\"dev\"] :deep {:gone {:x 1}}}}\n :deps {org.w/lib {:mvn/version \"1\"}}}\n",
+    );
+    write("w.mli", "type w_t\nval w_make : int -> w_t\n");
+    // An unterminated string: tokens only.
+    write("src/broken.erl", "broken_erl() -> ok.\ns() -> \"open.\n");
+    write("src/broken.clj", "(defn broken-clj [])\n(def s \"open)\n");
+    write("src/broken.edn", "{:broken-edn \"open}\n");
+    write("src/broken.ml", "let broken_ml = 1\nlet s = \"open\n");
+    let db = d.path().join("g").to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--db",
+        &db,
+        "index",
+        "--org",
+        "o",
+        "--repo",
+        "r",
+        root.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}{err}");
+    // (name, kind, lang_kind, language, owner)
+    let rows = |args: &[&str]| -> Vec<[String; 5]> {
+        let mut a = vec!["--db", &db, "symbols", "--json", "--no-token-fallback"];
+        a.extend_from_slice(args);
+        let (ok, out, err) = run(&a);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                [
+                    s("name"),
+                    s("kind"),
+                    s("lang_kind"),
+                    s("language"),
+                    s("owner"),
+                ]
+            })
+            .collect()
+    };
+    let has = |name: &str, kind: &str, lk: &str, lang: &str, owner: &str| {
+        let hits = rows(&[name, "--language", lang]);
+        assert!(
+            hits.iter()
+                .any(|r| r[0] == name && r[1] == kind && r[2] == lk && r[4] == owner),
+            "{name}/{kind}/{lk}/{lang}/{owner} not in {hits:?}"
+        );
+    };
+    for (name, kind, lk) in [
+        ("shapes", "type", "module"),
+        ("area", "method", "function"),
+        ("odd name", "method", "function"),
+        ("draw", "method", "callback"),
+        ("shape", "type", "record"),
+        ("name", "variable", "field"),
+        ("pair", "type", "type"),
+        ("handle", "type", "opaque"),
+        ("MAX_SIDES", "constant", "define"),
+        ("SQUARE", "function", "define"),
+        ("gen_server", "other", "behaviour"),
+        ("w_rec", "type", "record"),
+        ("w_field", "variable", "field"),
+        ("w_main", "function", "function"),
+    ] {
+        has(name, kind, lk, "erlang", "");
+    }
+    for (name, kind, lk) in [
+        ("demo.shapes", "module", "ns"),
+        ("max-sides", "variable", "def"),
+        ("registry", "variable", "defonce"),
+        ("valid?", "function", "defn-"),
+        ("with-shape", "function", "defmacro"),
+        ("render", "function", "defmulti"),
+        ("render :circle", "method", "defmethod"),
+        ("area-test", "function", "deftest"),
+        ("Shape", "type", "defprotocol"),
+        ("Named", "type", "definterface"),
+        ("Circle", "type", "defrecord"),
+        ("Box", "type", "deftype"),
+        ("Shape", "type", "extend-protocol"),
+        ("describe!", "method", "method"),
+        ("radius", "variable", "field"),
+        ("sides", "other", "spec"),
+        ("app", "other", "definition"),
+        ("w-cljs", "function", "defn"),
+        ("w-cljc", "function", "defn"),
+    ] {
+        has(name, kind, lk, "clojure", "");
+    }
+    for name in ["paths", "aliases", "w-dev", "extra-paths"] {
+        has(name, "variable", "key", "edn", "");
+    }
+    assert!(rows(&["gone", "--language", "edn"]).is_empty());
+    for (name, kind, lk) in [
+        ("Circle", "module", "module"),
+        ("Make", "module", "functor"),
+        ("SHAPE", "module", "module_type"),
+        ("even", "function", "let"),
+        ("max_sides", "variable", "let"),
+        ("+.", "function", "let"),
+        ("prints it", "function", "test"),
+        ("color", "type", "type"),
+        ("open_", "type", "type_extension"),
+        ("Green", "constant", "constructor"),
+        ("depth", "variable", "field"),
+        ("Bad_shape", "type", "exception"),
+        ("length", "function", "external"),
+        ("sides", "variable", "val"),
+        ("counter", "type", "class"),
+        ("readable", "type", "class_type"),
+        ("incr", "method", "method"),
+        ("w_t", "type", "type"),
+        ("w_make", "function", "val"),
+    ] {
+        has(name, kind, lk, "ocaml", "");
+    }
+    let grain = |token: &str, grain: &str, lang: &str| -> Vec<(String, String)> {
+        let (ok, out, err) = run(&[
+            "--db",
+            &db,
+            "search",
+            token,
+            "--grain",
+            grain,
+            "--language",
+            lang,
+            "--json",
+        ]);
+        assert!(ok, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+                (s("symbol"), s("lang_kind"))
+            })
+            .collect()
+    };
+    // A name in a routine, with its class and the routine itself.
+    for (token, lang, class, class_kind, method) in [
+        ("SQUARE", "erlang", "shapes", "module", "area"),
+        ("alength", "clojure", "Shape", "extend-protocol", "area"),
+        ("step", "ocaml", "counter", "class", "incr"),
+    ] {
+        let r = grain(token, "class", lang);
+        assert!(
+            r.iter().any(|x| x.0.ends_with(class) && x.1 == class_kind),
+            "{token}: {r:?}"
+        );
+        let r = grain(token, "method", lang);
+        assert!(r.iter().any(|x| x.0.ends_with(method)), "{token}: {r:?}");
+    }
+    // The broken files have tokens but no symbols.
+    for (name, file) in [
+        ("broken_erl", "src/broken.erl"),
+        ("broken-clj", "src/broken.clj"),
+        ("broken-edn", "src/broken.edn"),
+        ("broken_ml", "src/broken.ml"),
+    ] {
+        assert!(rows(&["*", "--file", file]).is_empty(), "{file}");
+        let (ok, out, _) = run(&["--db", &db, "search", name, "--json"]);
+        assert!(ok && out.contains(file), "{name}: {out}");
+    }
+    // Bare names: a word in a quoted atom, a macro, a keyword, after `^`, a
+    // type variable, a variant tag, a name with primes.
+    for (name, lang) in [
+        ("kind", "erlang"),
+        ("MAX_SIDES", "erlang"),
+        ("private", "clojure"),
+        ("String", "clojure"),
+        ("mvn", "edn"),
+        ("Zero", "ocaml"),
+        ("name'", "ocaml"),
+    ] {
+        let (ok, out, _) = run(&["--db", &db, "search", name, "--language", lang, "--json"]);
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert!(
+            ok && !v["results"].as_array().unwrap().is_empty(),
+            "{name}: {out}"
+        );
+    }
+    let (ok, out, _) = run(&["--db", &db, "describe", "--json"]);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let langs = &v["repos"][0]["languages"];
+    for (lang, files) in [("erlang", 4), ("clojure", 4), ("edn", 2), ("ocaml", 3)] {
+        assert_eq!(langs[lang]["files"], files, "{lang}: {langs}");
+    }
+    for old in ["erl", "hrl", "escript", "clj", "cljs", "cljc", "ml", "mli"] {
+        assert!(langs.get(old).is_none(), "{old}: {langs}");
+    }
+    // `describe` lists a closed set of symbol kinds for these languages.
+    for (lang, set) in [
+        ("erlang", graph_lang_erlang::LANG_KINDS),
+        ("clojure", graph_lang_clojure::LANG_KINDS),
+        ("edn", graph_lang_clojure::EDN_LANG_KINDS),
+        ("ocaml", graph_lang_ocaml::LANG_KINDS),
+    ] {
+        let kinds = langs[lang]["symbol_kinds"].as_object().unwrap();
+        assert!(!kinds.is_empty());
+        for k in kinds.keys() {
+            let lk = k.split_once('/').map_or(k.as_str(), |(_, l)| l);
+            assert!(set.contains(&lk), "{lang}: {k}");
+        }
+    }
+}
