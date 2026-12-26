@@ -225,6 +225,9 @@ fn flow_and_shell_escape_runs_are_linear() {
                 "static ",
                 "component A(",
                 "opaque type a: ",
+                "hook useA(): a |\n",
+                "component A() renders a.\n",
+                "const a = b => c +\n",
             ][..],
         ),
         (
@@ -237,12 +240,20 @@ fn flow_and_shell_escape_runs_are_linear() {
                 "export A={export B=$(",
                 "a \\\n",
                 "\"$(\\\"",
+                "\nf() {)",
+                "<<'a' ",
             ][..],
         ),
     ] {
         let ex = extractors.iter().find(|e| e.language() == lang).unwrap();
         for shape in shapes {
-            let took = time_extract(ex.as_ref(), shape.repeat(n));
+            // `@flow`: Flow is read only in files that show it.
+            let sign = if lang == "javascript" {
+                "// @flow\n"
+            } else {
+                ""
+            };
+            let took = time_extract(ex.as_ref(), format!("{sign}{}(", shape.repeat(n)));
             assert!(took < Duration::from_secs(5), "{lang} {shape:?}: {took:?}");
         }
     }
@@ -921,7 +932,7 @@ const NESTS: &[Nests] = &[
     // Nested deeper than `syn` is let: tokens only (see the test below).
     nests("rust", "rs", &[("mod a { ", "} "), ("fn f() { ", "} ")], ""),
     nests("csharp", "cs", &[("namespace A { ", "} "), ("class A { ", "} "), ("class A { void M() { ", "} } "), ("enum E { A = ", "} ")], "class z {}"),
-    nests("javascript", "js", &[("function a() { ", "} "), ("const f = function g() { ", "}; "), ("const f = () => { ", "}; "), ("class A { m() { ", "} } "), ("component A(a: T) { ", "} "), ("declare module 'm' { ", "} ")], "function z() {}"),
+    nests("javascript", "js", &[("function a() { ", "} "), ("const f = function g() { ", "}; "), ("const f = () => { ", "}; "), ("class A { m() { ", "} } "), ("export component A(a: T) { ", "} "), ("declare module 'm' { ", "} ")], "function z() {}"),
     nests("typescript", "ts", &[("namespace A { ", "} "), ("declare module \"m\" { ", "} "), ("function a() { ", "} "), ("class A { m() { ", "} } "), ("interface A { a: { ", "} } "), ("type A = { a: ", "}; "), ("enum A { B = ", "} "), ("const f = () => { ", "}; ")], "\nfunction z() {}"),
     nests("aspx", "aspx", &[("<div id=\"a\">", "</div>"), ("<asp:Panel runat=\"server\" id=\"a\">", "</asp:Panel>"), ("<form>", "</form>")], "<p id=\"z\"></p>"),
     Nests { before: "<script language=\"C#\" runat=\"server\">", ..nests("aspx", "aspx", &[("class A { ", "} "), ("namespace A { ", "} ")], "</script><p id=\"z\"></p>") },
@@ -1320,7 +1331,13 @@ fn generated_flow_and_shell_files_pass_the_span_validation() {
         ("js", "javascript", &flow[..], "\nfunction z() {}\n"),
         ("sh", "shell", &shell[..], "\nz() { :; }\n"),
     ] {
-        let files = generated(0x470, 6000, 30, pieces, after);
+        let mut files = generated(0x470, 6000, 30, pieces, after);
+        if lang == "javascript" {
+            // Flow is read only in files that show it.
+            for f in files.iter_mut().step_by(2) {
+                f.insert_str(0, "// @flow\n");
+            }
+        }
         let symbols = index_generated(&files, ext, lang);
         // An unclosed quote hides the rest of many shell files.
         assert!(symbols > files.len() / 2, "{lang}: {symbols}");

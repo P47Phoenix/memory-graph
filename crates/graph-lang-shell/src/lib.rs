@@ -288,7 +288,9 @@ impl Scanner<'_> {
         if name == "function" && !keyword {
             return;
         }
-        if k >= self.code.len() || !(self.is_punct(k, "{") || self.is_punct(k, "(")) {
+        // `{)` opens nothing (see `close_of`).
+        let group = self.is_punct(k, "{") && !self.is_punct(k + 1, ")");
+        if !(group || self.is_punct(k, "(")) {
             return;
         }
         let Some(close) = self.close_of(k) else {

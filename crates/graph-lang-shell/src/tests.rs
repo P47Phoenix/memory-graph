@@ -611,6 +611,9 @@ fn a_backslash_within_a_line_joins_nothing() {
 fn a_brace_pattern_does_not_open_a_group() {
     let src = "a() {\n  case $x in\n    {) : ;;\n    \\}) : ;;\n  esac\n}\nb() { :; }\n";
     assert_eq!(functions(src), ["a", "b"]);
+    // Nor is it a function's body: `f` must not end at the `}` of `g`.
+    assert_eq!(functions("f() {)\ng() { y; }\n"), ["g"]);
+    assert!(functions("function f {)\n}\n").is_empty());
 }
 
 /// What [`paren_table`] replaced (#471): the scan for one `(`, which made
@@ -674,5 +677,24 @@ fn nested_value_lists() {
     ] {
         let got: Vec<_> = syms(src).into_iter().map(|s| s.3).collect();
         assert_eq!(got, want, "{src}");
+    }
+}
+
+/// Look-aheads that fail, or that end late, are not repeated (#470 review).
+#[test]
+fn look_aheads_are_linear() {
+    for unit in [
+        "\nf() {)",
+        "\nfunction f {)",
+        "<<'a' ",
+        "<<\"a\" ",
+        "<<'a ",
+        "\\<<'a' ",
+    ] {
+        let src = unit.repeat(400_000 / unit.len());
+        let t = std::time::Instant::now();
+        ShellExtractor.extract(&src);
+        let took = t.elapsed();
+        assert!(took.as_secs() < 5, "{unit:?}: {took:?}");
     }
 }

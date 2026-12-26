@@ -229,9 +229,10 @@ impl Walk<'_> {
         let at = self.b.len() - word.len();
         let q = word.chars().next()?;
         if q == '\'' || q == '"' {
-            let line = &word[1..self.line_end(at) - at];
-            let delim = &line[..line.find(q)?];
-            if delim.is_empty() {
+            // Only as far as the quote: a line can hold many markers.
+            let len = word[1..].find([q, '\n'])?;
+            let delim = &word[1..1 + len];
+            if delim.is_empty() || !word[1 + len..].starts_with(q) {
                 return None;
             }
             self.heredocs.push((delim, strip));

@@ -8,9 +8,12 @@
 //! | `const/let/var name = function ...` | Function | `fn_expr` |
 //! | `const/let/var name = (...) => ...` / `x => ...` | Function | `arrow_fn` |
 //!
-//! Flow syntax is read too, wherever plain JavaScript could not have it
-//! (#470): type annotations, type parameters, `%checks` and heritage type
-//! arguments are skipped, and these declarations are symbols (see `flow.rs`):
+//! Flow syntax is read too, in files that show they use it (#470): with an
+//! `@flow` or `@noflow` comment before the code, or with an `import type`,
+//! `export type` or `declare ...` statement at the top level. Any other file
+//! is scanned as plain JavaScript. In Flow files type annotations, type
+//! parameters, `%checks` and heritage type arguments are skipped, and these
+//! declarations are symbols (see `flow.rs`):
 //!
 //! | Flow | `SymbolKind` | `lang_kind` |
 //! |---|---|---|
@@ -45,7 +48,7 @@ use graph_core::scan::{
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod flow;
 
@@ -346,9 +349,9 @@ pub fn type_end(tokens: &[TokenDecl], code: &[usize], c: usize, hi: usize) -> us
         code,
         ts: true,
         depth: Cell::new(0),
+        flow: false,
         closes: None,
-        angles: NestedEnds::new(),
-        body_braces: RefCell::default(),
+        memos: Memos::default(),
     }
     .type_end(c, hi)
 }
@@ -372,9 +375,9 @@ impl<'a> TypeEnds<'a> {
                 code,
                 ts: true,
                 depth: Cell::new(0),
+                flow: false,
                 closes: Some(closes),
-                angles: NestedEnds::new(),
-                body_braces: RefCell::default(),
+                memos: Memos::default(),
             },
         }
     }
@@ -393,15 +396,16 @@ fn scan_tokens(tokens: &[TokenDecl], ts: bool) -> Vec<SymbolDecl> {
         .map(|(i, _)| i)
         .collect();
     let closes = code_close_table(tokens, &code);
-    let s = Scanner {
+    let mut s = Scanner {
         tokens,
         code: &code,
         ts,
+        flow: false,
         depth: Cell::new(0),
         closes: Some(&closes),
-        angles: NestedEnds::new(),
-        body_braces: RefCell::default(),
+        memos: Memos::default(),
     };
+    s.flow = !ts && s.shows_flow();
     let mut out = Vec::new();
     s.scan(0, code.len(), &mut out);
     out
@@ -448,14 +452,28 @@ struct Scanner<'a> {
     code: &'a [usize],
     /// TypeScript mode.
     ts: bool,
+    /// JavaScript mode, in a file that shows it uses Flow.
+    flow: bool,
     /// Nesting of `scan` calls, capped at [`MAX_DEPTH`].
     depth: Cell<usize>,
     /// [`code_close_table`], when built (else each lookup scans forward).
     closes: Option<&'a [Option<usize>]>,
+    memos: Memos,
+}
+
+/// What earlier forward scans found, per position and range end `hi`. A scan
+/// can fail, or find an end its caller has no use for, and the next one may
+/// start a line further on: each stops where an earlier one has passed.
+#[derive(Default)]
+struct Memos {
     /// `(open, hi)` -> [`Scanner::angle_close`], filled as scans go.
     angles: NestedEnds,
     /// `(c, hi)` -> [`Scanner::body_brace`] from `c`.
     body_braces: RefCell<HashMap<(usize, usize), Option<usize>>>,
+    /// `(c, hi)` from which [`Scanner::expression_end`] finds no end.
+    endless: RefCell<HashSet<(usize, usize)>>,
+    /// `(c, hi, operand expected, arrow)` -> `Scanner::flow_type_end`.
+    flow_types: RefCell<HashMap<(usize, usize, bool, bool), usize>>,
 }
 
 /// Deepest nesting of declarations scanned (classes in functions in
@@ -471,6 +489,11 @@ impl Scanner<'_> {
 
     fn text(&self, c: usize) -> &str {
         &self.tok(c).text
+    }
+
+    /// Whether type annotations are read, TypeScript's or Flow's.
+    fn typed(&self) -> bool {
+        self.ts || self.flow
     }
 
     fn is_ident(&self, c: usize) -> bool {
@@ -545,7 +568,7 @@ impl Scanner<'_> {
                 "function" => self.function(c, lo, hi, out),
                 "class" => self.class(c, lo, hi, out),
                 "const" | "let" | "var" => self.binding(c, lo, hi, out),
-                _ if !self.ts => self.flow_declaration(c, lo, hi, out),
+                _ if self.flow => self.flow_declaration(c, lo, hi, out),
                 _ => None,
             };
             c = next.unwrap_or(c + 1);
@@ -570,7 +593,7 @@ impl Scanner<'_> {
         }
         let name = c;
         let mut paren = c + 1;
-        if self.text(paren) == "<" {
+        if self.typed() && self.text(paren) == "<" {
             paren = self.angle_close(paren, hi)? + 1;
         }
         if paren >= hi || self.text(paren) != "(" {
@@ -578,7 +601,7 @@ impl Scanner<'_> {
         }
         let params_close = self.close_of(paren).filter(|&p| p < hi)?;
         let mut open = params_close + 1;
-        if self.at(open, hi, ":") {
+        if self.typed() && self.at(open, hi, ":") {
             open = self.return_type_end(open, hi, false);
         }
         let start = self.start_of(kw, lo);
@@ -609,6 +632,7 @@ impl Scanner<'_> {
                 break None;
             }
             if let Some(&r) = self
+                .memos
                 .body_braces
                 .borrow()
                 .get(&(c, hi))
@@ -625,11 +649,11 @@ impl Scanner<'_> {
                     None => break None,
                 },
                 // `extends Component<{a: T}> {`.
-                "<" if !self.ts => c = self.angle_close(c, hi).unwrap_or(c) + 1,
+                "<" if self.flow => c = self.angle_close(c, hi).unwrap_or(c) + 1,
                 _ => c += 1,
             }
         };
-        let mut memo = self.body_braces.borrow_mut();
+        let mut memo = self.memos.body_braces.borrow_mut();
         for v in visited {
             memo.insert((v, hi), r);
         }
@@ -701,7 +725,7 @@ impl Scanner<'_> {
                     }
                 }
             }
-            if n < hi && self.is_ident(n) {
+            if self.flow && n < hi && self.is_ident(n) && self.member_start(c, lo, declared) {
                 if let Some(next) = self.flow_method((start, n), lang, hi, declared, out) {
                     c = next;
                     continue;
@@ -730,7 +754,7 @@ impl Scanner<'_> {
         if self.ts && self.text(eq) == "!" {
             eq += 1;
         }
-        if self.at(eq, hi, ":") {
+        if self.typed() && self.at(eq, hi, ":") {
             eq = self.annotation_end(eq + 1, hi, false);
         }
         if eq + 1 >= hi || self.text(eq) != "=" || self.is_arrow(eq, hi) {
@@ -752,7 +776,7 @@ impl Scanner<'_> {
             if p < hi && self.is_ident(p) {
                 p += 1;
             }
-            if self.at(p, hi, "<") {
+            if self.typed() && self.at(p, hi, "<") {
                 p = self.angle_close(p, hi)? + 1;
             }
             if p >= hi || self.text(p) != "(" {
@@ -760,7 +784,7 @@ impl Scanner<'_> {
             }
             let params = self.close_of(p).filter(|&x| x + 1 < hi)?;
             let mut open = params + 1;
-            if self.text(open) == ":" {
+            if self.typed() && self.text(open) == ":" {
                 open = self.return_type_end(open, hi, false);
             }
             if open >= hi || self.text(open) != "{" {
@@ -773,7 +797,7 @@ impl Scanner<'_> {
             return Some(v);
         }
         // Arrow: `(...) =>` or `x =>`.
-        if self.text(v) == "<" {
+        if self.typed() && self.text(v) == "<" {
             v = self.angle_close(v, hi)? + 1;
             if v >= hi {
                 return None;
@@ -786,7 +810,7 @@ impl Scanner<'_> {
         } else {
             return None;
         };
-        if self.at(arrow, hi, ":") && self.text(v) == "(" {
+        if self.typed() && self.at(arrow, hi, ":") && self.text(v) == "(" {
             arrow = self.return_type_end(arrow, hi, true);
         }
         if !self.is_arrow(arrow, hi) {
@@ -818,7 +842,7 @@ impl Scanner<'_> {
     /// Memoized ([`NestedEnds`]), so looking up every `<` of a long
     /// unclosed run (`type a = <` x 100k) stays linear.
     fn angle_close(&self, open: usize, hi: usize) -> Option<usize> {
-        self.angles.find(open, hi, |c| match self.text(c) {
+        self.memos.angles.find(open, hi, |c| match self.text(c) {
             "<" => Step::Open,
             ">" if !(c > 0 && self.is_arrow(c - 1, hi)) => Step::Close,
             "(" | "[" | "{" => Step::Skip(self.close_of(c).filter(|&p| p < hi)),
@@ -1161,12 +1185,19 @@ impl Scanner<'_> {
     /// the end of the line the expression ends on.
     fn expression_end(&self, mut c: usize, hi: usize) -> Option<usize> {
         let mut last = c;
+        let mut visited = Vec::new();
         while c < hi {
+            // Where a scan went on and then failed, any other does.
+            let failed = |c| memo_on() && self.memos.endless.borrow().contains(&(c, hi));
             match self.text(c) {
                 ";" => return Some(c),
                 "," | ")" | "]" | "}" => return Some(last),
                 "(" | "[" | "{" => {
-                    let close = self.close_of(c).filter(|&x| x < hi)?;
+                    let Some(close) = self.close_of(c).filter(|&x| x < hi) else {
+                        let mut endless = self.memos.endless.borrow_mut();
+                        endless.extend(visited.into_iter().map(|c| (c, hi)));
+                        return None;
+                    };
                     last = close;
                     c = close + 1;
                     continue;
@@ -1186,6 +1217,12 @@ impl Scanner<'_> {
                     return Some(last);
                 }
             }
+            if failed(c) {
+                let mut endless = self.memos.endless.borrow_mut();
+                endless.extend(visited.into_iter().map(|c| (c, hi)));
+                return None;
+            }
+            visited.push(c);
             last = c;
             c += 1;
         }

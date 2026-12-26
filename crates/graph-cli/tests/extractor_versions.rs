@@ -90,7 +90,9 @@ fn bumped_extractor_versions_are_pinned() {
 }
 
 /// `EXT_LANG` in `scripts/fetch-bench-corpus.py` counts the benchmark
-/// corpus by language: it lists what the extractors claim, once each.
+/// corpus by language: it lists what the extractors claim, once each. A build
+/// without some `lang-*` features claims less, so only a full one can tell
+/// that the table lists too much.
 #[test]
 fn bench_corpus_table_lists_the_claimed_extensions() {
     let script = concat!(
@@ -113,5 +115,15 @@ fn bench_corpus_table_lists_the_claimed_extensions() {
         .collect();
     listed.sort_unstable();
     claimed.sort_unstable();
-    assert_eq!(listed, claimed);
+    let all = include_str!("../src/lib.rs")
+        .matches("v.push(Box::new(")
+        .count();
+    assert!(all >= extractors.len());
+    if extractors.len() == all {
+        assert_eq!(listed, claimed);
+    }
+    for ext in &claimed {
+        let n = listed.iter().filter(|l| l == &ext).count();
+        assert_eq!(n, 1, "{ext}");
+    }
 }

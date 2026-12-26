@@ -373,16 +373,26 @@ fn symbols_nest_to_a_limit() {
     }
 }
 
+/// The symbols of `src` in a file marked as Flow.
+fn flow_syms(src: &str) -> Vec<Sym> {
+    syms(&format!("// @flow\n{src}"))
+}
+
 /// `(name, lang_kind)` of every symbol.
 fn kinds(src: &str) -> Vec<(String, String)> {
-    syms(src).into_iter().map(|s| (s.0, s.2)).collect()
+    flow_syms(src).into_iter().map(|s| (s.0, s.2)).collect()
+}
+
+/// The names of `syms`.
+fn kinds_of(syms: &[Sym]) -> Vec<String> {
+    syms.iter().map(|s| s.0.clone()).collect()
 }
 
 /// Asserts that `decl` is one symbol `name` of `lang_kind` spanning all of
 /// it, and that the code around it is still found.
 fn assert_flow(decl: &str, name: &str, lang_kind: &str) {
     let src = format!("function before() {{}}\n{decl}\nfunction after() {{}}\n");
-    let s = syms(&src);
+    let s = flow_syms(&src);
     assert_eq!(s.first().map(|x| x.0.as_str()), Some("before"), "{src}");
     assert_eq!(s.last().map(|x| x.0.as_str()), Some("after"), "{src}");
     assert!(s.iter().any(|x| x.0 == name), "{src}");
@@ -521,7 +531,7 @@ class B {}";
             ("B", "class"),
         ]
     );
-    let m = syms(src);
+    let m = flow_syms(src);
     assert!(find(&m, "A").3.ends_with("| null {}\n}"));
     assert_eq!(find(&m, "last").3, "last(): {a: T} | null {}");
 }
@@ -626,14 +636,14 @@ declare module.exports: T;";
             ("C", "class"),
         ]
     );
-    let m = syms(src);
+    let m = flow_syms(src);
     assert_eq!(m[1].3, "static m<T>(a: T): U;");
     assert_eq!(m[2].3, "constructor(a: T): void");
     assert_eq!(m[3].3, "get g(): T");
     assert_eq!(m[5].1, SymbolKind::Module);
     assert!(m[5].3.starts_with("declare module 'm' {") && m[5].3.ends_with("};\n}"));
     // A function type ends where the next statement starts.
-    let s = syms("type A = B\ntype C = | D\nopaque type E: F\nfunction f(): A\n{}\n");
+    let s = flow_syms("type A = B\ntype C = | D\nopaque type E: F\nfunction f(): A\n{}\n");
     let text: Vec<_> = s.iter().map(|x| x.3.as_str()).collect();
     assert_eq!(
         text,
@@ -645,7 +655,7 @@ declare module.exports: T;";
         ]
     );
     // Imports, exports and casts declare nothing.
-    assert!(syms(
+    assert!(flow_syms(
         "import type A from 'a';\nimport type { B, C as D } from 'b';\nimport typeof E from 'e';\n\
          import {type F, typeof G} from 'f';\nexport type { H } from 'h';\nexport type * from 'i';\n\
          const x = (y: any);\nconst z = ((y: any): T);\nconst w: { type: A, m(): B } = v;\nlet u: A;\n"
@@ -710,14 +720,26 @@ fn plain_javascript_is_not_flow() {
         "type A => b;",
         "type 'A' = B;",
         "interface 'A' { }",
+        "interface in foo\n{ }",
+        "interface instanceof foo\n{ }",
+        "interface to the { name }",
+        "hook in (a) { b }",
+        "component instanceof (a) { b }",
+        "hook the (a) { b }",
+        "component of (a) { b }",
+        "type$A = B;",
+        "$type A = B;",
+        "interface$A$ { }",
     ] {
-        assert!(syms(src).is_empty(), "{src}: {:?}", syms(src));
-        // What follows is found (an open bracket or type may take it).
-        let more = format!("{src};\nfunction after() {{}}\n");
-        assert!(syms(&more).iter().any(|s| s.0 == "after"), "{more}");
+        for syms in [syms, flow_syms] {
+            assert!(syms(src).is_empty(), "{src}: {:?}", syms(src));
+            // What follows is found (an open bracket or type may take it).
+            let more = format!("{src};\nfunction after() {{}}\n");
+            assert!(syms(&more).iter().any(|s| s.0 == "after"), "{more}");
+        }
     }
     // The line before keeps its extent, and `declare` alone is no prefix.
-    let s = syms("declare\nfunction f() {}\nconst g = a => b\ntype\nh = 1\n");
+    let s = flow_syms("declare\nfunction f() {}\nconst g = a => b\ntype\nh = 1\n");
     assert_eq!(s[0].3, "function f() {}");
     assert_eq!(s[1].3, "const g = a => b");
     // Class fields: a ternary is no return type.
@@ -726,6 +748,163 @@ fn plain_javascript_is_not_flow() {
     );
     let names: Vec<_> = s.iter().map(|x| x.0.as_str()).collect();
     assert_eq!(names, ["A", "f", "i", "j", "k", "declare"]);
+}
+
+/// Flow is read only where the file shows it (#470): everything else is
+/// plain JavaScript, with its JSX text.
+#[test]
+fn flow_needs_a_sign_of_it() {
+    let decl = "function f(a: T): U {}\ntype A = B;\n";
+    for sign in [
+        "// @flow\n",
+        "/**\n * Copyright\n *\n * @flow strict-local\n */\n'use strict';\n",
+        "/* @noflow */",
+        "#!/usr/bin/env node\n// c\n/* @flow */\n",
+        "\u{feff}// @flow\n",
+        "a();\nimport type B from 'b';\n",
+        "import type {B} from 'b';\n",
+        "import type * as B from 'b';\n",
+        "import type from from 'b';\n",
+        "import type B, {C as D, $E} from 'b';\n",
+        "import typeof B from 'b';\n",
+        "export type C = D;\n",
+        "export type {C} from 'd';\n",
+        "export type * from 'd';\n",
+        "export opaque type C = D;\n",
+        "export interface C {}\n",
+        "function g() {}\ndeclare class C {}\n",
+        "a(); declare var b: C;\n",
+        "a < b; c() < d; e[0] < f;\ndeclare var b: C;\n",
+        "declare export default T;\n",
+        "export declare class C {}\n",
+        "declare module 'm' {}\n",
+        "declare module.exports: T;\n",
+    ] {
+        let names: Vec<_> = kinds_of(&syms(&format!("{sign}{decl}")));
+        assert!(
+            names.contains(&"f".into()) && names.contains(&"A".into()),
+            "{sign}"
+        );
+    }
+    for no_sign in [
+        "",
+        "// a@flowers.example @flow_x @flows\n",
+        "'use strict'; // @flow\n",
+        "const a = '@flow';\n",
+        "import type from 'b';\n",
+        "import type, {b} from 'b';\n",
+        "import {type} from 'b';\n",
+        "import types from 'b';\n",
+        "export {type};\n",
+        "export const type = 1;\n",
+        "declare\nclass C {}\n",
+        "declare = b;\n",
+        "declare.class.b;\n",
+        "a.declare; f(declare, module);\n",
+        "var declare, module = 1;\n",
+        "const a = <p>\n  export type T of\n  import type {b} from\n  declare class C\n</p>;\n",
+        "const a = <p>\n  declare class C {b}\n  type A = b\n</p>;\n",
+        "a ? <>\n  export type C = {b}\n</> : b;\n",
+        "import type B of 'b';\n",
+        "import type * 1 from 'b';\n",
+        "export type\nB = 1;\n",
+        "g(<p>\n  export type T of\n  declare class of\n</p>);\n",
+        "function g() { return <p>\n  declare function of\n  import type {b}\n</p>; }\n",
+    ] {
+        let s = syms(&format!("{no_sign}\n{decl}"));
+        assert!(!s.iter().any(|s| s.0 == "A" || s.0 == "f"), "{no_sign}");
+    }
+}
+
+/// The review's cases: JSX text and class fields read as before Flow.
+#[test]
+fn plain_classes_and_jsx_text_read_as_before() {
+    let jsx = [
+        "<p>\n  interface to the {name} server\n</p>",
+        "<p>\n  type a = b\n</p>",
+        "<p>\n  hook useX (a) {b}\n</p>",
+        "<p>\n  the component Of (a) {b}\n</p>",
+        "<p>function f (a): {b} {c}</p>",
+        "<p>we declare class A {b}</p>",
+    ];
+    let found: Vec<Vec<String>> = jsx
+        .iter()
+        .map(|j| kinds_of(&syms(&format!("const x = {j};\n"))))
+        .collect();
+    let none = Vec::<String>::new();
+    assert_eq!(found[..5], vec![none; 5][..]);
+    assert_eq!(
+        syms("const x = <p>we declare class A {b}</p>;")[0].3,
+        "class A {b}"
+    );
+    // The same in a Flow file.
+    for (src, want) in [
+        (
+            "class A { x = i < n\n foo() {}\n y = c ? j > (k) : z\n bar() {} }",
+            &["A", "foo", "bar"][..],
+        ),
+        (
+            "class A { x = a ? f(b) : typeof as\n static { g() } }",
+            &["A"],
+        ),
+        (
+            "class A { x = a ? f(b) : typeof is\n static { g() } }",
+            &["A"],
+        ),
+        (
+            "class A { x = a ? f(b) : typeof renders\n static { g() } }",
+            &["A"],
+        ),
+        (
+            "class A { x = a ? b\n : f(b) : { c }\n g() {} }",
+            &["A", "g"],
+        ),
+        ("class A { x = a ?\n f(b) : c\n g() {} }", &["A", "g"]),
+        ("class A { x = a +\n f(b) \n g() {} }", &["A", "g"]),
+        ("class A { x = a < b\n g() {}\n y = c > (d) }", &["A", "g"]),
+    ] {
+        assert_eq!(kinds_of(&syms(src)), want, "{src}");
+        assert_eq!(kinds_of(&flow_syms(src)), want, "{src}");
+    }
+    // Members with types, whatever the field before them ends in.
+    for field in [
+        "x: T", "x: T<U>", "x = 1", "x = f()", "x = []", "x: *", "x;", "m() {}", "x: T,",
+        "@@i(): T",
+    ] {
+        let src = format!("declare class A {{ {field}\n g(a: T): U\n static h<T>(): U }}");
+        let names = kinds_of(&flow_syms(&src));
+        assert!(
+            names.ends_with(&["g".into(), "h".into()]),
+            "{src}: {names:?}"
+        );
+    }
+}
+
+/// A look-ahead that comes to nothing is not repeated from the next line.
+#[test]
+fn failed_scans_are_linear() {
+    for (unit, end) in [
+        ("hook useA(): a |\n", ""),
+        ("hook useA(): a.\n", ""),
+        ("component A() renders a |\n", ""),
+        ("component A() renders a.\n", ""),
+        ("opaque a |\nhook useA(): b &\n", ""),
+        ("const a = b => c +\n", "("),
+        ("const a = b => c +\n(d) +\n", "("),
+        ("interface$type$", ""),
+        ("class A extends B<\n", ""),
+        ("class A { m(): a |\n", ""),
+    ] {
+        let time = |n: usize| {
+            let src = format!("// @flow\n{}{end}", unit.repeat(n / unit.len()));
+            let t = std::time::Instant::now();
+            JavaScriptExtractor.extract(&src);
+            t.elapsed().as_secs_f64()
+        };
+        // Quadratic took 6 s and more for these in a release build.
+        let took = time(400_000);
+        assert!(took < 5.0, "{unit:?}: {took} s");
+    }
 }
 
 /// Where a type stops when nothing separates it from what follows.
@@ -766,9 +945,16 @@ fn a_flow_type_ends_before_the_next_statement() {
         ("React$Node", "\n$C()"),
         ("B => C", "\nc()"),
         ("<T>(a: T) => B", "\nc()"),
+        ("new () => B", "\nc()"),
+        ("new <T>(a: T) => B", "\nc()"),
+        ("import('b').C", "\nc()"),
+        ("typeof import('b')", "\nc()"),
+        ("new", "\nc()"),
+        ("typeof is", "\nc()"),
+        ("typeof as | B", "\nc()"),
     ] {
         let src = format!("type A = {ty}{next}");
-        let s = syms(&src);
+        let s = flow_syms(&src);
         let want = match ty {
             "keyof" => "type A = keyof is c;".to_string(),
             _ => format!("type A = {ty}"),
@@ -799,22 +985,23 @@ fn a_flow_type_ends_before_the_next_statement() {
     ] {
         let decl = format!("declare function f(a: T): {end}");
         assert!(
-            syms(&format!("{decl}\n(b);"))[0].3.starts_with(&decl),
+            flow_syms(&format!("{decl}\n(b);"))[0].3.starts_with(&decl),
             "{decl}"
         );
-        assert_eq!(syms(&format!("{decl};"))[0].3, format!("{decl};"));
+        assert_eq!(flow_syms(&format!("{decl};"))[0].3, format!("{decl};"));
     }
-    assert!(syms("function f(a): boolean % checked {}").is_empty());
+    assert!(flow_syms("function f(a): boolean % checked {}").is_empty());
     // Signatures of a declared class end the same way, and the next is found.
-    let s = syms("declare class A {\n  a(): T\n  b<U>(c: U): V;\n  d(): (e: T) => U,\n  f(): T }");
+    let s =
+        flow_syms("declare class A {\n  a(): T\n  b<U>(c: U): V;\n  d(): (e: T) => U,\n  f(): T }");
     let text: Vec<_> = s[1..].iter().map(|x| x.3.as_str()).collect();
     assert_eq!(
         text,
         ["a(): T", "b<U>(c: U): V;", "d(): (e: T) => U", "f(): T"]
     );
     // Without a return type there is no signature, and no name in `a ? b(c) : d`.
-    assert!(syms("declare class A { a(); b(): ; c() }")[1..].is_empty());
-    assert!(syms("class A { x = a ? b(c) : d\n e(): T }")[1..].is_empty());
+    assert!(flow_syms("declare class A { a(); b(): ; c() }")[1..].is_empty());
+    assert!(flow_syms("class A { x = a ? b(c) : d\n e(): T }")[1..].is_empty());
 }
 
 /// A file may end, or a group close, after any token of a declaration.
@@ -829,15 +1016,15 @@ fn flow_declarations_may_break_off_anywhere() {
         "class A<T> extends B<T> { static async m<T>(a: T): U { } +a: T = b; get c(): T { } }",
         "type A = typeof a.b & (component(a: T) renders* B) | (hook (a: T) => implies a is T);",
     ] {
-        let all = syms(src);
+        let all = flow_syms(src);
         assert!(!all.is_empty());
         for (cut, _) in src.char_indices() {
             for (open, close) in [("", ""), ("a = [", "]"), ("a = () => {", "}"), ("class Z {", "}")] {
-                syms(&format!("{open}{}{close}", &src[..cut]));
+                flow_syms(&format!("{open}{}{close}", &src[..cut]));
             }
         }
         // Each declaration keeps its extent in a block.
-        let inner = syms(&format!("function z() {{ {src} }}"));
+        let inner = flow_syms(&format!("function z() {{ {src} }}"));
         assert_eq!(inner[1..], all[..], "{src}");
     }
 }
@@ -898,9 +1085,10 @@ proptest! {
     /// same symbols with the memos off.
     #[test]
     fn flow_soup_keeps_spans_valid(
-        parts in proptest::collection::vec(proptest::sample::select(FLOW_PIECES), 0..40)
+        parts in proptest::collection::vec(proptest::sample::select(FLOW_PIECES), 0..40),
+        flow in any::<bool>(),
     ) {
-        let src = parts.concat();
+        let src = format!("{}{}", if flow { "// @flow\n" } else { "" }, parts.concat());
         let ex = JavaScriptExtractor.extract(&src);
         for s in &ex.symbols {
             prop_assert!(s.span.start < s.span.end && s.span.end as usize <= src.len(), "{:?}", src);

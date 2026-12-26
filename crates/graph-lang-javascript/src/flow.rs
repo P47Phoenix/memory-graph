@@ -1,11 +1,15 @@
 //! Flow, the type syntax of `.js` files (#470): JavaScript mode only.
 //!
-//! Everything here is tried where plain JavaScript has a syntax error (a `:`
-//! after a parameter list, two names in a row on one line, ...), so files
-//! without Flow scan as before and no `@flow` marker is needed. The words
-//! `type`, `opaque`, `interface`, `component`, `hook` and `declare` stay
-//! plain identifiers everywhere else.
-use super::Scanner;
+//! Only files that show they use Flow are read this way ([`Scanner::shows_flow`]),
+//! and even there only where plain JavaScript has a syntax error (a `:` after
+//! a parameter list, two names in a row on one line, ...): the words `type`,
+//! `opaque`, `interface`, `component`, `hook` and `declare` stay plain
+//! identifiers everywhere else.
+//!
+//! Known limit: JSX text is not told from code, so a line of text in a Flow
+//! file that spells a declaration (`<p>\n  type a = b\n</p>`) gives a symbol,
+//! as `function f() {}` there does in any file.
+use super::{memo_on, Scanner, KEYWORDS};
 use graph_core::scan::span_between;
 use graph_core::{SymbolDecl, SymbolKind, TokenClass};
 
@@ -22,6 +26,160 @@ impl Scanner<'_> {
         c < hi && self.text(c) == text
     }
 
+    /// Whether the file shows it uses Flow: an `@flow` or `@noflow` comment
+    /// before the code, or a statement outside all brackets that only Flow
+    /// has, `import type`, `export type` (or `opaque`, `interface`, ...) or
+    /// `declare`. Annotations alone do not count: JSX text can look like one.
+    pub(super) fn shows_flow(&self) -> bool {
+        // The code starts after a `#!` line.
+        let first = self.code.iter().find(|&&i| {
+            let t = &self.tokens[i];
+            !(self.tokens[0].text.starts_with('#')
+                && t.span.start_line == self.tokens[0].span.start_line)
+        });
+        let pragma = |text: &str| {
+            text.split('@').skip(1).any(|w| {
+                let w = w.strip_prefix("no").unwrap_or(w);
+                w.strip_prefix("flow")
+                    .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+            })
+        };
+        if self.tokens[..first.map_or(self.tokens.len(), |&i| i)]
+            .iter()
+            .any(|t| t.class == TokenClass::Comment && pragma(&t.text))
+        {
+            return true;
+        }
+        let hi = self.code.len();
+        let mut c = 0;
+        while c < hi {
+            if self.statement_start(c, 0) && self.flow_statement(c, hi) {
+                return true;
+            }
+            c = match self.text(c) {
+                "(" | "[" | "{" => self.close_of(c).unwrap_or(c) + 1,
+                // An element outside all brackets: from here on a line may be
+                // its text, so what follows is no sign.
+                "<" if c > 0
+                    && c + 1 < hi
+                    && self.glued(c + 1)
+                    && !matches!(self.text(c - 1), ")" | "]")
+                    && (!self.is_ident(c - 1) || KEYWORDS.contains(&self.text(c - 1)))
+                    && (self.is_ident(c + 1) || self.text(c + 1) == ">") =>
+                {
+                    return false;
+                }
+                _ => c + 1,
+            };
+        }
+        false
+    }
+
+    /// Whether the statement at `c` is one only Flow has. Enough of it is
+    /// asked for that a line of prose (JSX text) is not taken for one.
+    fn flow_statement(&self, c: usize, hi: usize) -> bool {
+        // The word at `k`, on the line of the one before it.
+        let word = |k: usize| {
+            if k < hi && self.is_ident(k) && self.same_line(k) {
+                self.text(k)
+            } else {
+                ""
+            }
+        };
+        // Whether the declaration word before `k` has a name, and `then`
+        // (a `<` apart from the name would be a JSX tag).
+        let named = |k: usize, then: &[&str]| {
+            let end = self.name_end(k, hi);
+            end > k
+                && end < hi
+                && self.same_line(k)
+                && then.contains(&self.text(end))
+                && (self.text(end) != "<" || self.glued(end))
+        };
+        let declares = |k: usize| match word(k) {
+            "type" => named(k + 1, &["=", "<"]),
+            "opaque" => word(k + 1) == "type" && named(k + 2, &["=", "<", ":", ";"]),
+            "interface" => named(k + 1, &["{", "<", "extends"]),
+            "component" | "hook" => named(k + 1, &["(", "<"]),
+            _ => false,
+        };
+        match self.text(c) {
+            "import" if matches!(word(c + 1), "type" | "typeof") => {
+                // `import type, {a} from` and `import type from` import a value.
+                if self.at(c + 2, hi, ",") || word(c + 2) == "from" && !self.at(c + 3, hi, "from") {
+                    return false;
+                }
+                // Names and one `{...}`, then `from 'm'`.
+                let mut k = c + 2;
+                while k + 1 < hi && k < c + 16 {
+                    if self.text(k) == "from" && self.tok(k + 1).class == TokenClass::Literal {
+                        return true;
+                    }
+                    k = match self.text(k) {
+                        "{" => match self.close_of(k) {
+                            Some(p) => p + 1,
+                            None => return false,
+                        },
+                        "," | "*" | "$" => k + 1,
+                        _ if self.is_ident(k) => k + 1,
+                        _ => return false,
+                    };
+                }
+                false
+            }
+            "export" => {
+                declares(c + 1)
+                    || word(c + 1) == "declare" && self.flow_statement(c + 1, hi)
+                    || word(c + 1) == "type" && (self.at(c + 2, hi, "{") || self.at(c + 2, hi, "*"))
+            }
+            "declare" => match word(c + 1) {
+                "class" => named(c + 2, &["{", "<", "extends", "mixins", "implements"]),
+                "function" => named(c + 2, &["(", "<"]),
+                "var" | "let" | "const" => named(c + 2, &[":", ";"]),
+                "enum" => named(c + 2, &["{"]),
+                "module" => {
+                    c + 3 < hi
+                        && (self.text(c + 3) == "{"
+                            || self.text(c + 2) == "." && self.text(c + 3) == "exports")
+                }
+                "export" => matches!(
+                    word(c + 2),
+                    "default"
+                        | "class"
+                        | "function"
+                        | "var"
+                        | "let"
+                        | "const"
+                        | "type"
+                        | "opaque"
+                        | "interface"
+                        | "component"
+                        | "hook"
+                ),
+                _ => declares(c + 1),
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether a class member can start at `c`: first in its body `lo..`,
+    /// after `;` or `}` (in a `declare class` also `,` and the `@@` of
+    /// `@@iterator`), or on a new line after the end of an expression or type.
+    pub(super) fn member_start(&self, c: usize, lo: usize, declared: bool) -> bool {
+        if c == lo {
+            return true;
+        }
+        let prev = self.text(c - 1);
+        matches!(prev, ";" | "}")
+            || declared && matches!(prev, "," | "@")
+            || !self.same_line(c)
+                && (matches!(prev, ")" | "]" | ">" | "*")
+                    || matches!(
+                        self.tok(c - 1).class,
+                        TokenClass::Identifier | TokenClass::Literal
+                    ))
+    }
+
     /// Whether code token `c` starts on the line the one before it ends on.
     fn same_line(&self, c: usize) -> bool {
         c > 0 && self.tok(c).span.start_line == self.tok(c - 1).span.end_line
@@ -34,12 +192,12 @@ impl Scanner<'_> {
 
     /// Whether `c` is Flow's `declare` in front of the declaration word `next`.
     pub(super) fn flow_declare(&self, c: usize, next: usize) -> bool {
-        !self.ts && self.text(c) == "declare" && self.same_line(next)
+        self.flow && self.text(c) == "declare" && self.same_line(next)
     }
 
     /// Whether Flow's `declare` is among the prefixes `start..kw`.
     pub(super) fn declared(&self, start: usize, kw: usize) -> bool {
-        !self.ts && (start..kw).any(|c| self.text(c) == "declare")
+        self.flow && (start..kw).any(|c| self.text(c) == "declare")
     }
 
     /// Whether a statement can start at `c`: first in its range or on its
@@ -74,6 +232,10 @@ impl Scanner<'_> {
             "type" | "opaque" | "interface" | "component" | "hook" | "module"
         ) || kw + 2 >= hi
             || !self.same_line(kw + 1)
+            // `type$a`, `$type` are names.
+            || self.glued(kw + 1)
+            || self.glued(kw) && self.text(kw - 1) == "$"
+            || KEYWORDS.contains(&self.text(kw + 1))
         {
             return None;
         }
@@ -89,7 +251,7 @@ impl Scanner<'_> {
             }
             "interface" => {
                 let end = self.name_end(kw + 1, hi);
-                if end == kw + 1 {
+                if end == kw + 1 || end >= hi || !matches!(self.text(end), "{" | "<" | "extends") {
                     return None;
                 }
                 let open = self.body_brace(end, hi)?;
@@ -99,7 +261,13 @@ impl Scanner<'_> {
             }
             "component" | "hook" => {
                 let name = kw + 1;
-                if !self.is_ident(name) {
+                // Flow requires these names.
+                let named = if word == "hook" {
+                    self.text(name).starts_with("use")
+                } else {
+                    !self.text(name).starts_with(|c: char| c.is_lowercase())
+                };
+                if !self.is_ident(name) || !named {
                     return None;
                 }
                 let mut paren = name + 1;
@@ -217,8 +385,7 @@ impl Scanner<'_> {
 
     /// A method with type parameters or a return type, `name<T>(...): T {`,
     /// or in a `declare class` its signature; `at` is where the member starts
-    /// and its name. Returns where to go on: past the annotation when it is no
-    /// method after all (`x = a ? f(b) : c`), so no token is read twice.
+    /// and its name. Returns where to go on.
     pub(super) fn flow_method(
         &self,
         at: (usize, usize),
@@ -258,12 +425,12 @@ impl Scanner<'_> {
             self.scan(end + 1, close, out);
             return Some(close + 1);
         }
-        if declared && end > params + 1 {
-            let last = if self.at(end, hi, ";") { end } else { end - 1 };
-            self.push(out, name, SymbolKind::Method, lang, (start, last));
-            return Some(last + 1);
+        if !declared || end == params + 1 {
+            return None;
         }
-        (end > params + 1).then_some(end)
+        let last = if self.at(end, hi, ";") { end } else { end - 1 };
+        self.push(out, name, SymbolKind::Method, lang, (start, last));
+        Some(last + 1)
     }
 
     /// Past a `%checks` or `%checks(...)` predicate at `c`, if one is there.
@@ -282,86 +449,98 @@ impl Scanner<'_> {
     /// Code position just past the Flow type at `c`: the first token that
     /// cannot continue it, or `hi`; `c` when no type starts there. `arrow`:
     /// the return type of an arrow function, whose own `=>` ends it.
-    pub(super) fn flow_type_end(&self, mut c: usize, hi: usize, arrow: bool) -> usize {
-        // Whether an operand is expected.
-        let mut operand = true;
-        while c < hi {
-            if self.is_arrow(c, hi) {
-                // `(A, B) => C`, or `A => C` without parentheses.
-                if operand || arrow {
-                    return c;
-                }
-                c += 2;
-                operand = true;
-                continue;
+    ///
+    /// Where a type goes on depends only on the position and on whether an
+    /// operand is expected, so a long scan is remembered for every step of it.
+    pub(super) fn flow_type_end(&self, start: usize, hi: usize, arrow: bool) -> usize {
+        let mut visited = Vec::new();
+        let (mut c, mut operand) = (start, true);
+        let end = loop {
+            let known = &self.memos.flow_types;
+            if let Some(&end) = known
+                .borrow()
+                .get(&(c, hi, operand, arrow))
+                .filter(|_| memo_on())
+            {
+                break end;
             }
-            let t = self.text(c);
-            match t {
-                "{" | "(" | "[" => {
-                    // `T[]` and `T['key']` go on, on the same line.
-                    if !operand && (t != "[" || !self.same_line(c)) {
-                        return c;
-                    }
-                    let Some(p) = self.close_of(c).filter(|&p| p < hi) else {
-                        return c;
-                    };
-                    c = p + 1;
-                    operand = false;
-                }
-                // `A<T>` ends an operand, `<T>(x: T) => T` starts one.
-                "<" => match self.angle_close(c, hi) {
-                    Some(p) => c = p + 1,
-                    None => return c,
-                },
-                "|" | "&" | "?" | ":" | "." | "-" | "+" => {
-                    c += 1;
-                    operand = true;
-                }
-                // The existential type.
-                "*" if operand => {
-                    c += 1;
-                    operand = false;
-                }
-                "class" | "function" | "enum" => return c,
-                // An inline `interface [extends A] {...}`, whose body is the
-                // operand, or the next declaration.
-                "interface" => {
-                    let inline =
-                        operand && c + 1 < hi && matches!(self.text(c + 1), "{" | "extends");
-                    match self.body_brace(c + 1, hi).filter(|_| inline) {
-                        Some(open) => c = open,
-                        None => return c,
-                    }
-                }
-                _ if self.tok(c).class == TokenClass::Literal => {
-                    if !operand {
-                        return c;
-                    }
-                    c += 1;
-                    operand = false;
-                }
-                _ if t == "$" || self.is_ident(c) => {
-                    if operand && self.is_type_prefix(c, hi) {
-                        // `renders? T`, `renders* T`.
-                        let star = t == "renders" && matches!(self.text(c + 1), "?" | "*");
-                        c += 1 + usize::from(star);
-                    } else if operand && !self.starts_statement(c, hi) {
-                        c = self.name_end(c, hi);
-                        operand = false;
-                    } else if !operand && INFIX_WORDS.contains(&t) && self.same_line(c) {
-                        // `component(...) renders T` too.
-                        let star =
-                            t == "renders" && c + 1 < hi && matches!(self.text(c + 1), "?" | "*");
-                        c += 1 + usize::from(star);
-                        operand = true;
-                    } else {
-                        return c;
-                    }
-                }
-                _ => return c,
+            visited.push((c, hi, operand, arrow));
+            match self.flow_type_step(c, hi, operand, arrow) {
+                Some(next) => (c, operand) = next,
+                None => break c,
             }
+        };
+        // Short types are cheaper to read again.
+        if visited.len() > 32 {
+            let mut known = self.memos.flow_types.borrow_mut();
+            known.extend(visited.into_iter().map(|at| (at, end)));
         }
-        c
+        end
+    }
+
+    /// One step of [`Scanner::flow_type_end`]: the next position and whether
+    /// an operand is expected there, or `None` where the type ends.
+    fn flow_type_step(
+        &self,
+        c: usize,
+        hi: usize,
+        operand: bool,
+        arrow: bool,
+    ) -> Option<(usize, bool)> {
+        if c >= hi {
+            return None;
+        }
+        if self.is_arrow(c, hi) {
+            // `(A, B) => C`, or `A => C` without parentheses.
+            return (!operand && !arrow).then_some((c + 2, true));
+        }
+        let t = self.text(c);
+        match t {
+            "{" | "(" | "[" => {
+                // `T[]` and `T['key']` go on, on the same line.
+                if !operand && (t != "[" || !self.same_line(c)) {
+                    return None;
+                }
+                let p = self.close_of(c).filter(|&p| p < hi)?;
+                Some((p + 1, false))
+            }
+            // `A<T>` ends an operand, `<T>(x: T) => T` starts one.
+            "<" => Some((self.angle_close(c, hi)? + 1, operand)),
+            "|" | "&" | "?" | ":" | "." | "-" | "+" => Some((c + 1, true)),
+            // The existential type.
+            "*" if operand => Some((c + 1, false)),
+            "class" | "function" | "enum" => None,
+            // An inline `interface [extends A] {...}`, whose body is the
+            // operand, or the next declaration.
+            "interface" => {
+                let inline = operand && c + 1 < hi && matches!(self.text(c + 1), "{" | "extends");
+                let open = self.body_brace(c + 1, hi).filter(|_| inline)?;
+                Some((open, operand))
+            }
+            // `import('m').T`, `new (a: T) => U`: TypeScript, but seen in
+            // Flow files too; the group after the word is the operand.
+            "import" if operand && self.at(c + 1, hi, "(") => Some((c + 1, true)),
+            "new" if operand && (self.at(c + 1, hi, "(") || self.at(c + 1, hi, "<")) => {
+                Some((c + 1, true))
+            }
+            _ if self.tok(c).class == TokenClass::Literal => operand.then_some((c + 1, false)),
+            _ if t == "$" || self.is_ident(c) => {
+                // `renders? T`, `renders* T`.
+                let star = t == "renders" && c + 1 < hi && matches!(self.text(c + 1), "?" | "*");
+                let next = c + 1 + usize::from(star);
+                if operand && self.is_type_prefix(c, hi) {
+                    Some((next, true))
+                } else if operand && !self.starts_statement(c, hi) {
+                    Some((self.name_end(c, hi), false))
+                } else if !operand && INFIX_WORDS.contains(&t) && self.same_line(c) {
+                    // `component(...) renders T` too.
+                    Some((next, true))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Whether the word at `c` belongs to the type operand after it, rather
@@ -375,8 +554,10 @@ impl Scanner<'_> {
         if matches!(self.text(c), "component" | "hook") {
             return next == "(";
         }
+        // `typeof is` is about a value, whatever its name.
+        let infix = INFIX_WORDS.contains(&next) && self.text(c) != "typeof";
         PREFIX_WORDS.contains(&self.text(c))
-            && (self.is_ident(c + 1) && !INFIX_WORDS.contains(&next)
+            && (self.is_ident(c + 1) && !infix
                 || self.tok(c + 1).class == TokenClass::Literal
                 || matches!(next, "(" | "[" | "$" | "?" | "*"))
             && self.same_line(c + 1)
