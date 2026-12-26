@@ -91,10 +91,10 @@ pub struct TokenizerOptions {
     /// JavaScript regex literals: a `/` that cannot end an operand (at the
     /// start of input, or after `(` `,` `=` `:` `[` `!` `&` `|` `?` `{` `}`
     /// `;` `+` `-` `*` `%` `~` `^` or `return`/`typeof`/`case`/...; never
-    /// after `<` or `>`, so JSX `</div>` is not a regex)
+    /// after `<` or `>`, so JSX `</div>` is not a regex, but after `=>` and
+    /// after the head of an `if (...)`, `while`, `for` or `with`)
     /// starts one Literal running to the next unescaped `/` outside a `[...]`
-    /// class, plus trailing flag letters. One after `if (...)` divides (it
-    /// starts a regex only in a `${...}`, see `nested_templates`). A regex
+    /// class, plus trailing flag letters. A regex
     /// never spans lines: without a closing `/` on its line the `/` stays an
     /// operator. This keeps quotes and braces inside regexes (`/'/g`, `/[{]/`) from derailing scanners.
     pub regex_literals: bool,
@@ -429,6 +429,8 @@ fn lexer(src: &str, opts: TokenizerOptions) -> Lexer<'_> {
         r_raw_off: false,
         templates_off: false,
         failed_regexes: FailedRegexes::default(),
+        heads: Vec::new(),
+        after_head: false,
     }
 }
 
@@ -518,6 +520,10 @@ struct Lexer<'a> {
     /// Same for an unterminated template literal.
     templates_off: bool,
     failed_regexes: FailedRegexes,
+    /// `regex_literals`: per open `(`, whether it opens the head of a
+    /// statement (see `opens_head`), and whether the last `)` closed one.
+    heads: Vec<bool>,
+    after_head: bool,
 }
 
 /// What regex scans that found no closing `/` passed on the current line, so
@@ -852,9 +858,10 @@ impl Lexer<'_> {
                 (n, TokenClass::Literal)
             } else if c == '"' || c == '`' || (c == '\'' && is_char_literal(rest)) {
                 (quoted_len(rest, c), TokenClass::Literal)
-            } else if let Some(n) = (opts.regex_literals && c == '/' && regex_allowed(&self.out, i))
-                .then(|| self.regex_end(i, limit).map(|end| end - i))
-                .flatten()
+            } else if let Some(n) =
+                (opts.regex_literals && c == '/' && regex_allowed(&self.out, i, self.after_head))
+                    .then(|| self.regex_end(i, limit).map(|end| end - i))
+                    .flatten()
             {
                 (n, TokenClass::Literal)
             } else if OPERATOR_CHARS.contains(c) {
@@ -882,6 +889,13 @@ impl Lexer<'_> {
                     ')' => {
                         self.parens.pop();
                     }
+                    _ => {}
+                }
+            }
+            if opts.regex_literals && len == 1 {
+                match c {
+                    '(' => self.heads.push(opens_head(&self.out)),
+                    ')' => self.after_head = self.heads.pop().unwrap_or(false),
                     _ => {}
                 }
             }
@@ -1101,7 +1115,7 @@ impl Lexer<'_> {
                         })
                         .unwrap_or(rest.len());
                     let name = &rest[..word];
-                    head = !after_dot && matches!(name, "if" | "while" | "for" | "with");
+                    head = !after_dot && is_head_word(name, after_if);
                     let operator = match name {
                         // `for (a of b)`, but not a name: `of / 2`.
                         "of" => !operand,
@@ -1540,20 +1554,40 @@ const OPERAND_WORDS: &[&str] = &[
 const STRING_WORDS: &[&str] = &[
     "as",
     "async",
-    "export",
     "extends",
-    "from",
     "get",
-    "import",
     "is",
     "satisfies",
     "set",
     "static",
 ];
 
+/// Whether the word `name` before a `(` makes it the head of a statement, so
+/// that a `/` after its `)` starts a regex: `if (a) /b/.test(c)`.
+/// `after_head_word`: the word before it is one, as in `for await (...)`.
+fn is_head_word(name: &str, after_head_word: bool) -> bool {
+    matches!(name, "if" | "while" | "for" | "with") || name == "await" && after_head_word
+}
+
+/// Whether a `(` after the tokens `out` opens the head of a statement.
+fn opens_head(out: &[TokenDecl]) -> bool {
+    // The last word, and what is before it.
+    fn word(out: &[TokenDecl]) -> Option<(&str, &[TokenDecl])> {
+        let k = out.iter().rposition(|t| t.class != TokenClass::Comment)?;
+        (out[k].class == TokenClass::Identifier && !is_member(&out[..k]))
+            .then(|| (out[k].text.as_str(), &out[..k]))
+    }
+    word(out).is_some_and(|(name, before)| {
+        let after_head_word =
+            name == "await" && word(before).is_some_and(|(w, _)| is_head_word(w, false));
+        is_head_word(name, after_head_word)
+    })
+}
+
 /// Whether a `/` at `at`, after the tokens `out`, starts a regex rather than
-/// dividing: true when the last of them cannot end an operand.
-fn regex_allowed(mut out: &[TokenDecl], at: usize) -> bool {
+/// dividing: true when the last of them cannot end an operand. `after_head`:
+/// the last `)` among them closes the head of a statement.
+fn regex_allowed(mut out: &[TokenDecl], at: usize, after_head: bool) -> bool {
     let all = out;
     // `a! / 2`: what follows TypeScript's non-null `!` is as before it.
     while let [rest @ .., a, b] = out {
@@ -1581,9 +1615,16 @@ fn regex_allowed(mut out: &[TokenDecl], at: usize) -> bool {
                 && !is_member(&out[..out.len() - 1])
         }
         TokenClass::Literal => false,
-        // Not after `<` or `>`: JSX closing tags (`</div>`) and self-closing
-        // runs (`<br/>`) are not regexes.
-        _ => !matches!(p.text.as_str(), ")" | "]" | "}" | "<" | ">"),
+        // `if (a) /b/.test(c)`.
+        _ if p.text == ")" => after_head,
+        // `a => /b/`.
+        _ if p.text == ">" => {
+            let before = out.len().checked_sub(2).map(|k| &out[k]);
+            before.is_some_and(|b| b.text == "=" && b.span.end == p.span.start)
+        }
+        // Not after `<` or another `>`: JSX closing tags (`</div>`) and
+        // self-closing runs (`<br/>`) are not regexes.
+        _ => !matches!(p.text.as_str(), "]" | "}" | "<"),
     }
 }
 
@@ -2934,6 +2975,8 @@ mod tests {
             // The head of a statement.
             "`${() => { if (a) /`/.test(b) }}`",
             "`${() => { while ((a)) /* c */ /`/.test(b) }}`",
+            "`${async () => { for await (a of b) /`/.test(a) }}`",
+            "`${await (a) / c}/${`c`}`",
             "`${a.if(b) / c}/${`c`}`",
             "`${(a) / c}/${`c`}`",
             "`${a-- / b}/${`c`}`",
@@ -2948,10 +2991,15 @@ mod tests {
             "`${<p>5\" disk</p>}${`c`}`",
             "`${<p>don't, 5\"</p>}${`c`}\n${'`'}`",
             "`${<a>http://b.c</a>}${`c`}`",
+            "`${<a>https://b.c</a>}${`c`}`",
             // Strings glued to a word or an arrow, and with a hole's ends in.
             "`${a.map(k=>'`${'+k+'}`').join()}`",
             "`${()=>{switch(a){case'`':case\"`\":}}}`",
             "`${a as'`'}`",
+            "`${a as B extends'`'?c:d}`",
+            "`${a satisfies'`'}`",
+            "`${(a):a is'`'=>b}`",
+            "`${class{async'`'(){}set'`'(a){}}}`",
             "`${class{static'`'(){}get'`'(){}}}`",
             // Comments after a colon and an operator.
             "`${() => { switch (a) { case 1://x{`\n} }}`",
@@ -2990,6 +3038,21 @@ mod tests {
             "a.default / b / c",
             "a-default/ b / c",
             "this.#in / b / c",
+            // Not the head of a statement.
+            "a.if(b) / b / c",
+            "a?.while (b)/ b / c",
+            "this.#for(b) / b / c",
+            "f(a) / b / c",
+            "(a) / b / c",
+            "if (f(a) / b / c) d",
+            "if (a) (b) / b / c",
+            "await (a) / b / c",
+            "a.for await (a) / b / c",
+            "ifs(a) / b / c",
+            ") / b / c",
+            "if (a) b > / b / c",
+            "a = > / b / c",
+            "<b> / b / c",
         ] {
             assert!(!js_tokens(src).contains(&"/ b /".to_string()), "{src}");
         }
@@ -3010,6 +3073,18 @@ mod tests {
             "if(a)!/ b /",
             "{}!/ b /",
             "a&&!/ b /",
+            "if (a) / b /",
+            "if (a)/ b /",
+            "if(f(a)[0]) / b /",
+            "while (a) / b /",
+            "for (a of (b)) / b /",
+            "with (a) / b /",
+            "for await (a of b) / b /",
+            "for /* c */ await // d\n (a of b) / b /",
+            "...if (a) / b /",
+            "if (a) // c\n / b /",
+            "a => / b /",
+            "a=>/ b /",
         ] {
             assert!(js_tokens(src).contains(&"/ b /".to_string()), "{src}");
         }
@@ -3035,6 +3110,7 @@ mod tests {
             ("`${a + 'b\n} ${`c`}`", &["`${a + 'b\n} ${`", "c", "`}`"]),
             ("`${'a\n}`", &["`${'a\n}`"]),
             ("`${'a\r}`", &["`${'a\r}`"]),
+            ("`${'a\r' + `b`}`", &["`${'a\r' + `", "b", "`}`"]),
             ("`${a` `b${`c`}`", &["`${a`", "`b${`", "c", "`}`"]),
         ] {
             assert_eq!(js_tokens(src), want, "{src}");

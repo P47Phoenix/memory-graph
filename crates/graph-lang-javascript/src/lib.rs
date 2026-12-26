@@ -8,6 +8,12 @@
 //! | `const/let/var name = function ...` | Function | `fn_expr` |
 //! | `const/let/var name = (...) => ...` / `x => ...` | Function | `arrow_fn` |
 //!
+//! Each declarator counts (`var a, b = function () {}`); the span of one after
+//! the first starts at its name. A name is taken whole, also where the
+//! tokenizer splits it at a `$` (`$a`, `a$1`). A class without a name
+//! (`class {}`, `class extends A {}`) is no symbol, like a function without
+//! one; its methods are.
+//!
 //! Flow syntax is read too, in files that show they use it (#470): with an
 //! `@flow` or `@noflow` comment before the code, or with an `import type`,
 //! `export type` or `declare ...` statement at the top level. Any other file
@@ -44,7 +50,7 @@
 //! (`x = () => {}`), class fields (typed or not), object-literal methods,
 //! anonymous `module.exports = function () {}`, `declare var`, Flow enums.
 use graph_core::scan::{
-    close_table, code_close_table, mark_keywords, matching_close, span_between, NestedEnds, Step,
+    close_table, code_close_table, mark_keywords, matching_close, NestedEnds, Step,
 };
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -158,6 +164,9 @@ pub fn mark_js_keywords(tokens: &mut [TokenDecl]) {
         }
     }
     mark_keywords(tokens, KEYWORDS, |t, i| {
+        if in_longer_name(i, t.len(), |i| &t[i]) {
+            return true;
+        }
         let k = pos[i];
         let prev = if k == 0 { "" } else { text(t, &code, k - 1) };
         let (next, next2) = (text(t, &code, k + 1), text(t, &code, k + 2));
@@ -278,7 +287,9 @@ impl Extractor for JavaScriptExtractor {
         // `scan-2`: Flow annotations and declarations (#470).
         // `scan-3`: template literals nest (#472), and a word of the
         // declaration before is no modifier of the next (#476).
-        format!("javascript-scan-3+kw1+deep1+tok{TOKENIZER_VERSION}")
+        // `scan-4`: methods named `get`, declarators after the first, classes
+        // without a name, names with a `$`, regexes after `if (...)` (#473).
+        format!("javascript-scan-4+kw1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -309,7 +320,7 @@ pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
 /// [`symbols`], plus how many [`keep_nested`] dropped as overlaps, so that
 /// tests can see a silent drop.
 fn symbols_and_drops(tokens: &[TokenDecl]) -> (Vec<SymbolDecl>, usize) {
-    let mut out = scan_tokens(tokens, false);
+    let mut out = scan_tokens(tokens, false).0;
     let dropped = keep_nested(&mut out);
     (out, dropped)
 }
@@ -347,7 +358,9 @@ pub fn keep_nested(syms: &mut Vec<SymbolDecl>) -> usize {
 /// are understood. Class fields are Variable (`field`), abstract classes have
 /// `lang_kind` `abstract_class`. TypeScript-only declarations (interfaces,
 /// type aliases, enums, namespaces) are the TypeScript extractor's job.
-pub fn typescript_symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
+///
+/// Also returns the ends of all class bodies, those without a name included.
+pub fn typescript_symbols(tokens: &[TokenDecl]) -> (Vec<SymbolDecl>, HashSet<u32>) {
     scan_tokens(tokens, true)
 }
 
@@ -365,6 +378,7 @@ pub fn type_end(tokens: &[TokenDecl], code: &[usize], c: usize, hi: usize) -> us
         flow: false,
         closes: None,
         memos: Memos::default(),
+        class_ends: RefCell::default(),
     }
     .type_end(c, hi)
 }
@@ -391,6 +405,7 @@ impl<'a> TypeEnds<'a> {
                 flow: false,
                 closes: Some(closes),
                 memos: Memos::default(),
+                class_ends: RefCell::default(),
             },
         }
     }
@@ -401,7 +416,7 @@ impl<'a> TypeEnds<'a> {
     }
 }
 
-fn scan_tokens(tokens: &[TokenDecl], ts: bool) -> Vec<SymbolDecl> {
+fn scan_tokens(tokens: &[TokenDecl], ts: bool) -> (Vec<SymbolDecl>, HashSet<u32>) {
     let code: Vec<usize> = tokens
         .iter()
         .enumerate()
@@ -417,11 +432,12 @@ fn scan_tokens(tokens: &[TokenDecl], ts: bool) -> Vec<SymbolDecl> {
         depth: Cell::new(0),
         closes: Some(&closes),
         memos: Memos::default(),
+        class_ends: RefCell::default(),
     };
     s.flow = !ts && s.shows_flow();
     let mut out = Vec::new();
     s.scan(0, code.len(), &mut out);
-    out
+    (out, s.class_ends.into_inner())
 }
 
 /// Class member modifiers in TypeScript mode (JavaScript's plus TypeScript's).
@@ -470,6 +486,8 @@ struct Scanner<'a> {
     /// [`code_close_table`], when built (else each lookup scans forward).
     closes: Option<&'a [Option<usize>]>,
     memos: Memos,
+    /// Source ends of the class bodies found.
+    class_ends: RefCell<HashSet<u32>>,
 }
 
 /// What earlier forward scans found, per position and range end `hi`. A scan
@@ -532,6 +550,31 @@ impl Scanner<'_> {
         is_member_name(c, |k| self.tok(k))
     }
 
+    /// Whether a name can start at `c`: a word, or the `$` of `$a`.
+    fn is_name(&self, c: usize) -> bool {
+        self.is_ident(c) || self.text(c) == "$"
+    }
+
+    /// See [`name_end`].
+    fn name_end(&self, c: usize, hi: usize) -> usize {
+        name_end(c, hi, |k| self.tok(k))
+    }
+
+    /// The text at `c`, but `$` for a part of a name with one, which is no
+    /// keyword whatever it says.
+    fn word(&self, c: usize) -> &str {
+        if self.in_longer_name(c) {
+            "$"
+        } else {
+            self.text(c)
+        }
+    }
+
+    /// See [`in_longer_name`].
+    fn in_longer_name(&self, c: usize) -> bool {
+        in_longer_name(c, self.code.len(), |k| self.tok(k))
+    }
+
     /// Start of the declaration whose keyword is at `c`: back over its
     /// modifiers, not past `lo`.
     fn start_of(&self, mut c: usize, lo: usize) -> usize {
@@ -551,13 +594,15 @@ impl Scanner<'_> {
             "abstract" => self.ts && self.same_line(c + 1),
             "declare" => self.typed() && self.same_line(c + 1),
             _ => false,
-        }) && !if self.ts {
-            is_operand_word(c, |k| self.tok(k))
-        } else {
-            self.after_dot(c)
-        }
+        }) && !self.in_longer_name(c)
+            && !if self.ts {
+                is_operand_word(c, |k| self.tok(k))
+            } else {
+                self.after_dot(c)
+            }
     }
 
+    /// Pushes a symbol whose name starts at `name`.
     fn push(
         &self,
         out: &mut Vec<SymbolDecl>,
@@ -570,14 +615,9 @@ impl Scanner<'_> {
         let private = name > 0
             && self.text(name - 1) == "#"
             && self.tok(name - 1).span.end == self.tok(name).span.start;
-        let prefix = if private { "#" } else { "" };
-        out.push(SymbolDecl {
-            owner: None,
-            name: format!("{prefix}{}", self.text(name)),
-            kind,
-            lang_kind: Some(lang.into()),
-            span: span_between(&self.tok(span.0).span, &self.tok(span.1).span),
-        });
+        let first = name - usize::from(private);
+        let name = (first, self.name_end(name, self.code.len()));
+        self.push_named(out, name, kind, lang, span);
     }
 
     /// Scan code positions `[lo, hi)` for declarations, at any depth. None
@@ -597,12 +637,18 @@ impl Scanner<'_> {
         // `first`: what lies before it belongs to the last declaration, and is
         // no modifier of the next one.
         let (mut c, mut first) = (lo, lo);
+        // Names after the first in the `const`, `let` and `var` seen so far.
+        let mut declarators = HashSet::new();
         while c < hi {
             let next = match self.text(c) {
-                _ if self.after_dot(c) => None,
+                _ if declarators.contains(&c) => self.declarator(c, c, hi, out),
+                _ if self.after_dot(c) || self.in_longer_name(c) => None,
                 "function" => self.function(c, first, hi, out),
                 "class" => self.class(c, first, hi, out),
-                "const" | "let" | "var" => self.binding(c, first, hi, out),
+                "const" | "let" | "var" => {
+                    self.more_declarators(c, hi, &mut declarators);
+                    self.declarator(c + 1, self.start_of(c, first), hi, out)
+                }
                 _ if self.flow => self.flow_declaration(c, (lo, first), hi, out),
                 _ => None,
             };
@@ -626,12 +672,12 @@ impl Scanner<'_> {
         if c < hi && self.text(c) == "*" {
             c += 1;
         }
-        if c + 1 >= hi || !self.is_ident(c) {
+        if c + 1 >= hi || !self.is_name(c) {
             return None;
         }
         let name = c;
-        let mut paren = c + 1;
-        if self.typed() && self.text(paren) == "<" {
+        let mut paren = self.name_end(name, hi);
+        if self.typed() && self.at(paren, hi, "<") {
             paren = self.angle_close(paren, hi)? + 1;
         }
         if paren >= hi || self.text(paren) != "(" {
@@ -644,7 +690,8 @@ impl Scanner<'_> {
         }
         let start = self.start_of(kw, lo);
         if self.declared(start, kw) && !self.at(open, hi, "{") {
-            return self.signature((name, name + 1), "function", start, open, hi, out);
+            let name = (name, self.name_end(name, hi));
+            return self.signature(name, "function", start, open, hi, out);
         }
         if self.ts && open < hi && self.text(open) == ";" {
             // `declare function f(): T;` or an overload signature.
@@ -686,10 +733,14 @@ impl Scanner<'_> {
                 ";" | "}" | ")" | "]" => break None,
                 // Taken for the class's body, an enum's would give both the
                 // class's fields and the enum's members (#475).
-                "enum" if !self.after_dot(c) => break None,
+                "enum" if !self.after_dot(c) && !self.in_longer_name(c) => break None,
                 "=" if self.ts && !self.is_arrow(c, hi) => break None,
                 "interface"
-                    if self.ts && !self.after_dot(c) && c + 1 < hi && self.is_ident(c + 1) =>
+                    if self.ts
+                        && !self.after_dot(c)
+                        && !self.in_longer_name(c)
+                        && c + 1 < hi
+                        && self.is_name(c + 1) =>
                 {
                     break None;
                 }
@@ -698,7 +749,7 @@ impl Scanner<'_> {
                     None => break None,
                 },
                 // `extends Component<{a: T}> {`.
-                "<" if self.flow => c = self.angle_close(c, hi).unwrap_or(c) + 1,
+                "<" if self.typed() => c = self.angle_close(c, hi).unwrap_or(c) + 1,
                 _ => c += 1,
             }
         };
@@ -709,29 +760,35 @@ impl Scanner<'_> {
         r
     }
 
-    /// `class Name [extends X] {...}` and its methods.
+    /// `class [Name] [extends X] {...}` and its methods. Without a name it is
+    /// no symbol, like a function without one, but its methods are.
     fn class(&self, kw: usize, lo: usize, hi: usize, out: &mut Vec<SymbolDecl>) -> Option<usize> {
         let name = kw + 1;
-        // `declare class $Name`: the tokenizer splits off the `$`.
-        let libdef = |c| self.text(c) == "$" && self.declared(self.start_of(kw, lo), kw);
-        if name >= hi || !(self.is_ident(name) || libdef(name)) {
+        if name >= hi {
+            return None;
+        }
+        // (`enum class {` misses a name of its own.)
+        let unnamed = !self.in_longer_name(name)
+            && !(kw > 0 && matches!(self.text(kw - 1), "enum" | "interface" | "class"))
+            && match self.text(name) {
+                "{" | "extends" => true,
+                // `class<T> {}`.
+                "<" => self.typed(),
+                // A name too, if none follows.
+                "implements" => self.typed() && name + 1 < hi && self.is_name(name + 1),
+                _ => false,
+            };
+        if !(unnamed || self.is_name(name)) {
             return None;
         }
         // The body is the first `{` after the heritage clause, skipping whole
         // groups (`extends mix({ a() {} })`).
-        // (`E$1` is three tokens.)
-        let mut open = name + 1;
-        while open < hi
-            && self.glued(open)
-            && (self.text(open) == "$"
-                || matches!(
-                    self.tok(open).class,
-                    TokenClass::Identifier | TokenClass::Literal
-                ))
-        {
-            open += 1;
-        }
-        if self.ts && open < hi && self.text(open) == "<" {
+        let mut open = if unnamed {
+            name
+        } else {
+            self.name_end(name, hi)
+        };
+        if self.ts && self.at(open, hi, "<") {
             open = self.angle_close(open, hi)? + 1;
         }
         let open = self.body_brace(open, hi)?;
@@ -743,12 +800,12 @@ impl Scanner<'_> {
             "class"
         };
         let declared = self.declared(start, kw);
-        if declared {
-            // The whole of a libdef's `name$Part`.
-            self.push_type(out, (name, self.name_end(name, hi)), lang, (start, close));
-        } else {
+        if !unnamed {
             self.push(out, name, SymbolKind::Type, lang, (start, close));
         }
+        self.class_ends
+            .borrow_mut()
+            .insert(self.tok(close).span.end);
         if self.ts {
             self.ts_class_body(open + 1, close, out);
         } else {
@@ -784,20 +841,31 @@ impl Scanner<'_> {
             let mut lang = "method";
             let mut n = c;
             while n < hi && matches!(self.text(n), "static" | "async" | "get" | "set" | "*" | "#") {
-                if matches!(self.text(n), "get" | "set") && n + 1 < hi && self.text(n + 1) != "(" {
+                // `get(a) {}`, `get$a() {}`: the name, or its start.
+                if n + 1 < hi && matches!(self.text(n + 1), "(" | "<") || self.in_longer_name(n) {
+                    break;
+                }
+                if matches!(self.text(n), "get" | "set") {
                     lang = if self.text(n) == "get" { "get" } else { "set" };
                 }
                 n += 1;
             }
-            if n + 1 < hi && self.is_ident(n) && self.text(n + 1) == "(" {
-                if let Some(params) = self.close_of(n + 1).filter(|&p| p + 1 < hi) {
+            let paren = if n < hi && self.is_name(n) {
+                self.name_end(n, hi)
+            } else {
+                n
+            };
+            // Whether `word` is the whole name.
+            let named = |word: &str| paren == n + 1 && self.text(n) == word;
+            if paren > n && self.at(paren, hi, "(") {
+                if let Some(params) = self.close_of(paren).filter(|&p| p + 1 < hi) {
                     if self.text(params + 1) == "{" {
                         if let Some(close) = self.close_of(params + 1).filter(|&p| p < hi) {
-                            if self.text(n) == "constructor" {
+                            if named("constructor") {
                                 lang = "constructor";
                             }
                             // `x = function () {}` declares no method.
-                            if self.text(n) != "function" || self.member_start(c, lo, declared) {
+                            if !named("function") || self.member_start(c, lo, declared) {
                                 self.push(out, n, SymbolKind::Method, lang, (start, close));
                             }
                             self.scan(params + 2, close, out);
@@ -807,12 +875,8 @@ impl Scanner<'_> {
                     }
                 }
             }
-            if self.flow
-                && n < hi
-                && self.is_ident(n)
-                && (c == decorated || self.member_start(c, lo, declared))
-            {
-                if let Some(next) = self.flow_method((start, n), lang, hi, declared, out) {
+            if self.flow && paren > n && (c == decorated || self.member_start(c, lo, declared)) {
+                if let Some(next) = self.flow_method((start, n, paren), lang, hi, declared, out) {
                     c = next;
                     continue;
                 }
@@ -825,7 +889,7 @@ impl Scanner<'_> {
             // Skip anything else (fields, stray tokens), whole groups at a time.
             c = match self.text(c) {
                 "(" | "[" | "{" => self.close_of(c).map_or(hi, |p| p + 1),
-                _ => c + 1,
+                _ => paren.max(c + 1),
             };
         }
     }
@@ -847,14 +911,58 @@ impl Scanner<'_> {
         c
     }
 
-    /// `const name = function ... {}` or `const name = (...) => ...`.
-    fn binding(&self, kw: usize, lo: usize, hi: usize, out: &mut Vec<SymbolDecl>) -> Option<usize> {
-        let name = kw + 1;
-        if name + 2 >= hi || !self.is_ident(name) {
+    /// Adds to `found` where the names after the first in the `const`, `let`
+    /// or `var` at `kw` start, if they can be a function's.
+    ///
+    /// Reads to the end of the statement, or to the next such word, whose
+    /// names are looked for from there: no token is read twice.
+    fn more_declarators(&self, kw: usize, hi: usize, found: &mut HashSet<usize>) {
+        let mut c = kw + 1;
+        if c >= hi || !(self.is_name(c) || matches!(self.text(c), "{" | "[")) {
+            return;
+        }
+        let mut last = c;
+        while c < hi {
+            match self.text(c) {
+                ";" | ")" | "]" | "}" => return,
+                "const" | "let" | "var" if !self.after_dot(c) && !self.in_longer_name(c) => return,
+                "(" | "[" | "{" => {
+                    let Some(close) = self.close_of(c).filter(|&p| p < hi) else {
+                        return;
+                    };
+                    last = close;
+                    c = close + 1;
+                    continue;
+                }
+                "," => {
+                    let end = self.name_end(c + 1, hi);
+                    if end > c + 1 && end < hi && matches!(self.text(end), "=" | ":" | "!") {
+                        found.insert(c + 1);
+                    }
+                }
+                _ if self.ends_expression(c, hi) => return,
+                _ if c > last && !self.line_goes_on(last, c) => return,
+                _ => {}
+            }
+            last = c;
+            c += 1;
+        }
+    }
+
+    /// `name = function ... {}` or `name = (...) => ...`, in a `const`, `let`
+    /// or `var` statement. Its symbol starts at `start`.
+    fn declarator(
+        &self,
+        name: usize,
+        start: usize,
+        hi: usize,
+        out: &mut Vec<SymbolDecl>,
+    ) -> Option<usize> {
+        if name + 2 >= hi || !self.is_name(name) {
             return None;
         }
-        let mut eq = name + 1;
-        if self.ts && self.text(eq) == "!" {
+        let mut eq = self.name_end(name, hi);
+        if self.ts && self.at(eq, hi, "!") {
             eq += 1;
         }
         if self.typed() && self.at(eq, hi, ":") {
@@ -864,21 +972,25 @@ impl Scanner<'_> {
             return None;
         }
         let mut v = eq + 1;
-        // (`async` at the end of a line is a name.)
-        if self.text(v) == "async" && self.same_line(v + 1) {
+        // (`async` at the end of a line is a name, and that of a parameter in
+        // `async => 1`.)
+        if self.text(v) == "async"
+            && self.same_line(v + 1)
+            && !self.in_longer_name(v)
+            && !self.is_arrow(v + 1, hi)
+        {
             v += 1;
         }
         if v >= hi {
             return None;
         }
-        let start = self.start_of(kw, lo);
-        if self.text(v) == "function" {
+        if self.text(v) == "function" && !self.in_longer_name(v) {
             let mut p = v + 1;
             if p < hi && self.text(p) == "*" {
                 p += 1;
             }
-            if p < hi && self.is_ident(p) {
-                p += 1;
+            if p < hi && self.is_name(p) {
+                p = self.name_end(p, hi);
             }
             if self.typed() && self.at(p, hi, "<") {
                 p = self.angle_close(p, hi)? + 1;
@@ -910,8 +1022,8 @@ impl Scanner<'_> {
         }
         let mut arrow = if self.text(v) == "(" {
             self.close_of(v).map(|p| p + 1)?
-        } else if self.is_ident(v) {
-            v + 1
+        } else if self.is_name(v) {
+            self.name_end(v, hi)
         } else {
             return None;
         };
@@ -956,13 +1068,14 @@ impl Scanner<'_> {
         })
     }
 
-    /// Whether the code token after `c` (before `hi`) is a word or a literal.
+    /// Whether the code token after `c` (before `hi`) is a name or a literal.
     fn word_follows(&self, c: usize, hi: usize) -> bool {
         c + 1 < hi
-            && matches!(
-                self.tok(c + 1).class,
-                TokenClass::Identifier | TokenClass::Keyword | TokenClass::Literal
-            )
+            && (self.text(c + 1) == "$"
+                || matches!(
+                    self.tok(c + 1).class,
+                    TokenClass::Identifier | TokenClass::Keyword | TokenClass::Literal
+                ))
     }
 
     /// Whether the word at `c` opens a statement rather than continuing a
@@ -971,7 +1084,7 @@ impl Scanner<'_> {
     /// (`React.default`, `x.const` are property names).
     fn starts_statement(&self, c: usize, hi: usize) -> bool {
         let t = self.text(c);
-        if is_operand_word(c, |k| self.tok(k)) {
+        if is_operand_word(c, |k| self.tok(k)) || self.in_longer_name(c) {
             return false;
         }
         if STATEMENT_WORDS.contains(&t) {
@@ -1045,7 +1158,7 @@ impl Scanner<'_> {
                 after_paren = false;
                 continue;
             }
-            let t = self.text(c);
+            let t = self.word(c);
             let new_line = c > 0 && self.tok(c).span.start_line > self.tok(c - 1).span.end_line;
             match t {
                 "{" | "(" | "[" => {
@@ -1097,7 +1210,7 @@ impl Scanner<'_> {
                     if !operand {
                         return c;
                     }
-                    c += 1;
+                    c = self.name_end(c, hi).max(c + 1);
                     operand = false;
                 }
             }
@@ -1126,11 +1239,14 @@ impl Scanner<'_> {
                 // somewhere other than the alias's type (#213).
                 "type"
                     if c + 2 < hi
-                        && self.is_ident(c + 1)
-                        && matches!(self.text(c + 2), "=" | "<") =>
+                        && !self.in_longer_name(c)
+                        && self.is_name(c + 1)
+                        && ["=", "<"]
+                            .iter()
+                            .any(|t| self.at(self.name_end(c + 1, hi), hi, t)) =>
                 {
                     // Nor does a member start within its type.
-                    c += 2;
+                    c = self.name_end(c + 1, hi);
                     let eq = match self.text(c) {
                         "<" => self.angle_close(c, hi).map(|close| close + 1),
                         _ => Some(c),
@@ -1148,7 +1264,7 @@ impl Scanner<'_> {
             }
             c = match self.text(c) {
                 "(" | "[" | "{" => self.close_of(c).map_or(hi, |p| p + 1),
-                _ => c + 1,
+                _ => self.name_end(c, hi).max(c + 1),
             };
         }
     }
@@ -1169,7 +1285,7 @@ impl Scanner<'_> {
                 self.text(n + 1),
                 "(" | ":" | "=" | ";" | "?" | "!" | "<" | "}" | ","
             ) || self.tok(n + 1).span.start_line > self.tok(n).span.end_line;
-            if TS_MODIFIERS.contains(&w) && !ends_name {
+            if TS_MODIFIERS.contains(&w) && !ends_name && !self.in_longer_name(n) {
                 if matches!(w, "get" | "set") {
                     lang = w;
                 }
@@ -1178,10 +1294,11 @@ impl Scanner<'_> {
             }
             break;
         }
-        if n >= hi || !self.is_ident(n) {
+        if n >= hi || !self.is_name(n) {
             return None;
         }
-        let mut p = n + 1;
+        let mut p = self.name_end(n, hi);
+        let constructor = p == n + 1 && self.text(n) == "constructor";
         if p < hi && matches!(self.text(p), "?" | "!") {
             p += 1;
         }
@@ -1196,7 +1313,7 @@ impl Scanner<'_> {
             if q < hi && self.text(q) == ":" {
                 q = self.type_end(q + 1, hi);
             }
-            if self.text(n) == "constructor" {
+            if constructor {
                 lang = "constructor";
             }
             if q < hi && self.text(q) == "{" {
@@ -1254,19 +1371,25 @@ impl Scanner<'_> {
                 _ if self.ends_expression(c, hi) => return last,
                 _ => {}
             }
-            if c > eq + 1 && self.tok(c).span.start_line > self.tok(last).span.end_line {
-                let t = self.tok(c);
-                let continues = t.class == TokenClass::Operator
-                    || t.text.starts_with(['.', '?', ':'])
-                    || self.tok(last).class == TokenClass::Operator;
-                if !continues {
-                    return last;
-                }
+            if c > eq + 1 && !self.line_goes_on(last, c) {
+                return last;
             }
             last = c;
             c += 1;
         }
         last
+    }
+
+    /// Whether an expression goes on from its token `last` to `c`: a line break
+    /// ends it unless the next line continues it (`.then(...)`, `? a : b`,
+    /// `+ x`, `, b = c`) or this line ends in an operator (or a `,`).
+    fn line_goes_on(&self, last: usize, c: usize) -> bool {
+        let (a, b) = (self.tok(last), self.tok(c));
+        b.span.start_line <= a.span.end_line
+            || a.class == TokenClass::Operator
+            || a.text == ","
+            || b.class == TokenClass::Operator
+            || b.text.starts_with(['.', '?', ':', ','])
     }
 
     /// `close`, or the `;` right after it.
@@ -1303,17 +1426,8 @@ impl Scanner<'_> {
                 _ if self.ends_expression(c, hi) => return Some(last),
                 _ => {}
             }
-            // A line break ends the expression unless the next line continues
-            // it (`.then(...)`, `? a : b`, `+ x`) or this line ends in an
-            // operator.
-            if c > last && self.tok(c).span.start_line > self.tok(last).span.end_line {
-                let t = self.tok(c);
-                let continues = t.class == TokenClass::Operator
-                    || t.text.starts_with(['.', '?', ':'])
-                    || self.tok(last).class == TokenClass::Operator;
-                if !continues {
-                    return Some(last);
-                }
+            if c > last && !self.line_goes_on(last, c) {
+                return Some(last);
             }
             if failed(c) {
                 let mut endless = self.memos.endless.borrow_mut();
@@ -1326,6 +1440,38 @@ impl Scanner<'_> {
         }
         Some(last)
     }
+}
+
+/// End of the name at `c`, `tok` giving the tokens before `hi`: the tokenizer
+/// splits `$a`, `a$b` and `a$1`. `c` if none is there.
+pub fn name_end<'a>(c: usize, hi: usize, tok: impl Fn(usize) -> &'a TokenDecl) -> usize {
+    let mut end = c;
+    while end < hi && (end == c || tok(end - 1).span.end == tok(end).span.start) {
+        let t = tok(end);
+        let part = match t.class {
+            TokenClass::Identifier | TokenClass::Keyword => true,
+            TokenClass::Literal => {
+                end > c && t.text.starts_with(|c: char| c.is_ascii_digit()) && !t.text.contains('.')
+            }
+            _ => t.text == "$",
+        };
+        if !part {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+/// Whether the word at `c` is only a part of a name with a `$`, as in
+/// `class$1` or `$class`: `tok` gives the tokens before `hi`.
+pub fn in_longer_name<'a>(c: usize, hi: usize, tok: impl Fn(usize) -> &'a TokenDecl) -> bool {
+    let glued = |a: usize, b: usize| tok(a).span.end == tok(b).span.start;
+    if !matches!(tok(c).class, TokenClass::Identifier | TokenClass::Keyword) {
+        return false;
+    }
+    c > 0 && tok(c - 1).text == "$" && glued(c - 1, c)
+        || c + 1 < hi && tok(c + 1).text == "$" && glued(c, c + 1)
 }
 
 /// Whether the token at `c` is a member's name, `tok` giving the tokens: it

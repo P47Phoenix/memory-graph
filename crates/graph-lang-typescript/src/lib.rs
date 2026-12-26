@@ -17,7 +17,8 @@
 //!
 //! Spans run from the first keyword (`export`, `declare`, `abstract`, ...)
 //! through the closing `}` (or a type alias's `;`, or the last token of its
-//! type). Decorators are ignored (they are not part of any span). Not
+//! type). As in JavaScript, a name with a `$` is taken whole, and a class
+//! without a name is no symbol, but its members are. Decorators are ignored (they are not part of any span). Not
 //! symbols: interface members, `declare global`, overloads of arrow-typed
 //! variables.
 //!
@@ -39,7 +40,7 @@
 use graph_core::scan::{code_index, span_between, NestedEnds, Step};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
-use graph_lang_javascript::{is_operand_word, keep_nested, TypeEnds};
+use graph_lang_javascript::{in_longer_name, is_operand_word, keep_nested, name_end, TypeEnds};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -71,7 +72,9 @@ impl Extractor for TypeScriptExtractor {
         // `scan-6`: template literals nest (#472), a class header ends before
         // an enum (#475), and a word of the declaration before is no modifier
         // of the next (#476).
-        format!("typescript-scan-6+kw1+em1+deep1+tok{TOKENIZER_VERSION}")
+        // `scan-7`: a `{` in a type argument of a class header is not the
+        // body, and what `scan-4` of JavaScript changes (#473).
+        format!("typescript-scan-7+kw1+em1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -98,7 +101,7 @@ pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
 /// [`symbols`], plus how many symbols [`keep_nested`] dropped, so
 /// tests can see a silent drop (#212).
 fn symbols_and_drops(tokens: &[TokenDecl]) -> (Vec<SymbolDecl>, usize) {
-    let mut out = graph_lang_javascript::typescript_symbols(tokens);
+    let (mut out, class_ends) = graph_lang_javascript::typescript_symbols(tokens);
     let code = code_index(tokens, &[TokenClass::Comment]);
     let closes = graph_core::scan::code_close_table(tokens, &code);
     let s = Scanner {
@@ -115,7 +118,7 @@ fn symbols_and_drops(tokens: &[TokenDecl]) -> (Vec<SymbolDecl>, usize) {
             .map(|s| (s.span.start, s.span.end))
             .collect(),
     };
-    s.scan(&mut out);
+    s.scan(&mut out, &class_ends);
     // The two scans are independent: should their symbols overlap, the store
     // must not see it (#203).
     let dropped = keep_nested(&mut out);
@@ -150,8 +153,24 @@ impl Scanner<'_> {
         &self.tok(c).text
     }
 
-    fn is_ident(&self, c: usize) -> bool {
-        self.tok(c).class == TokenClass::Identifier
+    /// Whether a name can start at `c`: a word, or the `$` of `$a`.
+    fn is_name(&self, c: usize) -> bool {
+        self.tok(c).class == TokenClass::Identifier || self.text(c) == "$"
+    }
+
+    /// End of the name at `c`.
+    fn name_end(&self, c: usize) -> usize {
+        name_end(c, self.code.len(), |c| self.tok(c))
+    }
+
+    /// The name of code tokens `c..end`.
+    fn name(&self, c: usize, end: usize) -> String {
+        (c..end).map(|c| self.text(c)).collect()
+    }
+
+    /// Whether the word at `c` is only a part of a name, as in `type$a`.
+    fn in_longer_name(&self, c: usize) -> bool {
+        in_longer_name(c, self.code.len(), |c| self.tok(c))
     }
 
     fn close_of(&self, c: usize) -> Option<usize> {
@@ -177,7 +196,8 @@ impl Scanner<'_> {
             // Not the end of `[a] as const` on the line before.
             "const" => self.text(c + 1) == "enum",
             _ => false,
-        }) && !is_operand_word(c, |k| self.tok(k))
+        }) && !self.in_longer_name(c)
+            && !is_operand_word(c, |k| self.tok(k))
     }
 
     fn push(
@@ -198,14 +218,9 @@ impl Scanner<'_> {
     }
 
     /// Every TypeScript-only declaration, at any depth. `out` holds what the
-    /// JavaScript scan found.
-    fn scan(&self, out: &mut Vec<SymbolDecl>) {
+    /// JavaScript scan found, `class_ends` where the class bodies in it end.
+    fn scan(&self, out: &mut Vec<SymbolDecl>, class_ends: &HashSet<u32>) {
         let hi = self.code.len();
-        let class_ends: HashSet<u32> = out
-            .iter()
-            .filter(|s| matches!(s.lang_kind.as_deref(), Some("class" | "abstract_class")))
-            .map(|s| s.span.end)
-            .collect();
         let mut enum_ends: HashSet<usize> = HashSet::new();
         // The ends of the groups around `c`, and whether each is the body of a
         // class, of an enum.
@@ -239,7 +254,7 @@ impl Scanner<'_> {
             {
                 continue;
             }
-            if !self.is_ident(c) || c + 1 >= hi {
+            if c + 1 >= hi || self.in_longer_name(c) {
                 continue;
             }
             match self.text(c) {
@@ -263,10 +278,12 @@ impl Scanner<'_> {
         let same_line = |c: usize| self.tok(c - 1).span.end_line == self.tok(c).span.start_line;
         // (In a body, so there is a token before `c`, and after its name.)
         (matches!(self.text(c - 1), "{" | ";") || self.text(c - 1) == "}" && !same_line(c))
-            && self.is_ident(c + 1)
-            && self.text(c + 2) == "{"
+            && self.is_name(c + 1)
             && same_line(c + 1)
-            && same_line(c + 2)
+            && {
+                let end = self.name_end(c + 1);
+                self.code.len() > end && self.text(end) == "{" && same_line(end)
+            }
     }
 
     /// The `>` closing the generic list opened by the `<` at `c`, groups and
@@ -308,7 +325,7 @@ impl Scanner<'_> {
                 // The next declaration, with a `{` of its own.
                 "export" | "import" | "function" | "class" | "const" | "let" | "var" | "enum"
                 | "interface"
-                    if self.text(c - 1) != "." =>
+                    if self.text(c - 1) != "." && !self.in_longer_name(c) =>
                 {
                     None
                 }
@@ -326,19 +343,19 @@ impl Scanner<'_> {
 
     fn interface(&self, kw: usize, hi: usize, out: &mut Vec<SymbolDecl>) {
         let name = kw + 1;
-        if !self.is_ident(name) {
+        if !self.is_name(name) {
             return;
         }
-        let Some(open) = self.body_open(name + 1, hi) else {
+        let name_end = self.name_end(name);
+        let Some(open) = self.body_open(name_end, hi) else {
             return;
         };
         let Some(close) = self.close_of(open) else {
             return;
         };
-        let name = self.text(name).to_string();
         self.push(
             out,
-            name,
+            self.name(name, name_end),
             SymbolKind::Type,
             "interface",
             (self.start_of(kw), close),
@@ -347,10 +364,14 @@ impl Scanner<'_> {
 
     fn type_alias(&self, kw: usize, hi: usize, out: &mut Vec<SymbolDecl>) {
         let name = kw + 1;
-        if !self.is_ident(name) || name + 1 >= hi {
+        if !self.is_name(name) {
             return;
         }
-        let mut eq = name + 1;
+        let name_end = self.name_end(name);
+        if name_end >= hi {
+            return;
+        }
+        let mut eq = name_end;
         if self.text(eq) == "<" {
             let Some(close) = self.generics_close(eq, hi) else {
                 return;
@@ -368,10 +389,9 @@ impl Scanner<'_> {
         } else {
             return;
         };
-        let name = self.text(name).to_string();
         self.push(
             out,
-            name,
+            self.name(name, name_end),
             SymbolKind::Type,
             "type",
             (self.start_of(kw), last),
@@ -381,15 +401,17 @@ impl Scanner<'_> {
     /// Returns the end of the body.
     fn enum_decl(&self, kw: usize, hi: usize, out: &mut Vec<SymbolDecl>) -> Option<usize> {
         let name = kw + 1;
-        if !self.is_ident(name) || name + 1 >= hi || self.text(name + 1) != "{" {
+        if !self.is_name(name) {
             return None;
         }
-        let close = self.close_of(name + 1)?;
-        let open = name + 1;
-        let name = self.text(name).to_string();
+        let open = self.name_end(name);
+        if open >= hi || self.text(open) != "{" {
+            return None;
+        }
+        let close = self.close_of(open)?;
         self.push(
             out,
-            name,
+            self.name(name, open),
             SymbolKind::Type,
             "enum",
             (self.start_of(kw), close),
@@ -424,7 +446,7 @@ impl Scanner<'_> {
                 }
                 match self.text(c) {
                     // `x as Foo<B, C>`: the type's commas do not split.
-                    "as" | "satisfies" if c > start && self.is_ident(c) => {
+                    "as" | "satisfies" if c > start && !self.in_longer_name(c) => {
                         let end = self.types.type_end(c + 1, hi);
                         if end > c + 1 && end <= hi {
                             c = end;
@@ -457,8 +479,8 @@ impl Scanner<'_> {
 
     /// The name of an enum member whose first token is at `c`.
     fn member_name(&self, c: usize) -> Option<String> {
-        if self.is_ident(c) {
-            return Some(self.text(c).to_string());
+        if self.is_name(c) {
+            return Some(self.name(c, self.name_end(c)));
         }
         if let Some(name) = self.unquoted(c) {
             return Some(name);
@@ -502,11 +524,12 @@ impl Scanner<'_> {
             c += 1;
         } else {
             loop {
-                if c >= hi || !self.is_ident(c) {
+                if c >= hi || !self.is_name(c) {
                     return;
                 }
-                name.push_str(self.text(c));
-                c += 1;
+                let end = self.name_end(c);
+                name.push_str(&self.name(c, end));
+                c = end;
                 if c + 1 < hi && self.text(c) == "." {
                     name.push('.');
                     c += 1;
