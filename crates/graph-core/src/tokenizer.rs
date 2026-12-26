@@ -2885,6 +2885,7 @@ mod tests {
             "`${'\"`'}`",
             "`${'a\\\n`'}`",
             "`${'a\\\r\n`'}`",
+            "`${'abcd\\\r\n`'}`",
             "`${'`\\a'}`",
             // Comments.
             "`${/* ` } */ a}`",
@@ -2986,7 +2987,7 @@ mod tests {
             "this.of / b / c",
             "a?.return / b / c",
             "a.default / b / c",
-            "<p>/a-default/ b </p>",
+            "a-default/ b / c",
             "this.#in / b / c",
         ] {
             assert!(!js_tokens(src).contains(&"/ b /".to_string()), "{src}");
@@ -3029,6 +3030,7 @@ mod tests {
             ("`${'a\\", &["`${'a\\"]),
             ("`${`", &["`${`"]),
             // An unclosed string is no code.
+            ("`${'b\n}` + 'c}`", &["`${'b\n}`", "+", "'c}`"]),
             ("`${a + 'b\n} ${`c`}`", &["`${a + 'b\n} ${`", "c", "`}`"]),
             ("`${'a\n}`", &["`${'a\n}`"]),
             ("`${'a\r}`", &["`${'a\r}`"]),
