@@ -36,10 +36,11 @@
 //! symbol; what follows the nest is found as usual.
 //!
 //! Regex literals are lexed by the tokenizer's `regex_literals` heuristic (a
-//! `/` where an operand is expected); a regex it misjudges, or a template
-//! literal nesting backticks, can still cut a scan short: the extractor then
-//! returns fewer symbols, never invalid spans or `has_errors`. Not symbols:
-//! computed members (`[Symbol.iterator]() {}`), class-field arrows
+//! `/` where an operand is expected); a regex it misjudges can still cut a scan
+//! short: the extractor then returns fewer symbols, never invalid spans or
+//! `has_errors`. A template literal is one token with all its `${...}` hold,
+//! so declarations in there are not symbols. Not symbols either: computed
+//! members (`[Symbol.iterator]() {}`), class-field arrows
 //! (`x = () => {}`), class fields (typed or not), object-literal methods,
 //! anonymous `module.exports = function () {}`, `declare var`, Flow enums.
 use graph_core::scan::{
@@ -260,11 +261,7 @@ fn method_body_follows(
 }
 
 /// Tokenizer dialect used for JavaScript.
-pub const JS_TOKENIZER: TokenizerOptions = TokenizerOptions {
-    single_quote_strings: true,
-    regex_literals: true,
-    ..TokenizerOptions::DEFAULT
-};
+pub const JS_TOKENIZER: TokenizerOptions = TokenizerOptions::JAVASCRIPT;
 
 impl Extractor for JavaScriptExtractor {
     fn language(&self) -> &str {
@@ -279,7 +276,9 @@ impl Extractor for JavaScriptExtractor {
         // `kw1`: reserved words are classed `keyword` (#143).
         // `deep1`: symbols nest to `MAX_SYMBOL_DEPTH` at most (#463).
         // `scan-2`: Flow annotations and declarations (#470).
-        format!("javascript-scan-2+kw1+deep1+tok{TOKENIZER_VERSION}")
+        // `scan-3`: template literals nest (#472), and a word of the
+        // declaration before is no modifier of the next (#476).
+        format!("javascript-scan-3+kw1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -304,27 +303,41 @@ pub const MAX_SYMBOL_DEPTH: usize = 64;
 /// Symbols in JavaScript tokens (as produced with [`JS_TOKENIZER`]); reusable
 /// for script embedded in other files.
 pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
-    let mut out = scan_tokens(tokens, false);
-    cap_nesting(&mut out);
-    out
+    symbols_and_drops(tokens).0
 }
 
-/// Drops the symbols nested in [`MAX_SYMBOL_DEPTH`] others, and keeps the order.
-/// `syms` must be in source order, an enclosing symbol before what it
-/// contains.
-fn cap_nesting(syms: &mut Vec<SymbolDecl>) {
+/// [`symbols`], plus how many [`keep_nested`] dropped as overlaps, so that
+/// tests can see a silent drop.
+fn symbols_and_drops(tokens: &[TokenDecl]) -> (Vec<SymbolDecl>, usize) {
+    let mut out = scan_tokens(tokens, false);
+    let dropped = keep_nested(&mut out);
+    (out, dropped)
+}
+
+/// Sorts `syms` by start (an enclosing symbol before what it contains) and
+/// drops every one that partially overlaps a symbol kept before it: the store
+/// would reject all symbols of a file for one such pair. Returns how many it
+/// dropped. Symbols nested in [`MAX_SYMBOL_DEPTH`] others go too, uncounted.
+///
+/// A safety net: the scans are written so that nothing overlaps.
+pub fn keep_nested(syms: &mut Vec<SymbolDecl>) -> usize {
+    syms.sort_by_key(|s| (s.span.start, std::cmp::Reverse(s.span.end)));
+    let mut dropped = 0;
     // Ends of the symbols around the current one.
     let mut open: Vec<u32> = Vec::new();
     syms.retain(|s| {
         while open.last().is_some_and(|&end| end <= s.span.start) {
             open.pop();
         }
-        let keep = open.len() < MAX_SYMBOL_DEPTH;
+        let nests = open.last().is_none_or(|&end| s.span.end <= end);
+        dropped += usize::from(!nests);
+        let keep = nests && open.len() < MAX_SYMBOL_DEPTH;
         if keep {
             open.push(s.span.end);
         }
         keep
     });
+    dropped
 }
 
 /// The same scan, tolerant of TypeScript syntax: type annotations, generic
@@ -411,8 +424,6 @@ fn scan_tokens(tokens: &[TokenDecl], ts: bool) -> Vec<SymbolDecl> {
     out
 }
 
-const PREFIXES: &[&str] = &["export", "default", "async"];
-const TS_PREFIXES: &[&str] = &["abstract", "declare"];
 /// Class member modifiers in TypeScript mode (JavaScript's plus TypeScript's).
 const TS_MODIFIERS: &[&str] = &[
     "static",
@@ -516,16 +527,35 @@ impl Scanner<'_> {
             && self.tok(c).span.end == self.tok(c + 1).span.start
     }
 
-    /// Start of a declaration ending just before `c`: back over prefixes.
+    /// See [`is_member_name`].
+    fn after_dot(&self, c: usize) -> bool {
+        is_member_name(c, |k| self.tok(k))
+    }
+
+    /// Start of the declaration whose keyword is at `c`: back over its
+    /// modifiers, not past `lo`.
     fn start_of(&self, mut c: usize, lo: usize) -> usize {
-        while c > lo
-            && (PREFIXES.contains(&self.text(c - 1))
-                || (self.ts && TS_PREFIXES.contains(&self.text(c - 1)))
-                || self.flow_declare(c - 1, c))
-        {
+        while c > lo && self.is_modifier(c - 1) {
             c -= 1;
         }
         c
+    }
+
+    /// Whether the word at `c` is a modifier of the declaration that goes on
+    /// after it.
+    fn is_modifier(&self, c: usize) -> bool {
+        (match self.text(c) {
+            "export" | "default" => true,
+            // Names, unless the declaration follows on their line.
+            "async" => self.same_line(c + 1),
+            "abstract" => self.ts && self.same_line(c + 1),
+            "declare" => self.typed() && self.same_line(c + 1),
+            _ => false,
+        }) && !if self.ts {
+            is_operand_word(c, |k| self.tok(k))
+        } else {
+            self.after_dot(c)
+        }
     }
 
     fn push(
@@ -550,7 +580,9 @@ impl Scanner<'_> {
         });
     }
 
-    /// Scan code positions `[lo, hi)` for declarations, at any depth.
+    /// Scan code positions `[lo, hi)` for declarations, at any depth. None
+    /// overlaps another: each lies within one it is found in, and starts after
+    /// the end of the one before it.
     fn scan(&self, lo: usize, hi: usize, out: &mut Vec<SymbolDecl>) {
         let depth = self.depth.get();
         if depth >= MAX_DEPTH {
@@ -562,15 +594,21 @@ impl Scanner<'_> {
     }
 
     fn scan_level(&self, lo: usize, hi: usize, out: &mut Vec<SymbolDecl>) {
-        let mut c = lo;
+        // `first`: what lies before it belongs to the last declaration, and is
+        // no modifier of the next one.
+        let (mut c, mut first) = (lo, lo);
         while c < hi {
             let next = match self.text(c) {
-                "function" => self.function(c, lo, hi, out),
-                "class" => self.class(c, lo, hi, out),
-                "const" | "let" | "var" => self.binding(c, lo, hi, out),
-                _ if self.flow => self.flow_declaration(c, lo, hi, out),
+                _ if self.after_dot(c) => None,
+                "function" => self.function(c, first, hi, out),
+                "class" => self.class(c, first, hi, out),
+                "const" | "let" | "var" => self.binding(c, first, hi, out),
+                _ if self.flow => self.flow_declaration(c, (lo, first), hi, out),
                 _ => None,
             };
+            if let Some(next) = next {
+                first = next;
+            }
             c = next.unwrap_or(c + 1);
         }
     }
@@ -622,7 +660,9 @@ impl Scanner<'_> {
     }
 
     /// The first `{` at or after `c`, skipping `(`/`[` groups; `None` at
-    /// `;`, `}`, an unmatched group or `hi`. Every position the walk passes
+    /// `;`, a closer, an unmatched group, the header of an `enum` or `hi` (and
+    /// in TypeScript mode at an interface's header, and at `=`: `class A type
+    /// B = {` has the alias's `{`). Every position the walk passes
     /// has the same answer, so they are all remembered: a long run of
     /// `class A ` stays linear instead of one walk to the end per `class`.
     fn body_brace(&self, mut c: usize, hi: usize) -> Option<usize> {
@@ -643,7 +683,16 @@ impl Scanner<'_> {
             visited.push(c);
             match self.text(c) {
                 "{" => break Some(c),
-                ";" | "}" => break None,
+                ";" | "}" | ")" | "]" => break None,
+                // Taken for the class's body, an enum's would give both the
+                // class's fields and the enum's members (#475).
+                "enum" if !self.after_dot(c) => break None,
+                "=" if self.ts && !self.is_arrow(c, hi) => break None,
+                "interface"
+                    if self.ts && !self.after_dot(c) && c + 1 < hi && self.is_ident(c + 1) =>
+                {
+                    break None;
+                }
                 "(" | "[" => match self.close_of(c) {
                     Some(p) => c = p + 1,
                     None => break None,
@@ -670,7 +719,18 @@ impl Scanner<'_> {
         }
         // The body is the first `{` after the heritage clause, skipping whole
         // groups (`extends mix({ a() {} })`).
+        // (`E$1` is three tokens.)
         let mut open = name + 1;
+        while open < hi
+            && self.glued(open)
+            && (self.text(open) == "$"
+                || matches!(
+                    self.tok(open).class,
+                    TokenClass::Identifier | TokenClass::Literal
+                ))
+        {
+            open += 1;
+        }
         if self.ts && open < hi && self.text(open) == "<" {
             open = self.angle_close(open, hi)? + 1;
         }
@@ -701,7 +761,24 @@ impl Scanner<'_> {
     /// signatures.
     fn class_body(&self, lo: usize, hi: usize, declared: bool, out: &mut Vec<SymbolDecl>) {
         let mut c = lo;
+        // Just past a decorator of a Flow class.
+        let mut decorated = lo;
         while c < hi {
+            // `x = a.static` and `x = a.#get`: no member starts at the name.
+            if self.after_dot(c) {
+                c += 1 + usize::from(self.text(c) == "#");
+                continue;
+            }
+            // (`@@iterator` is a name.)
+            if self.flow
+                && self.text(c) == "@"
+                && !self.at(c + 1, hi, "@")
+                && !self.at(c - 1, hi, "@")
+            {
+                c = self.decorator_end(c, hi);
+                decorated = c;
+                continue;
+            }
             // Member start: modifiers, then a name, then `(`.
             let start = c;
             let mut lang = "method";
@@ -719,7 +796,10 @@ impl Scanner<'_> {
                             if self.text(n) == "constructor" {
                                 lang = "constructor";
                             }
-                            self.push(out, n, SymbolKind::Method, lang, (start, close));
+                            // `x = function () {}` declares no method.
+                            if self.text(n) != "function" || self.member_start(c, lo, declared) {
+                                self.push(out, n, SymbolKind::Method, lang, (start, close));
+                            }
                             self.scan(params + 2, close, out);
                             c = close + 1;
                             continue;
@@ -727,7 +807,11 @@ impl Scanner<'_> {
                     }
                 }
             }
-            if self.flow && n < hi && self.is_ident(n) && self.member_start(c, lo, declared) {
+            if self.flow
+                && n < hi
+                && self.is_ident(n)
+                && (c == decorated || self.member_start(c, lo, declared))
+            {
                 if let Some(next) = self.flow_method((start, n), lang, hi, declared, out) {
                     c = next;
                     continue;
@@ -744,6 +828,23 @@ impl Scanner<'_> {
                 _ => c + 1,
             };
         }
+    }
+
+    /// Just past the decorator whose `@` is at `c`, `@a.b(...)`. Its name is
+    /// one dotted path, so that the member's name after it (`@dec m() {}`) is
+    /// not taken for a part of it (#266).
+    fn decorator_end(&self, mut c: usize, hi: usize) -> usize {
+        c += 1;
+        if c < hi && self.is_ident(c) {
+            c += 1;
+            while c + 1 < hi && self.text(c) == "." && self.is_ident(c + 1) {
+                c += 2;
+            }
+        }
+        if self.at(c, hi, "(") {
+            c = self.close_of(c).map_or(hi, |p| p + 1);
+        }
+        c
     }
 
     /// `const name = function ... {}` or `const name = (...) => ...`.
@@ -763,7 +864,8 @@ impl Scanner<'_> {
             return None;
         }
         let mut v = eq + 1;
-        if self.text(v) == "async" {
+        // (`async` at the end of a line is a name.)
+        if self.text(v) == "async" && self.same_line(v + 1) {
             v += 1;
         }
         if v >= hi {
@@ -795,8 +897,9 @@ impl Scanner<'_> {
             let close = self.close_of(open).filter(|&x| x < hi)?;
             let end = self.semi_after(close, hi);
             self.push(out, name, SymbolKind::Function, "fn_expr", (start, end));
-            // Continue at `function` so a named function expression is found too.
-            return Some(v);
+            // Continue at the value so a named function expression is found too,
+            // with its `async`.
+            return Some(eq + 1);
         }
         // Arrow: `(...) =>` or `x =>`.
         if self.typed() && self.text(v) == "<" {
@@ -868,14 +971,7 @@ impl Scanner<'_> {
     /// (`React.default`, `x.const` are property names).
     fn starts_statement(&self, c: usize, hi: usize) -> bool {
         let t = self.text(c);
-        // After these the word is an operand or a modifier: `x.const`,
-        // `[1] as const`, `<const T>`, `new import(...)`, `typeof let`.
-        if c > 0
-            && matches!(
-                self.text(c - 1),
-                "." | "?." | "as" | "satisfies" | "new" | "typeof" | "keyof" | "<" | "is"
-            )
-        {
+        if is_operand_word(c, |k| self.tok(k)) {
             return false;
         }
         if STATEMENT_WORDS.contains(&t) {
@@ -892,6 +988,10 @@ impl Scanner<'_> {
         }
         // `abstract new () => X` is a constructor type, not a declaration.
         if t == "abstract" && c + 1 < hi && self.text(c + 1) == "new" {
+            return false;
+        }
+        // A modifier stands on the line of what it modifies, else it is a name.
+        if matches!(t, "declare" | "abstract" | "async") && !self.same_line(c + 1) {
             return false;
         }
         DECLARATION_WORDS.contains(&t) && self.word_follows(c, hi)
@@ -1012,20 +1112,8 @@ impl Scanner<'_> {
         let mut c = lo;
         while c < hi {
             match self.text(c) {
-                // Decorator: `@a.b(...)`. Its name is one dotted path, so
-                // the member name after it (`@dec m() {}`) is not eaten
-                // as part of the decorator (#266).
                 "@" => {
-                    c += 1;
-                    if c < hi && self.is_ident(c) {
-                        c += 1;
-                        while c + 1 < hi && self.text(c) == "." && self.is_ident(c + 1) {
-                            c += 2;
-                        }
-                    }
-                    if c < hi && self.text(c) == "(" {
-                        c = self.close_of(c).map_or(hi, |p| p + 1);
-                    }
+                    c = self.decorator_end(c, hi);
                     continue;
                 }
                 ";" | "," => {
@@ -1041,7 +1129,15 @@ impl Scanner<'_> {
                         && self.is_ident(c + 1)
                         && matches!(self.text(c + 2), "=" | "<") =>
                 {
+                    // Nor does a member start within its type.
                     c += 2;
+                    let eq = match self.text(c) {
+                        "<" => self.angle_close(c, hi).map(|close| close + 1),
+                        _ => Some(c),
+                    };
+                    if let Some(eq) = eq.filter(|&eq| self.at(eq, hi, "=")) {
+                        c = self.type_end(eq + 1, hi).max(eq + 1);
+                    }
                     continue;
                 }
                 _ => {}
@@ -1230,6 +1326,33 @@ impl Scanner<'_> {
         }
         Some(last)
     }
+}
+
+/// Whether the token at `c` is a member's name, `tok` giving the tokens: it
+/// follows a `.` that is not the end of a `...`. A `.` at the end of the line
+/// before is more likely one of a sentence (JSX text) or of unfinished code.
+fn is_member_name<'a>(c: usize, tok: impl Fn(usize) -> &'a TokenDecl) -> bool {
+    c > 0
+        && tok(c - 1).text == "."
+        && tok(c - 1).span.end_line == tok(c).span.start_line
+        && !(c > 1 && tok(c - 2).text == ".")
+}
+
+/// Whether the word at `c` is an operand in TypeScript, whatever it says: a
+/// member's name, or on the line of a word that needs one (`[1] as const`,
+/// `new import(...)`, `typeof let`), or a modifier in `<const T>`.
+pub fn is_operand_word<'a>(c: usize, tok: impl Fn(usize) -> &'a TokenDecl) -> bool {
+    if is_member_name(c, &tok) {
+        return true;
+    }
+    c > 0
+        && match tok(c - 1).text.as_str() {
+            "<" => true,
+            "as" | "satisfies" | "new" | "typeof" | "keyof" | "is" => {
+                tok(c - 1).span.end_line == tok(c).span.start_line
+            }
+            _ => false,
+        }
 }
 
 /// Whether the scan memos are consulted. Tests switch them off to compare

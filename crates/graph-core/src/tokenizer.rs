@@ -93,10 +93,24 @@ pub struct TokenizerOptions {
     /// `;` `+` `-` `*` `%` `~` `^` or `return`/`typeof`/`case`/...; never
     /// after `<` or `>`, so JSX `</div>` is not a regex)
     /// starts one Literal running to the next unescaped `/` outside a `[...]`
-    /// class, plus trailing flag letters. A regex never spans lines: without
-    /// a closing `/` on its line the `/` stays an operator. This keeps quotes
-    /// and braces inside regexes (`/'/g`, `/[{]/`) from derailing scanners.
+    /// class, plus trailing flag letters. One after `if (...)` divides (it
+    /// starts a regex only in a `${...}`, see `nested_templates`). A regex
+    /// never spans lines: without a closing `/` on its line the `/` stays an
+    /// operator. This keeps quotes and braces inside regexes (`/'/g`, `/[{]/`) from derailing scanners.
     pub regex_literals: bool,
+    /// JavaScript template literals nest: inside `${...}` the source is code,
+    /// so a backquote, brace or quote in a string, comment, regex or further
+    /// template there does not end the outer literal. Still one Literal, from
+    /// the first backquote through its real closing one; where no `${...}`
+    /// holds a backquote that is the token the plain rule gives. The code is
+    /// read without a parser, so a few things there can be misread, and with
+    /// them the end of the template: a regex after a `}` or `<`, and JSX text
+    /// with a backquote, a brace, a `//` other than in `http://` and
+    /// `https://`, or a quote that is not right after a letter or digit. When
+    /// a template never closes, or a string in it does not end on its line,
+    /// the template ends at its next unescaped backquote as without this rule,
+    /// and so do all later ones in the file (keeping lexing linear).
+    pub nested_templates: bool,
     /// `//` is not a line comment (Python floor division, Haskell operators,
     /// shell paths): the slashes are Operator tokens.
     pub no_line_slash_comments: bool,
@@ -207,6 +221,7 @@ impl TokenizerOptions {
         markup: false,
         aspx: false,
         regex_literals: false,
+        nested_templates: false,
         no_line_slash_comments: false,
         no_block_slash_comments: false,
         hash_comments: false,
@@ -239,10 +254,12 @@ impl TokenizerOptions {
         csharp_strings: true,
         ..Self::DEFAULT
     };
-    /// JavaScript (and TypeScript): `'...'` strings and regex literals.
+    /// JavaScript (and TypeScript): `'...'` strings, regex literals and
+    /// nested template literals.
     pub const JAVASCRIPT: Self = Self {
         single_quote_strings: true,
         regex_literals: true,
+        nested_templates: true,
         ..Self::DEFAULT
     };
     /// TypeScript: the JavaScript dialect.
@@ -397,9 +414,8 @@ struct MarkupState {
     pending: Option<char>,
 }
 
-/// `tokenize` with an explicit dialect.
-pub fn tokenize_with(src: &str, opts: TokenizerOptions) -> Vec<TokenDecl> {
-    let mut lx = Lexer {
+fn lexer(src: &str, opts: TokenizerOptions) -> Lexer<'_> {
+    Lexer {
         src,
         opts,
         out: Vec::new(),
@@ -411,7 +427,14 @@ pub fn tokenize_with(src: &str, opts: TokenizerOptions) -> Vec<TokenDecl> {
         parens: Vec::new(),
         shell_nest_off: false,
         r_raw_off: false,
-    };
+        templates_off: false,
+        failed_regexes: FailedRegexes::default(),
+    }
+}
+
+/// `tokenize` with an explicit dialect.
+pub fn tokenize_with(src: &str, opts: TokenizerOptions) -> Vec<TokenDecl> {
+    let mut lx = lexer(src, opts);
     let end = if opts.rpg_compile_time_data {
         rpg_data_start(src)
     } else {
@@ -492,6 +515,28 @@ struct Lexer<'a> {
     shell_nest_off: bool,
     /// Same for an unterminated R raw string.
     r_raw_off: bool,
+    /// Same for an unterminated template literal.
+    templates_off: bool,
+    failed_regexes: FailedRegexes,
+}
+
+/// What regex scans that found no closing `/` passed on the current line, so
+/// that a later one stops where it meets them: a line of `[/[/[/` would
+/// otherwise be read to its end once per `/`.
+#[derive(Default)]
+struct FailedRegexes {
+    /// Source offset of `seen[0]`.
+    from: usize,
+    /// Per byte, bit 1 when passed outside a `[...]` class, 2 when inside.
+    seen: Vec<u8>,
+}
+
+impl FailedRegexes {
+    fn contains(&self, p: usize, class: bool) -> bool {
+        p.checked_sub(self.from)
+            .and_then(|k| self.seen.get(k))
+            .is_some_and(|&s| s & (1 << u8::from(class)) != 0)
+    }
 }
 
 impl Lexer<'_> {
@@ -795,12 +840,21 @@ impl Lexer<'_> {
                     .flatten()
             {
                 (n, TokenClass::Literal)
+            } else if let Some(n) =
+                (opts.nested_templates && c == '`' && !markup && !self.templates_off)
+                    .then(|| {
+                        let end = self.template_end(i, limit);
+                        self.templates_off = end.is_none();
+                        end.map(|end| end - i)
+                    })
+                    .flatten()
+            {
+                (n, TokenClass::Literal)
             } else if c == '"' || c == '`' || (c == '\'' && is_char_literal(rest)) {
                 (quoted_len(rest, c), TokenClass::Literal)
-            } else if let Some(n) =
-                (opts.regex_literals && c == '/' && regex_allowed(self.out.last()))
-                    .then(|| regex_len(rest))
-                    .flatten()
+            } else if let Some(n) = (opts.regex_literals && c == '/' && regex_allowed(&self.out, i))
+                .then(|| self.regex_end(i, limit).map(|end| end - i))
+                .flatten()
             {
                 (n, TokenClass::Literal)
             } else if OPERATOR_CHARS.contains(c) {
@@ -860,6 +914,210 @@ impl Lexer<'_> {
             return is_gap(prev) || ";&|()".contains(prev);
         }
         true
+    }
+
+    /// End of the regex literal `/.../flags` whose `/` is at `start`, if it
+    /// closes on the same line.
+    fn regex_end(&mut self, start: usize, limit: usize) -> Option<usize> {
+        let b = &self.src.as_bytes()[..limit];
+        if matches!(b.get(start + 1), Some(b'/' | b'*')) {
+            return None;
+        }
+        // One step from `p`, in or out of a `[...]` class: `None` at the end
+        // of the line, else the next position, and whether the regex closed.
+        let step = |p: usize, class: bool| match b.get(p)? {
+            b'\n' | b'\r' => None,
+            // The next byte is escaped, a line break still ends the scan. (In
+            // a longer character the rest matches nothing here.)
+            b'\\' if matches!(b.get(p + 1), Some(b'\n' | b'\r')) => None,
+            b'\\' => Some((p + 2, class, false)),
+            b'[' => Some((p + 1, true, false)),
+            b']' => Some((p + 1, false, false)),
+            b'/' if !class => Some((p + 1, false, true)),
+            _ => Some((p + 1, class, false)),
+        };
+        let (mut p, mut class) = (start + 1, false);
+        while !self.failed_regexes.contains(p, class) {
+            let Some((next, in_class, closed)) = step(p, class) else {
+                break;
+            };
+            (p, class) = (next, in_class);
+            if closed {
+                let flags = b[p..].iter().take_while(|c| c.is_ascii_alphabetic());
+                return Some(p + flags.count());
+            }
+        }
+        let failed = &mut self.failed_regexes;
+        if start < failed.from || start >= failed.from + failed.seen.len() {
+            let line = b[start..]
+                .iter()
+                .position(|c| matches!(c, b'\n' | b'\r'))
+                .unwrap_or(limit - start);
+            failed.from = start;
+            failed.seen.clear();
+            failed.seen.resize(line, 0);
+        }
+        let (mut p, mut class) = (start + 1, false);
+        while !failed.contains(p, class) {
+            let Some((next, in_class, _)) = step(p, class) else {
+                break;
+            };
+            if let Some(s) = failed.seen.get_mut(p - failed.from) {
+                *s |= 1 << u8::from(class);
+            }
+            (p, class) = (next, in_class);
+        }
+        None
+    }
+
+    /// End (after the closing backquote) of the JavaScript template literal
+    /// that starts at `start`, with whatever its `${...}` hold; `None` when it
+    /// never closes. Templates in templates are kept on a stack of our own.
+    fn template_end(&mut self, start: usize, limit: usize) -> Option<usize> {
+        let src = self.src;
+        let b = &src.as_bytes()[..limit];
+        // The `${` around `p`, each with the number of `{` open in it.
+        let mut holes: Vec<usize> = Vec::new();
+        let mut p = start + 1;
+        // Reading a template's text, not the code in a `${...}`.
+        let mut text = true;
+        // In code: whether a `/` starts a regex (see `regex_allowed`).
+        let mut operand = true;
+        // Whether the next word is a member's name, or (after `if` and the
+        // like) a `(` opens the head of a statement; and for each open `(`,
+        // whether it did.
+        let (mut member, mut head) = (false, false);
+        let mut heads: Vec<bool> = Vec::new();
+        // Whether the last thing read is a `>`.
+        let mut greater = false;
+        // Where the last word or number ended, if a string cannot follow it.
+        let mut name_end = 0;
+        loop {
+            let c = *b.get(p)?;
+            if text {
+                match c {
+                    b'\\' => p += 1,
+                    b'`' if holes.is_empty() => return Some(p + 1),
+                    b'`' => (text, operand) = (false, false),
+                    b'$' if b.get(p + 1) == Some(&b'{') => {
+                        holes.push(0);
+                        (text, operand, member, head) = (false, true, false, false);
+                        p += 1;
+                    }
+                    _ => {}
+                }
+                p += 1;
+                continue;
+            }
+            let rest = &src[p..limit];
+            let next = b.get(p + 1).copied();
+            let gap = c.is_ascii_whitespace() || c == b'/' && matches!(next, Some(b'/' | b'*'));
+            let (after_dot, after_if) = (member, head);
+            let after_greater = greater;
+            if !gap {
+                (member, head, greater) = (false, false, false);
+            }
+            let (len, before_operand) = match c {
+                b'`' => {
+                    text = true;
+                    (1, false)
+                }
+                b'{' => {
+                    *holes.last_mut()? += 1;
+                    (1, true)
+                }
+                b'}' => {
+                    match holes.last_mut()? {
+                        0 => {
+                            holes.pop();
+                            text = true;
+                        }
+                        open => *open -= 1,
+                    }
+                    (1, false)
+                }
+                // JSX text: `<p>don't</p>`, `<p>5" disk</p>`.
+                b'"' | b'\'' if p == name_end => (1, false),
+                // One left open is text too, or this is no code. The plain
+                // rule reads on: no second scan of the line is needed.
+                b'"' | b'\'' => (js_string_len(&b[p..])?, false),
+                // JSX text: `<a>http://b</a>`.
+                b'/' if next == Some(b'/')
+                    && (b[..p].ends_with(b"http:") || b[..p].ends_with(b"https:")) =>
+                {
+                    (2, false)
+                }
+                b'/' if next == Some(b'/') => (rest.find('\n').unwrap_or(rest.len()), operand),
+                b'/' if next == Some(b'*') => (rest[2..].find("*/")? + 4, operand),
+                // `a > /b/`, but not `<a>/</a>` or `<a> / </a>`.
+                b'/' if after_greater
+                    && b[p - 1].is_ascii_whitespace()
+                    && next.is_some_and(|c| !c.is_ascii_whitespace()) =>
+                {
+                    match self.regex_end(p, limit) {
+                        Some(end) => (end - p, false),
+                        None => (1, true),
+                    }
+                }
+                b'/' => match operand.then(|| self.regex_end(p, limit)).flatten() {
+                    Some(end) => (end - p, false),
+                    None => (1, true),
+                },
+                // `i++ / 2`: what follows a postfix operator is as before it.
+                b'+' | b'-' if next == Some(c) => (2, operand),
+                // `a! / 2`: TypeScript's non-null `!`.
+                b'!' if !(b[p - 1].is_ascii_whitespace()
+                    || matches!(b[p - 1], b'}' | b'<' | b'>')) =>
+                {
+                    (1, operand)
+                }
+                b'.' if rest.starts_with("...") => (3, true),
+                // `1. / 2`.
+                b'.' => {
+                    member = true;
+                    (1, false)
+                }
+                b'#' => {
+                    member = true;
+                    (1, operand)
+                }
+                b'(' => {
+                    heads.push(after_if);
+                    (1, true)
+                }
+                // `if (a) /b/.test(c)`.
+                b')' => (1, heads.pop().unwrap_or(false)),
+                b'>' if b[p - 1] == b'=' => (1, true),
+                b'>' => {
+                    greater = true;
+                    (1, false)
+                }
+                b']' | b'<' => (1, false),
+                _ if gap => (1, operand),
+                _ if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$') || c >= 0x80 => {
+                    let word = rest
+                        .find(|c: char| {
+                            c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_' && c != '$'
+                        })
+                        .unwrap_or(rest.len());
+                    let name = &rest[..word];
+                    head = !after_dot && matches!(name, "if" | "while" | "for" | "with");
+                    let operator = match name {
+                        // `for (a of b)`, but not a name: `of / 2`.
+                        "of" => !operand,
+                        _ => OPERAND_WORDS.contains(&name),
+                    };
+                    let operator = operator && !after_dot;
+                    if !operator && !STRING_WORDS.contains(&name) {
+                        name_end = p + word;
+                    }
+                    (word, operator)
+                }
+                _ => (1, true),
+            };
+            p += len;
+            operand = before_operand;
+        }
     }
 
     /// Emit pending heredoc bodies starting at `i` (just after a newline).
@@ -1259,30 +1517,69 @@ fn shell_subst_end(b: &[u8], mut p: usize, depth: usize) -> Option<usize> {
     None
 }
 
-/// Whether a `/` after `prev` (the last token) starts a regex rather than
-/// dividing: true when `prev` cannot end an operand.
-fn regex_allowed(prev: Option<&TokenDecl>) -> bool {
-    let Some(p) = prev else {
+/// JavaScript words that an operand follows, so that a `/` after one starts a
+/// regex.
+const OPERAND_WORDS: &[&str] = &[
+    "return",
+    "typeof",
+    "case",
+    "do",
+    "else",
+    "in",
+    "of",
+    "new",
+    "delete",
+    "void",
+    "throw",
+    "instanceof",
+    "yield",
+    "await",
+];
+
+/// Other words that a string can follow without a gap.
+const STRING_WORDS: &[&str] = &[
+    "as",
+    "async",
+    "export",
+    "extends",
+    "from",
+    "get",
+    "import",
+    "is",
+    "satisfies",
+    "set",
+    "static",
+];
+
+/// Whether a `/` at `at`, after the tokens `out`, starts a regex rather than
+/// dividing: true when the last of them cannot end an operand.
+fn regex_allowed(mut out: &[TokenDecl], at: usize) -> bool {
+    let all = out;
+    // `a! / 2`: what follows TypeScript's non-null `!` is as before it.
+    while let [rest @ .., a, b] = out {
+        if b.text != "!" || a.span.end != b.span.start {
+            break;
+        }
+        out = &out[..rest.len() + 1];
+    }
+    if let (true, Some(p)) = (out.len() < all.len(), out.last()) {
+        // But a prefix one in `a=>!/b/`, `{}!/b/` and `if(a)!/b/`.
+        let glued = all.last().is_some_and(|t| t.span.end as usize == at);
+        if matches!(p.text.as_str(), "}" | "<" | ">") || p.text == ")" && glued {
+            return true;
+        }
+    }
+    let Some(p) = out.last() else {
         return true;
     };
     match p.class {
-        TokenClass::Identifier => matches!(
-            p.text.as_str(),
-            "return"
-                | "typeof"
-                | "case"
-                | "do"
-                | "else"
-                | "in"
-                | "of"
-                | "new"
-                | "delete"
-                | "void"
-                | "throw"
-                | "instanceof"
-                | "yield"
-                | "await"
-        ),
+        // `this.of / 2`: a member's name.
+        TokenClass::Identifier => {
+            // `export default /b/`, but not a path in JSX text: `a-default/b`.
+            let default = p.text == "default" && (p.span.end as usize) < at;
+            (default || OPERAND_WORDS.contains(&p.text.as_str()))
+                && !is_member(&out[..out.len() - 1])
+        }
         TokenClass::Literal => false,
         // Not after `<` or `>`: JSX closing tags (`</div>`) and self-closing
         // runs (`<br/>`) are not regexes.
@@ -1290,31 +1587,31 @@ fn regex_allowed(prev: Option<&TokenDecl>) -> bool {
     }
 }
 
-/// Length of a regex literal `/.../flags` at the start of `rest`, if it closes
-/// on the same line.
-fn regex_len(rest: &str) -> Option<usize> {
-    if rest.starts_with("//") || rest.starts_with("/*") {
-        return None;
-    }
-    let (mut esc, mut class) = (false, false);
-    for (p, ch) in rest.char_indices().skip(1) {
-        match ch {
-            '\n' | '\r' => return None,
-            _ if esc => esc = false,
-            '\\' => esc = true,
-            '[' => class = true,
-            ']' => class = false,
-            '/' if !class => {
-                let end = p + 1;
-                let flags = rest[end..]
-                    .find(|c: char| !c.is_ascii_alphabetic())
-                    .unwrap_or(rest.len() - end);
-                return Some(end + flags);
-            }
+/// Whether the word after the tokens `out` is a member's name: after `.` or
+/// `#`, not after `...`.
+fn is_member(out: &[TokenDecl]) -> bool {
+    let is = |back: usize, text: &str| {
+        out.len()
+            .checked_sub(back)
+            .is_some_and(|k| out[k].text == text)
+    };
+    is(1, "#") || is(1, ".") && !is(2, ".")
+}
+
+/// Length of the JavaScript string that `b` starts with; `None` when it does
+/// not end on its line.
+fn js_string_len(b: &[u8]) -> Option<usize> {
+    let mut p = 1;
+    loop {
+        match *b.get(p)? {
+            b'\\' if b[p + 1..].starts_with(b"\r\n") => p += 2,
+            b'\\' => p += 1,
+            b'\n' | b'\r' => return None,
+            c if c == b[0] => return Some(p + 1),
             _ => {}
         }
+        p += 1;
     }
-    None
 }
 
 /// ASP.NET server-tag delimiters and `<%-- --%>` comments.
@@ -2547,6 +2844,464 @@ mod tests {
         }
     }
 
+    fn js_tokens(src: &str) -> Vec<String> {
+        check_spans_with(src, TokenizerOptions::JAVASCRIPT).unwrap();
+        tokenize_with(src, TokenizerOptions::JAVASCRIPT)
+            .into_iter()
+            .map(|t| t.text)
+            .collect()
+    }
+
+    /// A template literal is one token through its real closing backquote,
+    /// whatever the code in its `${...}` holds (#472).
+    #[test]
+    fn templates_nest() {
+        for template in [
+            "``",
+            "`a`",
+            "`a ${b} c`",
+            "`\\``",
+            "`\\${`",
+            "`$`",
+            "`$$${a}`",
+            "`{ ${a} }`",
+            "`}`",
+            // Templates in templates, to any depth.
+            "`${`a`}`",
+            "`a ${`b ${`c ${d} e`} f`} g`",
+            "`${a ? `it's` : `\"`}`",
+            "`${`${`${``}`}`}`",
+            "`${a}${`b`}${c}`",
+            "`${tag`x${1}`}`",
+            // Braces in the code.
+            "`${{ a: `}` }.a}`",
+            "`${a.map(b => { return `${b}`; })}`",
+            "`${() => { if (a) { `{` } }}`",
+            // Strings.
+            "`${'`'}`",
+            "`${\"`\"}`",
+            "`${'}'}`",
+            "`${'\\'`'}`",
+            "`${\"\\\"`\"}`",
+            "`${'\"`'}`",
+            "`${'a\\\n`'}`",
+            "`${'a\\\r\n`'}`",
+            "`${'abcd\\\r\n`'}`",
+            "`${'`\\a'}`",
+            // Comments.
+            "`${/* ` } */ a}`",
+            "`${a // ` }\n}`",
+            "`${a // ` }\r\n}`",
+            "`${/**/a}`",
+            // Regexes, and what is none.
+            "`${/`/.test(a)}`",
+            "`${/[`/}]/g}`",
+            "`${/\\/`/}`",
+            "`${a.b(/`/)}`",
+            "`${typeof /`/}`",
+            "`${a, /}/}`",
+            "`${{ a: /`/ }}`",
+            "`${a / b}/${`c`}`",
+            "`${(a) / b}/${`c`}`",
+            "`${a[0] / b}/${`c`}`",
+            "`${1 / b}/${`c`}`",
+            "`${$ / b}/${`c`}`",
+            "`${é / b}/${`c`}`",
+            "`${'a' / b}/${`c`}`",
+            "`${`a` / b}/${`c`}`",
+            "`${{} / b}/${`c`}`",
+            "`${a++ / b}/${`c`}`",
+            // TypeScript's non-null `!`, and a prefix one.
+            "`${a! / b}/${`c`}`",
+            "`${a!! / b}/${`c`}`",
+            "`${f(a)! / b}/${`c`}`",
+            "`${!/`/.test(a)}`",
+            "`${a.b(c=>!/`/.test(c))}`",
+            "`${()=>{if(a)!/`/.test(b);{}!/`/.test(b)}}`",
+            "`${a && !/`/.test(a)}`",
+            "`${a !== /`/}`",
+            // Names that look like operators.
+            "`${this.of / b}/${`c`}`",
+            "`${a?.in / b}/${`c`}`",
+            "`${a. /* c */ return / b}/${`c`}`",
+            "`${this.#in / b}/${`c`}`",
+            "`${[.../`/.b]}`",
+            "`${() => { a\n!/`/.test(b) }}`",
+            "`${a!== /`/}`",
+            "`${of / b}/${`c`}`",
+            "`${1. / b}/${`c`}`",
+            "`${() => { for (a of /`/.b) {} }}`",
+            // The head of a statement.
+            "`${() => { if (a) /`/.test(b) }}`",
+            "`${() => { while ((a)) /* c */ /`/.test(b) }}`",
+            "`${a.if(b) / c}/${`c`}`",
+            "`${(a) / c}/${`c`}`",
+            "`${a-- / b}/${`c`}`",
+            "`${a /* c */ / b}/${`c`}`",
+            "`${a + /`/}`",
+            "`${a => /`/}`",
+            "`${a + + /`/}`",
+            "`${<b>a</b>}/${`c`}`",
+            "`${<b>/`/`</b>}`",
+            // JSX text, and a comparison with a regex.
+            "`${a(<p>don't</p>)}${`c`}`",
+            "`${<p>5\" disk</p>}${`c`}`",
+            "`${<p>don't, 5\"</p>}${`c`}\n${'`'}`",
+            "`${<a>http://b.c</a>}${`c`}`",
+            // Strings glued to a word or an arrow, and with a hole's ends in.
+            "`${a.map(k=>'`${'+k+'}`').join()}`",
+            "`${()=>{switch(a){case'`':case\"`\":}}}`",
+            "`${a as'`'}`",
+            "`${class{static'`'(){}get'`'(){}}}`",
+            // Comments after a colon and an operator.
+            "`${() => { switch (a) { case 1://x{`\n} }}`",
+            "`${a + // c\n/`/}`",
+            "`${a // c\n/ b}/${`c`}`",
+            "`${<p>it's</p> // `\n}`",
+            "`${<p>5\"</p> // `\n}`",
+            "`${a=>/`/}`",
+            "`${a > /[\"'`]/.exec(b)}${`c`}`",
+            "`${<b> / </b>}/${`c`}`",
+            "`${a < b}`",
+            // A `/` with nothing to close it on its line.
+            "`${= / `a`}`",
+            "`é${`é`}é`",
+        ] {
+            assert_eq!(js_tokens(template), [template], "{template}");
+            assert_eq!(
+                js_tokens(&format!("a = {template}; b `c` 'd'")),
+                ["a", "=", template, ";", "b", "`c`", "'d'"],
+                "{template}"
+            );
+        }
+    }
+
+    /// The same outside templates.
+    #[test]
+    fn a_slash_after_a_non_null_or_a_member_divides() {
+        for src in [
+            "a! / b / c",
+            "a!! / b / c",
+            "a!/ b / c",
+            "a[0]!/ b / c",
+            "f(a)! / b / c",
+            "this.of / b / c",
+            "a?.return / b / c",
+            "a.default / b / c",
+            "a-default/ b / c",
+            "this.#in / b / c",
+        ] {
+            assert!(!js_tokens(src).contains(&"/ b /".to_string()), "{src}");
+        }
+        for src in [
+            "!/ b /",
+            "a = !/ b /",
+            "a = !!/ b /",
+            "return !/ b /",
+            "a != / b /",
+            "of / b /",
+            "...of / b /",
+            "return / b /",
+            "export default / b /",
+            "export default!/ b /",
+            // As minifiers write it.
+            "a=>!/ b /",
+            "a>!/ b /",
+            "if(a)!/ b /",
+            "{}!/ b /",
+            "a&&!/ b /",
+        ] {
+            assert!(js_tokens(src).contains(&"/ b /".to_string()), "{src}");
+        }
+    }
+
+    /// A template that never closes ends as the plain rule says, and so do
+    /// the ones after it.
+    #[test]
+    fn unclosed_templates_fall_back_to_the_plain_rule() {
+        for (src, want) in [
+            ("`a ${ b` c", &["`a ${ b`", "c"][..]),
+            ("`a ${ '` } c", &["`a ${ '`", "}", "c"]),
+            ("`a ${ /* ` } c", &["`a ${ /* `", "}", "c"]),
+            ("`a ${ // ` } c", &["`a ${ // `", "}", "c"]),
+            ("`a", &["`a"]),
+            ("`a ${b}", &["`a ${b}"]),
+            ("`a\\", &["`a\\"]),
+            ("`a\\`", &["`a\\`"]),
+            ("`${'a\\", &["`${'a\\"]),
+            ("`${`", &["`${`"]),
+            // An unclosed string is no code.
+            ("`${'b\n}` + 'c}`", &["`${'b\n}`", "+", "'c}`"]),
+            ("`${a + 'b\n} ${`c`}`", &["`${a + 'b\n} ${`", "c", "`}`"]),
+            ("`${'a\n}`", &["`${'a\n}`"]),
+            ("`${'a\r}`", &["`${'a\r}`"]),
+            ("`${a` `b${`c`}`", &["`${a`", "`b${`", "c", "`}`"]),
+        ] {
+            assert_eq!(js_tokens(src), want, "{src}");
+        }
+        // Not JavaScript: the plain rule, always.
+        assert_eq!(texts("`${`a`}`"), ["`${`", "a", "`}`"]);
+    }
+
+    /// Pins the JavaScript dialect with its nested templates. A change here
+    /// needs new versions of the JavaScript and TypeScript extractors.
+    #[test]
+    fn javascript_dialect_is_pinned() {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for src in DIALECT_SOURCES.iter().chain(LANG_SOURCES).chain(&[
+            "x = `a ${b ? `c ${'`'}` : /[`}]/} d` / 2; y = `${/* ` */ {}}`",
+            "`${`open ${a` 'b' `c`",
+        ]) {
+            let tokens = tokenize_with(src, TokenizerOptions::JAVASCRIPT);
+            for b in format!("{tokens:?}").bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            }
+        }
+        assert_eq!(h, 0xade9680d6de851d1, "JavaScript tokens changed: {h:#x}");
+    }
+
+    /// Code for a `${...}`: pieces that hold what would end a template.
+    fn template() -> impl Strategy<Value = String> {
+        let code = prop_oneof![
+            Just("a + ".to_string()),
+            Just("(b) / ".to_string()),
+            Just("'`}' + ".to_string()),
+            Just("\"${`\" + ".to_string()),
+            Just("/[/`}]\\/{/g + ".to_string()),
+            Just("/* `} */".to_string()),
+            Just("// `}'\n".to_string()),
+            Just("{ c: '{' } / ".to_string()),
+        ];
+        let text = "[a-z{}'\"/ \n\\[]|\\\\`|\\\\\\\\|\\$ |é";
+        let leaf = proptest::collection::vec(text, 0..6).prop_map(|t| format!("`{}`", t.concat()));
+        leaf.prop_recursive(5, 40, 5, move |inner| {
+            let part = prop_oneof![
+                text,
+                proptest::collection::vec(
+                    prop_oneof![
+                        code.clone(),
+                        inner.clone().prop_map(|t| format!("{t} + ")),
+                        inner.prop_map(|t| format!("{{ d: {t} }} / ")),
+                    ],
+                    0..5
+                )
+                .prop_map(|c| format!("${{{}e}}", c.concat())),
+            ];
+            proptest::collection::vec(part, 0..5).prop_map(|p| format!("`{}`", p.concat()))
+        })
+    }
+
+    /// What a `${...}` can hold but for a backquote, with a `/` that divides
+    /// and one that starts a regex after everything that can stand before it.
+    fn plain_code() -> impl Strategy<Value = String> {
+        let operand = proptest::sample::select(
+            &[
+                "a",
+                "é",
+                "$",
+                "1",
+                "1.",
+                "1.5e+3",
+                ".5",
+                "a.of",
+                "this.in",
+                "a?.return",
+                "a.#of",
+                "of",
+                "a!",
+                "a!!",
+                "a.b!",
+                "f(a)!",
+                "a[0]!",
+                "a[0]",
+                "f()",
+                "a++",
+                "a--",
+                "'it\\'s }'",
+                "\"/* }\"",
+                "/[}/]/g",
+                "/'/",
+                "/{/.test(a)",
+                "(a as B)",
+                "f<T>(a)",
+                "{ in: /}/ }",
+                "...a",
+                "(() => { if (a) /{/.test(b); })",
+                "(() => { while (a.if(b) / 2) /}/.test(c); })",
+                "(() => { for (const a of /{/.b) c; })",
+                "(a => /}/)",
+                "typeof /}/",
+                "!/}/",
+                "a != /}/",
+                "b ? /{/ : /}/",
+                "(a satisfies B)",
+            ][..],
+        );
+        let gap = proptest::sample::select(&["", " ", " ", "\n", "/* } ' */", " // it's }\n"][..]);
+        let operator =
+            proptest::sample::select(&["/", "/", "/", "+", "-", "*", "!==", "&&", ",", "=="][..]);
+        proptest::collection::vec((operand, gap.clone(), operator, gap), 0..6).prop_map(|parts| {
+            let code = parts.iter().map(|(a, g, o, h)| {
+                // `/` and `/* */` make `//`.
+                let h = if *o == "/" || *o == "*" { " " } else { h };
+                format!("{a}{g}{o}{h}")
+            });
+            code.collect::<String>() + "e"
+        })
+    }
+
+    /// The regex rule as it was: read to the end of the line, every time.
+    fn regex_len(rest: &str) -> Option<usize> {
+        if rest.starts_with("//") || rest.starts_with("/*") {
+            return None;
+        }
+        let (mut esc, mut class) = (false, false);
+        for (p, ch) in rest.char_indices().skip(1) {
+            match ch {
+                '\n' | '\r' => return None,
+                _ if esc => esc = false,
+                '\\' => esc = true,
+                '[' => class = true,
+                ']' => class = false,
+                '/' if !class => {
+                    let flags = rest[p + 1..].chars();
+                    return Some(p + 1 + flags.take_while(char::is_ascii_alphabetic).count());
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    proptest! {
+        #[test]
+        fn generated_templates_are_one_token(t in template(), u in template()) {
+            let src = format!("a = {t}; b({u})");
+            prop_assert_eq!(js_tokens(&src), ["a", "=", &t, ";", "b", "(", &u, ")"]);
+        }
+
+        /// The same for what is easily misread, alone in its `${...}`.
+        #[test]
+        fn text_in_templates_is_as_with_the_plain_rule(
+            codes in proptest::collection::vec(proptest::sample::select(&[
+                "<p>don't</p>", "a(<p>5\" disk's</p>)", "<a>http://x.y</a>", "a > /[\"'}]/.b(c)",
+                "<br/>", "<b> / </b>", "<b>/</b>", "a >= /[}]/", "a >> b / c",
+            ][..]), 0..5),
+        ) {
+            let holes: String = codes.iter().map(|c| format!("${{{c}}}\n")).collect();
+            let src = format!("a = `{holes}`; b(`}} c`, `{{`) / 2 / `'`");
+            let plain = TokenizerOptions { nested_templates: false, ..TokenizerOptions::JAVASCRIPT };
+            prop_assert_eq!(
+                tokenize_with(&src, TokenizerOptions::JAVASCRIPT),
+                tokenize_with(&src, plain),
+                "{}", src
+            );
+        }
+
+        /// Where no `${...}` holds a backquote, nested templates change
+        /// nothing, in the template and after it.
+        #[test]
+        fn templates_without_nesting_are_as_with_the_plain_rule(
+            parts in proptest::collection::vec(("[a-z{}'\"/ \n]{0,4}", plain_code()), 0..5),
+            end in "[a-z{}'\"/ \n]{0,4}",
+        ) {
+            let holes: String = parts.iter().map(|(t, c)| format!("{t}${{{c}}}")).collect();
+            let src = format!("a = `{holes}{end}`; b(`}} c`, `{{`) / 2 / `'`");
+            let plain = TokenizerOptions { nested_templates: false, ..TokenizerOptions::JAVASCRIPT };
+            prop_assert_eq!(
+                tokenize_with(&src, TokenizerOptions::JAVASCRIPT),
+                tokenize_with(&src, plain),
+                "{}", src
+            );
+        }
+
+        /// Remembering failed scans changes no regex, in any order of asking.
+        #[test]
+        fn regex_ends_are_as_without_memory(
+            src in "(/|/|\\[|\\]|\\\\|a|é| |\n|\r|\\*){0,40}/",
+            order in proptest::collection::vec(any::<prop::sample::Index>(), 1..60),
+            forward in any::<bool>(),
+        ) {
+            let slashes: Vec<usize> = src.match_indices('/').map(|(p, _)| p).collect();
+            let mut order: Vec<usize> = order.iter().map(|i| slashes[i.index(slashes.len())]).collect();
+            if forward {
+                order.sort_unstable();
+            }
+            let mut lx = lexer(&src, TokenizerOptions::JAVASCRIPT);
+            for p in order {
+                let want = regex_len(&src[p..]).map(|n| p + n);
+                prop_assert_eq!(lx.regex_end(p, src.len()), want, "{} in {:?}", p, src);
+            }
+        }
+
+        #[test]
+        fn spans_match_source_template_heavy(
+            src in "(`|`|\\$\\{|\\$\\{|\\}|\\{|'|\"|/|/|\\[|\\]|\\\\|\\*|\n|\r\n|a|é|\\+\\+| ){0,60}"
+        ) {
+            check_spans_with(&src, TokenizerOptions::JAVASCRIPT)?;
+        }
+    }
+
+    /// Quadratic scans take minutes for these, linear ones milliseconds.
+    #[test]
+    fn templates_and_regexes_are_linear() {
+        for unit in [
+            "[/",
+            "/[",
+            "\\/",
+            "[\\/",
+            "/[\\/]\\",
+            "(/[a]",
+            "`",
+            "`${",
+            "`${`",
+            "${`",
+            "`${[/",
+            "`${/[",
+            "`${'",
+            "`${\"\\",
+            "`${{",
+            "`${}",
+            "`${/*",
+            "`${//",
+            "`a",
+            "`${/",
+            "`${\n/[",
+            // Quotes and comments with balanced braces.
+            "//{}",
+            "{}\\\"",
+            "{}\\'",
+            "\\'\\\"//{}",
+            "//{}\n",
+            "'{}",
+            "a'{}",
+            "a'",
+            "'\\'{}",
+            "://{}",
+            "http://{}",
+            "'' ",
+            "> /[",
+            "> /{}",
+            "// ",
+        ] {
+            for (before, after) in [
+                ("", ""),
+                ("[", ""),
+                ("`${", ""),
+                ("`${", "`"),
+                ("`${", "}`"),
+                ("`${", " }`"),
+                ("(/[", "\n"),
+            ] {
+                let src = format!("{before}{}{after}", unit.repeat(1_000_000 / unit.len()));
+                let t = std::time::Instant::now();
+                tokenize_with(&src, TokenizerOptions::JAVASCRIPT);
+                let took = t.elapsed().as_secs();
+                assert!(took < 10, "{before} {unit:?} {after:?}: {took} s");
+            }
+        }
+    }
+
     fn check_spans(src: &str) -> Result<(), TestCaseError> {
         check_spans_with(src, TokenizerOptions::default())?;
         check_spans_with(src, RUST)?;
@@ -2580,6 +3335,7 @@ mod tests {
             markup: true,
             aspx: true,
             regex_literals: true,
+            nested_templates: true,
             no_line_slash_comments: false,
             no_block_slash_comments: false,
             hash_comments: true,
