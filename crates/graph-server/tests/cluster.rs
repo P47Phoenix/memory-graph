@@ -1054,6 +1054,150 @@ fn install_snapshot_refuses_other_extractors_hash() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
+/// Issue #453: a snapshot's sender goes away (its leader stepped down, its
+/// connection dropped), which ends the RPC. The received file is removed
+/// then, not left until the next restart, whether the sender goes while it
+/// still streams or while openraft has the whole file and has yet to answer
+/// (here with a refusal, so no install takes it). The second case leaked.
+#[test]
+fn an_abandoned_snapshot_stream_leaves_no_temp_file() {
+    use graph_proto::pb;
+    use sha2::{Digest, Sha256};
+    use tokio_stream::StreamExt;
+    let _w = watchdog(
+        "an_abandoned_snapshot_stream_leaves_no_temp_file",
+        TEST_LIMIT,
+    );
+    // While armed, the node's next log append (and with it its Raft core)
+    // is held until released.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(None));
+    let g2 = Arc::clone(&gate);
+    let mut tb = ClusterTestbed::with_config(1, exts(), move |_, c| {
+        let (gate, entered_tx) = (Arc::clone(&g2), entered_tx.clone());
+        c.append_observer = Some(Arc::new(move |e| {
+            if !matches!(e, AppendEvent::Committed { .. }) {
+                return;
+            }
+            let armed: Option<std::sync::mpsc::Receiver<()>> = gate.lock().unwrap().take();
+            if let Some(release) = armed {
+                entered_tx.send(()).unwrap();
+                let _ = release.recv_timeout(CLUSTER_WAIT);
+            }
+        }));
+    });
+    tb.form();
+    let c = tb.client(1);
+    c.index_bytes("o", "r", "a.rs", b"fn a() {}", None).unwrap();
+    let me = c.admin_status().unwrap();
+    let node = tb.node(1).raft().unwrap().clone();
+    let body = vec![7u8; 4096];
+    // Term 0: openraft refuses it, so nothing installs (or renames) the file.
+    let header = |size: usize| pb::InstallSnapshotRequest {
+        msg: Some(pb::install_snapshot_request::Msg::Header(
+            pb::InstallSnapshotHeader {
+                vote: Some(pb::RaftVote {
+                    term: 0,
+                    node_id: 7,
+                    committed: true,
+                }),
+                last_log_id: None,
+                membership_json: serde_json::to_vec(
+                    &graph_server::raft::types::StoredMembership::default(),
+                )
+                .unwrap(),
+                snapshot_id: "x".into(),
+                store_format_version: graph_store::SCHEMA_VERSION,
+                extractors_hash: me.extractors_hash.clone(),
+                size: size as u64,
+                sha256: Sha256::digest(&body)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            },
+        )),
+    };
+    let chunk = pb::InstallSnapshotRequest {
+        msg: Some(pb::install_snapshot_request::Msg::Chunk(body.clone())),
+    };
+    let peer = PeerHeaders {
+        cluster: me.cluster_id.clone(),
+        hash: me.extractors_hash.clone(),
+    };
+    let endpoint = format!("http://{}", tb.node(1).endpoint());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    // `whole`: the stream ends after its chunk; otherwise the header promises
+    // more, and the stream stays open.
+    let send = |whole: bool| {
+        let (endpoint, peer) = (endpoint.clone(), peer.clone());
+        let size = if whole { body.len() } else { 2 * body.len() };
+        let msgs = tokio_stream::iter(vec![header(size), chunk.clone()]);
+        rt.spawn(async move {
+            let ch = tonic::transport::Endpoint::from_shared(endpoint)
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let mut r = pb::raft_client::RaftClient::with_interceptor(ch, peer);
+            if whole {
+                r.install_snapshot(msgs).await
+            } else {
+                r.install_snapshot(msgs.chain(tokio_stream::pending()))
+                    .await
+            }
+        })
+    };
+    let received = || {
+        std::fs::read_dir(node.snapshots.dir())
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                e.file_name().to_string_lossy().starts_with("incoming-")
+                    && std::fs::metadata(e.path()).is_ok_and(|m| m.len() == body.len() as u64)
+            })
+    };
+
+    // 1. Gone while streaming.
+    let call = send(false);
+    poll_until("the chunk to arrive", received);
+    call.abort();
+    poll_until("the partly received file to be removed", || {
+        snapshot_temps(&node).is_empty()
+    });
+
+    // 2. Gone while openraft has the file: its core is held in an append.
+    *gate.lock().unwrap() = Some(release_rx);
+    let writer = std::thread::spawn({
+        let c = tb.client(1);
+        move || c.index_bytes("o", "r", "b.rs", b"fn b() {}", None)
+    });
+    entered_rx
+        .recv_timeout(CLUSTER_WAIT)
+        .expect("the append is held");
+    let call = send(true);
+    poll_until("the whole file to arrive", received);
+    // The handler goes from the last chunk to openraft without a signal to
+    // wait for. Should this pause be too short, the test checks less.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!call.is_finished(), "openraft has not answered");
+    call.abort();
+    release_tx.send(()).unwrap();
+    poll_until("the refused file to be removed", || {
+        snapshot_temps(&node).is_empty()
+    });
+    poll_until("the disk reservation to be released", || {
+        node.disk.reservations() == 0
+    });
+    writer.join().unwrap().unwrap();
+    assert_eq!(node.snapshots_installed(), 0);
+    assert_eq!(tb.client(1).count_nodes(NodeKind::File).unwrap(), 2);
+}
+
 #[test]
 fn disk_guard_refuses_write_with_resource_exhausted() {
     let free = Arc::new(AtomicU64::new(u64::MAX));
@@ -2274,6 +2418,22 @@ fn snapshot_temps(node: &graph_server::raft::node::RaftNode) -> Vec<String> {
         .collect()
 }
 
+/// Wait until `node` has no temp file in its snapshot folder. For a node
+/// whose policy may build, or whose leader may send it a snapshot, at any
+/// moment: such a file may be in use when looked at once (issue #453), but
+/// it goes, and a leaked one does not.
+fn wait_no_temps(node: &graph_server::raft::node::RaftNode) {
+    let deadline = Instant::now() + CLUSTER_WAIT;
+    loop {
+        let temps = snapshot_temps(node);
+        if temps.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "temp files left: {temps:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Settings for the snapshot-recovery tests (issues #330, #331): a build
 /// every 5 entries, a short back-off.
 fn recovery_raft() -> RaftSettings {
@@ -2341,7 +2501,7 @@ fn a_failed_snapshot_build_keeps_the_node_running_and_backs_off() {
         "the Raft core runs on"
     );
     assert!(node.metrics().snapshot.is_none());
-    assert_eq!(snapshot_temps(&node), Vec::<String>::new(), "temp removed");
+    wait_no_temps(&node);
     // Writes and reads still work.
     let f = small_file(100);
     c.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
@@ -2878,9 +3038,16 @@ fn a_graceful_stop_cancels_a_running_compact() {
 /// `InstallSnapshot`: the follower is cut off mid-build while the leader
 /// writes on and purges past it, then healed, so the leader sends its
 /// snapshot. Nothing deadlocks: the install cancels the build and lands
-/// promptly; the build counts once as cancelled (started == finished, no
+/// promptly; the build counts as cancelled (started == finished, no
 /// failure); no temp file or export lease is left; `snapshot_blocked` is
 /// clear; and the follower replicates new writes afterwards.
+///
+/// The first install is not the end of it (issue #453). The leader may still
+/// be building, or a new one elected, and then purges past what it just
+/// sent and sends a second snapshot; and the follower's policy may start
+/// another build at once, which that second install cancels too. So what is
+/// left behind is waited for: a file or lease in use goes, a leaked one
+/// stays and times the wait out.
 #[test]
 fn a_follower_install_cancels_its_long_snapshot_build() {
     let _w = watchdog(
@@ -2919,19 +3086,25 @@ fn a_follower_install_cancels_its_long_snapshot_build() {
     let before = node.snapshots.build_state();
     assert_eq!((before.failed, before.cancelled), (0, 0), "{before:?}");
 
-    // Park the follower's next build inside its export.
+    // Park the follower's next build inside its export. `cancelled_rx` hears
+    // from it only if it was cancelled there.
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-    let entered_tx = Mutex::new(Some(entered_tx));
+    let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some((entered_tx, cancelled_tx)));
     let weak = Arc::downgrade(&node.snapshots);
     node.snapshots
         .set_build_hook(Some(Arc::new(move |_: &Path| {
             // Only the first build parks; later ones go straight through.
-            let Some(tx) = entered_tx.lock().unwrap().take() else {
+            let Some((entered, cancelled)) = entered_tx.lock().unwrap().take() else {
                 return Ok(());
             };
-            let _ = tx.send(());
+            let _ = entered.send(());
             let until = Instant::now() + Duration::from_secs(120);
-            while Instant::now() < until && !weak.upgrade().is_some_and(|s| s.cancel_requested()) {
+            while Instant::now() < until {
+                if weak.upgrade().is_some_and(|s| s.cancel_requested()) {
+                    let _ = cancelled.send(());
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(())
@@ -2965,19 +3138,25 @@ fn a_follower_install_cancels_its_long_snapshot_build() {
         node.snapshots_installed() >= 1
     });
     let took = t.elapsed();
-    poll_until("the follower's build ended", || {
-        !node.snapshots.build_state().running()
+    cancelled_rx
+        .recv_timeout(CLUSTER_WAIT)
+        .expect("the parked build was cancelled");
+    let mut st = node.snapshots.build_state();
+    poll_until("the follower's builds ended", || {
+        st = node.snapshots.build_state();
+        st.started == st.finished
     });
-    let st = node.snapshots.build_state();
-    assert_eq!(st.started, st.finished, "{st:?}");
-    assert_eq!(st.cancelled, 1, "the parked build was cancelled: {st:?}");
+    assert!(
+        st.cancelled >= 1,
+        "the parked build counts as cancelled: {st:?}"
+    );
     assert_eq!((st.failed, st.consecutive_failures), (0, 0), "{st:?}");
     assert!(
         took < CLUSTER_WAIT,
         "the install took {took:?} after the heal"
     );
-    assert_eq!(slot.exports_running(), 0, "no lease left");
-    assert_eq!(snapshot_temps(&node), Vec::<String>::new(), "temp removed");
+    poll_until("no export lease left", || slot.exports_running() == 0);
+    wait_no_temps(&node);
     assert!(
         node.metrics().running_state.is_ok(),
         "the Raft core runs on"
@@ -2989,8 +3168,11 @@ fn a_follower_install_cancels_its_long_snapshot_build() {
             .snapshot_blocked
             .is_empty()
     });
-    let installed = node.metrics().snapshot.expect("the installed snapshot");
-    assert!(installed.index > behind, "{installed:?}");
+    // openraft reports the install a moment after it is counted.
+    poll_until("the installed snapshot in the metrics", || {
+        node.metrics().snapshot.is_some_and(|s| s.index > behind)
+    });
+    let installed = node.metrics().snapshot.unwrap();
 
     // The follower replicates on (and its later builds go through).
     let built = node.snapshots.built();
@@ -3004,7 +3186,7 @@ fn a_follower_install_cancels_its_long_snapshot_build() {
                 .is_some_and(|s| s.index > installed.index)
     });
     let st = node.snapshots.build_state();
-    assert_eq!((st.failed, st.cancelled), (0, 1), "{st:?}");
+    assert_eq!(st.failed, 0, "{st:?}");
     node.snapshots.set_build_hook(None);
 }
 
@@ -3275,9 +3457,7 @@ fn assert_builds_failing(node: &graph_server::raft::node::RaftNode) {
     // any instant; on a loaded host that was seen on main too. What must
     // hold is that no temp file is left behind: one appears between
     // builds.
-    poll_until("no snapshot temp file left between failed builds", || {
-        snapshot_temps(node).is_empty()
-    });
+    wait_no_temps(node);
     assert!(
         !node.snapshots.dir().join("not-built").exists(),
         "the fallback is never written"
@@ -3442,7 +3622,7 @@ fn a_follower_whose_snapshot_builds_fail_keeps_replicating_and_recovers() {
     write(&c, 1);
     tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
     assert!(node.metrics().running_state.is_ok());
-    assert_eq!(snapshot_temps(&node), Vec::<String>::new());
+    wait_no_temps(&node);
 
     // 4. Failing again, now with a real snapshot on disk: the builder's
     //    fallback is that current snapshot, which openraft already has, so
@@ -3469,7 +3649,7 @@ fn a_follower_whose_snapshot_builds_fail_keeps_replicating_and_recovers() {
     );
     assert_eq!(node.snapshots.built(), built_before);
     assert_eq!(node.snapshots_installed(), 0);
-    assert_eq!(snapshot_temps(&node), Vec::<String>::new());
+    wait_no_temps(&node);
     assert_eq!(tb.faults().snapshots_sent(), Vec::new(), "nothing resent");
     poll_until("the follower's status reports the new failure", || {
         status_blocked(&tb).contains("os error 28")

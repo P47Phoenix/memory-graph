@@ -486,6 +486,14 @@ impl TempFile {
     pub fn path(&self) -> &Path {
         &self.0
     }
+
+    /// Give up ownership: the file stays, and whoever takes the returned
+    /// path removes it.
+    pub fn keep(mut self) -> PathBuf {
+        let path = std::mem::take(&mut self.0);
+        std::mem::forget(self);
+        path
+    }
 }
 
 impl Drop for TempFile {
