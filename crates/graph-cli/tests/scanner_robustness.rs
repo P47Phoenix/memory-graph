@@ -947,9 +947,27 @@ const NESTS: &[Nests] = &[
     nests("asm", "asm", &[("a PROC\n", "a ENDP\n"), ("a MACRO\n", "ENDM\n"), ("a SEGMENT\n", "a ENDS\n"), ("a STRUCT\n", "a ENDS\n"), (".macro a\n", ".endm\n"), ("struc a\n", "endstruc\n")], "z:\n nop\n"),
 ];
 
-/// The deepest that any extractor lets symbols nest (C# and Java, 256 types
-/// and their members), with some to spare.
-const DEEPEST: usize = 260;
+/// How deep the symbols of a language nest at most, in [`NESTS`].
+fn deepest(language: &str) -> usize {
+    match language {
+        // Tokens only past its limit, which has a test of its own.
+        "rust" => 0,
+        "make" => 1,
+        "adoc" | "clojure" | "dockerfile" | "erlang" | "go" | "graphql" | "haskell" | "ini"
+        | "md" | "nim" | "rpg" | "sql" | "toml" => 2,
+        "edn" | "json" | "json5" | "rst" | "yaml" | "zon" => 3,
+        "xml" => 10,
+        "proto" => 32,
+        "asm" | "aspx" | "cobol" | "cpp" | "fsharp" | "gradle" | "groovy" | "html"
+        | "javascript" | "julia" | "kotlin" | "lua" | "ocaml" | "perl" | "php" | "python" | "r"
+        | "razor" | "ruby" | "scala" | "shell" | "swift" | "typescript" => 64,
+        "css" | "dart" | "elixir" | "gdscript" | "hcl" | "scss" | "tf" | "vb" => 65,
+        "c" | "objc" | "powershell" | "zig" => 128,
+        "csharp" => 256,
+        "java" => 257,
+        other => panic!("how deep do the symbols of {other} nest at most?"),
+    }
+}
 
 impl Nests {
     /// `n` nests, each of `pattern` in turn, and what follows them.
@@ -1013,22 +1031,27 @@ fn depth(symbols: &[graph_core::SymbolDecl]) -> usize {
 }
 
 /// No extractor nests symbols without a limit (#463), whatever is nested in
-/// what: each construct alone, and every two in turn.
+/// what: each construct alone, and every two in turn. The limit is exact, so
+/// that a change of it is a decision (and a new extractor version).
 #[test]
 fn symbols_nest_to_a_limit_in_every_extractor() {
     let extractors = graph_cli::shipped_extractors();
+    let mut found = std::collections::BTreeMap::new();
     for (ex, nests) in nests_of(&extractors) {
         for a in nests.nests {
             for b in nests.nests {
-                let src = nests.source(&[*a, *b], 2 * DEEPEST);
-                let found = depth(&ex.extract(&src).symbols);
-                assert!(
-                    found <= DEEPEST,
-                    "{}: {a:?} and {b:?} nest {found} deep; the extractor needs a limit",
-                    ex.language()
-                );
+                // Twice as deep as the highest limit.
+                let src = nests.source(&[*a, *b], 520);
+                let d = depth(&ex.extract(&src).symbols);
+                let most = found.entry(ex.language()).or_insert((d, a, b));
+                if d > most.0 {
+                    *most = (d, a, b);
+                }
             }
         }
+    }
+    for (language, (d, a, b)) in found {
+        assert_eq!(d, deepest(language), "{language}: {a:?} and {b:?}");
     }
 }
 
@@ -1075,7 +1098,10 @@ fn index_deep_nests(ex: &dyn graph_core::Extractor, nests: &Nests) {
         // What makes it linear; the time below is too coarse to tell each
         // extractor without a limit.
         let found = depth(&ex.extract(&src).symbols);
-        assert!(found <= DEEPEST, "{language} {nest:?}: {found} deep");
+        assert!(
+            found <= deepest(language),
+            "{language} {nest:?}: {found} deep"
+        );
         let start = std::time::Instant::now();
         let (repo, path) = (format!("r{i}"), format!("a.{}", nests.ext));
         let stats = store
