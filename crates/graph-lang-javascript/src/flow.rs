@@ -273,7 +273,7 @@ impl Scanner<'_> {
     }
 
     /// Whether code token `c` touches the one before it.
-    fn glued(&self, c: usize) -> bool {
+    pub(super) fn glued(&self, c: usize) -> bool {
         c > 0 && self.tok(c).span.start == self.tok(c - 1).span.end
     }
 

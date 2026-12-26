@@ -719,7 +719,18 @@ impl Scanner<'_> {
         }
         // The body is the first `{` after the heritage clause, skipping whole
         // groups (`extends mix({ a() {} })`).
+        // (`E$1` is three tokens.)
         let mut open = name + 1;
+        while open < hi
+            && self.glued(open)
+            && (self.text(open) == "$"
+                || matches!(
+                    self.tok(open).class,
+                    TokenClass::Identifier | TokenClass::Literal
+                ))
+        {
+            open += 1;
+        }
         if self.ts && open < hi && self.text(open) == "<" {
             open = self.angle_close(open, hi)? + 1;
         }

@@ -227,7 +227,9 @@ impl Scanner<'_> {
             // `class type ...`, `function module(...)`: a declared name, not
             // a keyword (#145: `class type A = {};` made a type alias that
             // ran past the class).
+            // Not after a member of that name: `x = a.class`, then `enum B {}`.
             if c > 0
+                && !(c > 1 && self.text(c - 2) == ".")
                 && matches!(
                     self.text(c - 1),
                     "class" | "interface" | "enum" | "function" | "namespace" | "module" | "type"

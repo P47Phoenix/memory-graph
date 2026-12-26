@@ -1057,6 +1057,76 @@ fn class_members_are_no_declarations() {
     }
 }
 
+/// `E$1` is three tokens; what follows it is found.
+#[test]
+fn classes_with_a_dollar_in_their_name() {
+    for class in [
+        "class E$1<T = string> {\n m() {}\n}",
+        "export class E$<T = {}> extends B<T> { m() {} }",
+        "declare class E$1<T extends string = string> { m(): void; }",
+        "abstract class E$1$2<T = () => void> { m() {} }",
+        "class E$1 extends B$<C> { m() {} }",
+    ] {
+        let s = syms(&format!("{class}\nfunction g() {{}}"));
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["E", "m", "g"], "{class}");
+        assert_eq!(s[0].3, class);
+    }
+    let src = "interface E$1<T = string> extends B$<T> { a: T }";
+    assert_eq!(syms(src)[0].3, src);
+}
+
+/// A member named like a declaration word does not hide the next declaration.
+#[test]
+fn declarations_after_members_named_like_keywords() {
+    for word in [
+        "class",
+        "type",
+        "interface",
+        "enum",
+        "namespace",
+        "function",
+    ] {
+        for decl in [
+            "enum Q { A, B = 1 }",
+            "interface Q {}",
+            "type Q = R;",
+            "namespace Q {}",
+        ] {
+            for dot in [".", "?."] {
+                let s = syms(&format!("x = a{dot}{word}\n{decl}"));
+                assert_eq!(find(&s, "Q").3, decl, "{word}");
+            }
+        }
+    }
+}
+
+/// `const` after a `<` modifies a type parameter and starts no statement.
+#[test]
+fn a_const_type_parameter_starts_no_statement() {
+    let src = "const f = () => <const T>(x: T) => x;";
+    assert_eq!(find(&syms(src), "f").3, src);
+}
+
+/// Text in JSX in a template hides nothing.
+#[test]
+fn jsx_text_in_templates_hides_nothing() {
+    for code in [
+        "render(<p>don't</p>)",
+        "<a>http://x.y</a>",
+        "<a>5\" disk</a>",
+        "<a>'</a>, <b>it's</b>",
+        "<a>b // c</a>",
+        "x > /[\"']/.exec(z)",
+    ] {
+        let src = format!(
+            "function f() {{ return `${{{code}}}`; }}\nfunction g() {{}}\nconst t = `a }} b`;"
+        );
+        let names: Vec<_> = syms(&src).into_iter().map(|s| s.0).collect();
+        assert_eq!(names, ["f", "g"], "{code}");
+    }
+}
+
 /// A modifier in the type of an alias in a class is no part of a member.
 #[test]
 fn an_alias_in_a_class_ends_before_the_next_member() {
