@@ -975,6 +975,7 @@ fn repeated_keywords_do_not_overlap() {
         ("interface A<B; C> { d: E }", &[]),
         ("class A ) { b; }", &[]),
         ("class A type B = { c: D } | E;", &["B"]),
+        ("type A = is type B = C", &["A"]),
         ("class A interface B < () {} a => function g() {}", &["g"]),
         ("class A interface B { c: D }", &["B"]),
     ] {
