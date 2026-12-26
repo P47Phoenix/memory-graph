@@ -142,6 +142,7 @@ switches:
 | `csharp_strings` | C# `@"..."`, `$"..."`, `$@"..."` |
 | `markup` / `aspx` | HTML/XML tags and comments; ASP.NET server tags |
 | `regex_literals` | JavaScript `/.../flags` where a regex can start |
+| `nested_templates` | JavaScript `` `...` `` stays one Literal when a `${...}` in it holds strings, comments, regexes, braces or further templates |
 | `no_line_slash_comments` / `no_block_slash_comments` | `//` / `/* */` are not comments (Python `//`, shell `/tmp/*`) |
 | `hash_comments` | `#` to end of line; with `shell_words` only at a word start |
 | `hash_comments_line_start_only` | ...and only as the first token on a line (ARM `#1` immediates stay code) |

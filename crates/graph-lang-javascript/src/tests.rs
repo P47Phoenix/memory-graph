@@ -272,7 +272,7 @@ fn keywords_are_classed_keyword() {
     );
     assert!(JavaScriptExtractor
         .version()
-        .starts_with("javascript-scan-2+kw1+deep1+tok"));
+        .starts_with("javascript-scan-3+kw1+deep1+tok"));
 }
 
 /// Review of #164: `default:` in a switch body is the keyword; reserved
@@ -1375,5 +1375,290 @@ proptest! {
         assert_nested(&ex);
         prop_assert!(ex.symbols.windows(2).all(|w| w[0].span.start <= w[1].span.start), "{:?}", src);
         prop_assert_eq!(&ex.symbols, &without_memo(&JavaScriptExtractor, &src), "{}", src);
+    }
+}
+
+/// Name and text of each symbol.
+fn spans(src: &str) -> Vec<(String, String)> {
+    syms(src).into_iter().map(|s| (s.0, s.3)).collect()
+}
+
+/// How many symbols of `src` the overlap filter dropped: none, ever.
+fn drops(src: &str) -> usize {
+    symbols_and_drops(&tokenize_with(src, JS_TOKENIZER)).1
+}
+
+/// #476: a word that ends the declaration before is no modifier of the next.
+#[test]
+fn a_word_of_the_declaration_before_is_no_modifier() {
+    let g = ("g".to_string(), "function g() {}".to_string());
+    for (before, name) in [
+        ("const f = a => b.default", "f"),
+        ("const f = a => b?.default", "f"),
+        ("const f = a => b.async", "f"),
+        ("const f = a => async", "f"),
+        ("const f = a => b.export", "f"),
+        ("let f = b.default", ""),
+        ("let f = async", ""),
+        ("// @flow\ntype A = B.default", "A"),
+        ("// @flow\ntype A = typeof B.default", "A"),
+        ("// @flow\ntype A = async", "A"),
+        ("// @flow\ntype A = declare", "A"),
+        ("// @flow\ndeclare function f(a: T): B.default", "f"),
+        ("// @flow\ndeclare opaque type async", "async"),
+    ] {
+        let src = format!("{before}\nfunction g() {{}}");
+        assert_eq!(drops(&src), 0, "{src}");
+        let found = spans(&src);
+        assert_eq!(found.last(), Some(&g), "{src}");
+        let first = if found.len() > 1 { &found[0].0 } else { "" };
+        assert_eq!(first, name, "{src}");
+        // The other declarations too.
+        for decl in ["class C {}", "const h = x => x", "var k = function () {}"] {
+            let src = format!("{before}\n{decl}");
+            assert_eq!(drops(&src), 0, "{src}");
+            assert_eq!(spans(&src).last().unwrap().1, decl, "{src}");
+        }
+    }
+    // On one line in a Flow file, where what is taken decides.
+    let src = "// @flow\ntype A = typeof default function g() {}";
+    assert_eq!(drops(src), 0);
+    assert_eq!(spans(src).last(), Some(&g));
+    // Modifiers, wherever they stand.
+    for decl in [
+        "export function g() {}",
+        "export default function g() {}",
+        "export\ndefault\nfunction g() {}",
+        "export default async function g() {}",
+        "async function g() {}",
+        "export class g {}",
+        "export const g = async () => 1;",
+    ] {
+        for before in [
+            "",
+            "a.b\n",
+            "a.b; ",
+            "f(a.default)\n",
+            "class A {} ",
+            "// @flow\n",
+        ] {
+            let src = format!("{before}{decl}");
+            assert_eq!(spans(&src).last().unwrap().1, decl, "{src}");
+        }
+    }
+    // A sentence or a spread before it.
+    assert_eq!(
+        spans("a.\nexport function g() {}")[0].1,
+        "export function g() {}"
+    );
+    assert_eq!(
+        spans("f(...async function g() {})")[0].1,
+        "async function g() {}"
+    );
+    // The name of an async function expression keeps its `async`.
+    let s = spans("const f = async function g() {}");
+    assert_eq!(s[1].1, "async function g() {}");
+}
+
+/// `a.class` starts no declaration.
+#[test]
+fn member_names_are_no_declarations() {
+    for src in [
+        "const f = a => b.class\nfoo\n{}",
+        "a.class\nfoo\n{}",
+        "a.function\nfoo\n(b)\n{}",
+        "a.let\nfoo = b => c",
+        "a?.const\nfoo = b => c",
+    ] {
+        assert_eq!(drops(src), 0, "{src}");
+        assert!(spans(src).iter().all(|s| s.0 != "foo"), "{src}");
+    }
+    let s = spans(
+        "class A { x = a.static\n m() {}\n y = a.#get\n n() {}\n z = b.async\n async o() {} }",
+    );
+    let texts: Vec<_> = s[1..].iter().map(|s| s.1.as_str()).collect();
+    assert_eq!(texts, ["m() {}", "n() {}", "async o() {}"]);
+}
+
+/// `x = function () {}` in a class is a field; what its body holds is found.
+#[test]
+fn a_function_expression_is_no_method() {
+    for field in [
+        "x = function (a) { function i() {} }",
+        "static x = function (a) { function i() {} };",
+        "x = async function (a) { function i() {} }",
+        "x = () =>\n async function (a) { function i() {} }",
+        "x = a ||\n function (a) { function i() {} }",
+    ] {
+        let src = format!("class A {{ {field}\n y() {{}} }}");
+        assert_eq!(kinds_of(&syms(&src)), ["A", "i", "y"], "{src}");
+    }
+    for method in [
+        "function(a) {}",
+        "x;\n function(a) {}",
+        "x = 1\n function(a) {}",
+        "static function(a) {}",
+    ] {
+        let src = format!("class A {{ {method} }}");
+        assert_eq!(kinds_of(&syms(&src)), ["A", "function"], "{src}");
+    }
+    // With types, in a Flow file.
+    let s = flow_syms("class A { x = () =>\n async function (a: T): U {}\n y = (a) =>\n function (a: T): U {}\n z(): T {} }");
+    assert_eq!(kinds_of(&s), ["A", "z"]);
+}
+
+/// Decorators on the line of a Flow method, of any form.
+#[test]
+fn flow_methods_follow_decorators() {
+    for decorator in [
+        "@a.b",
+        "@a.b.c",
+        "@a()",
+        "@a.b(c, d)",
+        "@a @b.c()",
+        "@(a.b)",
+        "@a.b\n",
+    ] {
+        for method in ["m(): T {}", "async m(): T {}", "m<U>(a: U): T {}"] {
+            let s = flow_syms(&format!("class A {{ {decorator} {method}\n n(): T {{}} }}"));
+            assert_eq!(kinds_of(&s), ["A", "m", "n"], "{decorator} {method}");
+            assert_eq!(s[1].3, method, "{decorator}");
+        }
+    }
+    let s = flow_syms("declare class A { @@iterator(): T; @@b: U; m(): T }");
+    assert_eq!(kinds_of(&s), ["A", "iterator", "m"]);
+}
+
+/// Neither is Flow: a value named `component`, an element after an `if`.
+#[test]
+fn values_and_elements_are_no_sign_of_flow() {
+    let typed = "\nfunction z(a: T): U {}";
+    for src in [
+        "export default component in (x)",
+        "export default hook instanceof (x)",
+        "if (a) <p> import type B from 'b' </p>",
+        "if (a) <p>\n import type B from 'b'\n </p>",
+        "while (a) <p>\n import type B from 'b'\n </p>",
+        "for (a of b) <p>\n import type B from 'b'\n </p>",
+        "if (a) b(); else <p>\n import type B from 'b'\n </p>",
+    ] {
+        assert!(syms(&format!("{src}{typed}")).is_empty(), "{src}");
+    }
+    for src in [
+        "export default component In(x) {}",
+        "x = (a) <b>c\nimport type B from 'b'",
+        "x.if(a) <b>c\nimport type B from 'b'",
+        "if (a < b) c();\nimport type B from 'b'",
+        "if (a) { b() }\nimport type B from 'b'",
+    ] {
+        assert!(
+            syms(&format!("{src}{typed}")).iter().any(|s| s.0 == "z"),
+            "{src}"
+        );
+    }
+}
+
+/// #475: what ends a class header without a body.
+#[test]
+fn class_headers_end() {
+    for src in [
+        "class A ] {}",
+        "class A ) {}",
+        "class A enum B {}",
+        "class A ] enum B { c }",
+    ] {
+        assert!(syms(src).is_empty(), "{src}");
+    }
+    for src in [
+        "class A extends b.enum {}",
+        "class A<T = B> extends C {}",
+        "class A extends (b, c)[d] {}",
+    ] {
+        assert_eq!(spans(src), [("A".to_string(), src.to_string())]);
+    }
+}
+
+/// #472: nested template literals do not hide what follows, and what they
+/// hold is not read as code.
+#[test]
+fn declarations_after_nested_templates_are_found() {
+    let src = "function a() { return `x ${b.map(c => `it's ${c} {`).join('`')} y`; }\nfunction d() {}\nconst e = f => `${g ? `(` : ``}`;\nclass H { i() { return `${`${`}`}`}`; } j() {} }";
+    assert_eq!(kinds_of(&syms(src)), ["a", "d", "e", "H", "i", "j"]);
+    assert_eq!(find(&syms(src), "e").3, "const e = f => `${g ? `(` : ``}`;");
+    assert!(syms("x = `${`function f() {}`} class A {} ${`b`}`").is_empty());
+    // A `/` that divides there does not either.
+    assert_eq!(
+        kinds_of(&syms(
+            "const s = `${this.of / 2}/${h}`;\nfunction g() {}\nconst t = `a } b`;"
+        )),
+        ["g"]
+    );
+    // One that never closes reads as before.
+    assert_eq!(kinds_of(&syms("x = `${`a\nfunction f() {}")), ["f"]);
+}
+
+/// The overlap filter drops the offender only, and counts it.
+#[test]
+fn an_overlap_costs_one_symbol() {
+    let s = |name: &str, start: u32, end: u32| {
+        let mut span = tokenize_with("a", JS_TOKENIZER)[0].span;
+        (span.start, span.end) = (start, end);
+        SymbolDecl::new(name, SymbolKind::Function, None, span)
+    };
+    let mut syms = vec![
+        s("e", 40, 50),
+        s("a", 0, 10),
+        s("b", 2, 5),
+        s("c", 4, 8),
+        s("d", 9, 20),
+        s("f", 0, 12),
+    ];
+    assert_eq!(keep_nested(&mut syms), 2);
+    let names: Vec<_> = syms.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["f", "a", "b", "e"]);
+}
+
+proptest! {
+    /// Words that can be a modifier, a name or a declaration, in any order,
+    /// never give overlapping symbols: the filter has nothing to drop.
+    #[test]
+    fn modifier_soup_needs_no_overlap_filter(
+        parts in proptest::collection::vec(proptest::sample::select(&[
+            "export ", "default ", "async ", "declare ", "static ", "get ", "function ", "class ",
+            "const ", "type ", "opaque type ", "interface ", "component ", "hook ", "enum ",
+            "typeof ", "extends ", "renders ", "A ", "useB ", "a => ", "= ", ". ", ".", ": ", "| ",
+            "() ", "() {} ", "{ ", "} ", "( ", ") ", "; ", ", ", "< ", "> ", "\n", "\n", "@", "#",
+            "`", "${", "function g() {}", "...",
+        ][..]), 0..30),
+        flow in any::<bool>(),
+    ) {
+        let src = format!("{}{}", if flow { "// @flow\n" } else { "" }, parts.concat());
+        prop_assert_eq!(drops(&src), 0, "{:?}", src);
+        prop_assert_eq!(
+            JavaScriptExtractor.extract(&src).symbols,
+            without_memo(&JavaScriptExtractor, &src),
+            "{:?}", src
+        );
+    }
+}
+
+/// Strings that hold the ends of a `${...}`, and a regex after `default!`,
+/// hide no declaration after them.
+#[test]
+fn minified_code_hides_nothing() {
+    for (src, want) in [
+        (
+            "const f=a=>`${a.map(k=>'`${'+k+'}`').join()}`;function g(){}function h(){}",
+            &["f", "g", "h"][..],
+        ),
+        ("export default!/a'b/.test(c);function g(){}", &["g"]),
+        (
+            "y = `${<a>b // // c</a>}, ${ 1 // ` here\n}`;\nfunction a() {}\n\
+             function b() { return `x`; }\nfunction c() {}",
+            &["a", "b", "c"],
+        ),
+    ] {
+        let names: Vec<_> = syms(src).into_iter().map(|s| s.0).collect();
+        assert_eq!(names, want, "{src}");
     }
 }
