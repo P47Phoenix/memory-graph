@@ -22,7 +22,7 @@ fn find<'a>(s: &'a [Sym], name: &str) -> &'a Sym {
         .unwrap_or_else(|| panic!("{name} not found in {s:#?}"))
 }
 
-/// How many symbols `drop_partial_overlaps` dropped for `src` (#212).
+/// How many symbols `keep_nested` dropped for `src` (#212).
 fn drops(src: &str) -> usize {
     symbols_and_drops(&tokenize_with(src, TS_TOKENIZER)).1
 }
@@ -537,7 +537,7 @@ fn keywords_are_classed_keyword() {
     assert_eq!(class("import"), [TokenClass::Identifier]);
     assert!(TypeScriptExtractor
         .version()
-        .starts_with("typescript-scan-5+kw1+em1+deep1+tok"));
+        .starts_with("typescript-scan-6+kw1+em1+deep1+tok"));
 }
 
 /// Review of #164: interface and type-literal members with reserved names
@@ -934,8 +934,9 @@ fn flow_syntax_is_not_read() {
         names("class A { m(a: T): boolean %checks { } }\n"),
         ["A", "m"]
     );
+    // `declare` on a line of its own is an expression, as TypeScript reads it.
     let s = syms("declare\nfunction f(): T;\n");
-    assert!(s[0].3.starts_with("declare"), "{s:?}");
+    assert_eq!(s[0].3, "function f(): T;");
 }
 
 /// Symbols past the limit are not partial overlaps, so not counted as such.
@@ -945,4 +946,124 @@ fn symbols_past_the_limit_do_not_count_as_drops() {
     let nest = format!("{}{}", "namespace a { ".repeat(n), "} ".repeat(n));
     let (found, dropped) = symbols_and_drops(&tokenize_with(&nest, TS_TOKENIZER));
     assert_eq!((found.len(), dropped), (MAX_DEPTH, 0));
+}
+
+/// #475: a class header ends before an enum, or both would claim its body.
+#[test]
+fn repeated_keywords_do_not_overlap() {
+    for (src, want) in [
+        (
+            "class class ] enum class { default class ; ; }",
+            &["class", "default"][..],
+        ),
+        (
+            "class export enum export { function class ; }",
+            &["export", "function"],
+        ),
+        ("class A enum B { default c ; }", &["B", "default"]),
+        ("class A ] { b; }", &[]),
+        ("class A ) { b; }", &[]),
+        ("class A type B = { c: D } | E;", &["B"]),
+        ("class A interface B < () {} a => function g() {}", &["g"]),
+        ("class A interface B { c: D }", &["B"]),
+    ] {
+        assert_no_overlap(src);
+        let names: Vec<_> = syms(src).into_iter().map(|s| s.0).collect();
+        assert_eq!(names, want, "{src}");
+    }
+    for src in [
+        "class A extends B<() => void> {}",
+        "class A extends B<(c: D[]) => void, E> implements F {}",
+        "class A<T = B> extends C {}",
+        "class A extends b.enum {}",
+        "class A extends b.interface<C> {}",
+        "class A implements interface {}",
+        "interface A extends B<(c: D) => { e: F }> { g: H }",
+        "interface A<B = () => void> extends C<{ d: E }> { f: G }",
+        "interface A extends B > C { d: E }",
+        "interface A extends B(C)[D] { e: F }",
+        "type A<B extends () => void = () => void> = C<B>;",
+    ] {
+        assert_eq!(syms(src)[0].3, src);
+    }
+}
+
+/// #476: a word that ends the declaration before is no modifier of the next.
+#[test]
+fn a_word_of_the_declaration_before_is_no_modifier() {
+    for before in [
+        "const f = a => b.default",
+        "const f = a => b?.default",
+        "const f = a => b.declare",
+        "const f = a => b.async",
+        "const f = a => b.const",
+        "const f = () => [a] as const",
+        "const f = () => a satisfies B.default",
+        "type f = B.default",
+        "type f = B.abstract",
+        "type f = typeof declare",
+        "type f = typeof async",
+        "type f = typeof abstract",
+        "class f { x = a.default }",
+        "declare class f { m(): B.default }",
+    ] {
+        for decl in [
+            "enum G { H }",
+            "interface G {}",
+            "type G = H;",
+            "namespace G {}",
+            "class G {}",
+            "function G() {}",
+            "const G = () => 1;",
+            "export const enum G { H }",
+            "declare const enum G { H }",
+            "declare module \"G\" {}",
+            "export default interface G {}",
+            "export declare namespace G {}",
+            "export abstract class G {}",
+        ] {
+            let src = format!("{before}\n{decl}");
+            assert_no_overlap(&src);
+            let s = syms(&src);
+            assert!(s.iter().any(|s| s.0 == "f" && s.3 == before), "{src}");
+            assert_eq!(find(&s, "G").3, decl, "{src}");
+        }
+    }
+    // A modifier may stand on a line of its own if it is a reserved word.
+    let s = syms("export\ndefault\ninterface G {}");
+    assert_eq!(s[0].3, "export\ndefault\ninterface G {}");
+    let s = syms("abstract\nclass G {}");
+    assert_eq!((s[0].2.as_str(), s[0].3.as_str()), ("class", "class G {}"));
+    let s = syms("const\nenum G {}");
+    assert_eq!(s[0].3, "const\nenum G {}");
+    // `const` belongs to an enum only.
+    let s = syms("x = [a, const\ninterface G {}");
+    assert_eq!(s[0].3, "interface G {}");
+}
+
+/// #472: nested template literals do not hide what follows.
+#[test]
+fn declarations_after_nested_templates_are_found() {
+    let src = "type A = `${Uppercase<`b${c}`>}`;\nclass B { d = `${`'`}`; e(): `a${`b`}` { return `${`{`}`; } }\nenum F { G = `${`,`}`, H }\ninterface I {}";
+    let names: Vec<_> = syms(src).into_iter().map(|s| s.0).collect();
+    assert_eq!(names, ["A", "B", "d", "e", "F", "G", "H", "I"]);
+    assert_eq!(syms(src)[0].3, "type A = `${Uppercase<`b${c}`>}`;");
+}
+
+proptest! {
+    /// Words that can be a modifier, a name or a declaration, in any order.
+    #[test]
+    fn modifier_soup_needs_no_overlap_filter(
+        parts in proptest::collection::vec(proptest::sample::select(&[
+            "export ", "default ", "async ", "declare ", "static ", "abstract ", "function ",
+            "class ", "const ", "type ", "interface ", "enum ", "namespace ", "module ", "'m' ",
+            "typeof ", "extends ", "as ", "A ", "B ", "a => ", "= ", ". ", ".", ": ", "| ",
+            "() ", "() {} ", "{ ", "} ", "( ", ") ", "; ", ", ", "< ", "> ", "\n", "\n", "@",
+            "`", "${", "function g() {}", "...", "satisfies ", "is ", "new ",
+        ][..]), 0..30),
+    ) {
+        let src = parts.concat();
+        assert_nested(&TypeScriptExtractor.extract(&src));
+        prop_assert_eq!(drops(&src), 0, "{:?}", src);
+    }
 }

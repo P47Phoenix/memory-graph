@@ -56,17 +56,29 @@ impl Scanner<'_> {
         }
         let hi = self.code.len();
         let mut c = 0;
+        // Just past the head of an `if (...)`, which an element can follow.
+        let mut headed = 0;
         while c < hi {
             if self.statement_start(c, 0) && self.flow_statement(c, hi) {
                 return true;
             }
             c = match self.text(c) {
-                "(" | "[" | "{" => self.close_of(c).unwrap_or(c) + 1,
+                "(" | "[" | "{" => {
+                    let next = self.close_of(c).unwrap_or(c) + 1;
+                    if c > 0
+                        && matches!(self.text(c - 1), "if" | "while" | "for" | "with")
+                        && !self.after_dot(c - 1)
+                    {
+                        headed = next;
+                    }
+                    next
+                }
                 // An element outside all brackets: from here on a line may be
                 // its text, so what follows is no sign.
                 "<" if c + 1 < hi
                     && self.glued(c + 1)
                     && (c == 0
+                        || c == headed
                         || !matches!(self.text(c - 1), ")" | "]")
                             && (!self.is_ident(c - 1) || KEYWORDS.contains(&self.text(c - 1))))
                     && (self.is_ident(c + 1) || self.text(c + 1) == ">") =>
@@ -143,6 +155,8 @@ impl Scanner<'_> {
             let end = self.name_end(k, hi);
             end > k
                 && end < hi
+                // `export default component in (a)` is about a value.
+                && (end > k + 1 || !KEYWORDS.contains(&self.text(k)))
                 && self.same_line(k)
                 && then.contains(&self.text(end))
                 && (self.text(end) != "<" || self.glued(end))
@@ -240,7 +254,9 @@ impl Scanner<'_> {
             || declared && prev == ","
             || before("@")
             || !self.same_line(c)
-                && (matches!(prev, ")" | "]" | ">")
+                && (matches!(prev, ")" | "]")
+                    // The end of a type, not of a `=>`.
+                    || prev == ">" && !(c > 1 && self.is_arrow(c - 2, c))
                     // The type `*`, not a product.
                     || prev == "*" && [":", "|", "&", "?"].into_iter().any(before)
                     // `x = a++`.
@@ -252,18 +268,13 @@ impl Scanner<'_> {
     }
 
     /// Whether code token `c` starts on the line the one before it ends on.
-    fn same_line(&self, c: usize) -> bool {
-        c > 0 && self.tok(c).span.start_line == self.tok(c - 1).span.end_line
+    pub(super) fn same_line(&self, c: usize) -> bool {
+        c > 0 && c < self.code.len() && self.tok(c).span.start_line == self.tok(c - 1).span.end_line
     }
 
     /// Whether code token `c` touches the one before it.
     fn glued(&self, c: usize) -> bool {
         c > 0 && self.tok(c).span.start == self.tok(c - 1).span.end
-    }
-
-    /// Whether `c` is Flow's `declare` in front of the declaration word `next`.
-    pub(super) fn flow_declare(&self, c: usize, next: usize) -> bool {
-        self.flow && self.text(c) == "declare" && self.same_line(next)
     }
 
     /// Whether Flow's `declare` is among the prefixes `start..kw`.
@@ -289,11 +300,11 @@ impl Scanner<'_> {
     }
 
     /// A declaration only Flow has, at its keyword `kw`; returns where to go
-    /// on.
+    /// on. `lo` is where the range starts, `first` where the declaration can.
     pub(super) fn flow_declaration(
         &self,
         kw: usize,
-        lo: usize,
+        (lo, first): (usize, usize),
         hi: usize,
         out: &mut Vec<SymbolDecl>,
     ) -> Option<usize> {
@@ -309,7 +320,7 @@ impl Scanner<'_> {
         {
             return None;
         }
-        let start = self.start_of(kw, lo);
+        let start = self.start_of(kw, first);
         if !self.statement_start(start, lo) {
             return None;
         }

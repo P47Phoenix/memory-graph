@@ -259,6 +259,36 @@ fn flow_and_shell_escape_runs_are_linear() {
     }
 }
 
+/// The same bound for JavaScript's regexes and nested template literals
+/// (#472): 256 KB of `[/` took over 5 s, each `/` reading on to the end of
+/// its line. And for interface headers without a body.
+#[test]
+fn regex_and_template_runs_are_linear() {
+    let extractors = graph_cli::shipped_extractors();
+    for lang in ["javascript", "typescript"] {
+        let Some(ex) = extractors.iter().find(|e| e.language() == lang) else {
+            continue;
+        };
+        for shape in [
+            "[/",
+            "/[",
+            "[\\/",
+            "`${",
+            "`${`",
+            "`${[/",
+            "`${'",
+            "`${{",
+            "`${\n/[",
+            "`${`}`",
+            "interface A ",
+            "interface A <",
+        ] {
+            let took = time_extract(ex.as_ref(), shape.repeat(500_000 / shape.len()));
+            assert!(took < Duration::from_secs(5), "{lang} {shape:?}: {took:?}");
+        }
+    }
+}
+
 /// A Rust file whose one top-level item is just under the parse stack cap
 /// (#254): `syn` gets a dedicated thread of nearly `MAX_PARSE_STACK`, and the
 /// `break` chain (the deepest shape per token measured, `stack.rs`) makes the
@@ -403,6 +433,16 @@ fn line_soup_never_panics_and_tokens_are_exact() {
         " ",
         "a",
         "",
+        // JavaScript and TypeScript (#472, #475, #476).
+        "x = `${`",
+        "`}` } `",
+        "`${ '`' + /[`}]/ }`",
+        "const f = a => b.default",
+        "const f = () => [a] as const",
+        "function g() {}",
+        "class A enum B { default c",
+        "export default interface I {",
+        "// @flow\ntype A = B.async",
         // Structured frames: titles indented with Unicode whitespace between
         // adornments (the rst panic), setext and two-line titles.
         "=====\n\u{a0}éa\n=====",

@@ -3,6 +3,8 @@
 //! `+kw1` (#143): reserved words are classed `keyword`. `+deep1` (#463):
 //! symbols nest to a limit (for Rust, #245: see its entry). JavaScript's
 //! `scan-2` reads Flow (#470), shell's `scan-3` backslash escapes (#471).
+//! JavaScript's `scan-3` and TypeScript's `scan-6` read nested template
+//! literals (#472) and fix overlapping symbols (#475, #476).
 
 /// Whether every `lang-*` feature is on: all extractors are registered.
 fn full_build() -> bool {
@@ -21,10 +23,10 @@ fn bumped_extractor_versions_are_pinned() {
         ("aspx", "aspx-scan-2+kw1+cb1+em1+deep1+tok"),
         ("cobol", "cobol-scan-1+kw1+dw4+deep1+tok"),
         ("asm", "asm-scan-1+kw2+cmt2+deep1+tok"),
-        ("typescript", "typescript-scan-5+kw1+em1+deep1+tok"),
+        ("typescript", "typescript-scan-6+kw1+em1+deep1+tok"),
         ("python", "python-scan-2+kw1+deep1+tok"),
         ("csharp", "csharp-scan-1+kw1+em1+tok"),
-        ("javascript", "javascript-scan-2+kw1+deep1+tok"),
+        ("javascript", "javascript-scan-3+kw1+deep1+tok"),
         ("java", "java-scan-1+kw1+em1+tok"),
         ("go", "go-scan-2+kw1+tok"),
         ("c", "c-scan-1+kw1+em1+tok"),

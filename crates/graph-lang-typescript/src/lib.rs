@@ -39,7 +39,9 @@
 use graph_core::scan::{code_index, span_between, NestedEnds, Step};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
-use graph_lang_javascript::TypeEnds;
+use graph_lang_javascript::{is_operand_word, keep_nested, TypeEnds};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 pub struct TypeScriptExtractor;
 
@@ -66,7 +68,10 @@ impl Extractor for TypeScriptExtractor {
         // `scan-5`: a decorator before a class member no longer eats the
         // member's name, so `@dec m() {}` is a method (#266).
         // `deep1`: symbols nest to `MAX_DEPTH` at most (#463).
-        format!("typescript-scan-5+kw1+em1+deep1+tok{TOKENIZER_VERSION}")
+        // `scan-6`: template literals nest (#472), a class header ends before
+        // an enum (#475), and a word of the declaration before is no modifier
+        // of the next (#476).
+        format!("typescript-scan-6+kw1+em1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -90,7 +95,7 @@ pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
     symbols_and_drops(tokens).0
 }
 
-/// [`symbols`], plus how many symbols [`drop_partial_overlaps`] dropped, so
+/// [`symbols`], plus how many symbols [`keep_nested`] dropped, so
 /// tests can see a silent drop (#212).
 fn symbols_and_drops(tokens: &[TokenDecl]) -> (Vec<SymbolDecl>, usize) {
     let mut out = graph_lang_javascript::typescript_symbols(tokens);
@@ -102,47 +107,19 @@ fn symbols_and_drops(tokens: &[TokenDecl]) -> (Vec<SymbolDecl>, usize) {
         closes: &closes,
         types: TypeEnds::new(tokens, &code, &closes),
         generics: NestedEnds::new(),
+        bodies: RefCell::default(),
     };
     s.scan(&mut out);
-    out.sort_by(|a, b| {
-        a.span
-            .start
-            .cmp(&b.span.start)
-            .then(b.span.end.cmp(&a.span.end))
-    });
-    let dropped = drop_partial_overlaps(&mut out);
+    // The two scans are independent: should their symbols overlap, the store
+    // must not see it (#203).
+    let dropped = keep_nested(&mut out);
     (out, dropped)
 }
 
 /// Declarations nested in this many others or more are not reported (#463):
 /// the store's work for a symbol grows with its depth. What follows the nest
 /// is.
-pub const MAX_DEPTH: usize = 64;
-
-/// Drops every symbol that partially overlaps one kept before it, so the
-/// merged output of two independent scans always nests (#203). `syms` must
-/// be sorted by start, then by end descending. Returns how many it dropped;
-/// symbols nested in [`MAX_DEPTH`] others go too, uncounted.
-fn drop_partial_overlaps(syms: &mut Vec<SymbolDecl>) -> usize {
-    let mut dropped = 0;
-    let mut open: Vec<u32> = Vec::new();
-    syms.retain(|s| {
-        while open.last().is_some_and(|&end| end <= s.span.start) {
-            open.pop();
-        }
-        let nests = open.last().is_none_or(|&end| s.span.end <= end);
-        dropped += usize::from(!nests);
-        let keep = nests && open.len() < MAX_DEPTH;
-        if keep {
-            open.push(s.span.end);
-        }
-        keep
-    });
-    dropped
-}
-
-/// Words that may precede a declaration and belong to its span.
-const PREFIXES: &[&str] = &["export", "default", "declare", "const"];
+pub const MAX_DEPTH: usize = graph_lang_javascript::MAX_SYMBOL_DEPTH;
 
 struct Scanner<'a> {
     tokens: &'a [TokenDecl],
@@ -150,8 +127,10 @@ struct Scanner<'a> {
     closes: &'a [Option<usize>],
     /// Type ends, sharing their memo across declarations.
     types: TypeEnds<'a>,
-    /// Ends of type-alias generic parameter lists.
+    /// Ends of generic lists.
     generics: NestedEnds,
+    /// What [`Scanner::body_open`] found from each position.
+    bodies: RefCell<HashMap<usize, Option<usize>>>,
 }
 
 impl Scanner<'_> {
@@ -171,11 +150,26 @@ impl Scanner<'_> {
         self.closes[c]
     }
 
+    /// Start of the declaration whose keyword is at `c`: back over its
+    /// modifiers.
     fn start_of(&self, mut c: usize) -> usize {
-        while c > 0 && PREFIXES.contains(&self.text(c - 1)) {
+        while c > 0 && self.is_modifier(c - 1) {
             c -= 1;
         }
         c
+    }
+
+    /// Whether the word at `c` is a modifier of the declaration that goes on
+    /// after it.
+    fn is_modifier(&self, c: usize) -> bool {
+        (match self.text(c) {
+            "export" | "default" => true,
+            // A name, unless the declaration follows on its line.
+            "declare" => self.tok(c).span.end_line == self.tok(c + 1).span.start_line,
+            // Not the end of `[a] as const` on the line before.
+            "const" => self.text(c + 1) == "enum",
+            _ => false,
+        }) && !is_operand_word(c, |k| self.tok(k))
     }
 
     fn push(
@@ -227,23 +221,51 @@ impl Scanner<'_> {
         }
     }
 
+    /// The `>` closing the generic list opened by the `<` at `c`, groups and
+    /// the `>` of a `=>` skipped. Memoized, so that a long run of `type a<`
+    /// stays linear.
+    fn generics_close(&self, c: usize, hi: usize) -> Option<usize> {
+        let arrow = |c: usize| {
+            self.text(c - 1) == "=" && self.tok(c - 1).span.end == self.tok(c).span.start
+        };
+        self.generics.find(c, hi, |c| match self.text(c) {
+            "<" => Step::Open,
+            ">" if !arrow(c) => Step::Close,
+            "(" | "[" | "{" => Step::Skip(self.close_of(c)),
+            ";" | ")" | "]" | "}" => Step::Stop,
+            _ => Step::Other,
+        })
+    }
+
     /// The `{` opening a body after a header starting at `c`: generic lists
-    /// and groups are skipped; `None` at `;`, `=`, a closer or the end.
+    /// and groups are skipped; `None` at `;`, `=`, a closer or the end. What
+    /// a scan passes has the same answer, which is remembered: a long run of
+    /// `interface A ` stays linear.
     fn body_open(&self, mut c: usize, hi: usize) -> Option<usize> {
-        let mut angle = 0usize;
-        while c < hi {
-            match self.text(c) {
-                "<" => angle += 1,
-                ">" => angle = angle.saturating_sub(1),
-                "{" if angle == 0 => return Some(c),
-                "(" | "[" | "{" => c = self.close_of(c).filter(|&p| p < hi)?,
-                "=" if angle > 0 => {}
-                ";" | "=" | ")" | "]" | "}" => return None,
-                _ => {}
+        let mut visited = Vec::new();
+        let open = loop {
+            if c >= hi {
+                break None;
             }
-            c += 1;
-        }
-        None
+            if let Some(&known) = self.bodies.borrow().get(&c) {
+                break known;
+            }
+            visited.push(c);
+            let group = match self.text(c) {
+                "{" => break Some(c),
+                "<" => self.generics_close(c, hi),
+                "(" | "[" => self.close_of(c),
+                ";" | "=" | ")" | "]" | "}" => None,
+                _ => Some(c),
+            };
+            match group {
+                Some(end) => c = end + 1,
+                None => break None,
+            }
+        };
+        let mut bodies = self.bodies.borrow_mut();
+        bodies.extend(visited.into_iter().map(|c| (c, open)));
+        open
     }
 
     fn interface(&self, kw: usize, hi: usize, out: &mut Vec<SymbolDecl>) {
@@ -274,15 +296,7 @@ impl Scanner<'_> {
         }
         let mut eq = name + 1;
         if self.text(eq) == "<" {
-            // Memoized, so a long run of `type a<` stays linear.
-            let close = self.generics.find(eq, hi, |c| match self.text(c) {
-                "<" => Step::Open,
-                ">" => Step::Close,
-                "(" | "[" | "{" => Step::Skip(self.close_of(c)),
-                ";" | ")" | "]" | "}" => Step::Stop,
-                _ => Step::Other,
-            });
-            let Some(close) = close else {
+            let Some(close) = self.generics_close(eq, hi) else {
                 return;
             };
             eq = close + 1;
