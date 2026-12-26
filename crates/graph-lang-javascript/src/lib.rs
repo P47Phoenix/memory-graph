@@ -793,6 +793,13 @@ impl Scanner<'_> {
         if self.ts && self.at(open, hi, "<") {
             open = self.angle_close(open, hi)? + 1;
         }
+        // Words, as in the JSX text `a world class reader and a <b>{c}</b>`.
+        if open < hi
+            && self.is_name(open)
+            && !matches!(self.text(open), "extends" | "implements" | "mixins")
+        {
+            return None;
+        }
         let open = self.body_brace(open, hi)?;
         let close = self.close_of(open).filter(|&p| p < hi)?;
         let start = self.start_of(kw, lo);

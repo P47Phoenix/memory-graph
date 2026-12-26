@@ -1942,7 +1942,7 @@ fn names_with_a_dollar() {
     assert!(s[1..].iter().all(|s| s.2 == "method"));
     assert_eq!(syms("a.async$\nfunction f() {}")[0].3, "function f() {}");
     // Only what touches the `$`.
-    assert_eq!(syms("class A $ {}")[0].0, "A");
+    assert_eq!(syms("class A extends $ {}")[0].0, "A");
     assert!(syms("function a $1() {}").is_empty());
     let kw = |src: &str| {
         JavaScriptExtractor
@@ -2074,4 +2074,13 @@ fn declarators_after_a_keyword_as_a_name() {
     assert_eq!(kinds_of(&s), ["d"]);
     let s = syms("var a = 1\nvar b, c = function () {}, d = () => 1");
     assert_eq!(kinds_of(&s), ["c", "d"]);
+}
+
+/// After a class's name comes its header or its body, not a word.
+#[test]
+fn class_in_text_is_no_class() {
+    let src = "const a = <A>\n a world class reader and\n <b/> more <C d={1}>{this.e}</C>\n</A>;\nclass B extends C { m() {} }";
+    let s = syms(src);
+    let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["B", "m"]);
 }

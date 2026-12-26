@@ -1548,3 +1548,12 @@ fn accessors_and_modifiers_on_their_own_line() {
         ])
     );
 }
+
+/// After a class's name comes its header or its body, not a word.
+#[test]
+fn class_in_text_is_no_class() {
+    let src = "const a = <A>\n a world class reader and\n <b/> more <C d={1}>{this.e}</C>\n</A>;\nclass B extends C { m() {} }";
+    let s = syms(src);
+    let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["B", "m"]);
+}
