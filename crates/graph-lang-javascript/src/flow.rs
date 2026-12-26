@@ -241,8 +241,7 @@ impl Scanner<'_> {
     }
 
     /// Whether a class member can start at `c`: first in its body `lo..`,
-    /// after `;` or `}` (in a `declare class` also `,`), after `@@` or a
-    /// decorator of one word, or on a new line after the end of an expression
+    /// after `;` or `}` (in a `declare class` also `,`), or on a new line after the end of an expression
     /// or type.
     pub(super) fn member_start(&self, c: usize, lo: usize, declared: bool) -> bool {
         if c == lo {
@@ -252,7 +251,6 @@ impl Scanner<'_> {
         let before = |text: &str| c >= lo + 2 && self.text(c - 2) == text;
         matches!(prev, ";" | "}")
             || declared && prev == ","
-            || before("@")
             || !self.same_line(c)
                 && (matches!(prev, ")" | "]")
                     // The end of a type, not of a `=>`.
@@ -302,7 +300,8 @@ impl Scanner<'_> {
             word,
             "type" | "opaque" | "interface" | "component" | "hook" | "module" | "namespace"
         ) || kw + 2 >= hi
-            || !self.same_line(kw + 1)
+            // (`export type` needs a name, wherever it is.)
+            || !(self.same_line(kw + 1) || word == "type" && self.start_of(kw, first) < kw)
             // `type$a` is a name.
             || self.glued(kw + 1)
             || KEYWORDS.contains(&self.word(kw + 1))

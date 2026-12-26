@@ -1034,6 +1034,14 @@ fn failed_scans_are_linear() {
         ("interface$type$", ""),
         ("class A extends B<\n", ""),
         ("class A { m(): a |\n", ""),
+        ("var a, b = c => d +\n", "("),
+        ("var a = (b), c = ", ""),
+        ("var a, ", ""),
+        ("a, b = ", ""),
+        ("class A { x = class extends B { y = ", ""),
+        ("class A { x = function a() { ", ""),
+        ("$", ""),
+        ("class $", ""),
     ] {
         let time = |n: usize| {
             let src = format!("// @flow\n{}{end}", unit.repeat(n / unit.len()));
@@ -1044,6 +1052,18 @@ fn failed_scans_are_linear() {
         // Quadratic took 6 s and more for these in a release build.
         let took = time(400_000);
         assert!(took < 5.0, "{unit:?}: {took} s");
+    }
+}
+
+/// Neither is one for the end of a class or function in a field's value.
+#[test]
+fn values_of_fields_are_linear() {
+    for unit in ["class function ", "extends function ", "function f\n"] {
+        let src = format!("class A {{ x = {} }}", unit.repeat(1_000_000 / unit.len()));
+        let t = std::time::Instant::now();
+        JavaScriptExtractor.extract(&src);
+        let took = t.elapsed().as_secs_f64();
+        assert!(took < 8.0, "{unit:?}: {took} s");
     }
 }
 
@@ -1124,7 +1144,7 @@ fn flow_members_start_where_a_member_can() {
         ("function(): T {}\n b(): T {}", &["function", "b"]),
         ("b(): T {} c(): T {} static d<U>(): T {}", &["b", "c", "d"]),
         ("x: T; b(): T {}", &["b"]),
-        ("@@b(): T {}", &["b"]),
+        ("@@b(): T {}", &["@@b"]),
         ("static function(): T {}", &["function"]),
         ("x = a\n function(): T {}", &["function"]),
         // No members, or operands.
@@ -1154,7 +1174,7 @@ fn flow_members_start_where_a_member_can() {
         );
     }
     let s = flow_syms("declare class A { a: T, b(): U, @@iterator(): V; @@c: T }");
-    assert_eq!(kinds_of(&s), ["A", "b", "iterator"]);
+    assert_eq!(kinds_of(&s), ["A", "b", "@@iterator"]);
 }
 
 /// Where a type stops when nothing separates it from what follows.
@@ -1527,7 +1547,14 @@ fn flow_methods_follow_decorators() {
         }
     }
     let s = flow_syms("declare class A { @@iterator(): T; @@b: U; m(): T }");
-    assert_eq!(kinds_of(&s), ["A", "iterator", "m"]);
+    assert_eq!(kinds_of(&s), ["A", "@@iterator", "m"]);
+    assert_eq!(s[1].3, "@@iterator(): T;");
+    let s = flow_syms("declare class A { a: T, static @@b(): T, @ @c(): T }");
+    assert_eq!(kinds_of(&s), ["A", "@@b"]);
+    assert_eq!(s[1].3, "static @@b(): T");
+    let s = flow_syms("export type\n  A = B;\ntype\n  C = D;\ntype.export\ntype\nE = F");
+    assert_eq!(kinds_of(&s), ["A"]);
+    assert_eq!(s[0].3, "export type\n  A = B;");
 }
 
 /// Neither is Flow: a value named `component`, an element after an `if`.
@@ -1630,6 +1657,7 @@ proptest! {
             "typeof ", "extends ", "renders ", "A ", "useB ", "a => ", "= ", ". ", ".", ": ", "| ",
             "() ", "() {} ", "{ ", "} ", "( ", ") ", "; ", ", ", "< ", "> ", "\n", "\n", "@", "#",
             "`", "${", "function g() {}", "...",
+            "$", "$1 ", "var ", "b = ", "function () {} ", "class { ", "@@", "+ ", "!", "\"s\" ",
         ][..]), 0..30),
         flow in any::<bool>(),
     ) {
@@ -1949,5 +1977,85 @@ fn declarations_after_a_regex_are_found() {
                 format!("function a() {{ {code} }}\nfunction b() {{}}\nclass C {{ d() {{}} }}");
             assert_eq!(kinds_of(&syms(&src)), ["a", "b", "C", "d"], "{src}");
         }
+    }
+}
+
+/// What a field's value or a `static {...}` holds is found (#473).
+#[test]
+fn declarations_in_the_fields_of_a_class() {
+    for field in [
+        "x = () => { function i() {} };",
+        "x = (a = () => { function i() {} }) => 1;",
+        "x = [function i() {}];",
+        "x = { a: { b: function i() {} } };",
+        "static { function i() {} }",
+        "[a]() { function i() {} }",
+        "x = f(function i() {})",
+        "x = function i() {}",
+        "x = function* i(a) {};",
+        "x =\n function i() {}",
+        "x = a ||\n async function i() {}",
+        "x = class i { }",
+        "x = class i extends (a, b) { }",
+    ] {
+        let s = all(&format!(
+            "class A {{ {field}\n y() {{}} }}\nfunction g() {{}}"
+        ));
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["A", "i", "y", "g"], "{field}");
+        assert_ne!(s[1].1, "method", "{field}");
+    }
+    let s = all("class A { x = class extends B { m() {} }\n y = async function i() {} }");
+    let texts: Vec<_> = s[1..].iter().map(|s| s.2.as_str()).collect();
+    assert_eq!(texts, ["m() {}", "async function i() {}"]);
+    let s = flow_syms("class A { x = function i<T>(a: T): {a: T} { function j() {} }\n y = (a: T): U => { const k = () => 1; }; z(): T {} }");
+    assert_eq!(kinds_of(&s), ["A", "i", "j", "k", "z"]);
+    for src in [
+        "class A { x = function",
+        "class A { x = function i(",
+        "class A { x = function i() }",
+        "class A { x = class",
+        "class A { x = function + () {} }",
+    ] {
+        assert!(syms(src).iter().all(|s| s.0 == "A"), "{src}");
+    }
+}
+
+/// `function () {}()` is not a function, but its result.
+#[test]
+fn a_called_function_is_no_function() {
+    for (src, want) in [
+        ("var a = function () { function b() {} }();", &["b"][..]),
+        (
+            "var a = function b() {}(1), c = function () {};",
+            &["b", "c"],
+        ),
+        ("var a = 1, c = function () {}(1);", &[]),
+        ("var a = function () {}.bind(b);", &["a"]),
+        ("var a = function () {}; (b)", &["a"]),
+    ] {
+        assert_eq!(kinds_of(&syms(src)), want, "{src}");
+    }
+}
+
+/// An expression can end in an operator at the end of a line.
+#[test]
+fn a_postfix_operator_ends_a_line() {
+    for value in ["a++", "a--", "a!", "<a/>"] {
+        let s = all(&format!("const f = () => {value}\nfunction g() {{}}"));
+        assert_eq!(s[0].2, format!("const f = () => {value}"));
+        assert_eq!(s[1].0, "g");
+    }
+    for value in [
+        "a +\nb",
+        "a ? <b/>\n: c",
+        "a++\n+ b",
+        "a -\nb",
+        "a >\nb",
+        "a !\n== b",
+        "a + +\nb",
+    ] {
+        let src = format!("const f = () => {value}");
+        assert_eq!(all(&src)[0].2, src);
     }
 }

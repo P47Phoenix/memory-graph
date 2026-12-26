@@ -1267,6 +1267,7 @@ proptest! {
             "typeof ", "extends ", "as ", "A ", "B ", "a => ", "= ", ". ", ".", ": ", "| ",
             "() ", "() {} ", "{ ", "} ", "( ", ") ", "; ", ", ", "< ", "> ", "\n", "\n", "@",
             "`", "${", "function g() {}", "...", "satisfies ", "is ", "new ",
+            "$", "$1 ", "var ", "b = ", "function () {} ", "class { ", "implements ", "+ ", "!",
             "get ", "set ", "readonly ", "private ", "override ", "accessor ",
         ][..]), 0..30),
     ) {
@@ -1454,4 +1455,31 @@ fn declarators_after_the_first() {
         ]
     );
     assert_eq!(drops(src), 0);
+}
+
+/// What a field's value holds is found, and the field ends with it (#473).
+#[test]
+fn declarations_in_the_fields_of_a_class() {
+    for value in [
+        "(a: T): U => { function i() {} };",
+        "function i<T>(): T {}",
+        "class i<T> extends B<{ a: T }> {}",
+        "f(async function i() {});",
+        "{ a: [function i() {}] };",
+    ] {
+        let src = format!("class A {{ x: T = {value}\n y() {{}} }}\nfunction g() {{}}");
+        let s = syms(&src);
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["A", "x", "i", "y", "g"], "{src}");
+        assert_eq!(s[1].3, format!("x: T = {value}"), "{src}");
+        assert_eq!(drops(&src), 0, "{src}");
+    }
+    for value in ["a++", "b.c!", "<a/>", "d--"] {
+        let s = syms(&format!("class A {{ x = {value}\n y() {{}} }}"));
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["A", "x", "y"], "{value}");
+    }
+    let s = syms("class A { static { function i() {} } [a]() { const j = () => 1; } }");
+    let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["A", "i", "j"]);
 }

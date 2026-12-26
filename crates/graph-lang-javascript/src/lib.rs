@@ -612,10 +612,12 @@ impl Scanner<'_> {
         span: (usize, usize),
     ) {
         // Private members keep their `#`: `#p` and `p` are different names.
-        let private = name > 0
-            && self.text(name - 1) == "#"
-            && self.tok(name - 1).span.end == self.tok(name).span.start;
-        let first = name - usize::from(private);
+        // So does Flow's `@@iterator`.
+        let first = match self.glued(name) {
+            true if self.text(name - 1) == "#" => name - 1,
+            true if self.symbol_name(name.saturating_sub(2), name) => name - 2,
+            _ => name,
+        };
         let name = (first, self.name_end(name, self.code.len()));
         self.push_named(out, name, kind, lang, span);
     }
@@ -826,21 +828,32 @@ impl Scanner<'_> {
                 c += 1 + usize::from(self.text(c) == "#");
                 continue;
             }
-            // (`@@iterator` is a name.)
-            if self.flow
-                && self.text(c) == "@"
-                && !self.at(c + 1, hi, "@")
-                && !self.at(c - 1, hi, "@")
-            {
+            if self.flow && self.text(c) == "@" && !self.symbol_name(c, hi) {
                 c = self.decorator_end(c, hi);
                 decorated = c;
                 continue;
+            }
+            if matches!(self.word(c), "function" | "class") && !self.member_start(c, lo, declared) {
+                if let Some(end) = self.value_end(c, hi) {
+                    // (With its `async`.)
+                    let start = c - usize::from(self.text(c - 1) == "async");
+                    self.scan(start, end + 1, out);
+                    c = end + 1;
+                    continue;
+                }
             }
             // Member start: modifiers, then a name, then `(`.
             let start = c;
             let mut lang = "method";
             let mut n = c;
-            while n < hi && matches!(self.text(n), "static" | "async" | "get" | "set" | "*" | "#") {
+            while n < hi {
+                if self.symbol_name(n, hi) {
+                    n += 2;
+                    continue;
+                }
+                if !matches!(self.text(n), "static" | "async" | "get" | "set" | "*" | "#") {
+                    break;
+                }
                 // `get(a) {}`, `get$a() {}`: the name, or its start.
                 if n + 1 < hi && matches!(self.text(n + 1), "(" | "<") || self.in_longer_name(n) {
                     break;
@@ -888,10 +901,52 @@ impl Scanner<'_> {
             }
             // Skip anything else (fields, stray tokens), whole groups at a time.
             c = match self.text(c) {
-                "(" | "[" | "{" => self.close_of(c).map_or(hi, |p| p + 1),
+                "(" | "[" | "{" => self.group(c, hi, out),
                 _ => paren.max(c + 1),
             };
         }
+    }
+
+    /// Whether `c` is at the `@@` of a Flow name such as `@@iterator`.
+    fn symbol_name(&self, c: usize, hi: usize) -> bool {
+        self.flow && self.at(c, hi, "@") && self.at(c + 1, hi, "@") && self.glued(c + 1)
+    }
+
+    /// Scans the group at `c` in a class body: a part of a field's value or a
+    /// `static {...}`, which hold no members but can hold declarations.
+    /// Returns where to go on.
+    fn group(&self, c: usize, hi: usize, out: &mut Vec<SymbolDecl>) -> usize {
+        let Some(close) = self.close_of(c).filter(|&p| p < hi) else {
+            return hi;
+        };
+        self.scan(c + 1, close, out);
+        close + 1
+    }
+
+    /// The `}` of the class or function in a field's value whose keyword is
+    /// at `kw`.
+    fn value_end(&self, kw: usize, hi: usize) -> Option<usize> {
+        let mut c = kw + 1;
+        if self.text(kw) == "function" {
+            // `*`, one name and, in Flow, type parameters.
+            c += usize::from(self.at(c, hi, "*"));
+            c = self.name_end(c, hi);
+            if self.flow && self.at(c, hi, "<") {
+                c = self.angle_close(c, hi)? + 1;
+            }
+            if !self.at(c, hi, "(") {
+                return None;
+            }
+            c = self.close_of(c)? + 1;
+            if self.flow && self.at(c, hi, ":") {
+                c = self.return_type_end(c, hi, false);
+            }
+            if !self.at(c, hi, "{") {
+                return None;
+            }
+        }
+        let open = self.body_brace(c, hi)?;
+        self.close_of(open).filter(|&p| p < hi)
     }
 
     /// Just past the decorator whose `@` is at `c`, `@a.b(...)`. Its name is
@@ -1007,6 +1062,10 @@ impl Scanner<'_> {
                 return None;
             }
             let close = self.close_of(open).filter(|&x| x < hi)?;
+            // `function () {}()` is what the function returns.
+            if self.at(close + 1, hi, "(") {
+                return None;
+            }
             let end = self.semi_after(close, hi);
             self.push(out, name, SymbolKind::Function, "fn_expr", (start, end));
             // Continue at the value so a named function expression is found too,
@@ -1263,7 +1322,7 @@ impl Scanner<'_> {
                 continue;
             }
             c = match self.text(c) {
-                "(" | "[" | "{" => self.close_of(c).map_or(hi, |p| p + 1),
+                "(" | "[" | "{" => self.group(c, hi, out),
                 _ => self.name_end(c, hi).max(c + 1),
             };
         }
@@ -1334,7 +1393,7 @@ impl Scanner<'_> {
         if generic || !(new_line || matches!(self.text(p), ":" | "=" | ";" | "}")) {
             return None;
         }
-        // A field.
+        // A field, whose value can hold declarations.
         let mut q = p;
         if q < hi && self.text(q) == ":" {
             q = self.type_end(q + 1, hi);
@@ -1347,6 +1406,9 @@ impl Scanner<'_> {
             q - 1
         };
         self.push(out, n, SymbolKind::Variable, "field", (start, end));
+        if q < end && self.text(q) == "=" {
+            self.scan(q + 1, end + 1, out);
+        }
         Some(end + 1)
     }
 
@@ -1385,8 +1447,16 @@ impl Scanner<'_> {
     /// `+ x`, `, b = c`) or this line ends in an operator (or a `,`).
     fn line_goes_on(&self, last: usize, c: usize) -> bool {
         let (a, b) = (self.tok(last), self.tok(c));
+        // `a++`, `a!` and `<b/>` end in one that needs nothing after it.
+        let complete = self.glued(last)
+            && match a.text.as_str() {
+                "!" => true,
+                "+" | "-" => self.text(last - 1) == a.text,
+                ">" => self.text(last - 1) == "/",
+                _ => false,
+            };
         b.span.start_line <= a.span.end_line
-            || a.class == TokenClass::Operator
+            || a.class == TokenClass::Operator && !complete
             || a.text == ","
             || b.class == TokenClass::Operator
             || b.text.starts_with(['.', '?', ':', ','])
