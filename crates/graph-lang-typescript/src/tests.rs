@@ -1054,6 +1054,16 @@ fn class_members_are_no_declarations() {
     }
 }
 
+/// A modifier in the type of an alias in a class is no part of a member.
+#[test]
+fn an_alias_in_a_class_ends_before_the_next_member() {
+    for alias in ["type A = static", "type A<B> = static"] {
+        let s = syms(&format!("class C {{ {alias} export; c }}"));
+        assert_eq!(find(&s, "A").3, alias);
+        assert_eq!(find(&s, "export").3, "export;");
+    }
+}
+
 /// A `{` on the line after `enum E` in a class leaves two fields.
 #[test]
 fn an_enum_in_a_class_is_on_one_line() {
