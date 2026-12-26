@@ -8,8 +8,27 @@
 //! | `const/let/var name = function ...` | Function | `fn_expr` |
 //! | `const/let/var name = (...) => ...` / `x => ...` | Function | `arrow_fn` |
 //!
-//! Spans run from the first keyword (`export`, `async`, `const`, ...) through
-//! the closing `}` (or, for an arrow with an expression body, its `;`).
+//! Flow syntax is read too, in files that show they use it (#470): with an
+//! `@flow` or `@noflow` comment before the code, or with an `import type`,
+//! `export type` or `declare ...` statement at the top level. Any other file
+//! is scanned as plain JavaScript. In Flow files type annotations, type
+//! parameters, `%checks` and heritage type arguments are skipped, and these
+//! declarations are symbols (see `flow.rs`):
+//!
+//! | Flow | `SymbolKind` | `lang_kind` |
+//! |---|---|---|
+//! | `type Name<T> = ...;` | Type | `type` |
+//! | `opaque type Name: Super = ...;` | Type | `opaque_type` |
+//! | `interface Name {...}` | Type | `interface` |
+//! | `component Name(...) renders T {...}` | Function | `component` |
+//! | `hook useName(...): T {...}` | Function | `hook` |
+//! | `declare function` / `component` / `hook` without a body | Function | as above |
+//! | `declare class Name {...}` and its method signatures | Type, Method | `class`, `method` ... |
+//! | `declare module "m" {...}` | Module | `module` |
+//!
+//! Spans run from the first keyword (`export`, `async`, `const`, `declare`,
+//! ...) through the closing `}` (or, for an arrow with an expression body or
+//! a declaration without a body, its `;`).
 //! Private members keep their `#` (`#p`). Declarations found inside an arrow
 //! body always lie within the arrow's span.
 //!
@@ -21,15 +40,17 @@
 //! literal nesting backticks, can still cut a scan short: the extractor then
 //! returns fewer symbols, never invalid spans or `has_errors`. Not symbols:
 //! computed members (`[Symbol.iterator]() {}`), class-field arrows
-//! (`x = () => {}`), object-literal methods, anonymous
-//! `module.exports = function () {}`.
+//! (`x = () => {}`), class fields (typed or not), object-literal methods,
+//! anonymous `module.exports = function () {}`, `declare var`, Flow enums.
 use graph_core::scan::{
     close_table, code_close_table, mark_keywords, matching_close, span_between, NestedEnds, Step,
 };
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+mod flow;
 
 pub struct JavaScriptExtractor;
 
@@ -257,7 +278,8 @@ impl Extractor for JavaScriptExtractor {
     fn version(&self) -> String {
         // `kw1`: reserved words are classed `keyword` (#143).
         // `deep1`: symbols nest to `MAX_SYMBOL_DEPTH` at most (#463).
-        format!("javascript-scan-1+kw1+deep1+tok{TOKENIZER_VERSION}")
+        // `scan-2`: Flow annotations and declarations (#470).
+        format!("javascript-scan-2+kw1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -327,9 +349,9 @@ pub fn type_end(tokens: &[TokenDecl], code: &[usize], c: usize, hi: usize) -> us
         code,
         ts: true,
         depth: Cell::new(0),
+        flow: false,
         closes: None,
-        angles: NestedEnds::new(),
-        body_braces: RefCell::default(),
+        memos: Memos::default(),
     }
     .type_end(c, hi)
 }
@@ -353,9 +375,9 @@ impl<'a> TypeEnds<'a> {
                 code,
                 ts: true,
                 depth: Cell::new(0),
+                flow: false,
                 closes: Some(closes),
-                angles: NestedEnds::new(),
-                body_braces: RefCell::default(),
+                memos: Memos::default(),
             },
         }
     }
@@ -374,15 +396,16 @@ fn scan_tokens(tokens: &[TokenDecl], ts: bool) -> Vec<SymbolDecl> {
         .map(|(i, _)| i)
         .collect();
     let closes = code_close_table(tokens, &code);
-    let s = Scanner {
+    let mut s = Scanner {
         tokens,
         code: &code,
         ts,
+        flow: false,
         depth: Cell::new(0),
         closes: Some(&closes),
-        angles: NestedEnds::new(),
-        body_braces: RefCell::default(),
+        memos: Memos::default(),
     };
+    s.flow = !ts && s.shows_flow();
     let mut out = Vec::new();
     s.scan(0, code.len(), &mut out);
     out
@@ -429,14 +452,28 @@ struct Scanner<'a> {
     code: &'a [usize],
     /// TypeScript mode.
     ts: bool,
+    /// JavaScript mode, in a file that shows it uses Flow.
+    flow: bool,
     /// Nesting of `scan` calls, capped at [`MAX_DEPTH`].
     depth: Cell<usize>,
     /// [`code_close_table`], when built (else each lookup scans forward).
     closes: Option<&'a [Option<usize>]>,
+    memos: Memos,
+}
+
+/// What earlier forward scans found, per position and range end `hi`. A scan
+/// can fail, or find an end its caller has no use for, and the next one may
+/// start a line further on: each stops where an earlier one has passed.
+#[derive(Default)]
+struct Memos {
     /// `(open, hi)` -> [`Scanner::angle_close`], filled as scans go.
     angles: NestedEnds,
     /// `(c, hi)` -> [`Scanner::body_brace`] from `c`.
     body_braces: RefCell<HashMap<(usize, usize), Option<usize>>>,
+    /// `(c, hi)` from which [`Scanner::expression_end`] finds no end.
+    endless: RefCell<HashSet<(usize, usize)>>,
+    /// `(c, hi, operand expected, arrow)` -> `Scanner::flow_type_end`.
+    flow_types: RefCell<HashMap<(usize, usize, bool, bool), usize>>,
 }
 
 /// Deepest nesting of declarations scanned (classes in functions in
@@ -452,6 +489,11 @@ impl Scanner<'_> {
 
     fn text(&self, c: usize) -> &str {
         &self.tok(c).text
+    }
+
+    /// Whether type annotations are read, TypeScript's or Flow's.
+    fn typed(&self) -> bool {
+        self.ts || self.flow
     }
 
     fn is_ident(&self, c: usize) -> bool {
@@ -478,7 +520,8 @@ impl Scanner<'_> {
     fn start_of(&self, mut c: usize, lo: usize) -> usize {
         while c > lo
             && (PREFIXES.contains(&self.text(c - 1))
-                || (self.ts && TS_PREFIXES.contains(&self.text(c - 1))))
+                || (self.ts && TS_PREFIXES.contains(&self.text(c - 1)))
+                || self.flow_declare(c - 1, c))
         {
             c -= 1;
         }
@@ -525,6 +568,7 @@ impl Scanner<'_> {
                 "function" => self.function(c, lo, hi, out),
                 "class" => self.class(c, lo, hi, out),
                 "const" | "let" | "var" => self.binding(c, lo, hi, out),
+                _ if self.flow => self.flow_declaration(c, lo, hi, out),
                 _ => None,
             };
             c = next.unwrap_or(c + 1);
@@ -549,7 +593,7 @@ impl Scanner<'_> {
         }
         let name = c;
         let mut paren = c + 1;
-        if self.ts && self.text(paren) == "<" {
+        if self.typed() && self.text(paren) == "<" {
             paren = self.angle_close(paren, hi)? + 1;
         }
         if paren >= hi || self.text(paren) != "(" {
@@ -557,10 +601,13 @@ impl Scanner<'_> {
         }
         let params_close = self.close_of(paren).filter(|&p| p < hi)?;
         let mut open = params_close + 1;
-        if self.ts && open < hi && self.text(open) == ":" {
-            open = self.type_end(open + 1, hi);
+        if self.typed() && self.at(open, hi, ":") {
+            open = self.return_type_end(open, hi, false);
         }
         let start = self.start_of(kw, lo);
+        if self.declared(start, kw) && !self.at(open, hi, "{") {
+            return self.signature((name, name + 1), "function", start, open, hi, out);
+        }
         if self.ts && open < hi && self.text(open) == ";" {
             // `declare function f(): T;` or an overload signature.
             self.push(out, name, SymbolKind::Function, "function", (start, open));
@@ -585,6 +632,7 @@ impl Scanner<'_> {
                 break None;
             }
             if let Some(&r) = self
+                .memos
                 .body_braces
                 .borrow()
                 .get(&(c, hi))
@@ -600,10 +648,12 @@ impl Scanner<'_> {
                     Some(p) => c = p + 1,
                     None => break None,
                 },
+                // `extends Component<{a: T}> {`.
+                "<" if self.flow => c = self.angle_close(c, hi).unwrap_or(c) + 1,
                 _ => c += 1,
             }
         };
-        let mut memo = self.body_braces.borrow_mut();
+        let mut memo = self.memos.body_braces.borrow_mut();
         for v in visited {
             memo.insert((v, hi), r);
         }
@@ -613,7 +663,9 @@ impl Scanner<'_> {
     /// `class Name [extends X] {...}` and its methods.
     fn class(&self, kw: usize, lo: usize, hi: usize, out: &mut Vec<SymbolDecl>) -> Option<usize> {
         let name = kw + 1;
-        if name >= hi || !self.is_ident(name) {
+        // `declare class $Name`: the tokenizer splits off the `$`.
+        let libdef = |c| self.text(c) == "$" && self.declared(self.start_of(kw, lo), kw);
+        if name >= hi || !(self.is_ident(name) || libdef(name)) {
             return None;
         }
         // The body is the first `{` after the heritage clause, skipping whole
@@ -630,16 +682,24 @@ impl Scanner<'_> {
         } else {
             "class"
         };
-        self.push(out, name, SymbolKind::Type, lang, (start, close));
+        let declared = self.declared(start, kw);
+        if declared {
+            // The whole of a libdef's `name$Part`.
+            self.push_type(out, (name, self.name_end(name, hi)), lang, (start, close));
+        } else {
+            self.push(out, name, SymbolKind::Type, lang, (start, close));
+        }
         if self.ts {
             self.ts_class_body(open + 1, close, out);
         } else {
-            self.class_body(open + 1, close, out);
+            self.class_body(open + 1, close, declared, out);
         }
         Some(close + 1)
     }
 
-    fn class_body(&self, lo: usize, hi: usize, out: &mut Vec<SymbolDecl>) {
+    /// `declared`: the body of a Flow `declare class`, whose methods are
+    /// signatures.
+    fn class_body(&self, lo: usize, hi: usize, declared: bool, out: &mut Vec<SymbolDecl>) {
         let mut c = lo;
         while c < hi {
             // Member start: modifiers, then a name, then `(`.
@@ -667,6 +727,17 @@ impl Scanner<'_> {
                     }
                 }
             }
+            if self.flow && n < hi && self.is_ident(n) && self.member_start(c, lo, declared) {
+                if let Some(next) = self.flow_method((start, n), lang, hi, declared, out) {
+                    c = next;
+                    continue;
+                }
+            }
+            if n > c {
+                // Nothing starts within a run of modifiers either.
+                c = n;
+                continue;
+            }
             // Skip anything else (fields, stray tokens), whole groups at a time.
             c = match self.text(c) {
                 "(" | "[" | "{" => self.close_of(c).map_or(hi, |p| p + 1),
@@ -685,8 +756,8 @@ impl Scanner<'_> {
         if self.ts && self.text(eq) == "!" {
             eq += 1;
         }
-        if self.ts && eq < hi && self.text(eq) == ":" {
-            eq = self.type_end(eq + 1, hi);
+        if self.typed() && self.at(eq, hi, ":") {
+            eq = self.annotation_end(eq + 1, hi, false);
         }
         if eq + 1 >= hi || self.text(eq) != "=" || self.is_arrow(eq, hi) {
             return None;
@@ -707,7 +778,7 @@ impl Scanner<'_> {
             if p < hi && self.is_ident(p) {
                 p += 1;
             }
-            if self.ts && p < hi && self.text(p) == "<" {
+            if self.typed() && self.at(p, hi, "<") {
                 p = self.angle_close(p, hi)? + 1;
             }
             if p >= hi || self.text(p) != "(" {
@@ -715,8 +786,8 @@ impl Scanner<'_> {
             }
             let params = self.close_of(p).filter(|&x| x + 1 < hi)?;
             let mut open = params + 1;
-            if self.ts && self.text(open) == ":" {
-                open = self.type_end(open + 1, hi);
+            if self.typed() && self.text(open) == ":" {
+                open = self.return_type_end(open, hi, false);
             }
             if open >= hi || self.text(open) != "{" {
                 return None;
@@ -728,7 +799,7 @@ impl Scanner<'_> {
             return Some(v);
         }
         // Arrow: `(...) =>` or `x =>`.
-        if self.ts && self.text(v) == "<" {
+        if self.typed() && self.text(v) == "<" {
             v = self.angle_close(v, hi)? + 1;
             if v >= hi {
                 return None;
@@ -741,8 +812,8 @@ impl Scanner<'_> {
         } else {
             return None;
         };
-        if self.ts && arrow < hi && self.text(arrow) == ":" && self.text(v) == "(" {
-            arrow = self.type_end(arrow + 1, hi);
+        if self.typed() && self.at(arrow, hi, ":") && self.text(v) == "(" {
+            arrow = self.return_type_end(arrow, hi, true);
         }
         if !self.is_arrow(arrow, hi) {
             return None;
@@ -773,7 +844,7 @@ impl Scanner<'_> {
     /// Memoized ([`NestedEnds`]), so looking up every `<` of a long
     /// unclosed run (`type a = <` x 100k) stays linear.
     fn angle_close(&self, open: usize, hi: usize) -> Option<usize> {
-        self.angles.find(open, hi, |c| match self.text(c) {
+        self.memos.angles.find(open, hi, |c| match self.text(c) {
             "<" => Step::Open,
             ">" if !(c > 0 && self.is_arrow(c - 1, hi)) => Step::Close,
             "(" | "[" | "{" => Step::Skip(self.close_of(c).filter(|&p| p < hi)),
@@ -836,9 +907,29 @@ impl Scanner<'_> {
             && (self.text(c) == "@" || (self.text(c) != "async" && self.starts_statement(c, hi)))
     }
 
-    /// See [`type_end`]. Only TypeScript mode calls it (every caller checks
-    /// `self.ts`), so changes here leave the JavaScript extractor's output
-    /// and version unchanged.
+    /// End of the type at `c` in this mode's language. `arrow`: it is an
+    /// arrow function's return type.
+    fn annotation_end(&self, c: usize, hi: usize, arrow: bool) -> usize {
+        if self.ts {
+            self.type_end(c, hi)
+        } else {
+            self.flow_type_end(c, hi, arrow)
+        }
+    }
+
+    /// End of the return type whose `:` is at `colon`.
+    fn return_type_end(&self, colon: usize, hi: usize, arrow: bool) -> usize {
+        let end = self.annotation_end(colon + 1, hi, arrow);
+        if self.ts {
+            end
+        } else {
+            self.checks_end(end, hi)
+        }
+    }
+
+    /// See [`type_end`]. Only TypeScript mode calls it (JavaScript mode reads
+    /// Flow types with `flow_type_end`), so changes here leave the JavaScript
+    /// extractor's output and version unchanged.
     fn type_end(&self, mut c: usize, hi: usize) -> usize {
         // Whether an operand is expected next, and whether the last operand
         // was a parenthesized group (so `=>` makes it a function type).
@@ -1096,12 +1187,19 @@ impl Scanner<'_> {
     /// the end of the line the expression ends on.
     fn expression_end(&self, mut c: usize, hi: usize) -> Option<usize> {
         let mut last = c;
+        let mut visited = Vec::new();
         while c < hi {
+            // Where a scan went on and then failed, any other does.
+            let failed = |c| memo_on() && self.memos.endless.borrow().contains(&(c, hi));
             match self.text(c) {
                 ";" => return Some(c),
                 "," | ")" | "]" | "}" => return Some(last),
                 "(" | "[" | "{" => {
-                    let close = self.close_of(c).filter(|&x| x < hi)?;
+                    let Some(close) = self.close_of(c).filter(|&x| x < hi) else {
+                        let mut endless = self.memos.endless.borrow_mut();
+                        endless.extend(visited.into_iter().map(|c| (c, hi)));
+                        return None;
+                    };
                     last = close;
                     c = close + 1;
                     continue;
@@ -1121,6 +1219,12 @@ impl Scanner<'_> {
                     return Some(last);
                 }
             }
+            if failed(c) {
+                let mut endless = self.memos.endless.borrow_mut();
+                endless.extend(visited.into_iter().map(|c| (c, hi)));
+                return None;
+            }
+            visited.push(c);
             last = c;
             c += 1;
         }

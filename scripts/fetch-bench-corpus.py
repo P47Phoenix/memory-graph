@@ -102,15 +102,19 @@ MANIFEST_EXT = [
 ]
 
 # Extension -> language, for the summary only (indexing uses graph-core's detection).
+# Every extension an extractor claims, and no other: the test
+# bench_corpus_table_lists_the_claimed_extensions (graph-cli) compares them.
 EXT_LANG = {
     ".rs": "Rust", ".c": "C", ".h": "C/C++ header", ".cc": "C++", ".cpp": "C++", ".cxx": "C++",
-    ".hpp": "C++", ".hh": "C++", ".go": "Go", ".java": "Java", ".kt": "Kotlin", ".kts": "Kotlin", ".scala": "Scala",
-    ".cs": "C#", ".js": "JavaScript", ".mjs": "JavaScript", ".jsx": "JavaScript", ".ts": "TypeScript",
-    ".tsx": "TypeScript", ".py": "Python", ".sql": "SQL", ".sh": "shell", ".bash": "shell", ".zsh": "shell",
-    ".r": "R", ".fs": "F#", ".fsi": "F#", ".fsx": "F#", ".hs": "Haskell", ".ex": "Elixir", ".exs": "Elixir",
+    ".hpp": "C++", ".hh": "C++", ".hxx": "C++", ".ipp": "C++", ".go": "Go", ".java": "Java", ".kt": "Kotlin", ".kts": "Kotlin", ".scala": "Scala", ".sc": "Scala",
+    ".cs": "C#", ".csx": "C#", ".js": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript", ".jsx": "JavaScript",
+    ".ts": "TypeScript", ".tsx": "TypeScript", ".mts": "TypeScript", ".cts": "TypeScript",
+    ".py": "Python", ".pyw": "Python", ".pyi": "Python", ".sql": "SQL", ".sh": "shell", ".bash": "shell", ".zsh": "shell", ".ksh": "shell",
+    ".r": "R", ".rmd": "R", ".qmd": "R", ".fs": "F#", ".fsi": "F#", ".fsx": "F#", ".hs": "Haskell", ".lhs": "Haskell", ".ex": "Elixir", ".exs": "Elixir",
     ".gd": "GDScript", ".cbl": "COBOL", ".cob": "COBOL", ".cpy": "COBOL", ".s": "assembly", ".asm": "assembly",
-    ".html": "HTML", ".htm": "HTML", ".cshtml": "Razor", ".razor": "Razor", ".aspx": "ASP.NET",
-    ".rpgle": "RPG", ".sqlrpgle": "RPG", ".rpg": "RPG", ".pl": "Perl", ".pm": "Perl",
+    ".html": "HTML", ".htm": "HTML", ".xhtml": "HTML", ".cshtml": "Razor", ".razor": "Razor",
+    ".aspx": "ASP.NET", ".ascx": "ASP.NET", ".master": "ASP.NET",
+    ".rpgle": "RPG", ".sqlrpgle": "RPG", ".rpgleinc": "RPG", ".rpg": "RPG", ".pl": "Perl", ".pm": "Perl",
     ".swift": "Swift", ".dart": "Dart", ".rb": "Ruby", ".rake": "Ruby",
     ".gemspec": "Ruby", ".ru": "Ruby", ".lua": "Lua", ".php": "PHP", ".phtml": "PHP",
     ".groovy": "Groovy", ".gvy": "Groovy", ".gradle": "Gradle",
@@ -119,6 +123,15 @@ EXT_LANG = {
     ".zig": "Zig", ".zon": "ZON", ".nim": "Nim", ".nims": "Nim", ".nimble": "Nim", ".jl": "Julia",
     ".erl": "Erlang", ".hrl": "Erlang", ".escript": "Erlang", ".clj": "Clojure", ".cljs": "Clojure", ".cljc": "Clojure",
     ".edn": "EDN", ".ml": "OCaml", ".mli": "OCaml",
+    ".css": "CSS", ".scss": "SCSS", ".tf": "Terraform", ".tfvars": "Terraform", ".hcl": "HCL",
+    ".md": "Markdown", ".markdown": "Markdown", ".mdx": "Markdown", ".rst": "reStructuredText",
+    ".adoc": "AsciiDoc", ".asciidoc": "AsciiDoc",
+    ".yaml": "YAML", ".yml": "YAML", ".json": "JSON", ".jsonc": "JSON", ".json5": "JSON5", ".toml": "TOML",
+    ".ini": "INI", ".cfg": "INI", ".proto": "Protobuf", ".graphql": "GraphQL", ".graphqls": "GraphQL", ".gql": "GraphQL",
+    ".dockerfile": "Dockerfile", ".containerfile": "Dockerfile", ".mk": "Makefile", ".mak": "Makefile",
+    ".xml": "XML", ".csproj": "XML", ".vbproj": "XML", ".fsproj": "XML", ".vcxproj": "XML", ".props": "XML", ".targets": "XML",
+    ".proj": "XML", ".config": "XML", ".nuspec": "XML", ".resx": "XML", ".xaml": "XML", ".xsd": "XML", ".xsl": "XML",
+    ".xslt": "XML", ".plist": "XML",
 }
 
 def entry(t):
