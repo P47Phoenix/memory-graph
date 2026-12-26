@@ -962,6 +962,11 @@ fn repeated_keywords_do_not_overlap() {
         ),
         ("class A enum B { default c ; }", &["B", "default"]),
         ("class A ] { b; }", &[]),
+        ("class A interface", &[]),
+        ("interface A; { b: C }", &[]),
+        ("interface A = { b: C }", &[]),
+        ("type A<B; C> = D;", &[]),
+        ("interface A<B; C> { d: E }", &[]),
         ("class A ) { b; }", &[]),
         ("class A type B = { c: D } | E;", &["B"]),
         ("class A interface B < () {} a => function g() {}", &["g"]),
@@ -983,6 +988,7 @@ fn repeated_keywords_do_not_overlap() {
         "interface A extends B > C { d: E }",
         "interface A extends B(C)[D] { e: F }",
         "type A<B extends () => void = () => void> = C<B>;",
+        "type A = <\nconst B>(c: B) => D;",
     ] {
         assert_eq!(syms(src)[0].3, src);
     }
@@ -1029,6 +1035,12 @@ fn a_word_of_the_declaration_before_is_no_modifier() {
             assert_eq!(find(&s, "G").3, decl, "{src}");
         }
     }
+    // A function without a body is no symbol outside a class; its type still
+    // ends before the next declaration.
+    for decl in ["enum G { H }", "interface G {}", "function G() {}"] {
+        let s = syms(&format!("declare function f(): B.default\n{decl}"));
+        assert_eq!((s[0].0.as_str(), s[0].3.as_str()), ("G", decl));
+    }
     // A modifier may stand on a line of its own if it is a reserved word.
     let s = syms("export\ndefault\ninterface G {}");
     assert_eq!(s[0].3, "export\ndefault\ninterface G {}");
@@ -1036,6 +1048,11 @@ fn a_word_of_the_declaration_before_is_no_modifier() {
     assert_eq!((s[0].2.as_str(), s[0].3.as_str()), ("class", "class G {}"));
     let s = syms("const\nenum G {}");
     assert_eq!(s[0].3, "const\nenum G {}");
+    let s = syms("a;\nabstract class G {}");
+    assert_eq!(s[0].3, "abstract class G {}");
+    // `as` at the end of a line of text takes no operand from the next.
+    let s = syms("<p>it is known as\nexport interface G {}");
+    assert_eq!(s[0].3, "export interface G {}");
     // `const` belongs to an enum only.
     let s = syms("x = [a, const\ninterface G {}");
     assert_eq!(s[0].3, "interface G {}");
@@ -1060,6 +1077,7 @@ proptest! {
             "typeof ", "extends ", "as ", "A ", "B ", "a => ", "= ", ". ", ".", ": ", "| ",
             "() ", "() {} ", "{ ", "} ", "( ", ") ", "; ", ", ", "< ", "> ", "\n", "\n", "@",
             "`", "${", "function g() {}", "...", "satisfies ", "is ", "new ",
+            "get ", "set ", "readonly ", "private ", "override ", "accessor ",
         ][..]), 0..30),
     ) {
         let src = parts.concat();

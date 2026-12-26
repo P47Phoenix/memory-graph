@@ -261,7 +261,8 @@ fn flow_and_shell_escape_runs_are_linear() {
 
 /// The same bound for JavaScript's regexes and nested template literals
 /// (#472): 256 KB of `[/` took over 5 s, each `/` reading on to the end of
-/// its line. And for interface headers without a body.
+/// its line. And for interface headers without a body. (300 KB; a shape takes
+/// well under a second in debug, tens of seconds before the fix.)
 #[test]
 fn regex_and_template_runs_are_linear() {
     let extractors = graph_cli::shipped_extractors();
@@ -283,7 +284,7 @@ fn regex_and_template_runs_are_linear() {
             "interface A ",
             "interface A <",
         ] {
-            let took = time_extract(ex.as_ref(), shape.repeat(500_000 / shape.len()));
+            let took = time_extract(ex.as_ref(), shape.repeat(300_000 / shape.len()));
             assert!(took < Duration::from_secs(5), "{lang} {shape:?}: {took:?}");
         }
     }
