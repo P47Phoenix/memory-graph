@@ -21,6 +21,8 @@
 //! Python raises `TabError`.
 //! Not symbols: instance attributes, non-constant module variables, class
 //! attributes other than lambdas, conditional imports.
+//! A declaration nested in [`MAX_DEPTH`] (64) or more others is not a
+//! symbol; what follows the nest is found as usual.
 use graph_core::scan::{code_index, mark_keywords, span_between};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};

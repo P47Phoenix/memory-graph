@@ -27,6 +27,8 @@
 //! `SD` and `RD` entries also end a data item). Nested programs nest; a
 //! program that never gets an `END PROGRAM` ends at the next
 //! `IDENTIFICATION DIVISION` (siblings). Empty names are not symbols.
+//! A declaration nested in [`MAX_DEPTH`] (64) or more others is not a
+//! symbol; what follows the nest is found as usual.
 //!
 //! Paragraph names are recognised at the start of a sentence (after a `.`)
 //! when followed by `.`: in fixed format only in Area A (columns 8-11); in

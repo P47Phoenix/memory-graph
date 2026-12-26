@@ -36,6 +36,8 @@
 //! token of its expression, which goes on after a line that ends with an
 //! operator or a `,`. A short-form function needs its `(` right after the
 //! name, and an `=`; in `a, b = 1, 2` each name of a `const` is a symbol.
+//! A declaration nested in [`MAX_DEPTH`] (64) or more others is not a
+//! symbol; what follows the nest is found as usual.
 //!
 //! Unbalanced brackets and blocks do not set `has_errors`: an unmatched
 //! opener is ignored, and a function without its `end` spans its header. An

@@ -937,3 +937,12 @@ fn flow_syntax_is_not_read() {
     let s = syms("declare\nfunction f(): T;\n");
     assert!(s[0].3.starts_with("declare"), "{s:?}");
 }
+
+/// Symbols past the limit are not partial overlaps, so not counted as such.
+#[test]
+fn symbols_past_the_limit_do_not_count_as_drops() {
+    let n = 3 * MAX_DEPTH;
+    let nest = format!("{}{}", "namespace a { ".repeat(n), "} ".repeat(n));
+    let (found, dropped) = symbols_and_drops(&tokenize_with(&nest, TS_TOKENIZER));
+    assert_eq!((found.len(), dropped), (MAX_DEPTH, 0));
+}

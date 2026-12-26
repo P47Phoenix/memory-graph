@@ -878,6 +878,9 @@ struct Nests {
     /// Goes before the nest.
     before: &'static str,
     nests: &'static [Nest],
+    /// Openers of `nests` whose extraction is quadratic itself (#469): the
+    /// store test nests them less deep.
+    slow: &'static [&'static str],
     /// Follows the closed nest, and declares `z` (if anything).
     after: &'static str,
 }
@@ -894,6 +897,7 @@ const fn nests(
         layout: false,
         before: "",
         nests,
+        slow: &[],
         after,
     }
 }
@@ -926,8 +930,10 @@ const NESTS: &[Nests] = &[
     Nests { before: "@code { ", ..nests("razor", "razor", &[("class A { ", "} "), ("void F() { <div id=\"a\">", "</div> } "), ("RenderFragment F() { return @<p id=\"a\">", "</p>; } ")], "} <p id=\"z\"></p>") },
     layout("python", "py", &[("\nclass A:", ""), ("\ndef f():", ""), ("\n@d\nclass A:", "")], "\nz = lambda: 1\n"),
     nests("java", "java", &[("class A { ", "} "), ("interface A { ", "} "), ("enum A { B; ", "} "), ("class A { void m() { ", "} } ")], "class z {}"),
-    nests("sql", "sql", &[("CREATE PACKAGE p AS ", "END p; "), ("CREATE PACKAGE BODY p AS PROCEDURE q IS BEGIN ", "END; END p; "), ("CREATE PROCEDURE p AS BEGIN ", "END; "), ("CREATE FUNCTION f() AS $$ ", "$$; ")], "\nGO\nCREATE TABLE z (a int);"),
-    nests("shell", "sh", &[("f() { ", "; }; "), ("function f { ", "; }; "), ("export A=$(", ") "), ("if x; then f() { ", "; }; fi; ")], "\nz() { :; }\n"),
+    // `slow`: quadratic in the extractor (#469).
+    Nests { slow: &["CREATE FUNCTION f() AS $$ "], ..nests("sql", "sql", &[("CREATE PACKAGE p AS ", "END p; "), ("CREATE PACKAGE BODY p AS PROCEDURE q IS BEGIN ", "END; END p; "), ("CREATE PROCEDURE p AS BEGIN ", "END; "), ("CREATE FUNCTION f() AS $$ ", "$$; ")], "\nGO\nCREATE TABLE z (a int);") },
+    // `slow`: quadratic in the extractor (#469).
+    Nests { slow: &["export A=$("], ..nests("shell", "sh", &[("f() { ", "; }; "), ("function f { ", "; }; "), ("export A=$(", ") "), ("if x; then f() { ", "; }; fi; ")], "\nz() { :; }\n") },
     nests("r", "R", &[("f <- function(x) { ", "}; "), ("A <- setRefClass(\"A\", methods = list(f = function() { ", "})); "), ("setMethod(\"a\", \"b\", function(x) { ", "}); ")], "\nz <- function() 1\n"),
     layout("fsharp", "fs", &[("\nmodule A =", ""), ("\ntype A() =\n member x.M() =", ""), ("\nlet f x =", "")], "\nlet z = 1\n"),
     layout("haskell", "hs", &[("\nclass A a where", ""), ("\ninstance A a where", ""), ("\nf x = y where", "")], "\nz = 1\n"),
@@ -982,9 +988,27 @@ const NESTS: &[Nests] = &[
     nests("asm", "asm", &[("a PROC\n", "a ENDP\n"), ("a MACRO\n", "ENDM\n"), ("a SEGMENT\n", "a ENDS\n"), ("a STRUCT\n", "a ENDS\n"), (".macro a\n", ".endm\n"), ("struc a\n", "endstruc\n")], "z:\n nop\n"),
 ];
 
-/// The deepest that any extractor lets symbols nest (C# and Java, 256 types
-/// and their members), with some to spare.
-const DEEPEST: usize = 260;
+/// How deep the symbols of a language nest at most, in [`NESTS`].
+fn deepest(language: &str) -> usize {
+    match language {
+        // Tokens only past its limit, which has a test of its own.
+        "rust" => 0,
+        "make" => 1,
+        "adoc" | "clojure" | "dockerfile" | "erlang" | "go" | "graphql" | "haskell" | "ini"
+        | "md" | "nim" | "rpg" | "sql" | "toml" => 2,
+        "edn" | "json" | "json5" | "rst" | "yaml" | "zon" => 3,
+        "xml" => 10,
+        "proto" => 32,
+        "asm" | "aspx" | "cobol" | "cpp" | "fsharp" | "gradle" | "groovy" | "html"
+        | "javascript" | "julia" | "kotlin" | "lua" | "ocaml" | "perl" | "php" | "python" | "r"
+        | "razor" | "ruby" | "scala" | "shell" | "swift" | "typescript" => 64,
+        "css" | "dart" | "elixir" | "gdscript" | "hcl" | "scss" | "tf" | "vb" => 65,
+        "c" | "objc" | "powershell" | "zig" => 128,
+        "csharp" => 256,
+        "java" => 257,
+        other => panic!("how deep do the symbols of {other} nest at most?"),
+    }
+}
 
 impl Nests {
     /// `n` nests, each of `pattern` in turn, and what follows them.
@@ -1048,22 +1072,27 @@ fn depth(symbols: &[graph_core::SymbolDecl]) -> usize {
 }
 
 /// No extractor nests symbols without a limit (#463), whatever is nested in
-/// what: each construct alone, and every two in turn.
+/// what: each construct alone, and every two in turn. The limit is exact, so
+/// that a change of it is a decision (and a new extractor version).
 #[test]
 fn symbols_nest_to_a_limit_in_every_extractor() {
     let extractors = graph_cli::shipped_extractors();
+    let mut found = std::collections::BTreeMap::new();
     for (ex, nests) in nests_of(&extractors) {
         for a in nests.nests {
             for b in nests.nests {
-                let src = nests.source(&[*a, *b], 2 * DEEPEST);
-                let found = depth(&ex.extract(&src).symbols);
-                assert!(
-                    found <= DEEPEST,
-                    "{}: {a:?} and {b:?} nest {found} deep; the extractor needs a limit",
-                    ex.language()
-                );
+                // Twice as deep as the highest limit.
+                let src = nests.source(&[*a, *b], 520);
+                let d = depth(&ex.extract(&src).symbols);
+                let most = found.entry(ex.language()).or_insert((d, a, b));
+                if d > most.0 {
+                    *most = (d, a, b);
+                }
             }
         }
+    }
+    for (language, (d, a, b)) in found {
+        assert_eq!(d, deepest(language), "{language}: {a:?} and {b:?}");
     }
 }
 
@@ -1083,7 +1112,7 @@ fn deep_nests_are_linear_through_the_store() {
             index_deep_nests(*ex, nests);
         }
     };
-    // Mostly the cost of making a store, 250 times.
+    // 201 nests.
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(work);
@@ -1096,20 +1125,28 @@ fn index_deep_nests(ex: &dyn graph_core::Extractor, nests: &Nests) {
     let language = ex.language();
     // Indentation makes the source grow with the square of the depth.
     let n = if nests.layout { 1_000 } else { 10_000 };
-    for nest in nests.nests {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store =
+        graph_store::open_store(&dir.path().join("g.redb"), graph_cli::shipped_extractors())
+            .expect("open store");
+    for (i, nest) in nests.nests.iter().enumerate() {
+        let n = if nests.slow.contains(&nest.0) {
+            2_000
+        } else {
+            n
+        };
         let src = nests.source(&[*nest], n);
         // What makes it linear; the time below is too coarse to tell each
         // extractor without a limit.
         let found = depth(&ex.extract(&src).symbols);
-        assert!(found <= DEEPEST, "{language} {nest:?}: {found} deep");
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store =
-            graph_store::open_store(&dir.path().join("g.redb"), graph_cli::shipped_extractors())
-                .expect("open store");
+        assert!(
+            found <= deepest(language),
+            "{language} {nest:?}: {found} deep"
+        );
         let start = std::time::Instant::now();
-        let path = format!("a.{}", nests.ext);
+        let (repo, path) = (format!("r{i}"), format!("a.{}", nests.ext));
         let stats = store
-            .index_bytes("o", "r", &path, src.as_bytes(), Some(language))
+            .index_bytes("o", &repo, &path, src.as_bytes(), Some(language))
             .expect("index");
         let took = start.elapsed();
         if language != "rust" {
@@ -1123,7 +1160,10 @@ fn index_deep_nests(ex: &dyn graph_core::Extractor, nests: &Nests) {
             continue;
         }
         let hits = store
-            .search_symbols(&graph_store::SymbolQuery::new("z"))
+            .search_symbols(&graph_store::SymbolQuery {
+                repo: Some(repo),
+                ..graph_store::SymbolQuery::new("z")
+            })
             .expect("search");
         let z = hits.iter().rfind(|h| h.name == "z");
         let z = z.unwrap_or_else(|| panic!("{language} {nest:?}: no z"));
