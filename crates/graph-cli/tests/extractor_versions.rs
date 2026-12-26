@@ -1,7 +1,8 @@
 //! Pins the extractor versions bumped by PR #150 (#72, #127, #145): their
 //! token or symbol output changed, so indexed files must be re-extracted.
 //! `+kw1` (#143): reserved words are classed `keyword`. `+deep1` (#463):
-//! symbols nest to a limit (for Rust, #245: see its entry).
+//! symbols nest to a limit (for Rust, #245: see its entry). JavaScript's
+//! `scan-2` reads Flow (#470), shell's `scan-3` backslash escapes (#471).
 
 #[test]
 fn bumped_extractor_versions_are_pinned() {
@@ -13,7 +14,7 @@ fn bumped_extractor_versions_are_pinned() {
         ("typescript", "typescript-scan-5+kw1+em1+deep1+tok"),
         ("python", "python-scan-2+kw1+deep1+tok"),
         ("csharp", "csharp-scan-1+kw1+em1+tok"),
-        ("javascript", "javascript-scan-1+kw1+deep1+tok"),
+        ("javascript", "javascript-scan-2+kw1+deep1+tok"),
         ("java", "java-scan-1+kw1+em1+tok"),
         ("go", "go-scan-2+kw1+tok"),
         ("c", "c-scan-1+kw1+em1+tok"),
@@ -24,7 +25,7 @@ fn bumped_extractor_versions_are_pinned() {
         ("gdscript", "gdscript-scan-2+kw1+tok"),
         ("r", "r-scan-2+kw1+deep1+tok"),
         ("sql", "sql-scan-2+kw1+tok"),
-        ("shell", "shell-scan-2+kw1+deep1+tok"),
+        ("shell", "shell-scan-3+kw1+deep1+tok"),
         ("elixir", "elixir-scan-1+kw1+tok"),
         ("rpg", "rpg-scan-2+kw1+tok"),
         // #411: Terraform and HCL symbols.
@@ -86,4 +87,31 @@ fn bumped_extractor_versions_are_pinned() {
             .unwrap_or_else(|| panic!("no {lang} extractor"));
         assert!(e.version().starts_with(prefix), "{lang}: {}", e.version());
     }
+}
+
+/// `EXT_LANG` in `scripts/fetch-bench-corpus.py` counts the benchmark
+/// corpus by language: it lists what the extractors claim, once each.
+#[test]
+fn bench_corpus_table_lists_the_claimed_extensions() {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/fetch-bench-corpus.py"
+    );
+    let text = std::fs::read_to_string(script).unwrap();
+    let table = text.split("EXT_LANG = {").nth(1).unwrap();
+    let table = table.split("\n}").next().unwrap();
+    let mut listed: Vec<&str> = table
+        .split('"')
+        .filter_map(|s| s.strip_prefix('.'))
+        .collect();
+    let extractors = graph_cli::shipped_extractors();
+    let mut claimed: Vec<&str> = extractors
+        .iter()
+        .flat_map(|e| e.extensions().iter().copied())
+        // Rust claims none: `rs` is in graph-core's own table.
+        .chain(["rs"])
+        .collect();
+    listed.sort_unstable();
+    claimed.sort_unstable();
+    assert_eq!(listed, claimed);
 }

@@ -272,7 +272,7 @@ fn keywords_are_classed_keyword() {
     );
     assert!(JavaScriptExtractor
         .version()
-        .starts_with("javascript-scan-1+kw1+deep1+tok"));
+        .starts_with("javascript-scan-2+kw1+deep1+tok"));
 }
 
 /// Review of #164: `default:` in a switch body is the keyword; reserved
@@ -370,5 +370,422 @@ fn symbols_nest_to_a_limit() {
             assert!(text("outer").contains(text("w").as_str()), "{open:?} {n}");
             assert!(!text("outer").contains(text("z").as_str()), "{open:?} {n}");
         }
+    }
+}
+
+/// `(name, lang_kind)` of every symbol.
+fn kinds(src: &str) -> Vec<(String, String)> {
+    syms(src).into_iter().map(|s| (s.0, s.2)).collect()
+}
+
+/// Asserts that `decl` is one symbol `name` of `lang_kind` spanning all of
+/// it, and that the code around it is still found.
+fn assert_flow(decl: &str, name: &str, lang_kind: &str) {
+    let src = format!("function before() {{}}\n{decl}\nfunction after() {{}}\n");
+    let s = syms(&src);
+    assert_eq!(s.first().map(|x| x.0.as_str()), Some("before"), "{src}");
+    assert_eq!(s.last().map(|x| x.0.as_str()), Some("after"), "{src}");
+    assert!(s.iter().any(|x| x.0 == name), "{src}");
+    let x = find(&s, name);
+    assert_eq!((x.2.as_str(), x.3.as_str()), (lang_kind, decl), "{src}");
+}
+
+/// #470: function headers with Flow annotations.
+#[test]
+fn flow_function_headers() {
+    for ty in [
+        "number",
+        "?T",
+        "?Array<?T>",
+        "{a: number, b?: string}",
+        "{| +a: number, -b: T |}",
+        "{[key: string]: T, ...}",
+        "Array<{a: () => void}>",
+        "Map<string, Array<T>>",
+        "() => void",
+        "(x: T, ...rest: Array<U>) => {a: T}",
+        "T => void",
+        "<T>(x: T) => T",
+        "A | B | 'c' | 1 | -1 | null",
+        "\n  | A\n  | B",
+        "A & {b: C}",
+        "[A, B]",
+        "T[]",
+        "T['a'][]",
+        "T?.['a']",
+        "*",
+        "typeof x",
+        "typeof a.b",
+        "React$Node",
+        "$ReadOnly<{a: T}>",
+        "React.Element<typeof Foo>",
+        "Promise<void>",
+        "boolean %checks",
+        "%checks",
+        "x is T",
+        "implies x is T",
+        "keyof T",
+        "T extends U ? V : W",
+        "interface {a: T}",
+        "component(ref: T) renders U",
+        "hook (x: T) => U",
+        "renders? T",
+        "(A | B)",
+        "readonly",
+        "type",
+    ] {
+        assert_flow(
+            &format!("function f(a: T, b?: U = 1): {ty} {{ return 1; }}"),
+            "f",
+            "function",
+        );
+        assert_flow(
+            &format!("const f = function (a: T): {ty} {{}};"),
+            "f",
+            "fn_expr",
+        );
+        let class = format!(
+            "class C {{ a() {{}}\n static async m(a: T): {ty} {{ if (x) {{}} }}\n z() {{}} }}"
+        );
+        assert_flow(&class, "C", "class");
+        assert_eq!(kinds(&class).len(), 4, "{class}");
+        // An arrow's return type takes no function type without parentheses.
+        if !ty.contains("=>") || ty.starts_with(['{', 'A']) {
+            assert_flow(
+                &format!("const f = async (a: T): {ty} => {{ g(); }};"),
+                "f",
+                "arrow_fn",
+            );
+            assert_flow(
+                &format!("const f = (a: T): {ty} => (a: any);"),
+                "f",
+                "arrow_fn",
+            );
+        }
+        if ty.contains("%checks") {
+            continue; // A predicate, not a type.
+        }
+        assert_flow(&format!("const f: {ty} = (a) => a;"), "f", "arrow_fn");
+        assert_flow(&format!("export type A = {ty};"), "A", "type");
+        assert_flow(&format!("opaque type A: {ty} = {ty};"), "A", "opaque_type");
+    }
+    for decl in [
+        "function f<T>(a: T) {}",
+        "function f<+T: {a: () => void} = {}, -U>(a: T): U {}",
+        "export default async function f(a: T): Promise<void> {}",
+        "async function* f(a): AsyncGenerator<T> {}",
+    ] {
+        assert_flow(decl, "f", "function");
+    }
+    assert_flow("const f = <T>(a: T): T => a;", "f", "arrow_fn");
+    assert_flow("const f = async <T>(a: T) => a;", "f", "arrow_fn");
+    assert_flow("const f = function g<T>(a: T) {};", "f", "fn_expr");
+    assert_flow("const f = (a: T): (U) => a;", "f", "arrow_fn");
+    assert_flow("const f = (a): ((x: T) => U) => { g(); };", "f", "arrow_fn");
+}
+
+#[test]
+fn flow_classes() {
+    let src = "export default class A<+T: {a: B} = {}, U> extends C<{| a: T |}, {b: U}> implements I<{c: T}> {
+  props: {a(): void, b: T};
+  +x: T;
+  static -y: (a: T) => void = (a) => {};
+  #z: Array<T> = [];
+  onClick: (e: Event) => void
+  state: State = { a: f(1) };
+  g = function (a: T): U {};
+  h = async (a: T): U => { k(); };
+  t = a ? f(b) : c
+  constructor(a: T) { super(a); }
+  get p(): T { return 1; }
+  set p(v: T): void {}
+  static async m<V>(a: V): Promise<V> { return a; }
+  #q(a: T): %checks { function inner(a): T {} }
+  r = a ? f(b) : (c) => {}
+  last(): {a: T} | null {}
+}
+class B {}";
+    let s = kinds(src);
+    let s: Vec<_> = s.iter().map(|(n, k)| (n.as_str(), k.as_str())).collect();
+    assert_eq!(
+        s,
+        [
+            ("A", "class"),
+            ("constructor", "constructor"),
+            ("p", "get"),
+            ("p", "set"),
+            ("m", "method"),
+            ("#q", "method"),
+            ("inner", "function"),
+            ("last", "method"),
+            ("B", "class"),
+        ]
+    );
+    let m = syms(src);
+    assert!(find(&m, "A").3.ends_with("| null {}\n}"));
+    assert_eq!(find(&m, "last").3, "last(): {a: T} | null {}");
+}
+
+/// Declarations only Flow has.
+#[test]
+fn flow_declarations() {
+    for (decl, name, kind) in [
+        ("type A = B;", "A", "type"),
+        (
+            "export type A<T, +U: V = W> = {a: T, type: U, class: V};",
+            "A",
+            "type",
+        ),
+        ("type React$Node = A;", "React$Node", "type"),
+        ("type $A = B;", "$A", "type"),
+        ("type A = {\n  a: T,\n}", "A", "type"),
+        ("type type = type;", "type", "type"),
+        (
+            "type A = interface extends B<{a: T}> { c: T };",
+            "A",
+            "type",
+        ),
+        ("type A = typeof type;", "A", "type"),
+        ("opaque type A = B;", "A", "opaque_type"),
+        ("export opaque type A<T>: B<T> = C;", "A", "opaque_type"),
+        ("declare opaque type A;", "A", "opaque_type"),
+        ("declare export opaque type A: B;", "A", "opaque_type"),
+        ("interface A { m(): void; +a: T }", "A", "interface"),
+        (
+            "export interface A<T> extends B<{a: T}>, C { a: T }",
+            "A",
+            "interface",
+        ),
+        ("declare type A = B;", "A", "type"),
+        ("declare interface A {}", "A", "interface"),
+        (
+            "component A(a: T, 'b-c' as d: U, ...rest: V) renders? B { return <C />; }",
+            "A",
+            "component",
+        ),
+        ("component A() renders* B {}", "A", "component"),
+        ("export default component A<T>(ref: T) {}", "A", "component"),
+        ("hook useA<T>(a: T): U { return a; }", "useA", "hook"),
+        ("export hook useA(a) {}", "useA", "hook"),
+        ("declare component A(a: T) renders B;", "A", "component"),
+        ("declare component A(a: T);", "A", "component"),
+        ("declare export hook useA(a: T): U;", "useA", "hook"),
+        ("declare function f(a: T): U;", "f", "function"),
+        (
+            "declare export default function f<T>(a: T): U;",
+            "f",
+            "function",
+        ),
+        ("declare function f(a: T): U", "f", "function"),
+        (
+            "declare function f(a: T): boolean %checks(typeof a === 'string');",
+            "f",
+            "function",
+        ),
+        (
+            "declare class A$B<T> extends C<T> mixins D { a: T }",
+            "A$B",
+            "class",
+        ),
+    ] {
+        assert_flow(decl, name, kind);
+        assert_eq!(kinds(decl).len(), 1, "{decl}");
+    }
+    let src = "declare export class A extends B<{a: T}> {
+  static m<T>(a: T): U;
+  +p: () => void;
+  constructor(a: T): void,
+  get g(): T
+  n(): {a: T}
+}
+declare module 'm' {
+  declare type T = U;
+  declare function f(): T;
+  declare module.exports: { f: T };
+}
+declare module N { declare var x: T; declare class C {} }
+declare var y: (a: T) => U;
+declare export var z: T;
+declare export default T;
+declare export * from 'm';
+declare module.exports: T;";
+    let s = kinds(src);
+    let s: Vec<_> = s.iter().map(|(n, k)| (n.as_str(), k.as_str())).collect();
+    assert_eq!(
+        s,
+        [
+            ("A", "class"),
+            ("m", "method"),
+            ("constructor", "constructor"),
+            ("g", "get"),
+            ("n", "method"),
+            ("m", "module"),
+            ("T", "type"),
+            ("f", "function"),
+            ("N", "module"),
+            ("C", "class"),
+        ]
+    );
+    let m = syms(src);
+    assert_eq!(m[1].3, "static m<T>(a: T): U;");
+    assert_eq!(m[2].3, "constructor(a: T): void");
+    assert_eq!(m[3].3, "get g(): T");
+    assert_eq!(m[5].1, SymbolKind::Module);
+    assert!(m[5].3.starts_with("declare module 'm' {") && m[5].3.ends_with("};\n}"));
+    // A function type ends where the next statement starts.
+    let s = syms("type A = B\ntype C = | D\nopaque type E: F\nfunction f(): A\n{}\n");
+    let text: Vec<_> = s.iter().map(|x| x.3.as_str()).collect();
+    assert_eq!(
+        text,
+        [
+            "type A = B",
+            "type C = | D",
+            "opaque type E: F",
+            "function f(): A\n{}"
+        ]
+    );
+    // Imports, exports and casts declare nothing.
+    assert!(syms(
+        "import type A from 'a';\nimport type { B, C as D } from 'b';\nimport typeof E from 'e';\n\
+         import {type F, typeof G} from 'f';\nexport type { H } from 'h';\nexport type * from 'i';\n\
+         const x = (y: any);\nconst z = ((y: any): T);\nconst w: { type: A, m(): B } = v;\nlet u: A;\n"
+    )
+    .is_empty());
+}
+
+/// Flow's words are names in plain JavaScript, and its `:` has other uses.
+#[test]
+fn plain_javascript_is_not_flow() {
+    for src in [
+        "type = 5;",
+        "type\nfoo = 3;",
+        "declare\nfoo();",
+        "a.type; a.declare; a.interface = {};",
+        "var type, opaque, component = 1, hook, interface_;",
+        "hook(a); component(b); { type: x }",
+        "hook\nuseA(a)\n{ b }",
+        "component\nA(a)\n{ b }",
+        "opaque\ntype\nA = 1",
+        "interface\nA\n{ }",
+        "type(a) ? b : c;",
+        "x = a ? (b) : c => d;",
+        "x = a ? (b) : (c) => { d };",
+        "const x = a ? (b) : c => d;",
+        "const x = (a) ? (b) : c => d;",
+        "const x = a ? f(b) : { c };",
+        "switch (type) { case x: (a); case (b): { } default: hook(c); }",
+        "label: for (;;) { continue label; }",
+        "x = { type: a, declare: b, hook: c, f: (a), g: function () {} };",
+        "x = /type A = b;/; y = a / type / b;",
+        "x = a < b > (c);",
+        "f(type, declare, opaque);",
+        "declare module.exports = 1;",
+        "module 'm' { }",
+        "a = module\n'm'\n{ }",
+        "declare module '' { }",
+        "f(a) type B = 1;",
+        "function f(a) : ",
+        "function f(a);",
+        "function f<T(a) {}",
+        "declare function;",
+        "type A",
+        "type A;",
+        "type A =",
+        "type A = ;",
+        "type A < B",
+        "interface A;",
+        "interface A",
+        "component A",
+        "component A(b);",
+        "hook A(b): T;",
+        "opaque type",
+        "declare class",
+    ] {
+        assert!(syms(src).is_empty(), "{src}: {:?}", syms(src));
+        // What follows is found (an open bracket or type may take it).
+        let more = format!("{src};\nfunction after() {{}}\n");
+        assert!(syms(&more).iter().any(|s| s.0 == "after"), "{more}");
+    }
+    // The line before keeps its extent, and `declare` alone is no prefix.
+    let s = syms("declare\nfunction f() {}\nconst g = a => b\ntype\nh = 1\n");
+    assert_eq!(s[0].3, "function f() {}");
+    assert_eq!(s[1].3, "const g = a => b");
+    // Class fields: a ternary is no return type.
+    let s = kinds(
+        "class A {\n  a = b ? c(d) : { e }\n  f() {}\n  g = b ? c(d) : h\n  i() {}\n  static static static\n  get j() {}\n  type = 1; k() {}\n  declare() {}\n}",
+    );
+    let names: Vec<_> = s.iter().map(|x| x.0.as_str()).collect();
+    assert_eq!(names, ["A", "f", "i", "j", "k", "declare"]);
+}
+
+const FLOW_PIECES: &[&str] = &[
+    "type ",
+    "opaque type ",
+    "interface ",
+    "component ",
+    "hook ",
+    "declare ",
+    "export ",
+    "module 'm' ",
+    "class ",
+    "function ",
+    "const ",
+    "async ",
+    "static ",
+    "get ",
+    "A",
+    "f",
+    "$",
+    "(",
+    ")",
+    "{",
+    "}",
+    "[",
+    "]",
+    "<",
+    ">",
+    ": ",
+    " = ",
+    " => ",
+    "; ",
+    ", ",
+    "?",
+    "|",
+    "&",
+    "+",
+    "-",
+    "*",
+    "%checks",
+    " is ",
+    " extends ",
+    "typeof ",
+    "renders ",
+    "implies ",
+    "'s'",
+    "\n",
+    ".",
+    "#",
+    "@",
+    "// c\n",
+];
+
+proptest! {
+    /// Flow pieces in any order give nested spans on token edges, and the
+    /// same symbols with the memos off.
+    #[test]
+    fn flow_soup_keeps_spans_valid(
+        parts in proptest::collection::vec(proptest::sample::select(FLOW_PIECES), 0..40)
+    ) {
+        let src = parts.concat();
+        let ex = JavaScriptExtractor.extract(&src);
+        for s in &ex.symbols {
+            prop_assert!(s.span.start < s.span.end && s.span.end as usize <= src.len(), "{:?}", src);
+            prop_assert!(ex.tokens.iter().any(|t| t.span.start == s.span.start), "{:?}", src);
+            prop_assert!(ex.tokens.iter().any(|t| t.span.end == s.span.end), "{:?}", src);
+            prop_assert!(!s.name.is_empty());
+        }
+        assert_nested(&ex);
+        prop_assert!(ex.symbols.windows(2).all(|w| w[0].span.start <= w[1].span.start), "{:?}", src);
+        prop_assert_eq!(&ex.symbols, &without_memo(&JavaScriptExtractor, &src), "{}", src);
     }
 }

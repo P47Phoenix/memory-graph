@@ -207,6 +207,47 @@ fn unclosed_keyword_and_declaration_runs_are_linear() {
     }
 }
 
+/// The same bound for what #470 and #471 added, in the languages that read it:
+/// Flow types that never end, shell escapes and unclosed `${`, and shell value
+/// lists that hold more declarations.
+#[test]
+fn flow_and_shell_escape_runs_are_linear() {
+    let n = 25_000;
+    let extractors = graph_cli::shipped_extractors();
+    for (lang, shapes) in [
+        (
+            "javascript",
+            &[
+                "type a = is ",
+                "declare function is(): ",
+                "class A<T> extends B<{",
+                "const is: ",
+                "static ",
+                "component A(",
+                "opaque type a: ",
+            ][..],
+        ),
+        (
+            "shell",
+            &[
+                "\\\"",
+                "\\${",
+                "${",
+                "export A=(",
+                "export A={export B=$(",
+                "a \\\n",
+                "\"$(\\\"",
+            ][..],
+        ),
+    ] {
+        let ex = extractors.iter().find(|e| e.language() == lang).unwrap();
+        for shape in shapes {
+            let took = time_extract(ex.as_ref(), shape.repeat(n));
+            assert!(took < Duration::from_secs(5), "{lang} {shape:?}: {took:?}");
+        }
+    }
+}
+
 /// A Rust file whose one top-level item is just under the parse stack cap
 /// (#254): `syn` gets a dedicated thread of nearly `MAX_PARSE_STACK`, and the
 /// `break` chain (the deepest shape per token measured, `stack.rs`) makes the
@@ -876,7 +917,7 @@ const NESTS: &[Nests] = &[
     // Nested deeper than `syn` is let: tokens only (see the test below).
     nests("rust", "rs", &[("mod a { ", "} "), ("fn f() { ", "} ")], ""),
     nests("csharp", "cs", &[("namespace A { ", "} "), ("class A { ", "} "), ("class A { void M() { ", "} } "), ("enum E { A = ", "} ")], "class z {}"),
-    nests("javascript", "js", &[("function a() { ", "} "), ("const f = function g() { ", "}; "), ("const f = () => { ", "}; "), ("class A { m() { ", "} } ")], "function z() {}"),
+    nests("javascript", "js", &[("function a() { ", "} "), ("const f = function g() { ", "}; "), ("const f = () => { ", "}; "), ("class A { m() { ", "} } "), ("component A(a: T) { ", "} "), ("declare module 'm' { ", "} ")], "function z() {}"),
     nests("typescript", "ts", &[("namespace A { ", "} "), ("declare module \"m\" { ", "} "), ("function a() { ", "} "), ("class A { m() { ", "} } "), ("interface A { a: { ", "} } "), ("type A = { a: ", "}; "), ("enum A { B = ", "} "), ("const f = () => { ", "}; ")], "\nfunction z() {}"),
     nests("aspx", "aspx", &[("<div id=\"a\">", "</div>"), ("<asp:Panel runat=\"server\" id=\"a\">", "</asp:Panel>"), ("<form>", "</form>")], "<p id=\"z\"></p>"),
     Nests { before: "<script language=\"C#\" runat=\"server\">", ..nests("aspx", "aspx", &[("class A { ", "} "), ("namespace A { ", "} ")], "</script><p id=\"z\"></p>") },
@@ -1214,5 +1255,34 @@ fn generated_erlang_clojure_and_ocaml_files_pass_the_span_validation() {
         // Few generated EDN files have a root map that closes.
         let least = if lang == "edn" { 100 } else { files.len() };
         assert!(symbols > least, "{lang}: {symbols}");
+    }
+}
+
+/// The same for JavaScript with Flow (#470) and shell with escapes (#471),
+/// whose tokens are read from a copy of the source.
+#[test]
+fn generated_flow_and_shell_files_pass_the_span_validation() {
+    #[rustfmt::skip]
+    let flow = [
+        "type A = ", "\nexport type B<+T: {a: C} = D> = ", "\nopaque type E: F = ", "\ndeclare opaque type G;", "\ninterface H extends I<{a: T}> {", "\ndeclare module 'm' {", "\ndeclare class J$K<T> {",
+        "\ndeclare function f(a: T): U;", "\ndeclare export default function g<T>(", "\nfunction h<T>(a: T, b?: U = 1): ", "\nasync function* k(", "\ncomponent L(a: T) renders M {", "\nhook useN(a: T): U {", "\nclass O<T> extends P<{| a: T |}> {",
+        "\n  static async m<T>(a: T): U {", "\n  +p: T = ", "\n  get q(): T {", "\n  #r: T;", "\nconst s = (a: T): ", "\nconst t: T = async <T>(a) => ", "\nconst u = function (a): ", " => ", "{| a: T |}", "?T", "Array<", "$ReadOnly<", "React$Node",
+        "boolean %checks", "(x) => implies x is T", "typeof a.b", "'c'", " | ", " & ", "import type { V } from 'v';", "import typeof W from 'w';", "(x: any)", "/type X = '/", "`a ${b}`", "`", "// type Y = 'z\n", "/* : T */", "<p>it's</p>",
+        "{", "{", "}", "}", "}", "(", ")", "[", "]", "<", ">", ":", ";", ";", ",", "=", "\n", "\n", " ", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
+    ];
+    #[rustfmt::skip]
+    let shell = [
+        "\nf() {", "\nfunction g {", "\nfunction h-i::j() (", "\nexport A=1 ", "\nreadonly B=(", "\ndeclare -rx C=$(", "D=\\\"x ", "\\\"", "\\\"", "\\'", "\\`", "\\\\", "\\\n", "\\\r\n", "\\ ", "\\ #", "\\#", "\\$k", "\\${", "\\{", "\\}", "\\(", "\\)", "\\;", "\\|", "\\\u{e9}", "\\",
+        "\"", "\"", "'", "'", "`", "$'\\''", "$\"\\\"\"", "\"$(a \"\\\"\")\"", "\"$(", "${l}", "${m#\\}}", "${n:-\n", "$((1<<o))", "<<EOF\n", "<<\\EOF\n", "<<-'EOF'\n", "\nEOF\n", "\n\tEOF\n", "# p\\\"\n",
+        "\ncase $q in ", "\n  \\)|{) ", ";;", " esac", "if x; then ", " fi", "{", "}", "\n}", "\n}", "(", ")", ";", "&&", " | ", "\n", "\n", " ", " ", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
+    ];
+    for (ext, lang, pieces, after) in [
+        ("js", "javascript", &flow[..], "\nfunction z() {}\n"),
+        ("sh", "shell", &shell[..], "\nz() { :; }\n"),
+    ] {
+        let files = generated(0x470, 6000, 30, pieces, after);
+        let symbols = index_generated(&files, ext, lang);
+        // An unclosed quote hides the rest of many shell files.
+        assert!(symbols > files.len() / 2, "{lang}: {symbols}");
     }
 }

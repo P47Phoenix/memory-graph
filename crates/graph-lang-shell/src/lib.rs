@@ -15,6 +15,10 @@
 //! Declarations are recognized in command position only (line start or
 //! after `;` `&` `|` `{` `(` `then` `do` `else`).
 //!
+//! A backslash outside quotes escapes the next character: `\"` opens no
+//! string, `\{`, `\(`, `\;` and `\#` are plain text, and one before a line
+//! break joins the two lines (see `escape.rs`).
+//!
 //! Known limits: a function whose body is a bare compound command
 //! (`f() if ...; fi`) is not a symbol; `export -f` / `declare -f` and
 //! `declare` without `-r`/`-x` are ignored; a `case` word used as a plain
@@ -25,6 +29,8 @@
 use graph_core::scan::{mark_keywords, span_between, NestedEnds, Step};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
+
+mod escape;
 
 pub struct ShellExtractor;
 
@@ -51,14 +57,20 @@ impl Extractor for ShellExtractor {
     fn version(&self) -> String {
         // `kw1`: reserved words are classed `keyword` (#143).
         // `deep1`: symbols nest to `MAX_DEPTH` at most (#463).
-        format!("shell-scan-2+kw1+deep1+tok{TOKENIZER_VERSION}")
+        // `scan-3`: a backslash outside quotes escapes the next character and
+        // joins lines (#471).
+        format!("shell-scan-3+kw1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
-        let mut tokens = tokenize_with(source, SHELL_TOKENIZER);
+        let masked = escape::mask(source);
+        let mut tokens = tokenize_with(masked.as_deref().unwrap_or(source), SHELL_TOKENIZER);
         let symbols = symbols(&tokens);
         // After the symbol scan, which reads identifiers as it always has.
         mark_keywords(&mut tokens, KEYWORDS, is_plain_word);
+        if masked.is_some() {
+            escape::unmask(&mut tokens, source);
+        }
         Extraction {
             symbols,
             tokens,
@@ -67,19 +79,18 @@ impl Extractor for ShellExtractor {
     }
 }
 
-/// Symbols in shell tokens (as produced with [`SHELL_TOKENIZER`]).
+/// Symbols in shell tokens (as produced with [`SHELL_TOKENIZER`]; the
+/// extractor hides escaped characters first). A `\` token at the end of a
+/// line is a line continuation.
 pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
-    let code: Vec<usize> = tokens
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.class != TokenClass::Comment)
-        .map(|(i, _)| i)
-        .collect();
+    let (code, joined) = code_index(tokens);
     let mut s = Scanner {
         tokens,
         code: &code,
+        joined: &joined,
         out: Vec::new(),
         braces: NestedEnds::new(),
+        parens: paren_table(tokens, &code),
     };
     for c in 0..code.len() {
         if s.command_position(c) {
@@ -88,6 +99,29 @@ pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
         }
     }
     drop_overlaps(s.out)
+}
+
+/// The tokens that are neither comments nor line continuations, and for each
+/// whether a continuation joins its line to the token before it.
+fn code_index(tokens: &[TokenDecl]) -> (Vec<usize>, Vec<bool>) {
+    let (mut code, mut joined) = (Vec::new(), Vec::new());
+    // Last line of the last code token, and the line a continuation joins to it.
+    let (mut last, mut next) = (None, None);
+    for (i, t) in tokens.iter().enumerate() {
+        let line = t.span.start_line;
+        if t.class == TokenClass::Comment {
+            continue;
+        }
+        let ends_line = tokens.get(i + 1).is_none_or(|n| n.span.start_line > line);
+        if t.text == "\\" && ends_line {
+            next = (last == Some(line) || next == Some(line)).then_some(line + 1);
+            continue;
+        }
+        code.push(i);
+        joined.push(next == Some(line));
+        (last, next) = (Some(t.span.end_line), None);
+    }
+    (code, joined)
 }
 
 /// Declarations nested in this many others or more are not reported (#463):
@@ -120,9 +154,39 @@ fn drop_overlaps(mut syms: Vec<SymbolDecl>) -> Vec<SymbolDecl> {
 struct Scanner<'a> {
     tokens: &'a [TokenDecl],
     code: &'a [usize],
+    /// Whether a line continuation joins each code token to the one before.
+    joined: &'a [bool],
     out: Vec<SymbolDecl>,
     /// `{` closers, remembered between lookups.
     braces: NestedEnds,
+    /// `(` closers.
+    parens: Vec<Option<usize>>,
+}
+
+/// The code position of the `)` closing each `(`. Only parentheses count; a
+/// `)` directly inside `case ... esac` ends a pattern, it closes nothing.
+fn paren_table(tokens: &[TokenDecl], code: &[usize]) -> Vec<Option<usize>> {
+    let mut out = vec![None; code.len()];
+    let mut open: Vec<usize> = Vec::new();
+    // How many parentheses were open at each `case`.
+    let mut cases: Vec<usize> = Vec::new();
+    for (k, &i) in code.iter().enumerate() {
+        match (tokens[i].class, tokens[i].text.as_str()) {
+            (TokenClass::Identifier, "case") => cases.push(open.len()),
+            (TokenClass::Identifier, "esac") => {
+                cases.pop();
+            }
+            (TokenClass::Identifier | TokenClass::Literal, _) => {}
+            (_, "(") => open.push(k),
+            (_, ")") if cases.last() != Some(&open.len()) => {
+                if let Some(o) = open.pop() {
+                    out[o] = Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 impl Scanner<'_> {
@@ -146,8 +210,10 @@ impl Scanner<'_> {
         b < self.code.len() && self.tok(a).span.end == self.tok(b).span.start
     }
 
-    fn same_line(&self, a: usize, b: usize) -> bool {
-        b < self.code.len() && self.tok(a).span.end_line == self.tok(b).span.start_line
+    /// Whether code token `b` is on the line of the one before it, `b - 1`.
+    fn same_line(&self, b: usize) -> bool {
+        b < self.code.len()
+            && (self.joined[b] || self.tok(b - 1).span.end_line == self.tok(b).span.start_line)
     }
 
     /// A command separator or closer that ends an `export` word list.
@@ -158,7 +224,7 @@ impl Scanner<'_> {
     }
 
     fn command_position(&self, c: usize) -> bool {
-        if c == 0 || !self.same_line(c - 1, c) {
+        if c == 0 || !self.same_line(c) {
             return true;
         }
         let p = c - 1;
@@ -198,7 +264,7 @@ impl Scanner<'_> {
     fn function(&mut self, c: usize) {
         let keyword = self.is_word(c, "function");
         let (name, mut k) = if keyword {
-            if !self.same_line(c, c + 1) {
+            if !self.same_line(c + 1) {
                 return;
             }
             match self.name(c + 1) {
@@ -249,58 +315,35 @@ impl Scanner<'_> {
                     _ if matches!(t.class, TokenClass::Identifier | TokenClass::Literal) => {
                         Step::Other
                     }
+                    // `{)` is a `case` pattern: no group starts with `)`.
+                    "{" if self.is_punct(k + 1, ")") => Step::Other,
                     "{" => Step::Open,
                     "}" => Step::Close,
                     _ => Step::Other,
                 }
             });
         }
-        let (o, cl) = ("(", ")");
-        let mut depth = 0usize;
-        let mut cases: Vec<usize> = Vec::new();
-        for k in open..self.code.len() {
-            let t = self.tok(k);
-            if t.class == TokenClass::Identifier {
-                match t.text.as_str() {
-                    "case" => cases.push(depth),
-                    "esac" => {
-                        cases.pop();
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if t.class == TokenClass::Literal {
-                continue;
-            }
-            if t.text == o {
-                depth += 1;
-            } else if t.text == cl {
-                if o == "(" && cases.last() == Some(&depth) {
-                    continue;
-                }
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(k);
-                }
-            }
-        }
-        None
+        self.parens[open]
+    }
+
+    /// Whether the word at `c` starts a declaration read by `variables`.
+    fn declares(&self, c: usize) -> bool {
+        ["export", "readonly", "declare", "typeset"]
+            .iter()
+            .any(|w| self.is_word(c, w))
     }
 
     /// `export` / `readonly` / `declare -r|-x` / `typeset -r|-x` at `c`.
     fn variables(&mut self, c: usize) {
-        let kw = self.text(c).to_string();
-        if self.tok(c).class != TokenClass::Identifier
-            || !matches!(kw.as_str(), "export" | "readonly" | "declare" | "typeset")
-        {
+        if !self.declares(c) {
             return;
         }
+        let kw = self.text(c).to_string();
         let n = self.code.len();
         let mut k = c + 1;
         let mut flags = String::new();
         // Options: `-rx`, `+x`, `--`.
-        while self.same_line(k - 1, k) && matches!(self.text(k), "-" | "+") {
+        while self.same_line(k) && matches!(self.text(k), "-" | "+") {
             let mut e = k;
             while self.adjacent(e, e + 1) && self.tok(e + 1).class != TokenClass::Literal {
                 e += 1;
@@ -319,8 +362,10 @@ impl Scanner<'_> {
             _ => return,
         };
         let mut first = true;
-        while k < n && self.same_line(k - 1, k) {
-            if self.is_separator(k) {
+        while k < n && self.same_line(k) {
+            // The next declaration reads the rest (`export A={export B=...`
+            // on one long line would be read once per `export`).
+            if self.is_separator(k) || self.declares(k) && self.command_position(k) {
                 break;
             }
             let start = k;
@@ -335,7 +380,10 @@ impl Scanner<'_> {
                     }
                 }
                 last = e;
-                if !self.adjacent(e, e + 1) || self.is_separator(e + 1) {
+                if !self.adjacent(e, e + 1)
+                    || self.is_separator(e + 1)
+                    || self.declares(e + 1) && self.command_position(e + 1)
+                {
                     break;
                 }
                 e += 1;

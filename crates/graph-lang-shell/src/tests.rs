@@ -160,6 +160,8 @@ proptest! {
                 Just("case"), Just("esac"), Just(";"), Just("\n"), Just("export"), Just("readonly"),
                 Just("declare"), Just("-r"), Just("A=1"), Just("B="), Just("$("), Just("'q'"),
                 Just("\"d\""), Just("# c\n"), Just("<<EOF\nx\nEOF\n"), Just("é"),
+                Just("\\"), Just("\\\n"), Just("\\\""), Just("\\'"), Just("\\`"), Just("\\{"), Just("\\)"),
+                Just("\\é"), Just("\\ #"), Just("\""), Just("'"), Just("`"), Just("$'"), Just("${x\\}}"), Just("${"),
             ],
             0..40,
         )
@@ -218,7 +220,7 @@ fn keywords_are_classed_keyword() {
     assert_eq!(class("echo"), [TokenClass::Identifier]);
     assert!(ShellExtractor
         .version()
-        .starts_with("shell-scan-2+kw1+deep1+tok"));
+        .starts_with("shell-scan-3+kw1+deep1+tok"));
 }
 
 fn classes_of(toks: &[TokenDecl], text: &str) -> Vec<TokenClass> {
@@ -302,4 +304,314 @@ fn symbols_nest_to_a_limit() {
             assert!(!text("outer").contains(text("z").as_str()), "{open:?} {n}");
         }
     }
+}
+
+/// Names of the functions in `src`.
+fn functions(src: &str) -> Vec<String> {
+    syms(src)
+        .into_iter()
+        .filter(|s| s.1 == SymbolKind::Function)
+        .map(|s| s.0)
+        .collect()
+}
+
+/// #471: whatever is quoted or escaped in `a`, both functions are found and
+/// end at their own `}`.
+#[test]
+fn escapes_do_not_hide_functions() {
+    for body in [
+        // Escaped quotes, outside a string.
+        r#"echo x | cut -d\" -f2"#,
+        r"echo it\'s",
+        r"echo \` \`x",
+        r#"echo \\\" x"#,
+        // An escaped backslash escapes nothing after it.
+        r#"echo \\"}" \\'}' \\`echo }`"#,
+        // Escaped delimiters, separators, `$` and `#`.
+        r"echo \{ \( \) \[ \$\{ \$( echo )",
+        r"echo \} \}",
+        r"find . \( -name a \) -exec rm {} \;",
+        r#"echo \# "}""#,
+        r#"echo a\ # "}""#,
+        r#"echo a\ #' }"#,
+        r#"echo \$"}" \$'}'"#,
+        r"echo ${x#\}} ${x%\{} ${x#\'}",
+        r#"echo \<<EOF "}""#,
+        // Inside quotes a backslash follows the quote's own rules.
+        r#"echo '\' "}" '\'"#,
+        r#"echo "\"}" "\\" "\`}""#,
+        r#"echo $'\'}' $'\\' "}""#,
+        r#"echo $"\"}" "}""#,
+        r#"echo `echo \`echo }\`` "}""#,
+        r#"echo "$(echo \" "}" \) ')')" "}""#,
+        "echo \"`echo \\\"}`\"",
+        // In a comment it does nothing.
+        "# it\\'s \\\" }\n",
+        "echo x #\\\n",
+        // Heredoc bodies are raw, whatever the marker's quoting.
+        "cat <<EOF\n\\\" it's } \\\nEOF\n",
+        "cat <<\\EOF\n\\\" it's }\nEOF\n",
+        "cat <<'EOF'\n\\\" }\nEOF\n",
+        "cat <<-\"E F\"\n\\' }\n\tE F\n",
+        "cat <<A <<B\n\\' }\nA\n\\\" }\nB\n",
+        "cat <<A\nA\n: \\\"",
+        // `<<` in arithmetic shifts.
+        "echo $((1<<EOF)) \\\"\n: $((1<<\\\nEOF))",
+        // `case` patterns.
+        "case $x in\n  \\\"*\\\") echo \\} ;;\n  \\'|\\)) ;;\n  \\\\) ;;\nesac",
+        "[[ $x =~ ^\\\"(.*)\\\"$ && $y == \\'* ]]",
+        // Line continuations, also with a CR.
+        "echo a \\\n  b",
+        "echo a \\\r\n  b\r",
+    ] {
+        let src = format!("a() {{\n  {body}\n}}\nb() {{\n  echo b\n}}\n");
+        let s = syms(&src);
+        let names: Vec<_> = s.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(names, ["a", "b"], "{src}");
+        assert_eq!(s[0].3, src[..src.find("\nb()").unwrap()], "{src}");
+    }
+}
+
+/// A `case` in a subshell body: an escaped `)` in a pattern does not end it.
+#[test]
+fn escaped_parentheses_do_not_close_a_subshell_body() {
+    let src = "a() (\n  case $x in \\)|b) ;; esac\n  echo \\) \\(\n)\nb() ( : )\n";
+    let s = syms(src);
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0].3, src[..src.find("\nb()").unwrap()]);
+}
+
+/// An escaped separator or brace starts no command, a real one does.
+#[test]
+fn escaped_characters_are_not_command_separators() {
+    assert!(functions("echo \\; f() { :; }\n").is_empty());
+    assert!(functions("echo \\{ f() { :; }\n").is_empty());
+    assert_eq!(functions("echo \\\\; f() { :; }\n"), ["f"]);
+    // An escaped name is not a definition's parenthesis or brace.
+    assert!(functions("f\\(\\) { :; }\n").is_empty());
+    assert!(functions("f() \\{ :; }\n").is_empty());
+}
+
+/// A continuation joins lines: the next line is not a new command, and an
+/// `export` list goes on.
+#[test]
+fn line_continuations_join_lines() {
+    let s = syms("export A=1 \\\n  B=\\\"x \\\n\\\n  C\nD=4\n");
+    let names: Vec<_> = s.iter().map(|x| x.0.as_str()).collect();
+    assert_eq!(names, ["A", "B", "C"]);
+    assert_eq!(find(&s, "B").3, "B=\\\"x");
+    assert!(syms("env \\\n  export X=1\n").is_empty());
+    assert_eq!(functions("function \\\n  f { :; }\n"), ["f"]);
+    assert_eq!(functions("f() \\\n{ :; }\n"), ["f"]);
+    // The line after a comment, an empty line, a doubled backslash or an
+    // escaped space at the end is a new command.
+    for src in [
+        "env \\\n # c\nexport X=1\n",
+        "env \\\n\nexport X=1\n",
+        "env \\\\\nexport X=1\n",
+        "env \\ \nexport X=1\n",
+        "\\\nexport X=1\n",
+        "env\n\\\nexport X=1\n",
+    ] {
+        assert_eq!(syms(src).len(), 1, "{src:?}");
+    }
+}
+
+/// Tokens keep the source's text: `\` and the character it escapes are one
+/// token each, and what follows is lexed on its own.
+#[test]
+fn escaped_characters_are_tokens() {
+    let toks = |src: &str| -> Vec<(String, TokenClass)> {
+        ShellExtractor
+            .extract(src)
+            .tokens
+            .into_iter()
+            .map(|t| (t.text, t.class))
+            .collect()
+    };
+    use TokenClass::{Comment, Identifier as I, Literal, Operator, Punctuation as P};
+    let own = |v: &[(&str, TokenClass)]| -> Vec<(String, TokenClass)> {
+        v.iter().map(|(t, c)| (t.to_string(), *c)).collect()
+    };
+    assert_eq!(
+        toks("a\\\"b \\$c \\| \\\\ \\# x"),
+        own(&[
+            ("a", I),
+            ("\\", P),
+            ("\"", P),
+            ("b", I),
+            ("\\", P),
+            ("$", P),
+            ("c", I),
+            ("\\", P),
+            ("|", Operator),
+            ("\\", P),
+            ("\\", P),
+            ("\\", P),
+            ("#", P),
+            ("x", I),
+        ])
+    );
+    assert_eq!(
+        toks("${x#\\}} \\é '\\' # \\\""),
+        own(&[
+            ("${x#\\}}", I),
+            ("\\", P),
+            ("é", I),
+            ("'\\'", Literal),
+            ("# \\\"", Comment),
+        ])
+    );
+}
+
+/// Pieces that open, close and escape things.
+const ESCAPE_PIECES: &[&str] = &[
+    "\\",
+    "\\",
+    "\\",
+    "\"",
+    "'",
+    "`",
+    "$",
+    "$'",
+    "${",
+    "${x}",
+    "{",
+    "}",
+    "(",
+    ")",
+    "((",
+    "<",
+    "<<",
+    "<<E",
+    "<<-E",
+    "<<\\E",
+    "<<'E'",
+    "<<\"E\"",
+    "<<'",
+    "\nE\n",
+    "\n\tE\n",
+    "\r\nE\r\n",
+    "\n",
+    "\r\n",
+    "\r",
+    "\t",
+    " ",
+    " ",
+    "#",
+    "#",
+    "a",
+    "1",
+    "é",
+    "\u{feff}",
+    "\u{a0}",
+    ";",
+    "&",
+    "_",
+    "-",
+    "!",
+    "f() {",
+];
+
+proptest! {
+    /// [`escape::mask`] and the tokenizer agree on what is outside quotes:
+    /// a `\` left as a token is a line continuation, and masking hides no
+    /// character that a token does not start at or hold after its first.
+    #[test]
+    fn masks_agree_with_the_tokenizer(
+        parts in proptest::collection::vec(proptest::sample::select(ESCAPE_PIECES), 0..40)
+    ) {
+        let src = parts.concat();
+        let Some(masked) = escape::mask(&src) else { return Ok(()); };
+        prop_assert_eq!(masked.len(), src.len());
+        let toks = tokenize_with(&masked, SHELL_TOKENIZER);
+        for t in &toks {
+            let (s, e) = (t.span.start as usize, t.span.end as usize);
+            if t.text == "\\" {
+                let rest = &src[e..];
+                prop_assert!(rest.is_empty() || rest.starts_with(['\n', '\r']), "{:?} at {}", src, s);
+            }
+            // A mask inside a longer token is only ever an escaped brace.
+            if e - s > 1 {
+                for p in s..e {
+                    if masked.as_bytes()[p] != src.as_bytes()[p] {
+                        prop_assert!(matches!(src.as_bytes()[p], b'{' | b'}'), "{:?} at {}", src, p);
+                    }
+                }
+            }
+        }
+        // The tokens still cover the source, each with its exact text.
+        let ex = ShellExtractor.extract(&src);
+        let mut at = 0;
+        for t in &ex.tokens {
+            let gap = &src[at..t.span.start as usize];
+            prop_assert!(gap.chars().all(|c| c.is_whitespace() || c == '\u{feff}'), "{:?}", src);
+            at = t.span.end as usize;
+            prop_assert_eq!(&t.text, &src[t.span.start as usize..at]);
+        }
+        prop_assert!(src[at..].chars().all(|c| c.is_whitespace() || c == '\u{feff}'), "{:?}", src);
+        assert_nested(&ex);
+    }
+}
+
+/// `{)` in a `case` is a pattern, not the start of a group.
+#[test]
+fn a_brace_pattern_does_not_open_a_group() {
+    let src = "a() {\n  case $x in\n    {) : ;;\n    \\}) : ;;\n  esac\n}\nb() { :; }\n";
+    assert_eq!(functions(src), ["a", "b"]);
+}
+
+/// What [`paren_table`] replaced (#471): the scan for one `(`, which made
+/// `export A=(` over and over quadratic.
+fn close_by_scan(tokens: &[TokenDecl], code: &[usize], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut cases: Vec<usize> = Vec::new();
+    for (k, &i) in code.iter().enumerate().skip(open) {
+        let t = &tokens[i];
+        match (t.class, t.text.as_str()) {
+            (TokenClass::Identifier, "case") => cases.push(depth),
+            (TokenClass::Identifier, "esac") => {
+                cases.pop();
+            }
+            (TokenClass::Identifier | TokenClass::Literal, _) => {}
+            (_, "(") => depth += 1,
+            (_, ")") if cases.last() != Some(&depth) => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+proptest! {
+    #[test]
+    fn the_paren_table_equals_the_scans(
+        parts in proptest::collection::vec(
+            proptest::sample::select(&["(", "(", ")", ")", "case", "esac", "x", "'('", "{", ";"][..]),
+            0..40,
+        )
+    ) {
+        let tokens = tokenize_with(&parts.join(" "), SHELL_TOKENIZER);
+        let (code, _) = code_index(&tokens);
+        let table = paren_table(&tokens, &code);
+        for (c, &i) in code.iter().enumerate() {
+            if tokens[i].text == "(" {
+                prop_assert_eq!(table[c], close_by_scan(&tokens, &code, c), "{:?} at {}", parts, c);
+            }
+        }
+    }
+}
+
+/// Declarations one inside the other's value on one line: each is read once,
+/// and an ordinary nested one is still found.
+#[test]
+fn nested_value_lists() {
+    let names = |src: &str| syms(src).into_iter().map(|s| s.0).collect::<Vec<_>>();
+    assert_eq!(names("export A=$(export B=1; c) D=2\n"), ["A", "B", "D"]);
+    assert_eq!(names("export A={export B=1\n"), ["A", "B"]);
+    assert_eq!(names("export export=1 readonly\n"), ["export", "readonly"]);
 }
