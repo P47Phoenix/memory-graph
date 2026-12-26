@@ -148,6 +148,12 @@ pub struct ServeConfig {
     /// a running node's directory dies with it).
     #[doc(hidden)]
     pub testing_snapshot_build_hook: Option<crate::raft::snapshot_dir::BuildHook>,
+    /// Testing only, not a supported API: the snapshot install hook
+    /// ([`crate::raft::snapshot_dir::InstallHook`]) of this node. `serve`
+    /// sets it only from the test-only `MEMORY_GRAPH_TESTING_PAUSE_INSTALL_AT`
+    /// environment variable.
+    #[doc(hidden)]
+    pub testing_install_hook: Option<crate::raft::snapshot_dir::InstallHook>,
     /// `--backup-url` and friends (ADR 0006): upload snapshots; `None`: off.
     pub backup: Option<crate::backup::BackupConfig>,
     /// `--snapshot-mode` (ADR 0014): what snapshot builds make. `None`: the
@@ -290,6 +296,7 @@ impl ServeConfig {
             testing_apply_gate: None,
             testing_start_compaction_gate: None,
             testing_snapshot_build_hook: None,
+            testing_install_hook: None,
             backup: None,
             snapshot_mode: None,
             restore_allow_extractor_mismatch: false,
@@ -901,6 +908,7 @@ pub async fn start(
         snapshot_mode,
     )?);
     snapshots.set_build_hook(cfg.testing_snapshot_build_hook.clone());
+    snapshots.set_install_hook(cfg.testing_install_hook.clone());
     let mode_reason = if cfg.snapshot_mode.is_some() {
         "--snapshot-mode"
     } else if paths.data_dir.is_some() {

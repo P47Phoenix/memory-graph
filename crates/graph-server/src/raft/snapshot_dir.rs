@@ -338,6 +338,8 @@ pub struct SnapshotDir {
     stall_resumes: std::sync::Arc<AtomicU64>,
     /// Received snapshots handed to openraft (tests).
     handed_over: AtomicU64,
+    /// Test hook run at each step of an install ([`InstallHook`]).
+    install_hook: std::sync::RwLock<Option<InstallHook>>,
 }
 
 /// The running builds' latest progress, by build id.
@@ -512,6 +514,71 @@ impl Drop for TempFile {
 /// cooperative one, which a swap or close of the store cancels and waits
 /// for).
 pub type BuildHook = std::sync::Arc<dyn Fn(&Path) -> Result<(), StoreError> + Send + Sync>;
+
+/// A step of a snapshot install on the receiving node, in order (issue
+/// #480): where the test-only [`InstallHook`] is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallStep {
+    /// Part of the snapshot was written to the received (temp) file.
+    Receiving,
+    /// The received file is complete and verified; openraft has not been
+    /// told about it.
+    Received,
+    /// openraft's state machine took the file; nothing is replaced yet.
+    HandedOver,
+    /// The staged copy beside the store is complete; the store is the old one.
+    Staged,
+    /// The store is the snapshot's; the snapshot is not the current one.
+    Swapped,
+    /// The received file has its final name, but no meta yet.
+    Renamed,
+    /// The snapshot is the current one.
+    Promoted,
+    /// The log is purged up to the snapshot; openraft has not been answered.
+    Purged,
+}
+
+impl InstallStep {
+    pub const ALL: [InstallStep; 8] = [
+        Self::Receiving,
+        Self::Received,
+        Self::HandedOver,
+        Self::Staged,
+        Self::Swapped,
+        Self::Renamed,
+        Self::Promoted,
+        Self::Purged,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Receiving => "receiving",
+            Self::Received => "received",
+            Self::HandedOver => "handed-over",
+            Self::Staged => "staged",
+            Self::Swapped => "swapped",
+            Self::Renamed => "renamed",
+            Self::Promoted => "promoted",
+            Self::Purged => "purged",
+        }
+    }
+}
+
+impl std::str::FromStr for InstallStep {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|k| k.as_str() == s)
+            .ok_or_else(|| format!("`{s}`: not a step of a snapshot install"))
+    }
+}
+
+/// Test hook run on a blocking thread at each step of a snapshot install
+/// (issue #480). One that never returns holds the install there until the
+/// process is killed; one that panics fails the install there, which stops
+/// the node with the files as they are.
+pub type InstallHook = std::sync::Arc<dyn Fn(InstallStep) + Send + Sync>;
 
 /// A running build logs its progress this often by default.
 pub const BUILD_PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
@@ -830,6 +897,7 @@ impl SnapshotDir {
             stall_warnings: Default::default(),
             stall_resumes: Default::default(),
             handed_over: AtomicU64::new(0),
+            install_hook: std::sync::RwLock::new(None),
         })
     }
 
@@ -1248,6 +1316,36 @@ impl SnapshotDir {
         self.handed_over.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Install (or clear) the test-only [`InstallHook`].
+    #[doc(hidden)]
+    pub fn set_install_hook(&self, f: Option<InstallHook>) {
+        *self
+            .install_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = f;
+    }
+
+    fn install_hook(&self) -> Option<InstallHook> {
+        self.install_hook
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Run the [`InstallHook`], if one is set (blocking).
+    pub(crate) fn at_install_step(&self, step: InstallStep) {
+        if let Some(h) = self.install_hook() {
+            h(step);
+        }
+    }
+
+    /// [`at_install_step`](Self::at_install_step) from async code.
+    pub(crate) async fn at_install_step_async(&self, step: InstallStep) {
+        if let Some(h) = self.install_hook() {
+            let _ = tokio::task::spawn_blocking(move || h(step)).await;
+        }
+    }
+
     /// A fresh temp path for a snapshot being received.
     pub fn incoming_path(&self) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -1454,7 +1552,11 @@ impl SnapshotDir {
         membership: StoredMembership,
         snapshot_id: String,
     ) -> Result<(SnapshotSidecar, PathBuf, Promoted), StoreError> {
-        self.promote_with(data, last, membership, snapshot_id, false, &|_| {})
+        self.promote_with(data, last, membership, snapshot_id, false, &|phase| {
+            if phase == PHASE_FSYNC {
+                self.at_install_step(InstallStep::Renamed);
+            }
+        })
     }
 
     /// [`Self::promote`] for a build: if a complete pair of this build
@@ -2399,18 +2501,23 @@ impl SnapshotDir {
         // corrupt the snapshot). An install therefore needs room for the
         // received file plus the staged copy (the Raft service checks
         // that against the disk guard before receiving).
+        self.at_install_step(InstallStep::HandedOver);
         let mut staged = store_path.as_os_str().to_owned();
         staged.push(".install.tmp");
         let staged = PathBuf::from(staged);
         let _ = std::fs::remove_file(&staged);
         let r = std::fs::copy(&data.path, &staged)
             .map_err(|e| StoreError::Storage(format!("staging the snapshot: {e}")))
-            .and_then(|_| swap(&staged));
+            .and_then(|_| {
+                self.at_install_step(InstallStep::Staged);
+                swap(&staged)
+            });
         let _ = std::fs::remove_file(&staged);
         if let Err(e) = r {
             cleanup();
             return Err(e);
         }
+        self.at_install_step(InstallStep::Swapped);
         let promoted = if received {
             self.promote(
                 &data.path,

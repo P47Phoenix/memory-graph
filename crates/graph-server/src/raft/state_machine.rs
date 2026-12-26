@@ -59,7 +59,7 @@
 //! `Delete` by construction (a second delete finds nothing and is a no-op), and `IngestExtraction` when the extraction is identical,
 //! which a retry of the same request is (ADR 0004 D2/D7).
 use super::disk_stall::{DiskStall, StallSource};
-use super::snapshot_dir::SnapshotDir;
+use super::snapshot_dir::{InstallStep, SnapshotDir};
 use super::types::{
     log_id_of, marker_of, Entry, ErrDetail, LogId, LogResponse, SnapshotFile, SnapshotMeta,
     StorageError, StorageIOError, StoredMembership, TypeConfig,
@@ -509,7 +509,10 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
                 .install_cancelling(slot.path(), &meta, &snapshot, |staged| {
                     slot.install_snapshot(staged)
                 })
-                .map_err(sm_err)
+                .map_err(sm_err)?;
+            snaps.at_install_step(InstallStep::Promoted);
+            snaps.at_install_step(InstallStep::Purged);
+            Ok(())
         })
         .await
         .map_err(|e| sm_err(std::io::Error::other(format!("install task: {e}"))))?

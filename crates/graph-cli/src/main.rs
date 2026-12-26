@@ -2031,6 +2031,25 @@ fn run() -> Result<i32> {
                 format!("MEMORY_GRAPH_TESTING_FAIL_BEFORE_APPLY={v}: not a log index")
             })?);
         }
+        // Test-only (cluster_e2e, #480): a snapshot install stops at this
+        // step for good, so a test can kill the server there. Not a feature.
+        if let Ok(v) = std::env::var("MEMORY_GRAPH_TESTING_PAUSE_INSTALL_AT") {
+            let at: graph_server::raft::snapshot_dir::InstallStep = v
+                .trim()
+                .parse()
+                .map_err(|e| anyhow::anyhow!("MEMORY_GRAPH_TESTING_PAUSE_INSTALL_AT={e}"))?;
+            cfg.testing_install_hook = Some(std::sync::Arc::new(move |step| {
+                if step == at {
+                    println!(
+                        "memory-graph serve: testing: snapshot install paused at {}",
+                        step.as_str()
+                    );
+                    loop {
+                        std::thread::park();
+                    }
+                }
+            }));
+        }
         // Test-only (serve_e2e): act as if no leader were known, so a
         // linearizable read fails with NoLeader. Not a feature.
         if std::env::var_os("MEMORY_GRAPH_TESTING_WITHHOLD_LEADER").is_some() {
