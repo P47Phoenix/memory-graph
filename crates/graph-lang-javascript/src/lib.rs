@@ -1317,8 +1317,15 @@ impl Scanner<'_> {
                 }
                 _ => {}
             }
-            if let Some(next) = self.ts_member(c, hi, out) {
+            let (name, lang) = self.ts_modifiers(c, hi);
+            if let Some(next) = self.ts_member(c, (name, lang), hi, out) {
                 c = next;
+                continue;
+            }
+            if name > c {
+                // A start within the modifiers has the same name, and fails
+                // the same way.
+                c = name;
                 continue;
             }
             c = match self.text(c) {
@@ -1328,8 +1335,9 @@ impl Scanner<'_> {
         }
     }
 
-    /// One class member at `start`; returns where to continue.
-    fn ts_member(&self, start: usize, hi: usize, out: &mut Vec<SymbolDecl>) -> Option<usize> {
+    /// Where the name of the class member at `start` can be, after its
+    /// modifiers, and the kind it has as a method.
+    fn ts_modifiers(&self, start: usize, hi: usize) -> (usize, &'static str) {
         let mut lang = "method";
         let mut n = start;
         while n + 1 < hi {
@@ -1345,14 +1353,28 @@ impl Scanner<'_> {
                 "(" | ":" | "=" | ";" | "?" | "!" | "<" | "}" | ","
             ) || self.tok(n + 1).span.start_line > self.tok(n).span.end_line;
             if TS_MODIFIERS.contains(&w) && !ends_name && !self.in_longer_name(n) {
-                if matches!(w, "get" | "set") {
-                    lang = w;
+                match w {
+                    "get" => lang = "get",
+                    "set" => lang = "set",
+                    _ => {}
                 }
                 n += 1;
                 continue;
             }
             break;
         }
+        (n, lang)
+    }
+
+    /// One class member at `start`, with its name at `n`; returns where to
+    /// continue.
+    fn ts_member(
+        &self,
+        start: usize,
+        (n, mut lang): (usize, &'static str),
+        hi: usize,
+        out: &mut Vec<SymbolDecl>,
+    ) -> Option<usize> {
         if n >= hi || !self.is_name(n) {
             return None;
         }

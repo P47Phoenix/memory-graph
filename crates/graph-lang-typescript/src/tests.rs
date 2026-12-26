@@ -1483,3 +1483,18 @@ fn declarations_in_the_fields_of_a_class() {
     let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
     assert_eq!(names, ["A", "i", "j"]);
 }
+
+/// A run of modifiers is read once, also when no member follows it.
+#[test]
+fn runs_of_modifiers_are_linear() {
+    for (unit, end) in [("#", ""), ("declare #", ""), ("static ", "a<"), ("#", "a(")] {
+        let src = format!("class A {{ {}{end} }}", unit.repeat(300_000 / unit.len()));
+        let t = std::time::Instant::now();
+        TypeScriptExtractor.extract(&src);
+        let took = t.elapsed().as_secs_f64();
+        assert!(took < 5.0, "{unit:?}: {took} s");
+    }
+    let s = syms("class A { static #* a< b() {} static #a() {} }");
+    let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["A", "b", "#a"]);
+}
