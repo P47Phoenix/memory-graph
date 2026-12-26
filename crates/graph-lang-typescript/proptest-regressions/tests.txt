@@ -13,3 +13,4 @@ cc 5616fc8edc0414525f2da8326cac7624b58d9f6fb68bf8117aa9b282f27e5570 # shrinks to
 cc 9c38a526ede44a8a53581cd586d4ec25f2c18ac7998a8e327744d0196da6d0e8 # shrinks to parts = ["class ", "export ", "export ", "interface ", "export ", "< ", "() {} ", "a => ", "function g() {}"]
 cc a602bccca724840ede8cd07eaafe813bd9dc2d07048b89ba7b88c8d25288b464 # shrinks to parts = ["enum ", "export ", "{ ", "static ", "class ", "satisfies ", ", ", "() {} ", "} "]
 cc 43d363f4a9cad1d38a7699e821e7e17709d391d2e6ba68928cff4e955d2e6553 # shrinks to parts = ["const ", "export ", "= ", "a => ", "interface ", "export ", "export ", "function g() {}"]
+cc 09c08b21b5e7853885ac06f2d2806010d4465afa66c40b436b3d679b1519735c # shrinks to parts = ["class ", "satisfies ", "{ ", "type ", "export ", "= ", "get ", "export ", "} "]

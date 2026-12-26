@@ -1118,7 +1118,15 @@ impl Scanner<'_> {
                         && self.is_ident(c + 1)
                         && matches!(self.text(c + 2), "=" | "<") =>
                 {
+                    // Nor does a member start within its type.
                     c += 2;
+                    let eq = match self.text(c) {
+                        "<" => self.angle_close(c, hi).map(|close| close + 1),
+                        _ => Some(c),
+                    };
+                    if let Some(eq) = eq.filter(|&eq| self.at(eq, hi, "=")) {
+                        c = self.type_end(eq + 1, hi).max(eq + 1);
+                    }
                     continue;
                 }
                 _ => {}
