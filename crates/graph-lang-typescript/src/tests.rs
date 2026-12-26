@@ -1498,3 +1498,53 @@ fn runs_of_modifiers_are_linear() {
     let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
     assert_eq!(names, ["A", "b", "#a"]);
 }
+
+/// `implements` is a class's name unless a name follows it.
+#[test]
+fn a_class_named_implements() {
+    for (src, want) in [
+        ("class implements { m() {} }", &["implements", "m"][..]),
+        ("class implements B { m() {} }", &["m"]),
+    ] {
+        let s = syms(src);
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, want, "{src}");
+    }
+}
+
+/// The kinds of accessors, and a modifier alone on its line as a field.
+#[test]
+fn accessors_and_modifiers_on_their_own_line() {
+    let kinds = |src: &str| -> Vec<(String, String)> {
+        let x = TypeScriptExtractor.extract(src);
+        x.symbols
+            .iter()
+            .skip(1)
+            .map(|s| (s.name.clone(), s.lang_kind.clone().unwrap_or_default()))
+            .collect()
+    };
+    let own = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        kinds("class A { set a(v) {} static get b(): T {} async c() {} set(d) {} get<T>() {} }"),
+        own(&[
+            ("a", "set"),
+            ("b", "get"),
+            ("c", "method"),
+            ("set", "method"),
+            ("get", "method")
+        ])
+    );
+    assert_eq!(
+        kinds("class A {\n readonly\n a: T\n declare\n b() {} }"),
+        own(&[
+            ("readonly", "field"),
+            ("a", "field"),
+            ("declare", "field"),
+            ("b", "method")
+        ])
+    );
+}

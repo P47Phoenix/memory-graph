@@ -1570,6 +1570,9 @@ pub fn in_longer_name<'a>(c: usize, hi: usize, tok: impl Fn(usize) -> &'a TokenD
 /// follows a `.` that is not the end of a `...`. A `.` at the end of the line
 /// before is more likely one of a sentence (JSX text) or of unfinished code.
 fn is_member_name<'a>(c: usize, tok: impl Fn(usize) -> &'a TokenDecl) -> bool {
+    // `a.#class`.
+    let private = c > 0 && tok(c - 1).text == "#" && tok(c - 1).span.end == tok(c).span.start;
+    let c = c - usize::from(private);
     c > 0
         && tok(c - 1).text == "."
         && tok(c - 1).span.end_line == tok(c).span.start_line

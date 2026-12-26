@@ -2054,8 +2054,24 @@ fn a_postfix_operator_ends_a_line() {
         "a >\nb",
         "a !\n== b",
         "a + +\nb",
+        "a+\nb",
+        "a>\nb",
     ] {
         let src = format!("const f = () => {value}");
         assert_eq!(all(&src)[0].2, src);
     }
+}
+
+/// A keyword that is a member's name or a part of a name ends no list of
+/// declarators.
+#[test]
+fn declarators_after_a_keyword_as_a_name() {
+    for value in ["b.var", "b?.let", "b.#const", "let$1", "$var"] {
+        let s = syms(&format!("var a = {value}, c = function () {{}};"));
+        assert_eq!(kinds_of(&s), ["c"], "{value}");
+    }
+    let s = syms("b.#class\nc\n{ var d = () => 1 }\nb.#function (e) {}");
+    assert_eq!(kinds_of(&s), ["d"]);
+    let s = syms("var a = 1\nvar b, c = function () {}, d = () => 1");
+    assert_eq!(kinds_of(&s), ["c", "d"]);
 }
