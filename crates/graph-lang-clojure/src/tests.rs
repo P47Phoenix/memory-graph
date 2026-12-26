@@ -366,6 +366,7 @@ fn definitions() {
         list("(clojure.test/with-test (defn wt [a] a) (is 1))(dosync (def a 1))(locking lock (def b 2))"),
         "f:wt/defn a/def b/def"
     );
+    assert_eq!(list("(defendpoint :get \"/a \" [] 1)(defendpoint GET \"/b\\n \n\" [] 1)(defendpoint PUT \"/ \" [])"), "f:get /a/definition f:GET /b\\n/definition PUT //definition");
     // A type with no one name still has its methods.
     assert_eq!(
         list("(extend-type #?(:clj String :cljs string) P (m [x] 1) (n [x] 2))"),

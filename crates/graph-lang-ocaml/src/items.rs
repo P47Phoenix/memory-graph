@@ -74,7 +74,7 @@ pub const KEYWORDS: &[&str] = &[
     "with",
 ];
 
-/// Declarations nested in more than this many others are not reported, as in
+/// Declarations nested in this many others or more are not reported, as in
 /// the other scanners: the store's work for a symbol grows with its depth.
 /// What follows the nest is.
 pub const MAX_DEPTH: usize = 64;

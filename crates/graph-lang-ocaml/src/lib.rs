@@ -36,7 +36,7 @@
 //! item is not scanned, so there are no local declarations, and neither is
 //! `let x = 1 in ...` one at the top level. `let () = ...`, `let _ = ...` and
 //! patterns other than names and tuples of names declare nothing, nor does
-//! what is nested in more than 64 modules.
+//! what is nested in 64 modules or more.
 //!
 //! An unterminated string or comment sets `has_errors`, and the file then
 //! gets tokens only. Brackets and blocks that do not match only cost the

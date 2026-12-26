@@ -771,6 +771,17 @@ fn symbols_nest_to_a_limit() {
             "{open}"
         );
     }
+    // Documented: nested in 63 modules it is reported, in 64 not.
+    assert_eq!(cap, 64);
+    let inner = |n: usize| {
+        list(&format!(
+            "{}let a = 1 {}",
+            "module M = struct ".repeat(n),
+            "end ".repeat(n)
+        ))
+        .contains("a/let")
+    };
+    assert!(inner(63) && !inner(64));
     // A class, too, is one of the levels.
     let class = |n: usize| {
         list(&format!(

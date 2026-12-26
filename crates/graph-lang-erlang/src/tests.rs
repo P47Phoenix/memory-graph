@@ -498,12 +498,32 @@ fn records_types_and_macros() {
         "?M",
         "\"a\" ?= b",
         "'a b' ?= b",
+        "'ok' ?= b",
+        "-1",
+        "+1",
+        "(X) ?= b",
+        "$a",
+        "~\"a\"",
+        "not X",
+        "fun f/1",
+        "#a{} ?= b",
+        "\"\"\"\n a\n \"\"\"",
         "ok ?= b",
         "begin a, b end",
     ] {
         let field = format!("a = maybe {body}, c else _ -> d end");
         assert_eq!(syms(&format!("-record(r, {{{field}, b}})."))[1].3, field);
     }
+    // A record named `maybe`, and other places where it is a name.
+    assert_eq!(
+        list("-record(r, {a = #maybe{x = 1}, b, c})."),
+        "r/record a/field b/field c/field"
+    );
+    assert_eq!(
+        list("-record(r, {a :: #maybe{}, b = X#maybe.y, c = X#maybe{y = 1}, d})."),
+        "r/record a/field b/field c/field d/field"
+    );
+    assert_eq!(list("-record(r, {a = case x of maybe -> b end, b = maybe -- c, c = maybe ++ d, d = 'maybe', e})."), "r/record a/field b/field c/field d/field e/field");
     // A comma in a block, a clause or a guard ends no field.
     for value in [
         "try a, b catch _ -> c end",

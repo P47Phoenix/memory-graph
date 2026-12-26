@@ -492,7 +492,7 @@ impl Scanner<'_> {
     fn endpoint(&self, name: &str, n: &Form, hi: usize) -> String {
         let path = self.r.form(n.end, hi).map(|p| self.text(&p));
         match path.filter(|p| p.starts_with("\"/")) {
-            Some(p) => format!("{name} {}", p.trim_matches('"')),
+            Some(p) => format!("{name} {}", p.trim_matches('"').trim()),
             None => name.to_string(),
         }
     }

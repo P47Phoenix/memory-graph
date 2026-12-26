@@ -451,15 +451,23 @@ impl Scanner<'_> {
     }
 
     /// Whether the `maybe` at `c` opens a block: an expression follows. It is
-    /// a name before anything else, and before a `(` (`maybe(X)`).
+    /// a name before anything else, right before a `(` (`maybe(X)`) and after
+    /// a `#` (`#maybe{}`).
     fn maybe_block(&self, c: usize) -> bool {
         const AFTER_A_VALUE: &[&str] = &[
             "after", "and", "andalso", "band", "bor", "bsl", "bsr", "bxor", "div", "else", "end",
             "of", "or", "orelse", "rem", "when", "xor",
         ];
+        if c > 0 && self.text(c - 1) == "#" {
+            return false;
+        }
         let next = c + 1;
         match self.text(next) {
-            "{" | "[" | "#" => true,
+            // `'ok'` is three tokens, `'a b'` one.
+            "{" | "[" | "#" | "'" => true,
+            "(" => !self.adjacent(c, next),
+            "-" => !self.op(next, "->") && !self.op(next, "--"),
+            "+" => !self.op(next, "++"),
             "?" => !self.op(next, "?="),
             "<" => self.op(next, "<<"),
             word => self.toks.get(next).is_some_and(|t| match t.class {
