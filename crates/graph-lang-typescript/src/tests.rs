@@ -1032,6 +1032,8 @@ fn class_members_are_no_declarations() {
         ),
         ("class C { x = {} enum E { a } }", &["C", "x"]),
         ("class C { x = {}\n enum E\n { a } }", &["C", "x", "E"]),
+        ("class C { module 'm' { } y }", &["C", "y"]),
+        ("class C { enum }", &["C", "enum"]),
         // Deeper in the class they are declarations, and after it.
         (
             "class A { m() { interface B {} enum C { d } } x = () => { interface E {} } }\ninterface F {}",
@@ -1046,6 +1048,15 @@ fn class_members_are_no_declarations() {
         let names: Vec<_> = syms(src).into_iter().map(|s| s.0).collect();
         assert_eq!(names, want, "{src}");
     }
+}
+
+/// A `{` on the line after `enum E` in a class leaves two fields.
+#[test]
+fn an_enum_in_a_class_is_on_one_line() {
+    let s = syms("class C { x;\n enum E\n { a } }");
+    assert_eq!(find(&s, "E").2, "field");
+    let s = syms("class C { x;\n enum E { a } }");
+    assert_eq!(find(&s, "E").2, "enum");
 }
 
 /// Nor are they between the members of an enum, and a declaration in an

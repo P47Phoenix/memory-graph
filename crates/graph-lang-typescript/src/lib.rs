@@ -256,10 +256,9 @@ impl Scanner<'_> {
     /// enum before it lacks its `}`, and no member ends within these three.
     fn stands_alone(&self, c: usize) -> bool {
         let same_line = |c: usize| self.tok(c - 1).span.end_line == self.tok(c).span.start_line;
-        c > 0
-            && (matches!(self.text(c - 1), "{" | ";") || self.text(c - 1) == "}" && !same_line(c))
+        // (In a body, so there is a token before `c`, and after its name.)
+        (matches!(self.text(c - 1), "{" | ";") || self.text(c - 1) == "}" && !same_line(c))
             && self.is_ident(c + 1)
-            && c + 2 < self.code.len()
             && self.text(c + 2) == "{"
             && same_line(c + 1)
             && same_line(c + 2)
