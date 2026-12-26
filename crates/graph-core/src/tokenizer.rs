@@ -1037,8 +1037,8 @@ impl Lexer<'_> {
                 },
                 // `i++ / 2`: what follows a postfix operator is as before it.
                 b'+' | b'-' if next == Some(c) => (2, operand),
-                // `a! / 2`: TypeScript's non-null `!`, not the one of `!=`.
-                b'!' if next != Some(b'=') && !b[p - 1].is_ascii_whitespace() => (1, operand),
+                // `a! / 2`: TypeScript's non-null `!`.
+                b'!' if !b[p - 1].is_ascii_whitespace() => (1, operand),
                 b'.' if rest.starts_with("...") => (3, true),
                 // `1. / 2`.
                 b'.' => {
@@ -2856,7 +2856,10 @@ mod tests {
             "`${this.of / b}/${`c`}`",
             "`${a?.in / b}/${`c`}`",
             "`${a. /* c */ return / b}/${`c`}`",
-            "`${this.#of / b}/${`c`}`",
+            "`${this.#in / b}/${`c`}`",
+            "`${[.../`/.b]}`",
+            "`${() => { a\n!/`/.test(b) }}`",
+            "`${a!== /`/}`",
             "`${of / b}/${`c`}`",
             "`${1. / b}/${`c`}`",
             "`${() => { for (a of /`/.b) {} }}`",
