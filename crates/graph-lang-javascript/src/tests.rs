@@ -750,6 +750,8 @@ fn plain_javascript_is_not_flow() {
         "interface instanceof foo\n{ }",
         "a$interface A { }",
         "interface to the { name }",
+        "interface A\n<B> { }",
+        "component A\n<B>(c) { }",
         "hook in (a) { b }",
         "component instanceof (a) { b }",
         "hook the (a) { b }",

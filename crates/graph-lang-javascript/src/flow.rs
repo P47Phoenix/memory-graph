@@ -8,7 +8,8 @@
 //!
 //! Known limit: JSX text is not told from code, so a line of text in a Flow
 //! file that spells a declaration (`<p>\n  type a = b\n</p>`) gives a symbol,
-//! as `function f() {}` there does in any file.
+//! as `function f() {}` there does in any file. That symbol can reach past
+//! the element, and then hides a declaration after it.
 use super::{memo_on, Scanner, KEYWORDS};
 use graph_core::scan::span_between;
 use graph_core::{SymbolDecl, SymbolKind, TokenClass};
@@ -256,6 +257,10 @@ impl Scanner<'_> {
                 if end == kw + 1 || end >= hi || !matches!(self.text(end), "{" | "<" | "extends") {
                     return None;
                 }
+                // A `<` on the next line is a tag after JSX text.
+                if self.text(end) == "<" && !self.same_line(end) {
+                    return None;
+                }
                 let open = self.body_brace(end, hi)?;
                 let close = self.close_of(open).filter(|&p| p < hi)?;
                 self.push_type(out, (kw + 1, end), "interface", (start, close));
@@ -273,7 +278,7 @@ impl Scanner<'_> {
                     return None;
                 }
                 let mut paren = name + 1;
-                if self.text(paren) == "<" {
+                if self.text(paren) == "<" && self.same_line(paren) {
                     paren = self.angle_close(paren, hi)? + 1;
                 }
                 if !self.at(paren, hi, "(") {

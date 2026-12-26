@@ -4,6 +4,16 @@
 //! symbols nest to a limit (for Rust, #245: see its entry). JavaScript's
 //! `scan-2` reads Flow (#470), shell's `scan-3` backslash escapes (#471).
 
+/// Whether every `lang-*` feature is on: all extractors are registered.
+fn full_build() -> bool {
+    let all = include_str!("../src/lib.rs")
+        .matches("v.push(Box::new(")
+        .count();
+    let shipped = graph_cli::shipped_extractors().len();
+    assert!(all >= shipped);
+    all == shipped
+}
+
 #[test]
 fn bumped_extractor_versions_are_pinned() {
     let extractors = graph_cli::shipped_extractors();
@@ -81,10 +91,10 @@ fn bumped_extractor_versions_are_pinned() {
         // `+deep1` (#245): Rust nested too deep for `syn` is tokens only.
         ("rust", "rust-syn-2+kw1+deep1+em1+sb1+tok"),
     ] {
-        let e = extractors
-            .iter()
-            .find(|e| e.language() == lang)
-            .unwrap_or_else(|| panic!("no {lang} extractor"));
+        let Some(e) = extractors.iter().find(|e| e.language() == lang) else {
+            assert!(!full_build(), "no {lang} extractor");
+            continue;
+        };
         assert!(e.version().starts_with(prefix), "{lang}: {}", e.version());
     }
 }
@@ -115,11 +125,7 @@ fn bench_corpus_table_lists_the_claimed_extensions() {
         .collect();
     listed.sort_unstable();
     claimed.sort_unstable();
-    let all = include_str!("../src/lib.rs")
-        .matches("v.push(Box::new(")
-        .count();
-    assert!(all >= extractors.len());
-    if extractors.len() == all {
+    if full_build() {
         assert_eq!(listed, claimed);
     }
     for ext in &claimed {
