@@ -1183,7 +1183,18 @@ impl Scanner<'_> {
     /// of the declaration the TypeScript pass starts at that word (#213).
     fn ends_expression(&self, c: usize, hi: usize) -> bool {
         self.ts
-            && (self.text(c) == "@" || (self.text(c) != "async" && self.starts_statement(c, hi)))
+            && match self.text(c) {
+                "@" => true,
+                "async" => false,
+                // (In `a => interface` it is a name.)
+                "interface" => {
+                    !matches!(self.text(c - 1), "=" | ">")
+                        && !is_operand_word(c, |k| self.tok(k))
+                        && !self.in_longer_name(c)
+                        && self.word_follows(c, hi)
+                }
+                _ => self.starts_statement(c, hi),
+            }
     }
 
     /// End of the type at `c` in this mode's language. `arrow`: it is an

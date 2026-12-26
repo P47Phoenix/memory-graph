@@ -1037,10 +1037,14 @@ fn non_rust_corpus_token_streams_are_unchanged() {
 /// covers lang_kind. Re-pinned again for #438: GraphQL symbols, +106
 /// (conduit-api's `schema.graphqls`: 23 types, inputs and a union, the
 /// `schema` definition and 82 fields); with the `graphql` symbols filtered
-/// out the old pin matched exactly.
+/// out the old pin matched exactly. Re-pinned again for #473: names with a
+/// `$`, -3 (conduit-ui: the fields `currentUser$` and `authState$` were
+/// `currentUser` and `authState`; `canModify$ = inject(...).pipe(...)` and
+/// `tags$ = inject(...).getAll().pipe(...)` are fields, where the calls in
+/// them were five methods).
 #[test]
 fn non_aspx_corpus_symbols_are_unchanged() {
-    const EXPECTED: (usize, usize, u64) = (787, 7492, 10137135039221099295);
+    const EXPECTED: (usize, usize, u64) = (787, 7489, 3245309936907945849);
     let registry = shipped_registry();
     let (mut n, mut syms, mut h) = (0usize, 0usize, 0xcbf29ce484222325u64);
     for r in manifest()["repos"].as_array().unwrap() {

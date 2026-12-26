@@ -1557,3 +1557,18 @@ fn class_in_text_is_no_class() {
     let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
     assert_eq!(names, ["B", "m"]);
 }
+
+/// An expression ends at an `interface`, as at a `type` (found by the soup).
+#[test]
+fn an_interface_ends_an_expression() {
+    for src in [
+        "const b = a => c interface namespace namespace () {} export",
+        "const b = a => as export interface namespace namespace () {} export",
+        "class A { x = c interface namespace namespace () {} }",
+    ] {
+        assert_eq!(drops(src), 0, "{src}");
+    }
+    let s = syms("const b = a => c interface D {}");
+    assert_eq!(s[0].3, "const b = a => c");
+    assert_eq!(s[1].0, "D");
+}
