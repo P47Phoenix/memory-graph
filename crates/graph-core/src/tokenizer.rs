@@ -93,9 +93,10 @@ pub struct TokenizerOptions {
     /// `;` `+` `-` `*` `%` `~` `^` or `return`/`typeof`/`case`/...; never
     /// after `<` or `>`, so JSX `</div>` is not a regex)
     /// starts one Literal running to the next unescaped `/` outside a `[...]`
-    /// class, plus trailing flag letters. A regex never spans lines: without
-    /// a closing `/` on its line the `/` stays an operator. This keeps quotes
-    /// and braces inside regexes (`/'/g`, `/[{]/`) from derailing scanners.
+    /// class, plus trailing flag letters. One after `if (...)` divides (it
+    /// starts a regex only in a `${...}`, see `nested_templates`). A regex
+    /// never spans lines: without a closing `/` on its line the `/` stays an
+    /// operator. This keeps quotes and braces inside regexes (`/'/g`, `/[{]/`) from derailing scanners.
     pub regex_literals: bool,
     /// JavaScript template literals nest: inside `${...}` the source is code,
     /// so a backquote, brace or quote in a string, comment, regex or further
@@ -2947,7 +2948,7 @@ mod tests {
             "`${<p>5\" disk</p>}${`c`}`",
             "`${<p>don't, 5\"</p>}${`c`}\n${'`'}`",
             "`${<a>http://b.c</a>}${`c`}`",
-            // Strings glued to a word or an arrow, and with a hole's ends.
+            // Strings glued to a word or an arrow, and with a hole's ends in.
             "`${a.map(k=>'`${'+k+'}`').join()}`",
             "`${()=>{switch(a){case'`':case\"`\":}}}`",
             "`${a as'`'}`",
@@ -3281,6 +3282,7 @@ mod tests {
             "'' ",
             "> /[",
             "> /{}",
+            "// ",
         ] {
             for (before, after) in [
                 ("", ""),
@@ -3288,6 +3290,7 @@ mod tests {
                 ("`${", ""),
                 ("`${", "`"),
                 ("`${", "}`"),
+                ("`${", " }`"),
                 ("(/[", "\n"),
             ] {
                 let src = format!("{before}{}{after}", unit.repeat(1_000_000 / unit.len()));

@@ -1652,6 +1652,11 @@ fn minified_code_hides_nothing() {
             &["f", "g", "h"][..],
         ),
         ("export default!/a'b/.test(c);function g(){}", &["g"]),
+        (
+            "y = `${<a>b // // c</a>}, ${ 1 // ` here\n}`;\nfunction a() {}\n\
+             function b() { return `x`; }\nfunction c() {}",
+            &["a", "b", "c"],
+        ),
     ] {
         let names: Vec<_> = syms(src).into_iter().map(|s| s.0).collect();
         assert_eq!(names, want, "{src}");
