@@ -1197,6 +1197,25 @@ fn an_abandoned_snapshot_stream_leaves_no_temp_file() {
         assert_eq!(st.code(), tonic::Code::Unavailable, "{st:?}");
         assert_eq!(snapshot_temps(&node), Vec::<String>::new());
     }
+
+    // 4. The same for a core that panicked: it never said so in its
+    //    metrics, it only dropped them.
+    drop(node);
+    tb.node_mut(1).stop();
+    tb.node_mut(1).restart();
+    let node = tb.node(1).raft().unwrap().clone();
+    node.raft
+        .external_request(|_| panic!("testing: the Raft core panics"));
+    let metrics = node.raft.metrics();
+    poll_until("the core to be gone", || metrics.has_changed().is_err());
+    assert!(metrics.borrow().running_state.is_ok(), "it said nothing");
+    let (rt, ch) = connect_raft(&tb, 1);
+    let mut r = pb::raft_client::RaftClient::with_interceptor(ch, peer);
+    let msgs = tokio_stream::iter(vec![header(body.len()), chunk]);
+    let st = rt.block_on(r.install_snapshot(msgs)).unwrap_err();
+    assert_eq!(st.code(), tonic::Code::Unavailable, "{st:?}");
+    assert!(st.message().contains("core has stopped"), "{st:?}");
+    assert_eq!(snapshot_temps(&node), Vec::<String>::new());
 }
 
 /// A runtime and a raw connection to node `id`'s Raft service.
@@ -3348,6 +3367,7 @@ fn a_follower_install_cancels_its_long_snapshot_build() {
     // Heal: the leader (perhaps a new one, after the follower's elections)
     // sends its snapshot, whose install cancels the parked build.
     let t = Instant::now();
+    let sent_before = tb.faults().snapshots_sent().len();
     tb.heal();
     poll_until("the follower installed the leader's snapshot", || {
         node.snapshots_installed() > installed_before
@@ -3407,6 +3427,11 @@ fn a_follower_install_cancels_its_long_snapshot_build() {
     );
     let st = node.snapshots.build_state();
     assert_eq!(st.failed, 0, "{st:?}");
+    // One or a few snapshots are due (see above): far fewer than this, which
+    // an install that always leads to another passes.
+    let sent = tb.faults().snapshots_sent().split_off(sent_before);
+    let to_f = sent.iter().filter(|s| s.to == F).count();
+    assert!(to_f <= 20, "{to_f} snapshots sent after the heal: {sent:?}");
     node.snapshots.set_build_hook(None);
 }
 

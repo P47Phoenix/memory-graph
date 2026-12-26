@@ -35,7 +35,9 @@
 //! with the RPC, also when the sender gives up in the middle (it stepped
 //! down, its connection dropped). After it the file outlives the RPC: a task
 //! of its own waits for openraft's answer, and removes the file if openraft
-//! did not install it.
+//! did not install it. If the answer is that the Raft core stopped, the file
+//! stays, because the install may still be running: it takes the file, or the
+//! next start removes it.
 use crate::disk::DiskGuard;
 use crate::paths::{ClusterIdentity, CLUSTER_ID_HEADER, EXTRACTORS_HASH_HEADER};
 use crate::raft::snapshot_dir::{hex, InstallStep, SnapshotDir, TempFile};
