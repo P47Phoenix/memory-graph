@@ -697,7 +697,15 @@ impl StoreSlot {
                 gate();
             }
             drop(store);
+            // Durable before the caller lets the log go (issue #480): the
+            // bytes, then the rename.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(src)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| StoreError::Storage(format!("syncing the staged snapshot: {e}")))?;
             V2Store::install_snapshot(&self.path, src)?;
+            crate::paths::sync_parent(&self.path);
             let store = self.reopen()?;
             Ok((store, ()))
         })

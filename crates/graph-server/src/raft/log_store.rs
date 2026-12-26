@@ -13,6 +13,16 @@
 //! where kind 0 = blank (no payload), 1 = normal (payload = the prost
 //! `LogCommand` bytes), 2 = membership (payload = serde_json `Membership`).
 //! Golden-byte tested below.
+//!
+//! **A purge never overtakes the store** (issue #480). openraft 0.9.25 asks
+//! for the purge up to a snapshot right after it *queued* the snapshot's
+//! install, not after the install. Done at once, the purge would be durable
+//! while the store is still the old one for as long as the copy takes, and a
+//! node killed then has neither the entries nor the snapshot. So the log
+//! knows how far the store is ([`PurgeGate`]) and holds back a purge above
+//! it, until the state machine reports the installed store
+//! ([`StoreProgress::reached`]). A crash in between leaves the log and the
+//! store as they were before the install.
 use super::types::{Entry, LogId, LogRequest, NodeId, StorageError, StorageIOError, TypeConfig};
 use graph_store::StoreError;
 use openraft::storage::{LogFlushed, LogState, RaftLogStorage};
@@ -150,6 +160,80 @@ impl Busy {
     }
 }
 
+/// How far the store is, for the log's purges (see the module docs).
+#[derive(Default)]
+struct PurgeGate {
+    state: Mutex<PurgeGateState>,
+}
+
+#[derive(Default)]
+struct PurgeGateState {
+    /// The store durably holds everything up to this index. `None`: nobody
+    /// reports it (a log store on its own), and every purge runs at once.
+    store_at: Option<u64>,
+    /// A purge asked for above `store_at`, not done yet.
+    held: Option<LogId>,
+}
+
+impl PurgeGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PurgeGateState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the purge up to `upto` must wait for the store; if so it is
+    /// kept for [`reached`](Self::reached).
+    fn hold(&self, upto: LogId) -> bool {
+        let mut g = self.lock();
+        if g.store_at.is_none_or(|at| upto.index <= at) {
+            return false;
+        }
+        g.held = g.held.max(Some(upto));
+        true
+    }
+
+    /// The store holds everything up to `index`: the held purge that this
+    /// allows, if any.
+    fn reached(&self, index: u64) -> Option<LogId> {
+        let mut g = self.lock();
+        let at = g.store_at.map_or(index, |at| at.max(index));
+        g.store_at = Some(at);
+        g.held.take_if(|h| h.index <= at)
+    }
+}
+
+/// The state machine's side of the log's purge gate: it reports how far the
+/// store is. It does not keep the log's file open, so an install still
+/// running when the node stops does not either.
+pub struct StoreProgress {
+    db: std::sync::Weak<RwLock<Database>>,
+    /// The log store's other parts, over an empty in-memory database.
+    log: RedbLogStore,
+}
+
+impl StoreProgress {
+    /// The store durably holds everything up to `index`. Runs the purge
+    /// that waited for it, if one did, and returns once that is durable
+    /// (blocking, inside the runtime). With the log already closed there is
+    /// nothing to do: the next start purges it.
+    pub fn reached(&self, index: u64) -> Result<(), StorageError> {
+        let Some(held) = self.log.purge_gate.reached(index) else {
+            return Ok(());
+        };
+        let Some(db) = self.db.upgrade() else {
+            return Ok(());
+        };
+        let log = RedbLogStore {
+            db,
+            ..self.log.clone()
+        };
+        log.purge_now(held)?;
+        log.compact_in_background();
+        Ok(())
+    }
+}
+
 /// Clears [`Busy`] when the background compaction ends, also when its
 /// task is dropped unrun (a runtime shutting down).
 struct BusyGuard(Arc<Busy>);
@@ -224,6 +308,8 @@ pub struct RedbLogStore {
     closed: Arc<AtomicBool>,
     /// Test-only: reopen over this storage backend, not the file.
     reopen_backend: Option<crate::powercut::BackendFactory>,
+    /// Holds back a purge above the store (see the module docs).
+    purge_gate: Arc<PurgeGate>,
     #[cfg(test)]
     compact_gate: Arc<std::sync::Mutex<Option<CompactGate>>>,
     /// Test-only: why the last `compact_if_sparse` returned before
@@ -359,6 +445,7 @@ impl RedbLogStore {
             stall: super::disk_stall::DiskStall::new(),
             closed: Arc::new(AtomicBool::new(false)),
             reopen_backend: None,
+            purge_gate: Arc::default(),
             #[cfg(test)]
             compact_gate: Arc::default(),
             #[cfg(test)]
@@ -1051,6 +1138,18 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
         I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry> + Send,
         I::IntoIter: Send,
     {
+        // Entries above a snapshot that is not installed yet: a crash would
+        // lose them although the leader may count them. openraft 0.9.25
+        // runs no command between an install's purge and its end; should a
+        // later version, the node stops here rather than acknowledge them.
+        if let Some(held) = self.purge_gate.lock().held {
+            let e = std::io::Error::other(format!(
+                "append while the snapshot up to {} is still being installed",
+                held.index
+            ));
+            callback.log_io_completed(Err(std::io::Error::other(e.to_string())));
+            return Err(write_err(e));
+        }
         let entries: Vec<Entry> = entries.into_iter().collect();
         // The redb commit fsyncs: off the runtime workers (openraft awaits
         // this on its own task, so nothing else of the node waits on it).
@@ -1133,35 +1232,73 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
         .await
     }
 
+    /// Durable on return, unless the store does not hold everything up to
+    /// `log_id` yet (a snapshot install under way): then it is done when the
+    /// store does ([`StoreProgress::reached`], see the module docs).
     async fn purge(&mut self, log_id: LogId) -> Result<(), StorageError> {
-        self.blocking(move |s| {
-            s.retried(super::disk_stall::StallSource::LogMeta, |s| {
-                // The purge point and the deletion commit together.
-                let bytes = serde_json::to_vec(&log_id).map_err(write_err)?;
-                let wt = s.write_txn().map_err(write_err)?;
-                {
-                    let mut meta = wt.open_table(META).map_err(write_err)?;
-                    meta.insert(K_PURGED, bytes.as_slice()).map_err(write_err)?;
-                    let mut t = wt.open_table(LOG).map_err(write_err)?;
-                    let keys: Vec<u64> = t
-                        .range::<u64>(..=log_id.index)
-                        .map_err(write_err)?
-                        .map(|r| r.map(|(k, _)| k.value()))
-                        .collect::<Result<_, _>>()
-                        .map_err(write_err)?;
-                    for k in keys {
-                        t.remove(k).map_err(write_err)?;
-                    }
-                }
-                wt.commit().map_err(write_err)
-            })
+        if self.purge_gate.hold(log_id) {
+            tracing::debug!(
+                upto = log_id.index,
+                "the log purge waits for the snapshot install"
+            );
+            return Ok(());
+        }
+        self.blocking(move |s| s.purge_now(log_id)).await?;
+        self.compact_in_background();
+        Ok(())
+    }
+}
+
+impl RedbLogStore {
+    /// From now on hold back purges above what the store holds: everything
+    /// up to `store_at` now, and what the returned handle reports later.
+    pub fn track_store(&self, store_at: u64) -> Result<StoreProgress, StoreError> {
+        let placeholder = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .map_err(|e| open_err(&self.path, e))?;
+        self.purge_gate.lock().store_at = Some(store_at);
+        Ok(StoreProgress {
+            db: Arc::downgrade(&self.db),
+            log: RedbLogStore {
+                db: Arc::new(RwLock::new(placeholder)),
+                owner: None,
+                ..self.clone()
+            },
         })
-        .await?;
-        // In the background: the Raft core awaits `purge`, and a
-        // compaction may take long enough to delay its heartbeats past an
-        // election timeout. At most one runs at a time.
-        // Its clone holds no `Owner`: dropping the caller's last handle
-        // waits for it (see `Owner`), so the file is closed on return.
+    }
+
+    /// Purge up to `log_id`, inclusive; durable on return (blocking).
+    fn purge_now(&self, log_id: LogId) -> Result<(), StorageError> {
+        self.retried(super::disk_stall::StallSource::LogMeta, |s| {
+            // The purge point and the deletion commit together.
+            let bytes = serde_json::to_vec(&log_id).map_err(write_err)?;
+            let wt = s.write_txn().map_err(write_err)?;
+            {
+                let mut meta = wt.open_table(META).map_err(write_err)?;
+                meta.insert(K_PURGED, bytes.as_slice()).map_err(write_err)?;
+                let mut t = wt.open_table(LOG).map_err(write_err)?;
+                let keys: Vec<u64> = t
+                    .range::<u64>(..=log_id.index)
+                    .map_err(write_err)?
+                    .map(|r| r.map(|(k, _)| k.value()))
+                    .collect::<Result<_, _>>()
+                    .map_err(write_err)?;
+                for k in keys {
+                    t.remove(k).map_err(write_err)?;
+                }
+            }
+            wt.commit().map_err(write_err)
+        })
+    }
+
+    /// [`compact_if_sparse`](Self::compact_if_sparse) after a purge.
+    ///
+    /// In the background: the Raft core awaits `purge`, and a compaction
+    /// may take long enough to delay its heartbeats past an election
+    /// timeout. At most one runs at a time.
+    /// Its clone holds no `Owner`: dropping the caller's last handle waits
+    /// for it (see `Owner`), so the file is closed on return.
+    fn compact_in_background(&self) {
         if self.compacting.start() {
             let mut s = self.clone();
             s.owner = None;
@@ -1173,11 +1310,8 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
                 drop(done);
             });
         }
-        Ok(())
     }
-}
 
-impl RedbLogStore {
     /// Run a committing (fsyncing) body on the blocking pool.
     async fn blocking<T: Send + 'static>(
         &self,
@@ -1239,6 +1373,49 @@ mod tests {
             payload: EntryPayload::Membership(m),
         };
         assert_eq!(decode_entry(&encode_entry(&e)).unwrap(), e);
+    }
+
+    fn id(index: u64) -> LogId {
+        LogId::new(CommittedLeaderId::new(1, 1), index)
+    }
+
+    fn blank(index: u64) -> Entry {
+        Entry {
+            log_id: id(index),
+            payload: EntryPayload::Blank,
+        }
+    }
+
+    /// Issue #480: a purge above the store is held back, on disk too, until
+    /// the store is reported there; one the store covers runs at once.
+    #[tokio::test]
+    async fn a_purge_waits_for_the_store() {
+        let d = tempfile::tempdir().unwrap();
+        let mut log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+        for i in 1..=6 {
+            log.insert_for_test(&blank(i));
+        }
+        let progress = log.track_store(3).unwrap();
+        log.purge(id(2)).await.unwrap();
+        assert_eq!(log.last_purged_index().unwrap(), Some(2));
+        log.purge(id(9)).await.unwrap();
+        assert_eq!(log.last_purged_index().unwrap(), Some(2));
+        assert_eq!(log.len().unwrap(), 4, "every entry above 2 is still there");
+        progress.reached(8).unwrap();
+        assert_eq!(log.last_purged_index().unwrap(), Some(2));
+        progress.reached(9).unwrap();
+        assert_eq!(log.last_purged_index().unwrap(), Some(9));
+        assert!(log.is_empty().unwrap());
+        // Done once: a later report purges nothing more.
+        log.insert_for_test(&blank(10));
+        progress.reached(10).unwrap();
+        assert_eq!(log.last_purged_index().unwrap(), Some(9));
+        // A closed log is not kept open by the state machine's side.
+        log.purge(id(20)).await.unwrap();
+        drop(log);
+        progress.reached(20).unwrap();
+        let log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+        assert_eq!(log.last_purged_index().unwrap(), Some(9));
     }
 
     /// A purge that frees most of the file compacts it: `raft.redb` does

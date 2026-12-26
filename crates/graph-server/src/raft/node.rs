@@ -720,7 +720,15 @@ impl RaftNode {
             enable_elect: elect_at_start,
             ..config
         };
+        // Issue #480: no purge gets ahead of the store.
+        let marker = p.slot.with_store(|s| s.raft_marker())?;
+        let progress = log_store.track_store(marker.map_or(0, |m| m.index))?;
+        // A joining node that stopped before its first entries or snapshot
+        // landed: a leader reached it (so it has a vote, and openraft calls
+        // it initialized), but it has no membership to load (issue #480).
+        let nothing_yet = marker.is_none() && log_store.last_index()?.is_none();
         let sm = StoreStateMachine::new(Arc::clone(&p.slot), Arc::clone(&p.snapshots))
+            .with_progress(progress)
             .with_failpoints(p.failpoints)
             .with_disk_stall(disk_stall.clone())
             .with_obs(Arc::clone(&p.obs))
@@ -779,8 +787,10 @@ impl RaftNode {
         // The metrics are published by the Raft task, so right after
         // `Raft::new`/`initialize` they may not show the membership yet:
         // wait for it on an initialized node before asking `sole_voter`,
-        // or a single node could serve before it knows it leads.
-        if node.raft.is_initialized().await.map_err(fatal)? {
+        // or a single node could serve before it knows it leads. A joining
+        // node with nothing yet has none to wait for: the leader brings it,
+        // which it can only once this node serves.
+        if (p.initialize || !nothing_yet) && node.raft.is_initialized().await.map_err(fatal)? {
             node.raft
                 .wait(Some(Duration::from_secs(30)))
                 .metrics(
@@ -2161,8 +2171,9 @@ pub fn set_aside_snapshots_below_purge(
 /// The advice depends on the mode: a `--db` server (`single_node`) may drop
 /// its log and snapshots and start a new log from the store; a `--data-dir`
 /// member must not (its log holds its vote and membership), so it is told
-/// to restore the node or remove it and join again. (Under `--data-dir`
-/// the purge-point case can follow a crash inside a snapshot install.)
+/// to restore the node or remove it and join again. (A crash inside a
+/// snapshot install does not lead here: the log is purged only once the
+/// store holds the snapshot, issue #480. It did in versions before that.)
 pub fn check_reference_behind_store(
     slot: &StoreSlot,
     snaps: &SnapshotDir,
@@ -2219,7 +2230,8 @@ pub fn behind_store_message(
     format!(
         "the store `{}` has applied the Raft log up to index {marker}, but {why}, and the log \
          entries below that may be gone: the store file is older than its Raft log (was it \
-         restored or copied back, or did a snapshot install crash?). {advice}",
+         restored or copied back, or did an older version crash in a snapshot install?). \
+         {advice}",
         store.display()
     )
 }

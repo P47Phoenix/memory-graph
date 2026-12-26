@@ -194,8 +194,8 @@ send, kept across `heal`), a fake free-space probe, the apply gate
 `testing_*` hooks are for tests only: `#[doc(hidden)]`, not a supported API,
 and they may change without notice.
 
-**Test-only environment variables.** `memory-graph serve` reads two
-variables that exist only for `serve_e2e` and are not features; a server
+**Test-only environment variables.** `memory-graph serve` reads a few
+variables that exist only for `serve_e2e` and `cluster_e2e` and are not features; a server
 started with any `TestingHooks` set logs a warning at start:
 
 - `MEMORY_GRAPH_TESTING_STALL_WRITES_AFTER=<n>`: let n write proposals
@@ -203,6 +203,10 @@ started with any `TestingHooks` set logs a warning at start:
   mid-write.
 - `MEMORY_GRAPH_TESTING_WITHHOLD_LEADER` (any value): act as if no leader
   were known (writes and linearizable reads answer `NoLeader`).
+- `MEMORY_GRAPH_TESTING_PAUSE_INSTALL_AT=<step>`: stop a snapshot install
+  for good at this step (`receiving`, `received`, `handed-over`, `staged`,
+  `swapped`, `renamed`, `promoted` or `purged`) and print a line, so a test
+  can kill the server there (issue #480).
 
 5. **Cluster testbed** (`cargo test -p graph-server --test cluster`):
    `graph_server::testing::ClusterTestbed` runs n in-process nodes on

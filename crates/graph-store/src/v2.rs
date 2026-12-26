@@ -4689,10 +4689,9 @@ impl V2Store {
     /// store in the current format ([`detect_format`](crate::detect_format);
     /// a file with no schema is `Rejected`). The caller guarantees no store
     /// is open on `path` (Windows refuses to rename over an open file). The
-    /// swap is rename-based: an existing `path` is first moved aside to
-    /// `<path>.old`, `src` is renamed into place, and the old copy is
-    /// removed; if the second rename fails the old copy is moved back, so
-    /// `path` is never left missing. `src` is consumed on success.
+    /// swap is one rename over `path`, as in `compact`, so whenever a crash
+    /// comes, `path` is the old store or the new one, never missing (issue
+    /// #480). `src` is consumed on success.
     pub fn install_snapshot(path: &Path, src: &Path) -> Result<()> {
         let io = |e: std::io::Error| StoreError::Storage(e.to_string());
         if crate::detect_format(src)?.is_none() {
@@ -4701,24 +4700,7 @@ impl V2Store {
                 src.display()
             )));
         }
-        let mut old = path.as_os_str().to_owned();
-        old.push(".old");
-        let old = PathBuf::from(old);
-        let _ = std::fs::remove_file(&old);
-        let had_old = path.exists();
-        if had_old {
-            std::fs::rename(path, &old).map_err(io)?;
-        }
-        if let Err(e) = std::fs::rename(src, path) {
-            if had_old {
-                let _ = std::fs::rename(&old, path);
-            }
-            return Err(io(e));
-        }
-        if had_old {
-            let _ = std::fs::remove_file(&old);
-        }
-        Ok(())
+        std::fs::rename(src, path).map_err(io)
     }
 
     pub fn register(&mut self, e: Box<dyn Extractor>) {

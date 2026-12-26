@@ -59,6 +59,7 @@
 //! `Delete` by construction (a second delete finds nothing and is a no-op), and `IngestExtraction` when the extraction is identical,
 //! which a retry of the same request is (ADR 0004 D2/D7).
 use super::disk_stall::{DiskStall, StallSource};
+use super::log_store::StoreProgress;
 use super::snapshot_dir::{InstallStep, SnapshotDir};
 use super::types::{
     log_id_of, marker_of, Entry, ErrDetail, LogId, LogResponse, SnapshotFile, SnapshotMeta,
@@ -88,6 +89,9 @@ pub struct StoreStateMachine {
     obs: Arc<crate::observe::Observability>,
     testing_apply_gate: Option<TestingApplyGate>,
     stall: DiskStall,
+    /// Told how far the store is, so the log never purges past it (issue
+    /// #480); `None` for a state machine on its own (unit tests).
+    progress: Option<Arc<StoreProgress>>,
 }
 
 /// Testing only, not a supported API (#[doc(hidden)]): called (on the
@@ -132,7 +136,15 @@ impl StoreStateMachine {
             obs: Arc::default(),
             testing_apply_gate: None,
             stall: DiskStall::new(),
+            progress: None,
         }
+    }
+
+    /// Report every durable change of the store to the log
+    /// ([`RedbLogStore::track_store`](super::log_store::RedbLogStore::track_store)).
+    pub fn with_progress(mut self, progress: StoreProgress) -> Self {
+        self.progress = Some(Arc::new(progress));
+        self
     }
 
     /// Testing only: see [`TestingApplyGate`].
@@ -469,6 +481,7 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         let obs = Arc::clone(&self.obs);
         let gate = self.testing_apply_gate.clone();
         let stall = self.stall.clone();
+        let progress = self.progress.clone();
         // Parsing and committing block; keep them off the runtime workers.
         // On a thread with the extractor stack (issue #443): a chunk of one
         // file, a one-CPU node and a commit-time re-extraction all parse on
@@ -476,7 +489,12 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         // have (`EXTRACT_STACK_BYTES`), or a deep file would abort one node
         // and not another.
         on_extract_stack(move || {
-            Self::apply_all_with(&slot, entries, fp, &obs, gate.as_ref(), &stall)
+            let last = entries.last().map(|e| e.log_id.index);
+            let out = Self::apply_all_with(&slot, entries, fp, &obs, gate.as_ref(), &stall)?;
+            if let (Some(p), Some(last)) = (&progress, last) {
+                p.reached(last)?;
+            }
+            Ok(out)
         })
         .await
     }
@@ -502,6 +520,7 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         let slot = Arc::clone(&self.slot);
         let snaps = Arc::clone(&self.snapshots);
         let meta = meta.clone();
+        let progress = self.progress.clone();
         tokio::task::spawn_blocking(move || {
             // Cancels running builds and compacts once the snapshot passed
             // validation (issues #336, #337, #366).
@@ -511,6 +530,11 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
                 })
                 .map_err(sm_err)?;
             snaps.at_install_step(InstallStep::Promoted);
+            // The purge openraft asked for when it queued this install:
+            // only now is there nothing left that needs those entries.
+            if let (Some(p), Some(last)) = (&progress, &meta.last_log_id) {
+                p.reached(last.index)?;
+            }
             snaps.at_install_step(InstallStep::Purged);
             Ok(())
         })
