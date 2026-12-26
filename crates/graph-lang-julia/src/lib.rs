@@ -36,6 +36,8 @@
 //! token of its expression, which goes on after a line that ends with an
 //! operator or a `,`. A short-form function needs its `(` right after the
 //! name, and an `=`; in `a, b = 1, 2` each name of a `const` is a symbol.
+//! A declaration nested in [`MAX_DEPTH`] (64) or more others is not a
+//! symbol; what follows the nest is found as usual.
 //!
 //! Unbalanced brackets and blocks do not set `has_errors`: an unmatched
 //! opener is ignored, and a function without its `end` spans its header. An
@@ -153,7 +155,8 @@ impl Extractor for JuliaExtractor {
     }
 
     fn version(&self) -> String {
-        format!("julia-scan-1+tok{TOKENIZER_VERSION}")
+        // `deep1`: symbols nest to `MAX_DEPTH` at most (#463).
+        format!("julia-scan-1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -274,7 +277,32 @@ pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
     };
     s.blocks();
     s.scan();
-    s.out
+    let mut out = s.out;
+    cap_nesting(&mut out);
+    out
+}
+
+/// Declarations nested in this many others or more are not reported (#463):
+/// the store's work for a symbol grows with its depth. What follows the nest
+/// is.
+pub const MAX_DEPTH: usize = 64;
+
+/// Drops the symbols nested in [`MAX_DEPTH`] others, and keeps the order.
+/// `syms` must be in source order, an enclosing symbol before what it
+/// contains.
+fn cap_nesting(syms: &mut Vec<SymbolDecl>) {
+    // Ends of the symbols around the current one.
+    let mut open: Vec<u32> = Vec::new();
+    syms.retain(|s| {
+        while open.last().is_some_and(|&end| end <= s.span.start) {
+            open.pop();
+        }
+        let keep = open.len() < MAX_DEPTH;
+        if keep {
+            open.push(s.span.end);
+        }
+        keep
+    });
 }
 
 /// An open bracket or block, for [`Scanner::blocks`].

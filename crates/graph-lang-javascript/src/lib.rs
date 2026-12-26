@@ -13,6 +13,9 @@
 //! Private members keep their `#` (`#p`). Declarations found inside an arrow
 //! body always lie within the arrow's span.
 //!
+//! A declaration nested in [`MAX_SYMBOL_DEPTH`] (64) or more others is not a
+//! symbol; what follows the nest is found as usual.
+//!
 //! Regex literals are lexed by the tokenizer's `regex_literals` heuristic (a
 //! `/` where an operand is expected); a regex it misjudges, or a template
 //! literal nesting backticks, can still cut a scan short: the extractor then
@@ -253,7 +256,8 @@ impl Extractor for JavaScriptExtractor {
 
     fn version(&self) -> String {
         // `kw1`: reserved words are classed `keyword` (#143).
-        format!("javascript-scan-1+kw1+tok{TOKENIZER_VERSION}")
+        // `deep1`: symbols nest to `MAX_SYMBOL_DEPTH` at most (#463).
+        format!("javascript-scan-1+kw1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -269,10 +273,36 @@ impl Extractor for JavaScriptExtractor {
     }
 }
 
+/// Symbols nested in this many others or more are not reported (#463): the
+/// store's work for a symbol grows with its depth. What follows the nest is.
+/// (Unlike [`MAX_DEPTH`], this counts functions in functions, which the scan
+/// finds without recursing.)
+pub const MAX_SYMBOL_DEPTH: usize = 64;
+
 /// Symbols in JavaScript tokens (as produced with [`JS_TOKENIZER`]); reusable
 /// for script embedded in other files.
 pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
-    scan_tokens(tokens, false)
+    let mut out = scan_tokens(tokens, false);
+    cap_nesting(&mut out);
+    out
+}
+
+/// Drops the symbols nested in [`MAX_SYMBOL_DEPTH`] others, and keeps the order.
+/// `syms` must be in source order, an enclosing symbol before what it
+/// contains.
+fn cap_nesting(syms: &mut Vec<SymbolDecl>) {
+    // Ends of the symbols around the current one.
+    let mut open: Vec<u32> = Vec::new();
+    syms.retain(|s| {
+        while open.last().is_some_and(|&end| end <= s.span.start) {
+            open.pop();
+        }
+        let keep = open.len() < MAX_SYMBOL_DEPTH;
+        if keep {
+            open.push(s.span.end);
+        }
+        keep
+    });
 }
 
 /// The same scan, tolerant of TypeScript syntax: type annotations, generic

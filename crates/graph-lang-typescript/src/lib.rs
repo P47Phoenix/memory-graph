@@ -21,6 +21,9 @@
 //! symbols: interface members, `declare global`, overloads of arrow-typed
 //! variables.
 //!
+//! A declaration nested in [`MAX_DEPTH`] (64) or more others is not a
+//! symbol; what follows the nest is found as usual.
+//!
 //! Enum members are separated by `,` or `;`. A member's span runs from its
 //! name through its initializer; a quoted name is stored without its quotes,
 //! and a quoted or computed member's declaration position falls back to its
@@ -62,7 +65,8 @@ impl Extractor for TypeScriptExtractor {
         // `em1`: enum members are symbols (#269).
         // `scan-5`: a decorator before a class member no longer eats the
         // member's name, so `@dec m() {}` is a method (#266).
-        format!("typescript-scan-5+kw1+em1+tok{TOKENIZER_VERSION}")
+        // `deep1`: symbols nest to `MAX_DEPTH` at most (#463).
+        format!("typescript-scan-5+kw1+em1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -110,23 +114,31 @@ fn symbols_and_drops(tokens: &[TokenDecl]) -> (Vec<SymbolDecl>, usize) {
     (out, dropped)
 }
 
+/// Declarations nested in this many others or more are not reported (#463):
+/// the store's work for a symbol grows with its depth. What follows the nest
+/// is.
+pub const MAX_DEPTH: usize = 64;
+
 /// Drops every symbol that partially overlaps one kept before it, so the
 /// merged output of two independent scans always nests (#203). `syms` must
-/// be sorted by start, then by end descending. Returns how many it dropped.
+/// be sorted by start, then by end descending. Returns how many it dropped;
+/// symbols nested in [`MAX_DEPTH`] others go too, uncounted.
 fn drop_partial_overlaps(syms: &mut Vec<SymbolDecl>) -> usize {
-    let before = syms.len();
+    let mut dropped = 0;
     let mut open: Vec<u32> = Vec::new();
     syms.retain(|s| {
         while open.last().is_some_and(|&end| end <= s.span.start) {
             open.pop();
         }
         let nests = open.last().is_none_or(|&end| s.span.end <= end);
-        if nests {
+        dropped += usize::from(!nests);
+        let keep = nests && open.len() < MAX_DEPTH;
+        if keep {
             open.push(s.span.end);
         }
-        nests
+        keep
     });
-    before - syms.len()
+    dropped
 }
 
 /// Words that may precede a declaration and belong to its span.

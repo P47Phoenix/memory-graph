@@ -824,40 +824,329 @@ fn index_generated(files: &[String], ext: &str, lang: &str) -> usize {
     symbols
 }
 
-/// The deepest nests the Erlang, Clojure, EDN and OCaml extractors can emit,
-/// through the real store (#461): its work for a symbol grows with the depth
-/// of the symbol, so without a cap on the depth 40k nested OCaml modules took
-/// 10 s in release (and blocked the other writers of a server), minutes in
-/// debug. What follows a nest is still found.
+/// A way to nest declarations: the opener, and the closer.
+type Nest = (&'static str, &'static str);
+
+/// What nests, or might, in each language.
+struct Nests {
+    language: &'static str,
+    ext: &'static str,
+    /// Nesting is by indentation: a newline of an opener is followed by the
+    /// level's number of spaces.
+    layout: bool,
+    /// Goes before the nest.
+    before: &'static str,
+    nests: &'static [Nest],
+    /// Openers of `nests` whose extraction is quadratic itself (#469): the
+    /// store test nests them less deep.
+    slow: &'static [&'static str],
+    /// Follows the closed nest, and declares `z` (if anything).
+    after: &'static str,
+}
+
+const fn nests(
+    language: &'static str,
+    ext: &'static str,
+    nests: &'static [Nest],
+    after: &'static str,
+) -> Nests {
+    Nests {
+        language,
+        ext,
+        layout: false,
+        before: "",
+        nests,
+        slow: &[],
+        after,
+    }
+}
+
+const fn layout(
+    language: &'static str,
+    ext: &'static str,
+    nests: &'static [Nest],
+    after: &'static str,
+) -> Nests {
+    Nests {
+        layout: true,
+        ..self::nests(language, ext, nests, after)
+    }
+}
+
+/// Every shipped extractor has an entry here ([`nests_of`] checks it). A new
+/// one lists all it can find in another declaration.
+#[rustfmt::skip]
+const NESTS: &[Nests] = &[
+    // Nested deeper than `syn` is let: tokens only (see the test below).
+    nests("rust", "rs", &[("mod a { ", "} "), ("fn f() { ", "} ")], ""),
+    nests("csharp", "cs", &[("namespace A { ", "} "), ("class A { ", "} "), ("class A { void M() { ", "} } "), ("enum E { A = ", "} ")], "class z {}"),
+    nests("javascript", "js", &[("function a() { ", "} "), ("const f = function g() { ", "}; "), ("const f = () => { ", "}; "), ("class A { m() { ", "} } ")], "function z() {}"),
+    nests("typescript", "ts", &[("namespace A { ", "} "), ("declare module \"m\" { ", "} "), ("function a() { ", "} "), ("class A { m() { ", "} } "), ("interface A { a: { ", "} } "), ("type A = { a: ", "}; "), ("enum A { B = ", "} "), ("const f = () => { ", "}; ")], "\nfunction z() {}"),
+    nests("aspx", "aspx", &[("<div id=\"a\">", "</div>"), ("<asp:Panel runat=\"server\" id=\"a\">", "</asp:Panel>"), ("<form>", "</form>")], "<p id=\"z\"></p>"),
+    Nests { before: "<script language=\"C#\" runat=\"server\">", ..nests("aspx", "aspx", &[("class A { ", "} "), ("namespace A { ", "} ")], "</script><p id=\"z\"></p>") },
+    nests("html", "html", &[("<div id=\"a\">", "</div>"), ("<form>", "</form>"), ("<template>", "</template>")], "<p id=\"z\"></p>"),
+    nests("razor", "razor", &[("<div id=\"a\">", "</div>"), ("<form>", "</form>"), ("@section S { ", "} "), ("@if (x) { ", "} "), ("@functions { class A { ", "} } ")], "<p id=\"z\"></p>"),
+    Nests { before: "@code { ", ..nests("razor", "razor", &[("class A { ", "} "), ("void F() { <div id=\"a\">", "</div> } "), ("RenderFragment F() { return @<p id=\"a\">", "</p>; } ")], "} <p id=\"z\"></p>") },
+    layout("python", "py", &[("\nclass A:", ""), ("\ndef f():", ""), ("\n@d\nclass A:", "")], "\nz = lambda: 1\n"),
+    nests("java", "java", &[("class A { ", "} "), ("interface A { ", "} "), ("enum A { B; ", "} "), ("class A { void m() { ", "} } ")], "class z {}"),
+    // `slow`: quadratic in the extractor (#469).
+    Nests { slow: &["CREATE FUNCTION f() AS $$ "], ..nests("sql", "sql", &[("CREATE PACKAGE p AS ", "END p; "), ("CREATE PACKAGE BODY p AS PROCEDURE q IS BEGIN ", "END; END p; "), ("CREATE PROCEDURE p AS BEGIN ", "END; "), ("CREATE FUNCTION f() AS $$ ", "$$; ")], "\nGO\nCREATE TABLE z (a int);") },
+    // `slow`: quadratic in the extractor (#469).
+    Nests { slow: &["export A=$("], ..nests("shell", "sh", &[("f() { ", "; }; "), ("function f { ", "; }; "), ("export A=$(", ") "), ("if x; then f() { ", "; }; fi; ")], "\nz() { :; }\n") },
+    nests("r", "R", &[("f <- function(x) { ", "}; "), ("A <- setRefClass(\"A\", methods = list(f = function() { ", "})); "), ("setMethod(\"a\", \"b\", function(x) { ", "}); ")], "\nz <- function() 1\n"),
+    layout("fsharp", "fs", &[("\nmodule A =", ""), ("\ntype A() =\n member x.M() =", ""), ("\nlet f x =", "")], "\nlet z = 1\n"),
+    layout("haskell", "hs", &[("\nclass A a where", ""), ("\ninstance A a where", ""), ("\nf x = y where", "")], "\nz = 1\n"),
+    nests("elixir", "ex", &[("defmodule A do\n", "\nend\n"), ("defimpl A, for: B do\n", "\nend\n"), ("def f do\n", "\nend\n")], "\ndefmodule z do\nend\n"),
+    layout("gdscript", "gd", &[("\nclass A:", ""), ("\nfunc f():", "")], "\nvar z = 1\n"),
+    nests("tf", "tf", &[("resource \"a\" \"b\" {\n", "\n}\n"), ("dynamic \"a\" {\n", "\n}\n"), ("a = {\n", "\n}\n")], "\nvariable \"z\" {}\n"),
+    nests("hcl", "hcl", &[("resource \"a\" \"b\" {\n", "\n}\n"), ("dynamic \"a\" {\n", "\n}\n"), ("a = {\n", "\n}\n")], "\nvariable \"z\" {}\n"),
+    nests("md", "md", &[("# a\n\n", ""), ("###### a\n\n", ""), ("a\n---\n\n", "")], "# z\n"),
+    nests("rst", "rst", &[("a\n=\n\n", ""), ("a\n-\n\n", ""), ("=\na\n=\n\n", "")], "z\n=\n"),
+    nests("adoc", "adoc", &[("= a\n\n", ""), ("====== a\n\n", "")], "== z\n"),
+    nests("css", "css", &[("a { ", "} "), ("@media x { ", "} "), ("@layer a { ", "} ")], "z { --a: 1 }"),
+    nests("scss", "scss", &[("a { ", "} "), ("@mixin a { ", "} "), ("@media x { ", "} "), ("&:b { ", "} ")], "z { --a: 1 }"),
+    layout("yaml", "yaml", &[("\na:", ""), ("\n- a:", "")], "\nz: 1\n"),
+    nests("json", "json", &[("{\"a\": ", "}"), ("[{\"a\": ", "}]")], ""),
+    nests("json5", "json5", &[("{a: ", "}"), ("[{a: ", "}]")], ""),
+    // A file keeps 5,000 symbols of the languages below, so no `z` after them.
+    nests("toml", "toml", &[("[a]\n", ""), ("[[a]]\n", ""), ("a = {b = ", "}\n")], ""),
+    nests("ini", "ini", &[("[a]\n", ""), ("a = 1\n", "")], ""),
+    nests("xml", "xml", &[("<a id=\"x\">", "</a>"), ("<Target Name=\"x\">", "</Target>")], ""),
+    nests("dockerfile", "dockerfile", &[("FROM a AS b\n", ""), ("ARG A=1\n", "")], ""),
+    nests("make", "mk", &[("define A\n", "\nendef\n"), ("a: b\n\tc\n", ""), ("ifdef A\n", "\nendif\n")], ""),
+    nests("proto", "proto", &[("message A { ", "} "), ("message A { oneof b { ", "} } "), ("message A { optional group B = 1 { ", "} } ")], "message z {}"),
+    nests("graphql", "graphql", &[("query A { ", "} "), ("type A { a(b: C = { ", "}): D } ")], ""),
+    nests("kotlin", "kt", &[("class A { ", "} "), ("class A { fun f() { ", "} } "), ("companion object { ", "} ")], "\nclass z {}"),
+    nests("swift", "swift", &[("class A { ", "} "), ("struct A { func f() { ", "} } "), ("extension A { ", "} ")], "\nclass z {}"),
+    nests("dart", "dart", &[("class A { ", "} "), ("enum A { b; ", "} "), ("class A { void f() { ", "} } ")], "\nclass z {}"),
+    nests("ruby", "rb", &[("module A\n", "\nend\n"), ("class << self; ", "end; "), ("A = Class.new do\n", "\nend\n"), ("def f\n", "\nend\n")], "\nmodule z; end\ndef z; end\n"),
+    nests("lua", "lua", &[("function f() ", " end "), ("local f = function() ", " end "), ("a = { ", "} "), ("local a = { f = function() ", " end } ")], "\nfunction z() end\n"),
+    nests("perl", "pl", &[("package A { ", "} "), ("sub f { ", "} "), ("package A { sub f { ", "} } ")], "\nsub z { }\n"),
+    Nests { before: "<?php\n", ..nests("php", "php", &[("class A { ", "} "), ("function f() { ", "} "), ("class A { function f() { ", "} } "), ("$a = new class { function f() { ", "} }; ")], "\nclass z { }\n") },
+    nests("groovy", "groovy", &[("class A { ", "} "), ("enum A { B; ", "} "), ("class A { def f() { ", "} } ")], "\nclass z { }\n"),
+    nests("gradle", "gradle", &[("class A { ", "} "), ("task a { ", "} "), ("tasks.register('a') { ", "} ")], "\nclass z { }\n"),
+    nests("powershell", "ps1", &[("function f { ", "} "), ("class A { m() { ", "} } "), ("configuration A { ", "} ")], "\nfunction z { }\n"),
+    nests("vb", "vb", &[("Class A\n", "\nEnd Class\n"), ("Namespace A\n", "\nEnd Namespace\n"), ("Class A\nSub F()\n", "\nEnd Sub\nEnd Class\n")], "\nClass z\nEnd Class\n"),
+    nests("objc", "m", &[("struct A { ", "}; "), ("typedef struct A { ", "} B; "), ("@interface A\n", "\n@end\n"), ("@implementation A\n- (void)m { ", "}\n@end\n")], "\nvoid z(void) { }\n"),
+    nests("zig", "zig", &[("const A = struct { ", "}; "), ("fn G(comptime T: type) type { return struct { ", "}; } "), ("a: struct { ", "}, "), ("const A = struct { fn f() void { ", "} }; ")], "\nconst z = 1;\n"),
+    nests("zon", "zon", &[(".{ .a = ", "}"), (".{ .{ .a = ", "} }")], ""),
+    layout("nim", "nim", &[("\ntype A = object", ""), ("\nproc f() =", ""), ("\nwhen x:", ""), ("\ntype\n A = object\n  a:", "")], "\nproc z() = discard\n"),
+    nests("julia", "jl", &[("module A\n", "\nend\n"), ("struct A\n", "\nend\n"), ("@m baremodule A\n", "\nend\n"), ("function f()\n", "\nend\n")], "\nz(x) = 1\n"),
+    nests("erlang", "erl", &[("-record(r, {a = fun() -> begin ", " end end}).\n"), ("-record(r, {a, b}).\n", ""), ("-ifdef(A).\n", "-endif.\n")], "z() -> ok.\n"),
+    nests("clojure", "clj", &[("(do (defrecord R [a] P (m [x] 1)) ", ")"), ("(deftype T [a] P (m [x] ", "))"), ("(ns a ", ")")], "\n(def z 1)\n"),
+    nests("edn", "edn", &[("{:a ", "}"), ("[{:a ", "}]")], ""),
+    nests("ocaml", "ml", &[("module M = struct ", "end "), ("module F (X : S) = struct ", "end "), ("module M = struct include struct ", "end end "), ("module M = G(struct ", "end) "), ("class c = object method m = object ", "end end ")], "\nlet z = 1\n"),
+    nests("ocaml", "mli", &[("module type M = sig ", "end ")], "\nval z : t\n"),
+    nests("c", "c", &[("struct A { ", "}; "), ("typedef struct A { ", "} B; "), ("union A { ", "}; ")], "\nvoid z(void) { }\n"),
+    nests("cpp", "cpp", &[("namespace a { ", "} "), ("class A { ", "}; "), ("class A { void f() { ", "} }; ")], "\nvoid z() { }\n"),
+    Nests { before: "package a\n", ..nests("go", "go", &[("func f() { ", "}\n"), ("type A struct { a struct { ", "} }\n"), ("type (", ")\n")], "\nfunc z() {}\n") },
+    nests("scala", "scala", &[("object A { ", "} "), ("package a { ", "} "), ("class A { def f = { ", "} } ")], "\nobject z { }\n"),
+    layout("scala", "scala", &[("\nobject A:", ""), ("\nclass A:", "")], "\nobject z:\n"),
+    nests("cobol", "cob", &[("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. A.\n", "       END PROGRAM A.\n"), ("       PROGRAM-ID. A.\n", "       END PROGRAM A.\n"), ("       A SECTION.\n", "")], "       PROGRAM-ID. z.\n"),
+    Nests { before: "**FREE\n", ..nests("rpg", "rpgle", &[("dcl-proc a;\n", "end-proc;\n"), ("dcl-ds a;\n", "end-ds;\n"), ("begsr a;\n", "endsr;\n")], "dcl-s z int(10);\n") },
+    nests("asm", "asm", &[("a PROC\n", "a ENDP\n"), ("a MACRO\n", "ENDM\n"), ("a SEGMENT\n", "a ENDS\n"), ("a STRUCT\n", "a ENDS\n"), (".macro a\n", ".endm\n"), ("struc a\n", "endstruc\n")], "z:\n nop\n"),
+];
+
+/// How deep the symbols of a language nest at most, in [`NESTS`].
+fn deepest(language: &str) -> usize {
+    match language {
+        // Tokens only past its limit, which has a test of its own.
+        "rust" => 0,
+        "make" => 1,
+        "adoc" | "clojure" | "dockerfile" | "erlang" | "go" | "graphql" | "haskell" | "ini"
+        | "md" | "nim" | "rpg" | "sql" | "toml" => 2,
+        "edn" | "json" | "json5" | "rst" | "yaml" | "zon" => 3,
+        "xml" => 10,
+        "proto" => 32,
+        "asm" | "aspx" | "cobol" | "cpp" | "fsharp" | "gradle" | "groovy" | "html"
+        | "javascript" | "julia" | "kotlin" | "lua" | "ocaml" | "perl" | "php" | "python" | "r"
+        | "razor" | "ruby" | "scala" | "shell" | "swift" | "typescript" => 64,
+        "css" | "dart" | "elixir" | "gdscript" | "hcl" | "scss" | "tf" | "vb" => 65,
+        "c" | "objc" | "powershell" | "zig" => 128,
+        "csharp" => 256,
+        "java" => 257,
+        other => panic!("how deep do the symbols of {other} nest at most?"),
+    }
+}
+
+impl Nests {
+    /// `n` nests, each of `pattern` in turn, and what follows them.
+    fn source(&self, pattern: &[Nest], n: usize) -> String {
+        let mut src = self.before.to_string();
+        let mut level = 0;
+        let nest: Vec<Nest> = pattern.iter().copied().cycle().take(n).collect();
+        for (open, _) in &nest {
+            if self.layout {
+                src.push_str(&open.replace('\n', &format!("\n{}", " ".repeat(level))));
+                level += 1 + open.matches("\n ").count();
+            } else {
+                src.push_str(open);
+            }
+        }
+        if self.layout {
+            src.push_str(&format!("\n{}pass", " ".repeat(level)));
+        }
+        for (_, close) in nest.iter().rev() {
+            src.push_str(close);
+        }
+        src + self.after
+    }
+}
+
+/// Every shipped extractor with an entry of [`NESTS`].
+fn nests_of(
+    extractors: &[Box<dyn graph_core::Extractor>],
+) -> Vec<(&dyn graph_core::Extractor, &'static Nests)> {
+    let mut out = Vec::new();
+    for ex in extractors {
+        let before = out.len();
+        let entries = NESTS.iter().filter(|n| n.language == ex.language());
+        out.extend(entries.map(|n| (&**ex, n)));
+        assert!(
+            out.len() > before,
+            "no entry of NESTS for {}",
+            ex.language()
+        );
+    }
+    out
+}
+
+/// How deep `symbols` nest.
+fn depth(symbols: &[graph_core::SymbolDecl]) -> usize {
+    let mut spans: Vec<_> = symbols
+        .iter()
+        .map(|s| (s.span.start, std::cmp::Reverse(s.span.end)))
+        .collect();
+    spans.sort_unstable();
+    let mut open: Vec<u32> = Vec::new();
+    let mut deepest = 0;
+    for (start, std::cmp::Reverse(end)) in spans {
+        while open.last().is_some_and(|&e| e <= start) {
+            open.pop();
+        }
+        open.push(end);
+        deepest = deepest.max(open.len());
+    }
+    deepest
+}
+
+/// No extractor nests symbols without a limit (#463), whatever is nested in
+/// what: each construct alone, and every two in turn. The limit is exact, so
+/// that a change of it is a decision (and a new extractor version).
+#[test]
+fn symbols_nest_to_a_limit_in_every_extractor() {
+    let extractors = graph_cli::shipped_extractors();
+    let mut found = std::collections::BTreeMap::new();
+    for (ex, nests) in nests_of(&extractors) {
+        for a in nests.nests {
+            for b in nests.nests {
+                // Twice as deep as the highest limit.
+                let src = nests.source(&[*a, *b], 520);
+                let d = depth(&ex.extract(&src).symbols);
+                let most = found.entry(ex.language()).or_insert((d, a, b));
+                if d > most.0 {
+                    *most = (d, a, b);
+                }
+            }
+        }
+    }
+    for (language, (d, a, b)) in found {
+        assert_eq!(d, deepest(language), "{language}: {a:?} and {b:?}");
+    }
+}
+
+/// Deep nests through the real store (#461, #463): its work for a token
+/// grows with the depth of the token, so with no limit on the depth 40,000
+/// nested TypeScript namespaces took 6 s in release (and blocked the other
+/// writers of a server). What follows a nest is still found, and not in it.
 #[test]
 fn deep_nests_are_linear_through_the_store() {
-    let n = 40_000;
-    let nest = |open: &str, middle: &str, close: &str, after: &str| {
-        format!("{}{middle}{}{after}", open.repeat(n), close.repeat(n))
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let extractors = graph_cli::shipped_extractors();
+        let all = nests_of(&extractors);
+        while let Some((ex, nests)) =
+            all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        {
+            index_deep_nests(*ex, nests);
+        }
     };
-    let z = "\nlet z = 1\n";
-    #[rustfmt::skip]
-    let files = [
-        ("ocaml", "ml", nest("module M = struct ", "let a = 1 ", "end ", z)),
-        ("ocaml", "ml", nest("module F (X : S) = struct ", "type t = A ", "end ", z)),
-        ("ocaml", "ml", nest("module M = struct include struct ", "", "end end ", z)),
-        ("ocaml", "ml", nest("module M = G(struct ", "", "end) ", z)),
-        ("ocaml", "mli", nest("module type M = sig ", "val a : t ", "end ", "\nval z : t\n")),
-        ("ocaml", "ml", nest("class c = object method m = object ", "", "end end ", z)),
-        ("clojure", "clj", nest("(do (defrecord R [a] P (m [x] 1)) ", "", ")", "\n(def z 1)\n")),
-        ("clojure", "clj", nest("(deftype T [a] P (m [x] ", "1", "))", "\n(def z 1)\n")),
-        ("edn", "edn", nest("{:a ", "1", "}", "")),
-        ("erlang", "erl", nest("-record(r, {a = fun() -> begin ", "a", " end end}).\n", "z() -> ok.\n")),
-        ("erlang", "erl", format!("-module(m).\n{}", nest("-record(r, {a, b}).\n", "", "", "z() -> ok.\n"))),
-    ];
-    for (lang, ext, src) in files {
-        let shape = src[..src.len().min(40)].to_string();
+    // 201 nests.
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(work);
+        }
+    });
+}
+
+/// Indexes a file of each of `nests` alone, and finds what follows it.
+fn index_deep_nests(ex: &dyn graph_core::Extractor, nests: &Nests) {
+    let language = ex.language();
+    // Indentation makes the source grow with the square of the depth.
+    let n = if nests.layout { 1_000 } else { 10_000 };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store =
+        graph_store::open_store(&dir.path().join("g.redb"), graph_cli::shipped_extractors())
+            .expect("open store");
+    for (i, nest) in nests.nests.iter().enumerate() {
+        let n = if nests.slow.contains(&nest.0) {
+            2_000
+        } else {
+            n
+        };
+        let src = nests.source(&[*nest], n);
+        // What makes it linear; the time below is too coarse to tell each
+        // extractor without a limit.
+        let found = depth(&ex.extract(&src).symbols);
+        assert!(
+            found <= deepest(language),
+            "{language} {nest:?}: {found} deep"
+        );
         let start = std::time::Instant::now();
-        let symbols = index_generated(&[src], ext, lang);
+        let (repo, path) = (format!("r{i}"), format!("a.{}", nests.ext));
+        let stats = store
+            .index_bytes("o", &repo, &path, src.as_bytes(), Some(language))
+            .expect("index");
         let took = start.elapsed();
-        assert!(symbols > 0, "{lang} {shape:?}");
-        assert!(took < Duration::from_secs(20), "{lang} {shape:?}: {took:?}");
+        if language != "rust" {
+            assert_eq!(stats.span_warning, None, "{language} {nest:?}");
+        }
+        assert!(
+            took < Duration::from_secs(20),
+            "{language} {nest:?}: {took:?}"
+        );
+        if nests.after.is_empty() {
+            continue;
+        }
+        let hits = store
+            .search_symbols(&graph_store::SymbolQuery {
+                repo: Some(repo),
+                ..graph_store::SymbolQuery::new("z")
+            })
+            .expect("search");
+        let z = hits.iter().rfind(|h| h.name == "z");
+        let z = z.unwrap_or_else(|| panic!("{language} {nest:?}: no z"));
+        // In nothing, or in the one module of the file.
+        let within = z.qualified.matches("::").count();
+        assert!(within <= 1, "{language} {nest:?}: {}", z.qualified);
     }
+}
+
+/// Rust is parsed by `syn`, which recurses: nested deeper than its limit a
+/// file is tokens only (#245), so that limit is also the one of its symbols.
+#[cfg(feature = "lang-rust")]
+#[test]
+fn rust_symbols_nest_as_deep_as_syn_is_let() {
+    use graph_core::Extractor;
+    let nest = |n: usize| {
+        let src = format!("{}{}fn z() {{}}", "mod a { ".repeat(n), "} ".repeat(n));
+        graph_lang_rust::RustExtractor.extract_noted(&src)
+    };
+    let max = graph_lang_rust::MAX_NESTING_DEPTH;
+    let (deepest, note) = nest(max);
+    assert_eq!((depth(&deepest.symbols), note), (max, None));
+    let (deeper, note) = nest(max + 1);
+    assert!(deeper.symbols.is_empty() && note.is_some());
 }
 
 /// Every Razor file the extractor reads passes the store's span validation

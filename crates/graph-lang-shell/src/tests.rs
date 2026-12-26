@@ -216,7 +216,9 @@ fn keywords_are_classed_keyword() {
         "{more:?}"
     );
     assert_eq!(class("echo"), [TokenClass::Identifier]);
-    assert!(ShellExtractor.version().starts_with("shell-scan-2+kw1+tok"));
+    assert!(ShellExtractor
+        .version()
+        .starts_with("shell-scan-2+kw1+deep1+tok"));
 }
 
 fn classes_of(toks: &[TokenDecl], text: &str) -> Vec<TokenClass> {
@@ -275,4 +277,29 @@ fn keyword_positions_in_shell() {
     // A subshell after an assignment-free `(` is still command position.
     let toks = ShellExtractor.extract("(if x; then :; fi)").tokens;
     assert_eq!(classes_of(&toks, "then"), [TokenClass::Keyword]);
+}
+
+/// At most `MAX_DEPTH` symbols nest, and what follows a deeper nest is found, in
+/// the right declaration (#463).
+#[test]
+fn symbols_nest_to_a_limit() {
+    for (open, close) in [
+        ("a() { ", "; }; "),
+        ("a() ( ", "); "),
+        ("function a { ", "; }; "),
+    ] {
+        for n in [MAX_DEPTH - 2, MAX_DEPTH - 1, MAX_DEPTH, 3 * MAX_DEPTH] {
+            let src = format!(
+                "outer() {{ {}{}w() {{ :; }}; }}\nz() {{ :; }}",
+                open.repeat(n),
+                close.repeat(n)
+            );
+            let s = syms(&src);
+            let count = |name: &str| s.iter().filter(|x| x.0 == name).count();
+            assert_eq!(count("a"), n.min(MAX_DEPTH - 1), "{open:?} {n}");
+            let text = |name: &str| &s.iter().find(|x| x.0 == name).expect(name).3;
+            assert!(text("outer").contains(text("w").as_str()), "{open:?} {n}");
+            assert!(!text("outer").contains(text("z").as_str()), "{open:?} {n}");
+        }
+    }
 }

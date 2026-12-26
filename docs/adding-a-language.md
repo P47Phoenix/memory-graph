@@ -81,6 +81,14 @@ These `graph-core` items are the stable surface for extractors:
   `scan::span_between(&first.span, &last.span)` rather than by hand.
 - Two symbol spans must either nest or be disjoint. **Partially overlapping
   spans are rejected** by the store. Equal spans are allowed.
+- Limit how deep your symbols nest; the shipped scanners stop at 64. The
+  store's work for a token grows with the number of symbols around it, so
+  without a limit a generated file of 40,000 nested declarations takes many
+  seconds, and blocks the other writers of a server meanwhile (#463). Past
+  the limit emit no symbols but keep scanning, so that what follows the nest
+  is still found, with the right parent. For a scanner that already has all
+  its symbols in source order, a filter over their spans does it: see
+  `cap_nesting` in `crates/graph-lang-html/src/lib.rs`.
 - `SymbolKind` is a closed set (`module`, `type`, `function`, `method`,
   `variable`, `constant`, `other`). Put your language's own vocabulary in
   `lang_kind` (`section`, `property`, `control`, ...); `describe` shows both as

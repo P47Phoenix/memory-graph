@@ -429,7 +429,7 @@ fn asm_directive_positions() {
     );
     assert!(AsmExtractor
         .version()
-        .starts_with("asm-scan-1+kw2+cmt2+tok"));
+        .starts_with("asm-scan-1+kw2+cmt2+deep1+tok"));
 }
 
 /// Labels and assignments named like bare directives stay identifiers;
@@ -676,4 +676,29 @@ fn clipped_symbol_without_a_token_before_the_comment_is_dropped() {
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0].name, "a");
     assert_eq!((out[0].span.start, out[0].span.end), (0, 1));
+}
+
+/// At most `MAX_DEPTH` symbols nest, and what follows a deeper nest is found, in
+/// the right declaration (#463).
+#[test]
+fn symbols_nest_to_a_limit() {
+    for (open, close) in [
+        ("a SEGMENT\n", "a ENDS\n"),
+        ("a STRUCT\n", "a ENDS\n"),
+        (".macro a\n", ".endm\n"),
+    ] {
+        for n in [MAX_DEPTH - 2, MAX_DEPTH - 1, MAX_DEPTH, 3 * MAX_DEPTH] {
+            let src = format!(
+                "outer SEGMENT\n{}{}w SEGMENT\nw ENDS\nouter ENDS\nz SEGMENT\nz ENDS\n",
+                open.repeat(n),
+                close.repeat(n)
+            );
+            let s = syms(&src);
+            let count = |name: &str| s.iter().filter(|x| x.0 == name).count();
+            assert_eq!(count("a"), n.min(MAX_DEPTH - 1), "{open:?} {n}");
+            let text = |name: &str| &s.iter().find(|x| x.0 == name).expect(name).3;
+            assert!(text("outer").contains(text("w").as_str()), "{open:?} {n}");
+            assert!(!text("outer").contains(text("z").as_str()), "{open:?} {n}");
+        }
+    }
 }

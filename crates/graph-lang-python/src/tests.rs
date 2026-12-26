@@ -241,5 +241,30 @@ fn keywords_are_classed_keyword() {
     }
     assert!(PythonExtractor
         .version()
-        .starts_with("python-scan-2+kw1+tok"));
+        .starts_with("python-scan-2+kw1+deep1+tok"));
+}
+
+/// At most `MAX_DEPTH` symbols nest, and what follows a deeper nest is found,
+/// in the right declaration (#463).
+#[test]
+fn symbols_nest_to_a_limit() {
+    for header in ["class a:", "def a():", "@d\nclass a:"] {
+        for n in [MAX_DEPTH - 2, MAX_DEPTH - 1, MAX_DEPTH, 3 * MAX_DEPTH] {
+            let mut src = "class outer:\n".to_string();
+            for level in 1..=n {
+                for line in header.lines() {
+                    src += &format!("{}{line}\n", " ".repeat(level));
+                }
+            }
+            src += &format!("{}f = lambda: 1\n", " ".repeat(n + 1));
+            src += " def w(): pass\ndef z(): pass\n";
+            let s = syms(&src);
+            let count = |name: &str| s.iter().filter(|x| x.0 == name).count();
+            assert_eq!(count("a"), n.min(MAX_DEPTH - 1), "{header} {n}");
+            // The innermost, and the last level that is reported.
+            assert_eq!(count("f"), usize::from(n < MAX_DEPTH - 1), "{header} {n}");
+            assert_eq!(find(&s, "w").1, SymbolKind::Method, "{header} {n}");
+            assert_eq!(find(&s, "z").1, SymbolKind::Function, "{header} {n}");
+        }
+    }
 }
