@@ -52,6 +52,9 @@
 //! server blocks are opaque to it (they may sit inside a start tag), so their
 //! spans never cross a tag. An unclosed `<%` hides the rest of the file from
 //! the element scanner; its own symbol spans just the `<%`.
+//!
+//! A symbol, C# or markup, nested in [`graph_lang_html::MAX_DEPTH`] (64) or
+//! more others is left out; what follows the nest is found as usual.
 use graph_core::scan::span_between;
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};

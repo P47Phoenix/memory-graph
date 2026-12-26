@@ -27,6 +27,8 @@
 //! `global`/`.globl`/`public x` make a label a Function even when no
 //! instruction follows it (`.type x, @object` makes it a Variable); a label
 //! followed by neither code nor data nor such a promotion is not a symbol.
+//! A declaration nested in [`MAX_DEPTH`] (64) or more others is not a
+//! symbol; what follows the nest is found as usual.
 //!
 //! Extensions: `asm` and `s`. `inc` is deliberately not claimed (PHP,
 //! Pascal and POV-Ray include files use it); such files stay tokens-only.

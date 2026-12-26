@@ -21,6 +21,9 @@
 //! symbols: interface members, `declare global`, overloads of arrow-typed
 //! variables.
 //!
+//! A declaration nested in [`MAX_DEPTH`] (64) or more others is not a
+//! symbol; what follows the nest is found as usual.
+//!
 //! Enum members are separated by `,` or `;`. A member's span runs from its
 //! name through its initializer; a quoted name is stored without its quotes,
 //! and a quoted or computed member's declaration position falls back to its

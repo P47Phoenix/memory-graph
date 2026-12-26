@@ -16,6 +16,8 @@
 //! (`obj$method`). A class or generic is named by its first string argument
 //! (a class assigned without one by the assigned name); its span covers the
 //! assignment when there is one, otherwise the call.
+//! A declaration nested in [`MAX_DEPTH`] (64) or more others is not a
+//! symbol; what follows the nest is found as usual.
 //!
 //! R Markdown / Quarto: when the file has a line starting with ```` ``` ````,
 //! it is treated as a document: only fenced code chunks whose header is

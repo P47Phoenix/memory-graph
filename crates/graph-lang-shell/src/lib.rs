@@ -14,6 +14,8 @@
 //! for the second and later names of one command) through its value.
 //! Declarations are recognized in command position only (line start or
 //! after `;` `&` `|` `{` `(` `then` `do` `else`).
+//! A declaration nested in [`MAX_DEPTH`] (64) or more others is not a
+//! symbol; what follows the nest is found as usual.
 //!
 //! Known limits: a function whose body is a bare compound command
 //! (`f() if ...; fi`) is not a symbol; `export -f` / `declare -f` and

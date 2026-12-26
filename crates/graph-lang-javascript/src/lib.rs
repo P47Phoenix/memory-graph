@@ -13,6 +13,9 @@
 //! Private members keep their `#` (`#p`). Declarations found inside an arrow
 //! body always lie within the arrow's span.
 //!
+//! A declaration nested in [`MAX_SYMBOL_DEPTH`] (64) or more others is not a
+//! symbol; what follows the nest is found as usual.
+//!
 //! Regex literals are lexed by the tokenizer's `regex_literals` heuristic (a
 //! `/` where an operand is expected); a regex it misjudges, or a template
 //! literal nesting backticks, can still cut a scan short: the extractor then

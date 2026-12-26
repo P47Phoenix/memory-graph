@@ -35,6 +35,8 @@
 //!
 //! The elements in a section, and in markup inside a member, are scanned on
 //! their own, so that every symbol nests in the one around it.
+//! A symbol, C# or markup, nested in [`graph_lang_html::MAX_DEPTH`] (64) or
+//! more others is left out; what follows the nest is found as usual.
 //!
 //! Never sets `has_errors`: a block or element that does not close costs
 //! only itself (see [`lex`]).

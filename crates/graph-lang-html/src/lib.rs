@@ -13,6 +13,9 @@
 //! only their own start tag. Raw-text elements (`script`, `style`,
 //! `textarea`, `title`) skip their content to the close tag; one that is never
 //! closed is scanned on as ordinary markup.
+//!
+//! An element nested in [`MAX_DEPTH`] (64) or more others is not a
+//! symbol; what follows the nest is found as usual.
 use graph_core::scan::span_between;
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
