@@ -290,12 +290,14 @@ impl RaftService {
         // task, to its end.
         let path = incoming.keep();
         let raft = self.raft.clone();
+        let snapshots = Arc::clone(&self.snapshots);
         let install = async move {
             let _reserved = reserved;
             let snapshot = Snapshot {
                 meta,
                 snapshot: Box::new(SnapshotFile { path: path.clone() }),
             };
+            snapshots.note_handed_over();
             let r = raft.install_full_snapshot(vote, snapshot).await;
             // openraft ignores a snapshot older than what it has, without
             // calling install: never leave the file behind. An error only

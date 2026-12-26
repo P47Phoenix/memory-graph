@@ -1125,25 +1125,14 @@ fn an_abandoned_snapshot_stream_leaves_no_temp_file() {
         cluster: me.cluster_id.clone(),
         hash: me.extractors_hash.clone(),
     };
-    let endpoint = format!("http://{}", tb.node(1).endpoint());
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
+    let (rt, ch) = connect_raft(&tb, 1);
     // `whole`: the stream ends after its chunk; otherwise the header promises
     // more, and the stream stays open.
     let send = |whole: bool| {
-        let (endpoint, peer) = (endpoint.clone(), peer.clone());
+        let mut r = pb::raft_client::RaftClient::with_interceptor(ch.clone(), peer.clone());
         let size = if whole { body.len() } else { 2 * body.len() };
         let msgs = tokio_stream::iter(vec![header(size), chunk.clone()]);
         rt.spawn(async move {
-            let ch = tonic::transport::Endpoint::from_shared(endpoint)
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
-            let mut r = pb::raft_client::RaftClient::with_interceptor(ch, peer);
             if whole {
                 r.install_snapshot(msgs).await
             } else {
@@ -1165,7 +1154,7 @@ fn an_abandoned_snapshot_stream_leaves_no_temp_file() {
     // 1. Gone while streaming.
     let call = send(false);
     poll_until("the chunk to arrive", received);
-    call.abort();
+    abandon(&rt, &ch, &peer, call);
     poll_until("the partly received file to be removed", || {
         snapshot_temps(&node).is_empty()
     });
@@ -1180,12 +1169,13 @@ fn an_abandoned_snapshot_stream_leaves_no_temp_file() {
         .recv_timeout(CLUSTER_WAIT)
         .expect("the append is held");
     let call = send(true);
-    poll_until("the whole file to arrive", received);
-    // The handler goes from the last chunk to openraft without a signal to
-    // wait for. Should this pause be too short, the test checks less.
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(!call.is_finished(), "openraft has not answered");
-    call.abort();
+    poll_until("the file to be handed to openraft", || {
+        node.snapshots.handed_over() == 1
+    });
+    // Gone before openraft can answer, or the RPC would clean up itself.
+    abandon(&rt, &ch, &peer, call);
+    assert_eq!(snapshot_temps(&node).len(), 1, "openraft's to install");
+    assert_eq!(node.disk.reservations(), 1, "its space is still reserved");
     release_tx.send(()).unwrap();
     poll_until("the refused file to be removed", || {
         snapshot_temps(&node).is_empty()
@@ -1207,6 +1197,53 @@ fn an_abandoned_snapshot_stream_leaves_no_temp_file() {
         assert_eq!(st.code(), tonic::Code::Unavailable, "{st:?}");
         assert_eq!(snapshot_temps(&node), Vec::<String>::new());
     }
+}
+
+/// A runtime and a raw connection to node `id`'s Raft service.
+fn connect_raft(
+    tb: &ClusterTestbed,
+    id: u64,
+) -> (tokio::runtime::Runtime, tonic::transport::Channel) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let endpoint = format!("http://{}", tb.node(id).endpoint());
+    let ch = rt.block_on(async {
+        tonic::transport::Endpoint::from_shared(endpoint)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap()
+    });
+    (rt, ch)
+}
+
+/// Give up `call`, an RPC on `ch`, and wait until the node has seen that:
+/// the reset goes first on the connection, so the node reads it before the
+/// RPCs answered here. (They are refused for their headers: a Raft core that
+/// is held, or installs a snapshot, answers nothing.)
+fn abandon<T>(
+    rt: &tokio::runtime::Runtime,
+    ch: &tonic::transport::Channel,
+    peer: &PeerHeaders,
+    call: tokio::task::JoinHandle<T>,
+) {
+    use graph_proto::pb;
+    assert!(!call.is_finished(), "the RPC has not been answered");
+    call.abort();
+    let stranger = PeerHeaders {
+        hash: String::new(),
+        ..peer.clone()
+    };
+    let mut probe = pb::raft_client::RaftClient::with_interceptor(ch.clone(), stranger);
+    rt.block_on(async {
+        assert!(call.await.is_err_and(|e| e.is_cancelled()));
+        for _ in 0..10 {
+            probe.vote(pb::VoteRequest::default()).await.unwrap_err();
+        }
+    });
 }
 
 /// A real snapshot of node 1 sent to node 2 (a node outside the cluster),
@@ -1277,37 +1314,13 @@ fn abandoned_install() -> AbandonedInstall {
         cluster: me.cluster_id.clone(),
         hash: me.extractors_hash.clone(),
     };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    let ch = rt.block_on(async {
-        tonic::transport::Endpoint::from_shared(format!("http://{}", tb.node(2).endpoint()))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap()
-    });
-    let stranger = PeerHeaders {
-        hash: String::new(),
-        ..peer.clone()
-    };
-    let mut probe = pb::raft_client::RaftClient::with_interceptor(ch.clone(), stranger);
-    let mut sender = pb::raft_client::RaftClient::with_interceptor(ch, peer);
+    let (rt, ch) = connect_raft(&tb, 2);
+    let mut sender = pb::raft_client::RaftClient::with_interceptor(ch.clone(), peer.clone());
     let call = rt.spawn(async move { sender.install_snapshot(tokio_stream::iter(msgs)).await });
     entered_rx
         .recv_timeout(CLUSTER_WAIT)
         .expect("node 2 is installing the snapshot");
-    call.abort();
-    // The reset went first on this connection, so once these are answered
-    // node 2 has seen it. (Refused for their headers: the core answers
-    // nothing during an install.)
-    rt.block_on(async {
-        for _ in 0..10 {
-            probe.vote(pb::VoteRequest::default()).await.unwrap_err();
-        }
-    });
+    abandon(&rt, &ch, &peer, call);
     AbandonedInstall {
         sent: side.snapshot_id,
         tb,
@@ -3220,7 +3233,9 @@ fn a_graceful_stop_cancels_a_running_compact() {
 /// sent and sends a second snapshot; and the follower's policy may start
 /// another build at once, which that second install cancels too. So what is
 /// left behind is waited for: a file or lease in use goes, a leaked one
-/// stays and times the wait out.
+/// stays and times the wait out. And no fixed number of writes makes the
+/// follower build: a snapshot installed among them leaves it only a few
+/// entries above that one. So a wait for its build writes on.
 #[test]
 fn a_follower_install_cancels_its_long_snapshot_build() {
     let _w = watchdog(
@@ -3250,14 +3265,34 @@ fn a_follower_install_cancels_its_long_snapshot_build() {
         }
         files
     };
+    // Wait for a build (or the purge after it), writing on every second.
+    let write_until = |tb: &ClusterTestbed,
+                       write: &mut dyn FnMut(&ClusterTestbed, usize, bool) -> usize,
+                       what: &str,
+                       probe: &mut dyn FnMut() -> bool| {
+        let mut wrote = Instant::now();
+        poll_until(what, || {
+            if probe() {
+                return true;
+            }
+            if wrote.elapsed() >= Duration::from_secs(1) {
+                write(tb, 1, false);
+                wrote = Instant::now();
+            }
+            false
+        });
+    };
     write(&tb, 6, true);
     let node = tb.node(F).raft().unwrap().clone();
     let slot = Arc::clone(tb.node(F).slot().unwrap());
-    poll_until("the follower's own first snapshot", || {
-        node.metrics().snapshot.is_some() && !node.snapshots.build_state().running()
-    });
+    write_until(
+        &tb,
+        &mut write,
+        "the follower's first snapshot",
+        &mut || node.metrics().snapshot.is_some() && !node.snapshots.build_state().running(),
+    );
     let before = node.snapshots.build_state();
-    assert_eq!((before.failed, before.cancelled), (0, 0), "{before:?}");
+    assert_eq!(before.failed, 0, "{before:?}");
 
     // Park the follower's next build inside its export. `cancelled_rx` hears
     // from it only if it was cancelled there.
@@ -3283,32 +3318,39 @@ fn a_follower_install_cancels_its_long_snapshot_build() {
             Ok(())
         })));
     write(&tb, 6, true);
-    entered_rx
-        .recv_timeout(CLUSTER_WAIT)
-        .expect("the follower's build reached its export");
+    write_until(
+        &tb,
+        &mut write,
+        "the follower's build reached its export",
+        &mut || entered_rx.try_recv().is_ok(),
+    );
     assert!(node.snapshots.build_state().running());
     assert_eq!(slot.exports_running(), 1, "the build holds its lease");
 
     // Cut the follower off mid-build; the leader writes on and purges past it.
     let behind = node.metrics().last_log_index.unwrap();
+    let installed_before = node.snapshots_installed();
     tb.partition(&[F], &[1, 2]);
     write(&tb, 30, false);
     let lead = tb.node(tb.leader()).raft().unwrap().clone();
-    poll_until("the leader purged past the follower", || {
-        lead.metrics().purged.is_some_and(|p| p.index > behind)
-    });
+    write_until(
+        &tb,
+        &mut write,
+        "the leader purged past the follower",
+        &mut || lead.metrics().purged.is_some_and(|p| p.index > behind),
+    );
     assert!(
         node.snapshots.build_state().running(),
         "still parked while cut off"
     );
-    assert_eq!(node.snapshots_installed(), 0);
+    assert_eq!(node.snapshots_installed(), installed_before);
 
     // Heal: the leader (perhaps a new one, after the follower's elections)
     // sends its snapshot, whose install cancels the parked build.
     let t = Instant::now();
     tb.heal();
     poll_until("the follower installed the leader's snapshot", || {
-        node.snapshots_installed() >= 1
+        node.snapshots_installed() > installed_before
     });
     let took = t.elapsed();
     cancelled_rx
@@ -3320,7 +3362,7 @@ fn a_follower_install_cancels_its_long_snapshot_build() {
         st.started == st.finished
     });
     assert!(
-        st.cancelled >= 1,
+        st.cancelled > before.cancelled,
         "the parked build counts as cancelled: {st:?}"
     );
     assert_eq!((st.failed, st.consecutive_failures), (0, 0), "{st:?}");
@@ -3351,13 +3393,18 @@ fn a_follower_install_cancels_its_long_snapshot_build() {
     let built = node.snapshots.built();
     let total = write(&tb, 6, true);
     assert_eq!(tb.client(F).count_nodes(NodeKind::File).unwrap(), total);
-    poll_until("a snapshot of the follower's own after the install", || {
-        node.snapshots.built() > built
-            && node
-                .metrics()
-                .snapshot
-                .is_some_and(|s| s.index > installed.index)
-    });
+    write_until(
+        &tb,
+        &mut write,
+        "a snapshot of the follower's own after the install",
+        &mut || {
+            node.snapshots.built() > built
+                && node
+                    .metrics()
+                    .snapshot
+                    .is_some_and(|s| s.index > installed.index)
+        },
+    );
     let st = node.snapshots.build_state();
     assert_eq!(st.failed, 0, "{st:?}");
     node.snapshots.set_build_hook(None);
