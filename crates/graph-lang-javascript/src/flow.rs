@@ -241,8 +241,8 @@ impl Scanner<'_> {
     }
 
     /// Whether a class member can start at `c`: first in its body `lo..`,
-    /// after `;` or `}` (in a `declare class` also `,`), or on a new line after the end of an expression
-    /// or type.
+    /// after `;` or `}` (in a `declare class` also `,`), or on a new line after
+    /// the end of an expression or type.
     pub(super) fn member_start(&self, c: usize, lo: usize, declared: bool) -> bool {
         if c == lo {
             return true;

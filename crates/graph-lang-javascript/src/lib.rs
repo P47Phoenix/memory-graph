@@ -455,6 +455,35 @@ const TS_MODIFIERS: &[&str] = &[
     "declare",
     "accessor",
 ];
+
+/// Whether `word` can stand before the name of a TypeScript class member.
+pub fn is_member_modifier(word: &str) -> bool {
+    TS_MODIFIERS.contains(&word)
+}
+
+/// Words that an operand follows: an expression does not end at one, and can
+/// start after it.
+const OPERAND_WORDS: &[&str] = &[
+    "as",
+    "await",
+    "case",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "extends",
+    "in",
+    "instanceof",
+    "new",
+    "of",
+    "return",
+    "satisfies",
+    "throw",
+    "typeof",
+    "void",
+    "yield",
+];
+
 /// Words that continue a type after a complete operand (`A extends B`).
 const TYPE_WORDS: &[&str] = &[
     "keyof", "typeof", "infer", "is", "extends", "readonly", "unique", "asserts", "new", "in", "as",
@@ -639,16 +668,28 @@ impl Scanner<'_> {
         // `first`: what lies before it belongs to the last declaration, and is
         // no modifier of the next one.
         let (mut c, mut first) = (lo, lo);
-        // Names after the first in the `const`, `let` and `var` seen so far.
-        let mut declarators = HashSet::new();
+        // Names after the first in the `const`, `let` and `var` seen so far,
+        // the next one last: those of a statement within another's value come
+        // before the rest of the outer one's.
+        let mut declarators = Vec::new();
         while c < hi {
+            while declarators.last().is_some_and(|&name| name < c) {
+                declarators.pop();
+            }
             let next = match self.text(c) {
-                _ if declarators.contains(&c) => self.declarator(c, c, hi, out),
-                _ if self.after_dot(c) || self.in_longer_name(c) => None,
+                _ if declarators.last() == Some(&c) => self.declarator(c, c, hi, out),
+                "function" | "class" | "const" | "let" | "var"
+                    if self.after_dot(c) || self.in_longer_name(c) =>
+                {
+                    None
+                }
+                _ if self.flow && (self.after_dot(c) || self.in_longer_name(c)) => None,
                 "function" => self.function(c, first, hi, out),
                 "class" => self.class(c, first, hi, out),
                 "const" | "let" | "var" => {
+                    let known = declarators.len();
                     self.more_declarators(c, hi, &mut declarators);
+                    declarators[known..].reverse();
                     self.declarator(c + 1, self.start_of(c, first), hi, out)
                 }
                 _ if self.flow => self.flow_declaration(c, (lo, first), hi, out),
@@ -769,9 +810,9 @@ impl Scanner<'_> {
         if name >= hi {
             return None;
         }
-        // (`enum class {` misses a name of its own.)
+        // (`enum class {` misses a name of its own.) As it is an expression,
+        // it is no JSX text such as `the class {name}`.
         let unnamed = !self.in_longer_name(name)
-            && !(kw > 0 && matches!(self.text(kw - 1), "enum" | "interface" | "class"))
             && match self.text(name) {
                 "{" | "extends" => true,
                 // `class<T> {}`.
@@ -780,7 +821,7 @@ impl Scanner<'_> {
                 "implements" => self.typed() && name + 1 < hi && self.is_name(name + 1),
                 _ => false,
             };
-        if !(unnamed || self.is_name(name)) {
+        if !(unnamed && self.expression_can_start(kw) || !unnamed && self.is_name(name)) {
             return None;
         }
         // The body is the first `{` after the heritage clause, skipping whole
@@ -821,6 +862,43 @@ impl Scanner<'_> {
             self.class_body(open + 1, close, declared, out);
         }
         Some(close + 1)
+    }
+
+    /// Whether an expression can start at the `class` at `kw`, going by what
+    /// is before it: no operand, or its decorators.
+    fn expression_can_start(&self, kw: usize) -> bool {
+        let mut c = kw;
+        if self.ts && c > 0 && self.text(c - 1) == "abstract" && !self.after_dot(c - 1) {
+            c -= 1;
+        }
+        if c == 0 {
+            return true;
+        }
+        let prev = c - 1;
+        match self.tok(prev).class {
+            TokenClass::Literal => return false,
+            TokenClass::Identifier | TokenClass::Keyword => {}
+            // `<T>class {}` is a cast, `<p>class {name}</p>` is not.
+            _ => {
+                return match self.text(prev) {
+                    ";" | "}" | "]" | "." | "$" => false,
+                    ">" => self.ts || prev > 0 && self.is_arrow(prev - 1, c),
+                    _ => true,
+                }
+            }
+        }
+        if !self.after_dot(prev) && !self.in_longer_name(prev) {
+            return OPERAND_WORDS.contains(&self.text(prev)) || self.decorates(prev);
+        }
+        self.decorates(prev)
+    }
+
+    /// Whether the name that ends at `c` is a decorator's, `@a.b`.
+    fn decorates(&self, mut c: usize) -> bool {
+        while c > 1 && self.text(c - 1) == "." && self.is_ident(c - 2) {
+            c -= 2;
+        }
+        c > 0 && self.text(c - 1) == "@"
     }
 
     /// `declared`: the body of a Flow `declare class`, whose methods are
@@ -877,6 +955,12 @@ impl Scanner<'_> {
             };
             // Whether `word` is the whole name.
             let named = |word: &str| paren == n + 1 && self.text(n) == word;
+            // `static (): T` in a `declare class` has no name: a class itself
+            // can be called.
+            if declared && n == c && named("static") {
+                c = paren;
+                continue;
+            }
             if paren > n && self.at(paren, hi, "(") {
                 if let Some(params) = self.close_of(paren).filter(|&p| p + 1 < hi) {
                     if self.text(params + 1) == "{" {
@@ -978,7 +1062,7 @@ impl Scanner<'_> {
     ///
     /// Reads to the end of the statement, or to the next such word, whose
     /// names are looked for from there: no token is read twice.
-    fn more_declarators(&self, kw: usize, hi: usize, found: &mut HashSet<usize>) {
+    fn more_declarators(&self, kw: usize, hi: usize, found: &mut Vec<usize>) {
         let mut c = kw + 1;
         if c >= hi || !(self.is_name(c) || matches!(self.text(c), "{" | "[")) {
             return;
@@ -998,8 +1082,8 @@ impl Scanner<'_> {
                 }
                 "," => {
                     let end = self.name_end(c + 1, hi);
-                    if end > c + 1 && end < hi && matches!(self.text(end), "=" | ":" | "!") {
-                        found.insert(c + 1);
+                    if ["=", ":", "!"].iter().any(|t| self.at(end, hi, t)) {
+                        found.push(c + 1);
                     }
                 }
                 _ if self.ends_expression(c, hi) => return,
@@ -1069,8 +1153,14 @@ impl Scanner<'_> {
                 return None;
             }
             let close = self.close_of(open).filter(|&x| x < hi)?;
-            // `function () {}()` is what the function returns.
-            if self.at(close + 1, hi, "(") {
+            // `function () {}()` is what the function returns, and so is
+            // `function () {}.call(this)`, while `.bind(this)` is a function.
+            if self.at(close + 1, hi, "(")
+                || self.at(close + 1, hi, ".")
+                    && ["call", "apply", "constructor"]
+                        .iter()
+                        .any(|name| self.at(close + 2, hi, name))
+            {
                 return None;
             }
             let end = self.semi_after(close, hi);
@@ -1192,6 +1282,7 @@ impl Scanner<'_> {
                         && !is_operand_word(c, |k| self.tok(k))
                         && !self.in_longer_name(c)
                         && self.word_follows(c, hi)
+                        && self.same_line(c + 1)
                 }
                 _ => self.starts_statement(c, hi),
             }
@@ -1348,6 +1439,14 @@ impl Scanner<'_> {
             }
             c = match self.text(c) {
                 "(" | "[" | "{" => self.group(c, hi, out),
+                // The type of `[a: string]: T` or `[a](): T`.
+                ":" => self.type_end(c + 1, hi),
+                // The value of `[a] = b`, which can hold declarations.
+                "=" => {
+                    let end = self.field_end(c, hi);
+                    self.scan(c + 1, end + 1, out);
+                    end + 1
+                }
                 _ => self.name_end(c, hi).max(c + 1),
             };
         }
@@ -1487,19 +1586,41 @@ impl Scanner<'_> {
     /// `+ x`, `, b = c`) or this line ends in an operator (or a `,`).
     fn line_goes_on(&self, last: usize, c: usize) -> bool {
         let (a, b) = (self.tok(last), self.tok(c));
-        // `a++`, `a!` and `<b/>` end in one that needs nothing after it.
-        let complete = self.glued(last)
-            && match a.text.as_str() {
-                "!" => true,
-                "+" | "-" => self.text(last - 1) == a.text,
-                ">" => self.text(last - 1) == "/",
-                _ => false,
-            };
         b.span.start_line <= a.span.end_line
-            || a.class == TokenClass::Operator && !complete
             || a.text == ","
             || b.class == TokenClass::Operator
             || b.text.starts_with(['.', '?', ':', ','])
+            || a.class == TokenClass::Operator && !self.ends_in_operator(last)
+    }
+
+    /// Whether the operator at `c` ends an expression: `a++`, `a!`, `<b/>`.
+    fn ends_in_operator(&self, c: usize) -> bool {
+        self.glued(c)
+            && match self.text(c) {
+                "!" => self.ends_operand(c - 1),
+                t @ ("+" | "-") => {
+                    self.text(c - 1) == t
+                        && c > 1
+                        && self.same_line(c - 1)
+                        && self.ends_operand(c - 2)
+                }
+                ">" => self.text(c - 1) == "/",
+                _ => false,
+            }
+    }
+
+    /// Whether an operand ends at `c`, so that a `!` or `++` after it is a
+    /// postfix one: not in `a &&!`, `=!` or `return!`.
+    fn ends_operand(&self, c: usize) -> bool {
+        match self.tok(c).class {
+            TokenClass::Literal => true,
+            TokenClass::Identifier | TokenClass::Keyword => {
+                self.after_dot(c)
+                    || self.in_longer_name(c)
+                    || !OPERAND_WORDS.contains(&self.text(c))
+            }
+            _ => matches!(self.text(c), ")" | "]" | "}" | "$"),
+        }
     }
 
     /// `close`, or the `;` right after it.

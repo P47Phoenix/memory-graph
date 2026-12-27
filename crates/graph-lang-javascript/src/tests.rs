@@ -1657,7 +1657,7 @@ proptest! {
             "typeof ", "extends ", "renders ", "A ", "useB ", "a => ", "= ", ". ", ".", ": ", "| ",
             "() ", "() {} ", "{ ", "} ", "( ", ") ", "; ", ", ", "< ", "> ", "\n", "\n", "@", "#",
             "`", "${", "function g() {}", "...",
-            "$", "$1 ", "var ", "b = ", "function () {} ", "class { ", "@@", "+ ", "!", "\"s\" ",
+            "$", "$1 ", "var ", "b = ", "&&!", "++", "b class { ", "abstract class ", "function () {} ", "class { ", "@@", "+ ", "!", "\"s\" ",
         ][..]), 0..30),
         flow in any::<bool>(),
     ) {
@@ -1737,12 +1737,16 @@ fn methods_named_like_modifiers() {
                 "{rest}"
             );
         }
-        // Signatures, in Flow.
+        // Signatures, in Flow (`static (k: K): V` is one without a name).
         let src = format!("declare class A {{ {word}(k: K): V; {word}<T>(k: T): V; m(): T }}");
         let s = flow_syms(&src);
-        assert_eq!(kinds_of(&s), ["A", word, word, "m"], "{src}");
-        assert_eq!(s[1].2, "method");
-        assert_eq!(s[1].3, format!("{word}(k: K): V;"));
+        if word == "static" {
+            assert_eq!(kinds_of(&s), ["A", "m"], "{src}");
+        } else {
+            assert_eq!(kinds_of(&s), ["A", word, word, "m"], "{src}");
+            assert_eq!(s[1].2, "method");
+            assert_eq!(s[1].3, format!("{word}(k: K): V;"));
+        }
         let s = flow_syms(&format!("class A {{ {word}<T>(k: T): V {{}} }}"));
         assert_eq!(kinds_of(&s), ["A", word]);
     }
@@ -2083,4 +2087,186 @@ fn class_in_text_is_no_class() {
     let s = syms(src);
     let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
     assert_eq!(names, ["B", "m"]);
+}
+
+/// `!`, `++` and `--` end an expression only after an operand.
+#[test]
+fn a_prefix_operator_ends_no_line() {
+    for before in [
+        "a &&!", "a ||!", "a ? b :!", "a = !", "a =!", "a !=!", "!!", "a + ++", "a - --", "a,++",
+        "a +!", "a[0]+", "a[0] -", "a &&++", "typeof!", "void!", "await!", "(a) ||!", "[a] &&--",
+    ] {
+        // (A `,` ends the arrow function.)
+        let before = before.replace("a,", "a |");
+        let src = format!("const f = a => {before}\n b, g = () => 1;\nfunction h() {{}}");
+        let s = syms(&src);
+        assert_eq!(kinds_of(&s), ["f", "g", "h"], "{src}");
+        assert_eq!(s[0].3, format!("const f = a => {before}\n b"), "{src}");
+    }
+    for value in [
+        "(a)!",
+        "[a]!",
+        "({})!",
+        "1++",
+        "a$!",
+        "a.of!",
+        "a.return--",
+        "$return!",
+        "(a)++",
+        "a ++",
+        "a[0] --",
+    ] {
+        let src = format!("const f = b => {value}\nfunction g() {{}}");
+        assert_eq!(syms(&src)[0].3, format!("const f = b => {value}"), "{src}");
+    }
+}
+
+/// A class without a name is an expression: what cannot come before one makes
+/// it text.
+#[test]
+fn text_before_a_class_without_a_name() {
+    for text in [
+        "<p>The CSS class {b} is used</p>",
+        "<p>The class {b(c) {}}</p>",
+        "<p>pick a class<b>{x}</b></p>",
+        "<p>class {b(c) {}}</p>",
+        "<p>{a} class {b(c) {}}</p>",
+        "<p>5 class {b(c) {}}</p>",
+        "<p>[a] class {b(c) {}}</p>",
+        "<p>One. class {b(c) {}}</p>",
+        "<p>One; class {b(c) {}}</p>",
+        "<p>US$ class {b(c) {}}</p>",
+        "<p>a.new class {b(c) {}}</p>",
+        "<p>a.b.c class {b(c) {}}</p>",
+        "<p>The class extends {b(c) {}}</p>",
+        "<p>$return class {b(c) {}}</p>",
+    ] {
+        let s = syms(&format!("const a = {text};\nclass D {{ m() {{}} }}"));
+        assert_eq!(kinds_of(&s), ["D", "m"], "{text}");
+    }
+    for before in [
+        "x = ",
+        "(",
+        "[",
+        "f(a, ",
+        "a ? ",
+        "a ? b : ",
+        "a || ",
+        "a ?? ",
+        "!",
+        "() => ",
+        "{ a: ",
+        "return ",
+        "export default ",
+        "new ",
+        "typeof ",
+        "void ",
+        "yield ",
+        "await ",
+        "throw ",
+        "a in ",
+        "a instanceof ",
+        "case ",
+        "delete ",
+        "for (a of ",
+        "x = @a ",
+        "x = @a.b.c ",
+        "x = @a() ",
+        "x = @a.abstract ",
+        "export default @a.new ",
+        "",
+    ] {
+        for class in ["class { m() {} }", "class extends B { m() {} }"] {
+            let s = syms(&format!("{before}{class}"));
+            assert_eq!(kinds_of(&s), ["m"], "{before}{class}");
+        }
+    }
+}
+
+/// Later names of a statement within another's value, and of the outer one.
+#[test]
+fn declarators_within_a_declarator() {
+    let src = "var a = (function () { var b = 1, c = () => { let d, e = () => 1, f = () => 2; }, g = () => 3; var h, i = () => 4; })(), j = () => 5, k = 1, l = () => 6;\nvar m, n = () => 7;";
+    assert_eq!(
+        kinds_of(&syms(src)),
+        ["c", "e", "f", "g", "i", "j", "l", "n"]
+    );
+}
+
+/// `.call(...)` and `.apply(...)` are what a function returns; `.bind(...)`
+/// is a function. The same for the first name and for later ones.
+#[test]
+fn a_member_of_a_function() {
+    for before in ["var ", "var b, ", "const b = 1, "] {
+        for (member, want) in [
+            (".bind(this)", &["x", "y"][..]),
+            (".property('a')", &["x", "y"]),
+            (".call(this)", &["y"]),
+            (".apply(this, [])", &["y"]),
+            (".constructor", &["y"]),
+        ] {
+            let src = format!("{before}x = function () {{ function y() {{}} }}{member};");
+            assert_eq!(kinds_of(&syms(&src)), want, "{src}");
+        }
+    }
+}
+
+/// Names that start with a word of the language.
+#[test]
+fn more_names_with_a_dollar() {
+    let s = syms("class A { set$() {} get$1() {} } class extends$1 {} class B extends A$ {}");
+    assert_eq!(kinds_of(&s), ["A", "set$", "get$1", "extends$1", "B"]);
+    assert_eq!(s[1].2, "method");
+    let s = syms("const f = async => async.a;\nlet g = async => { return 1; }");
+    assert_eq!(kinds_of(&s), ["f", "g"]);
+    assert_eq!(s[0].3, "const f = async => async.a;");
+}
+
+/// `mixins`, and a class that can be called, in a `declare class`.
+#[test]
+fn flow_mixins_and_callable_classes() {
+    let s = flow_syms(
+        "declare class A mixins B { m(): T }\ndeclare class C extends D mixins E { n(): T }",
+    );
+    assert_eq!(kinds_of(&s), ["A", "m", "C", "n"]);
+    let s = flow_syms("declare class A { static (): number; static <T>(a: T): b; static static(): c; static d(): e; (): f; g(): h }\nclass B { static(): T {} static static(): T {} }");
+    assert_eq!(
+        kinds_of(&s),
+        ["A", "static", "d", "g", "B", "static", "static"]
+    );
+}
+
+/// The checks at the first and the last token of a file.
+#[test]
+fn short_files_of_declarators_and_classes() {
+    for (src, want) in [
+        ("b class { m() {} }", &[][..]),
+        ("> class { m() {} }", &[]),
+        (".b class { m() {} }", &[]),
+        ("var a = 1, b", &[]),
+        ("var a = 1,", &[]),
+        ("var a = 1, b =", &[]),
+        ("var a = function () {}.", &["a"]),
+        ("var a = function () {}", &["a"]),
+        ("++\nvar a = () => 1", &["a"]),
+    ] {
+        assert_eq!(kinds_of(&syms(src)), want, "{src}");
+    }
+}
+
+/// In Flow too, a member or a part of a name starts no declaration.
+#[test]
+fn flow_words_in_members_and_names() {
+    for before in ["a.", "a$", "a?."] {
+        for rest in [
+            "type B = C;",
+            "interface B {}",
+            "component B() {}",
+            "hook B() {}",
+            "opaque type B = C;",
+        ] {
+            let src = format!("{before}{rest}");
+            assert!(flow_syms(&src).is_empty(), "{src}");
+        }
+    }
 }

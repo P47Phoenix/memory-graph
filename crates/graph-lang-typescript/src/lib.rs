@@ -18,9 +18,9 @@
 //! Spans run from the first keyword (`export`, `declare`, `abstract`, ...)
 //! through the closing `}` (or a type alias's `;`, or the last token of its
 //! type). As in JavaScript, a name with a `$` is taken whole, and a class
-//! without a name is no symbol, but its members are. Decorators are ignored (they are not part of any span). Not
-//! symbols: interface members, `declare global`, overloads of arrow-typed
-//! variables.
+//! without a name is no symbol, but its members are. Decorators are ignored
+//! (they are not part of any span). Not symbols: interface members,
+//! `declare global`, overloads of arrow-typed variables.
 //!
 //! A declaration nested in [`MAX_DEPTH`] (64) or more others is not a
 //! symbol; what follows the nest is found as usual.
@@ -34,9 +34,9 @@
 //! drops the members after it, and an enum whose body is never closed yields
 //! neither the enum nor its members (unlike Java).
 //!
-//! TSX is scanned like TypeScript; JSX text that
-//! looks like a regex or unbalanced braces can cut a scan short, never
-//! producing invalid spans or `has_errors`.
+//! TSX is scanned like TypeScript; JSX text that looks like a regex or
+//! unbalanced braces can cut a scan short, never producing invalid spans or
+//! `has_errors`.
 use graph_core::scan::{code_index, span_between, NestedEnds, Step};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -231,8 +231,14 @@ impl Scanner<'_> {
             }
             let (in_class, in_enum) = groups.last().map_or((false, false), |g| (g.1, g.2));
             if let Some(end) = self.close_of(c) {
-                let class = class_ends.contains(&self.tok(end).span.end);
+                let class = self.text(c) == "{" && class_ends.contains(&self.tok(end).span.end);
                 groups.push((end, class, enum_ends.contains(&end)));
+            }
+            if !matches!(
+                self.text(c),
+                "interface" | "type" | "enum" | "namespace" | "module"
+            ) {
+                continue;
             }
             // `a.type`, `@module`, `a is type`: a member access, a decorator
             // and an operand, not declarations.
@@ -263,6 +269,11 @@ impl Scanner<'_> {
                 "interface" | "enum" | "namespace" | "module"
                     if (in_class || in_enum) && !self.stands_alone(c) => {}
                 "type" if in_enum => {}
+                // `static type`, then `a = 1` on the next line: two fields.
+                "type"
+                    if in_class
+                        && self.tok(c).span.end_line < self.tok(c + 1).span.start_line
+                        && graph_lang_javascript::is_member_modifier(self.text(c - 1)) => {}
                 "interface" => self.interface(c, hi, out),
                 "type" => self.type_alias(c, hi, out),
                 "enum" => enum_ends.extend(self.enum_decl(c, hi, out)),
