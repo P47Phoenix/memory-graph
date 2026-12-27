@@ -1110,7 +1110,10 @@ mod tests {
         assert!(!dest.exists());
         let mut old = slot.path().as_os_str().to_owned();
         old.push(".old");
-        assert!(!PathBuf::from(old).exists(), "nothing is left beside the store");
+        assert!(
+            !PathBuf::from(old).exists(),
+            "nothing is left beside the store"
+        );
         assert_eq!(files(&slot), 2);
         assert_eq!(
             slot.with_store(|s| s.raft_marker()).unwrap(),
