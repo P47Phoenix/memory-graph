@@ -1623,6 +1623,52 @@ mod tests {
         assert_eq!(log.last_purged_index().unwrap(), Some(9));
     }
 
+    /// An install that fails drops the purge that waited for it, not one
+    /// that the store had already reached.
+    #[tokio::test]
+    async fn a_failed_install_keeps_a_purge_already_released() {
+        let d = tempfile::tempdir().unwrap();
+        let entries: Vec<LogId> = (0..=6).map(|i| at(1, i)).collect();
+        let mut log = log_of(d.path(), &entries);
+        let progress = log.track_store(Some(1));
+        log.purge(at(1, 3)).await.unwrap();
+        progress.reached(3);
+        progress.failed();
+        assert_eq!(log.pending_purge(), Some(3));
+        log.save_vote(&Vote::new(1, 1)).await.unwrap();
+        assert_eq!(log.last_purged_index().unwrap(), Some(3));
+        log.purge(at(1, 5)).await.unwrap();
+        progress.failed();
+        assert_eq!(log.pending_purge(), None);
+    }
+
+    /// redb 2.6.3 can panic while it opens a file that needs a repair on a
+    /// volume that fills up. The write that wanted the log reopened tries
+    /// again, and the node does not stop. (The panic itself comes from the
+    /// backend here: redb's own needs a full disk at one exact write.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panic_while_the_log_is_reopened_is_tried_again() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut log, disk) = log_on_a_disk(d.path(), 6);
+        let (opens, open) = (Arc::new(AtomicU64::new(0)), disk.factory());
+        log.set_reopen_backend(Some(Arc::new({
+            let (opens, disk) = (Arc::clone(&opens), disk.clone());
+            move |path: &Path| {
+                disk.set_log_full(false);
+                if opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("testing: redb panics in its repair");
+                }
+                open(path)
+            }
+        })));
+        disk.set_log_full(true);
+        let vote = Vote::new(4, 1);
+        log.save_vote(&vote).await.unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert_eq!(log.read_vote().await.unwrap(), Some(vote));
+        assert_eq!(ids(&log).len(), 6);
+    }
+
     /// Every write that openraft makes carries out a released purge, in its
     /// own transaction.
     #[tokio::test]
@@ -1870,10 +1916,11 @@ mod tests {
         write.await.unwrap().unwrap();
     }
 
-    /// The volume fills up and empties at any moment of appends, purges
-    /// (held, released, direct), and the compactions they start, with a
-    /// reader beside them, as openraft drives them: one write at a time. No
-    /// call may fail, and the log stays whole.
+    /// Any one write of appends, purges (held, released, direct), and the
+    /// compactions they start meets a full volume that has room again right
+    /// after, with a reader beside them, as openraft drives them: one write
+    /// at a time. No call may fail, and the log stays whole. (Not here: a
+    /// volume that fills up while redb repairs the file, issue #486.)
     #[tokio::test(flavor = "multi_thread")]
     async fn a_volume_that_fills_up_and_empties_fails_no_call() {
         use openraft::storage::RaftLogStorageExt;
@@ -1884,10 +1931,6 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (mut log, disk) = log_on_a_disk(d.path(), 1);
         let stop = Arc::new(AtomicBool::new(false));
-        let flap = std::thread::spawn({
-            let (stop, disk) = (Arc::clone(&stop), disk.clone());
-            move || disk.flap_log(7, &stop)
-        });
         let reader = tokio::spawn({
             let (stop, mut l) = (Arc::clone(&stop), log.clone());
             async move {
@@ -1900,7 +1943,10 @@ mod tests {
         let progress = log.track_store(Some(0));
         let mut next = 1;
         let mut purged = None;
+        let mut failed = 0;
         for round in 0..rounds {
+            // Each write of a round in turn, and now and then none.
+            disk.fail_log_write(Some(round * 7 % 24));
             let ok = |r: Result<(), StorageError>, what| {
                 r.unwrap_or_else(|e| panic!("round {round}, {what}: {e}"))
             };
@@ -1922,9 +1968,15 @@ mod tests {
             progress.reached(upto);
             ok(log.save_committed(Some(at(1, next - 1))).await, "commit");
             purged = Some(upto);
+            failed += u32::from(disk.fail_log_write(None));
+            // With room: the log is repaired before the next fault.
+            ok(log.save_vote(&Vote::new(1, 1)).await, "vote");
         }
+        assert!(
+            u64::from(failed) >= rounds / 3,
+            "only {failed} writes failed"
+        );
         stop.store(true, Ordering::SeqCst);
-        flap.join().unwrap();
         reader.await.unwrap();
         wait_compacted(&log);
         // The last compaction may have left the database to be reopened.

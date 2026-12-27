@@ -79,9 +79,21 @@ fn a_compaction_with_no_subscriber_does_not_hide_the_lines_from_another_test() {
     }
 }
 
+/// A compaction may end before the thread that logs its progress got to run
+/// at all (a busy machine): then there is nothing to log, and the next one
+/// has to show it.
 #[test]
 fn a_compaction_logs_its_start_progress_and_end() {
     let _second = graph_server::testing::second_dispatcher();
+    assert!(
+        (0..50).any(|_| logged_progress() > 0),
+        "no progress line in 50 compactions"
+    );
+}
+
+/// Compact a sparse log, check the lines it logs, and count the progress
+/// lines among them.
+fn logged_progress() -> usize {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("raft.redb");
     sparse_log(&path);
@@ -112,7 +124,6 @@ fn a_compaction_logs_its_start_progress_and_end() {
         .filter(|(_, (m, _))| m == "raft log: compaction in progress")
         .map(|(i, _)| i)
         .collect();
-    assert!(!progress.is_empty(), "no progress line: {lines:?}");
     for i in &progress {
         assert!(
             start < *i && *i < end,
@@ -122,4 +133,5 @@ fn a_compaction_logs_its_start_progress_and_end() {
             assert!(lines[*i].1.contains(&f), "{f} missing: {:?}", lines[*i]);
         }
     }
+    progress.len()
 }

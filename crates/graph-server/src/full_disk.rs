@@ -8,7 +8,7 @@ use redb::StorageBackend;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The flags of one node: the store (`graph.redb`) and the Raft log
 /// (`raft.redb`) fail separately.
@@ -16,6 +16,15 @@ use std::sync::Arc;
 pub struct FullDisk {
     store: Arc<AtomicBool>,
     log: Arc<AtomicBool>,
+    one_log_write: Arc<Mutex<OneWrite>>,
+}
+
+/// [`FullDisk::fail_log_write`]: the writes left before the one that fails,
+/// and whether it has failed.
+#[derive(Debug, Default)]
+struct OneWrite {
+    left: Option<u64>,
+    failed: bool,
 }
 
 impl FullDisk {
@@ -33,22 +42,20 @@ impl FullDisk {
         self.log.store(on, Ordering::SeqCst);
     }
 
-    /// Fill the Raft log's volume up and empty it again, for a few
-    /// milliseconds each time, until `stop` (blocking); it ends empty.
-    pub fn flap_log(&self, seed: u64, stop: &AtomicBool) {
-        let mut x = seed | 1;
-        let mut wait = |below: u64| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            std::thread::sleep(std::time::Duration::from_micros(x % below));
+    /// The `n`th write to the Raft log file from now fails (0: the next
+    /// one), once: the volume fills up and has room again at once. `None`
+    /// takes a fault back that has not happened. Returns whether the last
+    /// one did.
+    ///
+    /// One fault, and none while redb repairs the file after it: a repair
+    /// that meets a full volume can damage the file (issue #486), so a test
+    /// writes once without a fault before it asks for the next one.
+    pub fn fail_log_write(&self, n: Option<u64>) -> bool {
+        let next = OneWrite {
+            left: n,
+            failed: false,
         };
-        while !stop.load(Ordering::SeqCst) {
-            wait(60_000);
-            self.set_log_full(true);
-            wait(4_000);
-            self.set_log_full(false);
-        }
+        std::mem::replace(&mut *self.one_log_write.lock().unwrap(), next).failed
     }
 
     /// The factory for `ServeConfig::storage_backend`: each path opens its
@@ -73,7 +80,9 @@ impl FullDisk {
                 .unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
             let inner = redb::backends::FileBackend::new(file)
                 .unwrap_or_else(|e| panic!("lock {}: {e}", path.display()));
-            Box::new(FullDiskFile { inner, full }) as Box<dyn StorageBackend>
+            let one = is_log.then(|| Arc::clone(&me.one_log_write));
+            let file = FullDiskFile { inner, full, one };
+            Box::new(file) as Box<dyn StorageBackend>
         })
     }
 }
@@ -82,11 +91,22 @@ impl FullDisk {
 struct FullDiskFile {
     inner: redb::backends::FileBackend,
     full: Arc<AtomicBool>,
+    one: Option<Arc<Mutex<OneWrite>>>,
 }
 
 impl FullDiskFile {
+    /// Whether [`FullDisk::fail_log_write`] picked this write.
+    fn picked(&self) -> bool {
+        let Some(one) = &self.one else { return false };
+        let mut one = one.lock().unwrap();
+        let picked = one.left == Some(0);
+        one.failed |= picked;
+        one.left = one.left.and_then(|n| n.checked_sub(1));
+        picked
+    }
+
     fn check(&self) -> Result<(), io::Error> {
-        if self.full.load(Ordering::SeqCst) {
+        if self.full.load(Ordering::SeqCst) || self.picked() {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "No space left on device (os error 28)",
