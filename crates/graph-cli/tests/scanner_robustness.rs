@@ -197,6 +197,7 @@ fn unclosed_keyword_and_declaration_runs_are_linear() {
         "\"\\(",
         "fun f(",
         "class func ",
+        "\"${",
     ];
     for ex in graph_cli::shipped_extractors() {
         let lang = ex.language().to_string();
@@ -242,13 +243,13 @@ fn flow_and_shell_escape_runs_are_linear() {
                 "\"$(\\\"",
                 "\nf() {)",
                 "<<'a' ",
-                "\"${",
                 "f() (",
                 "export A=$(",
                 "readonly A=(",
                 "<<''",
                 "<<\"\"",
                 "cat <<'A'; ",
+                "=(export -",
             ][..],
         ),
     ] {
