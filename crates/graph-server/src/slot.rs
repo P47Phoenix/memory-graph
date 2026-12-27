@@ -1164,6 +1164,32 @@ mod tests {
         slot.install_snapshot(&src).unwrap();
     }
 
+    /// The rename may not be on disk when the directory cannot be synced:
+    /// the install fails, so the log keeps its entries (issue #480). Here
+    /// the directory cannot even be opened, but it can be written to.
+    #[cfg(unix)]
+    #[test]
+    fn an_install_whose_directory_cannot_be_synced_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("store");
+        std::fs::create_dir(&dir).unwrap();
+        let slot = small_slot(&dir);
+        let src = dir.join("staged.redb");
+        slot.with_store(|s| s.export_snapshot(&src)).unwrap();
+        let mode = |m| std::fs::set_permissions(&dir, PermissionsExt::from_mode(m)).unwrap();
+        mode(0o300);
+        if std::fs::File::open(&dir).is_ok() {
+            mode(0o700);
+            return; // root: every directory can be opened
+        }
+        let r = slot.install_snapshot(&src);
+        mode(0o700);
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("snapshot's directory"), "{e}");
+        assert!(!src.exists(), "the swap itself was done");
+    }
+
     /// Issue #336 (QA review): a reopen after an I/O error (say a full disk
     /// during a build) cancels a parked export and waits for it before it
     /// closes and reopens the same file. Without that, the export's read

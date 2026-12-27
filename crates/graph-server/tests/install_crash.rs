@@ -243,27 +243,19 @@ fn an_old_store_put_back_by_hand_is_still_refused() {
     let live = std::fs::read(&aside).unwrap();
     std::fs::copy(&old, &store).unwrap();
     let dir = tb.data_dir(laggard);
-    let files = || {
-        let mut v = Vec::new();
-        for d in [dir.clone(), dir.join("snapshots")] {
-            let rd = std::fs::read_dir(d).unwrap();
-            v.extend(
-                rd.map(|e| e.unwrap().path())
-                    .filter(|p| !p.ends_with("LOCK")),
-            );
-        }
-        v.sort();
-        v
-    };
-    let before = files();
+    for f in ["graph.redb.bak", "notes.txt", "snapshots/notes.txt"] {
+        std::fs::write(dir.join(f), f).unwrap();
+    }
+    let before = files_under(&dir);
+    // The server's own leftovers are the one thing it may remove.
+    std::fs::write(dir.join("graph.redb.install.tmp"), "left").unwrap();
     let e = tb.node_mut(laggard).try_restart().unwrap_err().to_string();
     assert!(
         e.contains("older than its Raft log")
             && e.contains(&format!("the Raft log was purged up to index {snap}")),
         "{e}"
     );
-    assert_eq!(files(), before, "a refused start deletes nothing");
-    assert!(std::fs::read(&aside).unwrap() == live);
+    assert_unchanged(&dir, &before);
 
     // Put back, it starts; one that stays beside the store is left alone.
     std::fs::copy(&aside, &store).unwrap();

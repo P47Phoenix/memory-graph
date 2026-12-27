@@ -1919,6 +1919,57 @@ mod tests {
         assert!(log.is_empty().unwrap(), "nothing was written");
     }
 
+    /// The same through `append` itself, as openraft calls it: nothing is
+    /// written before its place is there.
+    #[tokio::test]
+    async fn an_append_through_openrafts_call_waits_or_is_refused() {
+        use openraft::storage::RaftLogStorageExt;
+        let entry = |index| Entry {
+            log_id: at(1, index),
+            payload: EntryPayload::Blank,
+        };
+        let d = tempfile::tempdir().unwrap();
+        let before = [at(1, 0), at(1, 1), at(1, 2)];
+        let mut log = log_of(d.path(), &before);
+        let progress = log.track_store(Some(2));
+        let e = log.blocking_append([entry(5)]).await.unwrap_err();
+        assert!(e.to_string().contains("entries from 5"), "{e}");
+        assert_eq!(ids(&log), before);
+
+        log.purge(at(1, 9)).await.unwrap();
+        let mut l = log.clone();
+        let mut append = std::pin::pin!(l.blocking_append([entry(10)]));
+        assert!(waits(append.as_mut()).await);
+        assert_eq!(ids(&log), before, "written before the install ended");
+        progress.reached(9).unwrap();
+        woken(append.as_mut()).await.unwrap();
+        assert_eq!(ids(&log), [at(1, 10)]);
+        assert_eq!(log.last_purged_index().unwrap(), Some(9));
+    }
+
+    /// Closing the log waits while a released purge has its database
+    /// borrowed, and a purge released once it is closing borrows nothing.
+    #[test]
+    fn a_close_and_a_released_purge_wait_for_each_other() {
+        let d = tempfile::tempdir().unwrap();
+        let before = [at(1, 0), at(1, 1)];
+        let log = log_of(d.path(), &before);
+        let progress = log.track_store(Some(0));
+        assert!(log.purge_gate.hold(at(1, 1)));
+        log.closing.store(true, Ordering::SeqCst);
+        progress.reached(1).unwrap();
+        assert_eq!(ids(&log), before, "purged a log that is closing");
+
+        let gate = Arc::clone(&log.purge_gate);
+        let running = gate.purging();
+        let close = std::thread::spawn(move || drop(log));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!close.is_finished(), "closed under a running purge");
+        drop(running);
+        close.join().unwrap();
+        RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+    }
+
     /// What a crash between an install's swap and its purge leaves, put
     /// right at the start (issue #480).
     #[test]

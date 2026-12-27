@@ -68,6 +68,19 @@ pub fn files_under(dir: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// Nothing under `dir` was added, removed or changed since `before`
+/// ([`files_under`]), but for the lock of a server and the bytes of its Raft
+/// log, which redb writes to when it opens the file.
+pub fn assert_unchanged(dir: &Path, before: &[(String, Vec<u8>)]) {
+    let mut now = files_under(dir);
+    now.retain(|(f, _)| f != "LOCK" && !f.ends_with(".LOCK"));
+    let names = |v: &[(String, Vec<u8>)]| v.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&now), names(before));
+    for ((f, a), (_, b)) in now.iter().zip(before) {
+        assert!(a == b || f.ends_with("raft.redb"), "`{f}` changed");
+    }
+}
+
 pub fn index_files(s: &dyn Store, org: &str, repo: &str, files: &[(String, Vec<u8>)]) {
     for chunk in files.chunks(64) {
         let batch: Vec<BatchFile<'_>> = chunk

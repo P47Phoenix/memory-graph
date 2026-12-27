@@ -329,7 +329,15 @@ fn a_store_rolled_back_below_its_reference_refuses_to_start() {
         index_some(&c, 3, 12);
         c.admin_trigger_snapshot(None).unwrap();
     }
+    // Whatever a refused start says, it leaves the files as they were, also
+    // the live store that the operator set aside (issue #480).
+    let mut aside = db.as_os_str().to_owned();
+    aside.push(".old");
+    let aside = PathBuf::from(aside);
+    std::fs::rename(&db, &aside).unwrap();
+    let live = std::fs::read(&aside).unwrap();
     std::fs::copy(&old, &db).unwrap();
+    let before = files_under(d.path());
     let e = TestServer::try_start_with(&db, exts(), |c| c.raft = Some(settings()))
         .err()
         .expect("refused");
@@ -341,6 +349,7 @@ fn a_store_rolled_back_below_its_reference_refuses_to_start() {
         "{msg}"
     );
     assert!(!msg.contains("  "), "no runs of spaces: {msg}");
+    assert_unchanged(d.path(), &before);
     // Removing only the snapshots is not enough: the log was purged past
     // the old store's marker, and that is refused with the same advice
     // (not an opaque re-apply error from openraft).
@@ -365,6 +374,10 @@ fn a_store_rolled_back_below_its_reference_refuses_to_start() {
     );
     index_some(&c, 3, 5);
     assert_eq!(answers(&c, 12).iter().filter(|a| a.is_some()).count(), 5);
+    // Nor does a server that starts and works touch it.
+    c.admin_compact().unwrap();
+    drop(s);
+    assert!(std::fs::read(&aside).unwrap() == live);
 }
 
 /// The restore side of a copy: a `--data-dir --bootstrap --restore` node.

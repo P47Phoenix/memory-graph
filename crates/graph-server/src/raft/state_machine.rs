@@ -1633,6 +1633,68 @@ mod tests {
         assert_eq!(snaps.current().unwrap().0.index, 5);
     }
 
+    /// Issue #480: a log that ends above the store's marker need not hold
+    /// the store's past. With another entry at the marker, or none, a
+    /// snapshot of the store is built all the same.
+    #[test]
+    fn a_longer_log_without_the_stores_entry_gets_a_fresh_snapshot_too() {
+        for at_marker in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let (slot, snaps) = with_snapshot_at_1(d.path());
+            StoreStateMachine::apply_all(&slot, vec![blank(5)], NO_FP, &Default::default(), None)
+                .unwrap();
+            let log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+            for index in 2..=7 {
+                if index != 5 || at_marker {
+                    log.insert_for_test(&Entry {
+                        log_id: LogId::new(openraft::CommittedLeaderId::new(2, 1), index),
+                        payload: EntryPayload::Blank,
+                    });
+                }
+            }
+            let built = crate::raft::node::repair_stale_snapshot(&slot, &snaps, &log).unwrap();
+            assert!(built, "an entry at the marker: {at_marker}");
+            assert_eq!(snaps.current().unwrap().0.index, 5);
+        }
+    }
+
+    /// Issue #480: an install that fails, or dies, ends the wait of an
+    /// append above its snapshot; openraft could not stop the node before.
+    #[tokio::test]
+    async fn a_failed_install_ends_the_wait_of_an_append() {
+        use openraft::storage::{RaftLogStorage, RaftLogStorageExt};
+        for dies in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let (_slot, sm) = sm_at(d.path());
+            let mut log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+            log.insert_for_test(&blank(0));
+            let mut sm = sm.with_progress(log.track_store(None));
+            log.purge(log_id(9)).await.unwrap();
+            let mut l = log.clone();
+            let mut append = std::pin::pin!(l.blocking_append([blank(10)]));
+            let wait = tokio::time::timeout(Duration::from_millis(100), append.as_mut());
+            assert!(wait.await.is_err(), "it waits for the install");
+
+            let path = sm.snapshots.incoming_path();
+            if dies {
+                marked_file(&path, 9);
+                sm.snapshots.set_install_hook(Some(Arc::new(|at| {
+                    if at == InstallStep::Staged {
+                        panic!("testing: the install dies");
+                    }
+                })));
+            }
+            let file = Box::new(SnapshotFile { path });
+            sm.install_snapshot(&meta_at(9), file).await.unwrap_err();
+            let e = tokio::time::timeout(Duration::from_secs(20), append.as_mut())
+                .await
+                .expect("the wait ends")
+                .unwrap_err();
+            assert!(e.to_string().contains("entries from 10"), "{e}");
+            assert_eq!(log.len().unwrap(), 1, "nothing written");
+        }
+    }
+
     /// Issue #348: the interrupted-install repair checks the disk guard too.
     /// Without room it fails at once with a `disk full` error that tells the
     /// operator what to do, writes nothing, and keeps the old pair.
