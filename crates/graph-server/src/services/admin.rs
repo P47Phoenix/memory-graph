@@ -1031,10 +1031,18 @@ impl pb::admin_server::Admin for AdminService {
             role: role(m.state).into(),
             snapshot_index: m.snapshot.map_or(0, |s| s.index),
             purged_index: m.purged.map_or(0, |p| p.index),
+            // Not a gap: the snapshot that is being installed covers it.
             snapshot_gap: crate::raft::node::uncovered_purge(
                 m.purged.map(|l| l.index),
                 m.snapshot.map(|l| l.index),
-            ),
+            )
+            .filter(|_| {
+                crate::raft::node::installing_to(
+                    m.purged.map(|l| l.index),
+                    m.last_applied.map(|l| l.index),
+                )
+                .is_none()
+            }),
             members: members_of(&self.ctx),
             replication,
             log_bytes: self.ctx.raft.log_bytes(),
@@ -1283,6 +1291,12 @@ impl pb::admin_server::Admin for AdminService {
         // (each persisted with an fsync on the voter) came back, so while
         // an election it started is younger than `ELECT_SETTLE` the request
         // is a no-op.
+        if let Some(p) = self.ctx.raft.installing_snapshot() {
+            return Err(Status::failed_precondition(format!(
+                "this node is installing a snapshot (up to index {p}); it does not take \
+                 leadership until that has ended"
+            )));
+        }
         if let Some(p) = self.ctx.raft.snapshot_gap() {
             // Issue #354: as leader it could not send a lagging member a
             // snapshot; the transfer is refused and leadership stays put.

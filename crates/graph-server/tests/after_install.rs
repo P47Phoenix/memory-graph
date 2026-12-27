@@ -8,6 +8,7 @@ mod support;
 use support::*;
 
 use graph_core::NodeKind;
+use graph_proto::pb;
 use graph_server::raft::snapshot_dir::InstallStep;
 use graph_server::testing::{ClusterTestbed, CLUSTER_WAIT, TEST_RAFT};
 use graph_server::RaftSettings;
@@ -179,21 +180,90 @@ impl Installing {
 
 /// #479: the snapshot policy asks for no build while an install is under
 /// way. It did, taking the purge that waits for the install for a log that
-/// no snapshot covers.
+/// no snapshot covers. And #485: that is also what it logged and answered,
+/// blaming a disk guard that refused nothing.
 #[test]
-fn the_policy_asks_for_no_build_during_an_install() {
-    let _w = watchdog("the_policy_asks_for_no_build_during_an_install", TEST_LIMIT);
+fn an_install_is_no_missing_snapshot() {
+    let _w = watchdog("an_install_is_no_missing_snapshot", TEST_LIMIT);
     let (_one, log) = logged();
     let i = installing();
     // The policy has seen the install: this is what it does first.
     wait_until("the policy", || !log.having("not campaigning").is_empty());
+    let said = log.having("not campaigning");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("while this node installs a snapshot from the leader")
+            && said[0].contains(&format!("snapshot={}", i.snap)),
+        "{said:?}"
+    );
+    let c = i.tb.client(i.id);
+    let st = c.admin_status().unwrap();
+    assert_eq!(
+        (st.snapshot_gap, st.snapshot_blocked),
+        (None, String::new())
+    );
+    let e = trigger_elect(&i.tb.node(i.id).endpoint());
+    assert_eq!(e.code(), tonic::Code::FailedPrecondition, "{e}");
+    assert!(e.message().contains("installing a snapshot"), "{e}");
     i.finish();
+    wait_until("elections back on", || {
+        !log.having("elections back on").is_empty()
+    });
+    for never in ["disk guard", "snapshot postponed", "no snapshot covers"] {
+        assert_eq!(log.having(never), Vec::<String>::new());
+    }
     // Entries after the install are applied after any build queued behind
     // it was started.
     write(&i.tb, 2);
     i.tb.wait_applied(i.tb.leader_last_log_index(), CLUSTER_WAIT);
     let state = i.tb.node(i.id).raft().unwrap().snapshots.build_state();
     assert_eq!(state.started, 0, "{state:?}");
+}
+
+/// The case the old text was written for keeps it (#354, #485): the
+/// snapshots are gone, the log is purged, and the disk has no room.
+#[test]
+fn a_refused_build_still_says_that_the_disk_guard_refused_it() {
+    let _w = watchdog(
+        "a_refused_build_still_says_that_the_disk_guard_refused_it",
+        TEST_LIMIT,
+    );
+    let (_one, log) = logged();
+    let i = installing();
+    i.finish();
+    let Installing { mut tb, id, .. } = i;
+    // The purge itself, which only a write to the log carries out.
+    write(&tb, 2);
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    tb.node_mut(id).stop();
+    std::fs::remove_dir_all(tb.data_dir(id).join("snapshots")).unwrap();
+    tb.node_mut(id).config_mut().free_space_probe = Some(Arc::new(|_| Some(1)));
+    log.0.lock().unwrap().clear();
+    tb.node_mut(id).restart();
+    wait_until("the reason", || {
+        let said = log.having("not campaigning");
+        said.iter()
+            .any(|l| l.contains("(the disk guard refused the build)"))
+    });
+    let st = tb.client(id).admin_status().unwrap();
+    assert!(st.snapshot_gap.is_some(), "{st:?}");
+    let e = trigger_elect(&tb.node(id).endpoint());
+    assert!(e.message().contains("the disk guard refused"), "{e}");
+}
+
+/// The answer of the node at `addr` to a leadership transfer's request.
+fn trigger_elect(addr: &str) -> tonic::Status {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let ch = graph_client::tls::channel_lazy(addr, None, CLUSTER_WAIT).unwrap();
+        pb::admin_client::AdminClient::new(ch)
+            .trigger_elect(pb::TriggerElectRequest::default())
+            .await
+            .expect_err("a node that installs a snapshot takes no leadership")
+    })
 }
 
 /// #479: a build that openraft queued behind an install finds the snapshot

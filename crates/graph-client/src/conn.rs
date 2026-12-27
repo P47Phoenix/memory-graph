@@ -463,9 +463,14 @@ impl Conn {
             let r = client.hello(hello_request(cfg)).await;
             match r {
                 Ok(resp) => return check_hello(resp.into_inner(), cfg),
+                // Also when the connection was lost under the call, as by a
+                // server that has finished starting and hands its listener
+                // over (issue #485): a `Hello` has no effect, so it is safe
+                // to send again.
                 Err(st)
                     if retry
-                        && st.code() == Code::Unavailable
+                        && (st.code() == Code::Unavailable
+                            || is_transport_loss(st.code(), st.message()))
                         && st.details().is_empty()
                         && crate::tls::tls_failure(&st).is_none() =>
                 {
