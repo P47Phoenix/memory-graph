@@ -1326,6 +1326,42 @@ impl Scanner<'_> {
             }
     }
 
+    /// Whether the word of a type at `c`, where an operand is expected, is a
+    /// name although it is one of [`TYPE_WORDS`]: a member's, a type's or a
+    /// parameter's (`unique is T`, `asserts keyof`, `typeof infer`).
+    fn is_type_name(&self, c: usize, hi: usize) -> bool {
+        self.after_dot(c)
+            || match self.text(c) {
+                "typeof" | "new" => false,
+                "is" | "as" | "in" | "extends" => true,
+                "asserts" if !self.word_follows(c, hi) || !self.same_line(c + 1) => true,
+                "unique" | "infer" if !self.word_follows(c, hi) => true,
+                _ => {
+                    self.is_checked(c, hi)
+                        || self.same_line(c) && matches!(self.text(c - 1), "asserts" | "typeof")
+                }
+            }
+    }
+
+    /// Whether the `(` at `open` in a type starts the parameters of a function
+    /// type, going by the first one: `(a: T)`, `(a, b)`, `({ a })`, `()`, not
+    /// `(() => T)` or `(A | B)`.
+    fn opens_parameters(&self, open: usize) -> bool {
+        let hi = self.code.len();
+        let first = open + 1;
+        let end = match self.text(first) {
+            ")" | "." => return true,
+            "{" | "[" => match self.close_of(first) {
+                Some(close) => close + 1,
+                None => return false,
+            },
+            // The parser takes a modifier here, though it is an error.
+            "public" | "private" | "protected" if self.is_ident(first + 1) => return true,
+            _ => self.name_end(first, hi),
+        };
+        end > first && end < hi && matches!(self.text(end), ":" | "," | "?" | "=" | ")")
+    }
+
     /// End of the type at `c` in this mode's language. `arrow`: it is an
     /// arrow function's return type.
     fn annotation_end(&self, c: usize, hi: usize, arrow: bool) -> usize {
@@ -1351,7 +1387,7 @@ impl Scanner<'_> {
     /// extractor's output and version unchanged.
     fn type_end(&self, mut c: usize, hi: usize) -> usize {
         // Whether an operand is expected next, and whether the last operand
-        // was a parenthesized group (so `=>` makes it a function type).
+        // was a parameter list (so `=>` makes it a function type).
         let mut operand = true;
         let mut after_paren = false;
         while c < hi {
@@ -1368,17 +1404,18 @@ impl Scanner<'_> {
             let new_line = c > 0 && self.tok(c).span.start_line > self.tok(c - 1).span.end_line;
             match t {
                 // On a new line, those of the next statement or member.
-                "[" | "<" if new_line && !operand => return c,
+                "[" | "<" | "+" | "-" if new_line && !operand => return c,
                 "{" | "(" | "[" => {
                     if !operand && t != "[" {
                         return c;
                     }
+                    let open = c;
                     match self.close_of(c).filter(|&p| p < hi) {
                         Some(p) => c = p + 1,
                         None => return c,
                     }
+                    after_paren = t == "(" && self.opens_parameters(open);
                     operand = false;
-                    after_paren = t == "(";
                     continue;
                 }
                 // A generic argument list (`A<T>`) completes an operand; a
@@ -1395,7 +1432,8 @@ impl Scanner<'_> {
                 // type stops before them, so it cannot end inside the
                 // declaration (`type A = class B {}` must not give a type
                 // span that partially overlaps the class, #145).
-                "class" | "function" | "enum" | "interface" => return c,
+                // (Not a member's name, `typeof a.class`.)
+                "class" | "function" | "enum" | "interface" if !self.after_dot(c) => return c,
                 // Likewise a word that opens the next statement, which the
                 // TypeScript pass folds into the next declaration's span
                 // (`type A = B |\nexport class C {}`, #203).
@@ -1413,11 +1451,12 @@ impl Scanner<'_> {
                     c += 1;
                     operand = true;
                 }
-                _ if TYPE_WORDS.contains(&t)
-                    && !(new_line && !operand)
-                    && !self.after_dot(c)
-                    && !(t == "is" && operand)
-                    && !(t == "asserts" && !self.same_line(c + 1)) =>
+                // Before an operand (`keyof T`), or between two (`a is T`).
+                _ if if operand {
+                    TYPE_WORDS.contains(&t) && !self.is_type_name(c, hi)
+                } else {
+                    !new_line && matches!(t, "is" | "extends" | "as" | "in")
+                } =>
                 {
                     c += 1;
                     operand = true;
@@ -1513,11 +1552,12 @@ impl Scanner<'_> {
                 continue;
             }
             // A modifier is followed by more of the member, not by what
-            // follows a member name (`readonly: boolean` is a field).
+            // follows a member name (`readonly: boolean` is a field). Only
+            // `static` can be on a line before it.
             let ends_name = matches!(
                 self.text(n + 1),
                 "(" | ":" | "=" | ";" | "?" | "!" | "<" | "}" | ","
-            ) || self.tok(n + 1).span.start_line > self.tok(n).span.end_line;
+            ) || w != "static" && !self.same_line(n + 1);
             if TS_MODIFIERS.contains(&w) && !ends_name && !self.in_longer_name(n) {
                 match w {
                     "get" => lang = "get",

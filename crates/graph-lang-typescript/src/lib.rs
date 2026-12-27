@@ -365,6 +365,11 @@ impl Scanner<'_> {
             return;
         }
         let name_end = self.name_end(name);
+        // `interface function f(): {} ...`: an interface without its name,
+        // whose body would be the function's return type.
+        if self.text(name) == "function" && name_end < hi && self.is_name(name_end) {
+            return;
+        }
         let Some(open) = self.body_open(name_end, hi) else {
             return;
         };
