@@ -289,7 +289,9 @@ impl Extractor for JavaScriptExtractor {
         // declaration before is no modifier of the next (#476).
         // `scan-4`: methods named `get`, declarators after the first, classes
         // without a name, names with a `$`, regexes after `if (...)` (#473).
-        format!("javascript-scan-4+kw1+deep1+tok{TOKENIZER_VERSION}")
+        // `scan-5`: a class without a name after `...` and after a
+        // decorator with a `$` in its name (#481).
+        format!("javascript-scan-5+kw1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -455,11 +457,6 @@ const TS_MODIFIERS: &[&str] = &[
     "declare",
     "accessor",
 ];
-
-/// Whether `word` can stand before the name of a TypeScript class member.
-pub fn is_member_modifier(word: &str) -> bool {
-    TS_MODIFIERS.contains(&word)
-}
 
 /// Words that an operand follows: an expression does not end at one, and can
 /// start after it.
@@ -736,10 +733,10 @@ impl Scanner<'_> {
             let name = (name, self.name_end(name, hi));
             return self.signature(name, "function", start, open, hi, out);
         }
-        if self.ts && open < hi && self.text(open) == ";" {
+        if self.ts && self.signature_ends(start, open, hi) {
             // `declare function f(): T;` or an overload signature.
-            self.push(out, name, SymbolKind::Function, "function", (start, open));
-            return Some(open + 1);
+            let name = (name, self.name_end(name, hi));
+            return self.signature(name, "function", start, open, hi, out);
         }
         if open >= hi || self.text(open) != "{" {
             return None;
@@ -747,6 +744,17 @@ impl Scanner<'_> {
         let close = self.close_of(open).filter(|&p| p < hi)?;
         self.push(out, name, SymbolKind::Function, "function", (start, close));
         Some(open + 1)
+    }
+
+    /// Whether a function without a body that starts at `start` ends before
+    /// `c`: at a `;`, or where one can be left out (#481), which is before a
+    /// `}`, a line break or the end, if the function is a statement.
+    fn signature_ends(&self, start: usize, c: usize, hi: usize) -> bool {
+        self.at(c, hi, ";")
+            || (start == 0
+                || !self.same_line(start)
+                || matches!(self.text(start - 1), ";" | "{" | "}"))
+                && (c >= hi || self.text(c) == "}" || self.text(c) != "{" && !self.same_line(c))
     }
 
     /// The first `{` at or after `c`, skipping `(`/`[` groups; `None` at
@@ -876,15 +884,19 @@ impl Scanner<'_> {
         }
         let prev = c - 1;
         match self.tok(prev).class {
-            TokenClass::Literal => return false,
+            // (`@a$1` ends in one.)
+            TokenClass::Literal => return self.decorates(prev),
             TokenClass::Identifier | TokenClass::Keyword => {}
             // `<T>class {}` is a cast, `<p>class {name}</p>` is not.
             _ => {
                 return match self.text(prev) {
-                    ";" | "}" | "]" | "." | "$" => false,
+                    ";" | "}" | "]" => false,
+                    "$" => self.decorates(prev),
+                    // The `...` of `f(...class {})`.
+                    "." => prev > 1 && self.text(prev - 1) == "." && self.text(prev - 2) == ".",
                     ">" => self.ts || prev > 0 && self.is_arrow(prev - 1, c),
                     _ => true,
-                }
+                };
             }
         }
         if !self.after_dot(prev) && !self.in_longer_name(prev) {
@@ -895,10 +907,26 @@ impl Scanner<'_> {
 
     /// Whether the name that ends at `c` is a decorator's, `@a.b`.
     fn decorates(&self, mut c: usize) -> bool {
-        while c > 1 && self.text(c - 1) == "." && self.is_ident(c - 2) {
+        loop {
+            // To the start of a name with a `$`.
+            while self.glued(c) && self.is_name_part(c - 1) {
+                c -= 1;
+            }
+            if c < 2 || self.text(c - 1) != "." || !self.is_name_part(c - 2) {
+                return c > 0 && self.text(c - 1) == "@";
+            }
             c -= 2;
         }
-        c > 0 && self.text(c - 1) == "@"
+    }
+
+    /// Whether the token at `c` can be a part of a name: `a`, `$` and `1` in
+    /// `a$1`.
+    fn is_name_part(&self, c: usize) -> bool {
+        match self.tok(c).class {
+            TokenClass::Identifier | TokenClass::Keyword => true,
+            TokenClass::Literal => self.text(c).starts_with(|c: char| c.is_ascii_digit()),
+            _ => self.text(c) == "$",
+        }
     }
 
     /// `declared`: the body of a Flow `declare class`, whose methods are
@@ -1259,11 +1287,8 @@ impl Scanner<'_> {
         if t == "abstract" && c + 1 < hi && self.text(c + 1) == "new" {
             return false;
         }
-        // A modifier stands on the line of what it modifies, else it is a name.
-        if matches!(t, "declare" | "abstract" | "async") && !self.same_line(c + 1) {
-            return false;
-        }
-        DECLARATION_WORDS.contains(&t) && self.word_follows(c, hi)
+        // It stands on the line of what follows, else it is a name.
+        DECLARATION_WORDS.contains(&t) && self.word_follows(c, hi) && self.same_line(c + 1)
     }
 
     /// Whether an expression (an arrow's expression body, a field
@@ -1285,6 +1310,19 @@ impl Scanner<'_> {
                         && self.same_line(c + 1)
                 }
                 _ => self.starts_statement(c, hi),
+            }
+    }
+
+    /// Whether the word at `c` is the parameter in `type is T`, the return
+    /// type of a function that checks it, and no `type is = T`.
+    fn is_checked(&self, c: usize, hi: usize) -> bool {
+        self.at(c + 1, hi, "is")
+            && self.same_line(c + 1)
+            && c + 2 < hi
+            && match self.text(c + 2) {
+                "=" | "." => false,
+                "<" | "{" => self.same_line(c) && matches!(self.text(c - 1), ":" | "asserts"),
+                _ => true,
             }
     }
 
@@ -1329,6 +1367,8 @@ impl Scanner<'_> {
             let t = self.word(c);
             let new_line = c > 0 && self.tok(c).span.start_line > self.tok(c - 1).span.end_line;
             match t {
+                // On a new line, those of the next statement or member.
+                "[" | "<" if new_line && !operand => return c,
                 "{" | "(" | "[" => {
                     if !operand && t != "[" {
                         return c;
@@ -1359,7 +1399,10 @@ impl Scanner<'_> {
                 // Likewise a word that opens the next statement, which the
                 // TypeScript pass folds into the next declaration's span
                 // (`type A = B |\nexport class C {}`, #203).
-                _ if self.starts_statement(c, hi) => return c,
+                _ if !(operand && self.is_checked(c, hi)) && self.starts_statement(c, hi) => {
+                    return c
+                }
+                "abstract" if operand && self.at(c + 1, hi, "new") => c += 1,
                 // An import type, `import("./m")`: the call's group is the
                 // operand.
                 "import" if operand && c + 1 < hi && self.text(c + 1) == "(" => {
@@ -1370,7 +1413,12 @@ impl Scanner<'_> {
                     c += 1;
                     operand = true;
                 }
-                _ if TYPE_WORDS.contains(&t) && !(new_line && !operand) => {
+                _ if TYPE_WORDS.contains(&t)
+                    && !(new_line && !operand)
+                    && !self.after_dot(c)
+                    && !(t == "is" && operand)
+                    && !(t == "asserts" && !self.same_line(c + 1)) =>
+                {
                     c += 1;
                     operand = true;
                 }
@@ -1407,6 +1455,7 @@ impl Scanner<'_> {
                 // somewhere other than the alias's type (#213).
                 "type"
                     if c + 2 < hi
+                        && self.same_line(c + 1)
                         && !self.in_longer_name(c)
                         && self.is_name(c + 1)
                         && ["=", "<"]
@@ -1597,7 +1646,14 @@ impl Scanner<'_> {
     fn ends_in_operator(&self, c: usize) -> bool {
         self.glued(c)
             && match self.text(c) {
-                "!" => self.ends_operand(c - 1),
+                "!" => {
+                    // (`a!!` is one too.)
+                    let mut operand = c - 1;
+                    while self.text(operand) == "!" && self.glued(operand) {
+                        operand -= 1;
+                    }
+                    self.ends_operand(operand)
+                }
                 t @ ("+" | "-") => {
                     self.text(c - 1) == t
                         && c > 1
