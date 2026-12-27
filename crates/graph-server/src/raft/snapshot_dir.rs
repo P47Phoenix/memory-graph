@@ -292,6 +292,9 @@ pub struct SnapshotDir {
     pub(crate) fail_before_meta: std::sync::atomic::AtomicBool,
     /// Held across a whole promotion (rename, meta, prune).
     promote_lock: std::sync::Mutex<()>,
+    /// Promotions that got as far as removing the older pairs
+    /// ([`Self::current`]).
+    promotions: AtomicU64,
     /// Makes temp names unique within this process.
     temp_seq: AtomicU64,
     /// What the builds did so far (issues #330, #331): the snapshot policy
@@ -934,6 +937,7 @@ impl SnapshotDir {
             #[cfg(test)]
             fail_before_meta: Default::default(),
             promote_lock: std::sync::Mutex::new(()),
+            promotions: AtomicU64::new(0),
             temp_seq: AtomicU64::new(0),
             state: Default::default(),
             build_hook: std::sync::RwLock::new(None),
@@ -1435,11 +1439,19 @@ impl SnapshotDir {
 
     /// The complete snapshot pairs, highest index first.
     fn pairs(&self) -> Vec<(SnapshotSidecar, PathBuf)> {
+        self.pairs_with(&|| ())
+    }
+
+    /// [`Self::pairs`], calling `listed` between the listing of the
+    /// directory and the read of its files (a test seam).
+    fn pairs_with(&self, listed: &dyn Fn()) -> Vec<(SnapshotSidecar, PathBuf)> {
         let mut out = Vec::new();
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
             return out;
         };
-        for e in rd.flatten() {
+        let entries: Vec<_> = rd.flatten().collect();
+        listed();
+        for e in entries {
             let name = e.file_name().to_string_lossy().to_string();
             if !(name.starts_with("snap-") && name.ends_with(".meta")) {
                 continue;
@@ -1484,7 +1496,22 @@ impl SnapshotDir {
 
     /// The current snapshot: the highest-index complete pair.
     pub fn current(&self) -> Option<(SnapshotSidecar, PathBuf)> {
-        self.pairs().into_iter().next()
+        self.current_with(&|| ())
+    }
+
+    /// Readers take no lock (a promotion holds its lock while it hashes a
+    /// whole copy), so a promotion can remove the pair that was just listed,
+    /// and the one that replaces it was not there yet. Finding nothing
+    /// while a promotion got to its pruning is therefore no answer: look
+    /// again.
+    fn current_with(&self, listed: &dyn Fn()) -> Option<(SnapshotSidecar, PathBuf)> {
+        loop {
+            let before = self.promotions.load(Ordering::SeqCst);
+            let found = self.pairs_with(listed).into_iter().next();
+            if found.is_some() || self.promotions.load(Ordering::SeqCst) == before {
+                return found;
+            }
+        }
     }
 
     /// Issue #377: set aside every complete pair whose index is below
@@ -1571,6 +1598,15 @@ impl SnapshotDir {
         }
     }
 
+    /// Test-only: [`Self::current`] with a seam after its listing.
+    #[cfg(test)]
+    pub(super) fn testing_current_with(
+        &self,
+        listed: &dyn Fn(),
+    ) -> Option<(SnapshotSidecar, PathBuf)> {
+        self.current_with(listed)
+    }
+
     pub fn current_snapshot(&self) -> Option<Snapshot<TypeConfig>> {
         self.current().map(|(side, path)| Snapshot {
             meta: side.meta(),
@@ -1587,6 +1623,8 @@ impl SnapshotDir {
     /// removes its own temp file, and [`SnapshotDir::open`] sweeps any
     /// left by a crash.
     fn prune_except(&self, keep: &Path) {
+        // `keep` has its meta: a reader that starts from here on finds it.
+        self.promotions.fetch_add(1, Ordering::SeqCst);
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
             return;
         };

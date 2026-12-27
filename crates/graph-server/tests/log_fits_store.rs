@@ -402,7 +402,9 @@ impl Rig {
         let snap = node.snapshots.current().map(|(s, _)| s.index);
         assert!(
             purged.is_none_or(|p| snap.is_some_and(|s| p.index <= s)),
-            "{when}: purged above the snapshot at {snap:?}: {shown}"
+            "{when}: purged above the snapshot at {snap:?}: {shown}, files {:?}",
+            std::fs::read_dir(self.tb.data_dir(NODE).join("snapshots"))
+                .map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
         );
         let Some(marker) = marker else { return };
         assert!(

@@ -2037,6 +2037,32 @@ mod tests {
         assert_eq!(files_in(snaps.dir()), expected);
     }
 
+    /// Found by the stress test of #480: a build that ends right after a
+    /// reader listed the directory removes the pair on that list. The reader
+    /// must find the new one, never no snapshot.
+    #[test]
+    fn a_reader_finds_a_snapshot_while_a_build_replaces_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, snaps) = with_snapshot_at_1(d.path());
+        let looks = std::cell::Cell::new(0);
+        let found = snaps.testing_current_with(&|| {
+            looks.set(looks.get() + 1);
+            if looks.get() == 1 {
+                StoreStateMachine::apply_all(
+                    &slot,
+                    vec![blank(2)],
+                    NO_FP,
+                    &Default::default(),
+                    None,
+                )
+                .unwrap();
+                snaps.build(&slot).unwrap();
+            }
+        });
+        assert_eq!(found.map(|(s, _)| s.index), Some(2));
+        assert_eq!(looks.get(), 2);
+    }
+
     /// #217: a build's promote of a second file at the current pair's index
     /// returns that pair and removes the new file, promoting nothing.
     #[test]
