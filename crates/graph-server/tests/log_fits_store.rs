@@ -7,7 +7,8 @@
 //!
 //! Checked all along ([`Rig::check`]): the log has no hole and no entry that
 //! lost, its purge point is at or below the store's marker and the node's
-//! snapshot, and the core runs.
+//! snapshot, what the node acknowledged is in the log or the store, and the
+//! core runs.
 //!
 //! openraft's debug assertions reject one legal case (a snapshot over a
 //! shorter log whose last entry has a higher term), so that one is only
@@ -16,6 +17,8 @@
 mod support;
 use support::*;
 
+use graph_server::full_disk::FullDisk;
+use graph_server::raft::disk_stall::StallSource;
 use graph_server::raft::node::RaftNode;
 use graph_server::raft::snapshot_dir::InstallStep;
 use graph_server::raft::types::{Entry, LogId, NodeId, SnapshotFile, SnapshotMeta, TypeConfig};
@@ -31,6 +34,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+type Sent = tokio::task::JoinHandle<Result<(), String>>;
 
 const LEADER: NodeId = 99;
 const NODE: NodeId = 2;
@@ -105,6 +110,10 @@ struct Rig {
     terms: Vec<u64>,
     /// The leader's term.
     term: u64,
+    /// The entries below this index were acknowledged.
+    acked: u64,
+    /// The volume of the Raft log.
+    disk: FullDisk,
     /// The next entry to send: all below it are the leader's on the node.
     next: u64,
     seed: u64,
@@ -114,7 +123,9 @@ impl Rig {
     fn new(keep: u64, seed: u64) -> Self {
         let script = Script::new();
         let s = Arc::clone(&script);
-        let tb = ClusterTestbed::with_config(2, exts(), move |_, c| {
+        let disk = FullDisk::new();
+        let d = disk.clone();
+        let tb = ClusterTestbed::with_config(2, exts(), move |id, c| {
             c.raft = Some(RaftSettings {
                 snapshot_log_entries: u64::MAX,
                 snapshot_log_bytes: u64::MAX,
@@ -122,6 +133,7 @@ impl Rig {
                 purge_batch_size: 1,
                 ..TEST_RAFT
             });
+            c.log_backend = (id == NODE).then(|| d.factory());
             let a = Arc::clone(&s);
             c.testing_apply_gate = Some(Arc::new(move |index| {
                 if index == a.apply_stop.load(Ordering::SeqCst) {
@@ -163,6 +175,8 @@ impl Rig {
             terms: vec![1],
             term: 1,
             next: 0,
+            acked: 0,
+            disk,
             seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
         };
         rig.append(1);
@@ -207,29 +221,39 @@ impl Rig {
         }
     }
 
-    fn send(&self, req: AppendEntriesRequest<TypeConfig>) -> Result<(), String> {
+    fn send(&self, req: AppendEntriesRequest<TypeConfig>) -> Sent {
         let raft = self.node().raft.clone();
-        let r = self
-            .rt
-            .block_on(async move { raft.append_entries(req).await });
-        match r {
-            Ok(AppendEntriesResponse::Success) => Ok(()),
-            other => Err(format!("{other:?}")),
-        }
+        self.rt.spawn(async move {
+            match raft.append_entries(req).await {
+                Ok(AppendEntriesResponse::Success) => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        })
     }
 
     fn try_append(&mut self, n: u64) -> Result<(), String> {
+        let sent = self.start_append(n);
+        self.end_append(sent)
+    }
+
+    fn end_append(&mut self, (sent, last): (Sent, u64)) -> Result<(), String> {
+        self.rt.block_on(sent).unwrap()?;
+        self.next = last + 1;
+        self.acked = self.acked.max(self.next);
+        Ok(())
+    }
+
+    fn start_append(&mut self, n: u64) -> (Sent, u64) {
         let first = self.next;
         let last = first + n - 1;
         self.grow(last);
-        self.send(AppendEntriesRequest {
+        let sent = self.send(AppendEntriesRequest {
             vote: self.vote(),
             prev_log_id: first.checked_sub(1).map(|i| self.id(i)),
             entries: (first..=last).map(|i| self.entry(self.id(i))).collect(),
             leader_commit: Some(self.id(last)),
-        })?;
-        self.next = last + 1;
-        Ok(())
+        });
+        (sent, last)
     }
 
     /// Send the next `n` entries, committed.
@@ -244,15 +268,15 @@ impl Rig {
         let base = self.next - 1;
         self.grow(base + tail);
         let term = self.term + 1;
-        self.send(AppendEntriesRequest {
+        let sent = self.send(AppendEntriesRequest {
             vote: Vote::new_committed(term, LEADER),
             prev_log_id: Some(self.id(base)),
             entries: (1..=n)
                 .map(|i| self.entry(log_id(term, base + i)))
                 .collect(),
             leader_commit: Some(self.id(base)),
-        })
-        .unwrap();
+        });
+        self.rt.block_on(sent).unwrap().unwrap();
         self.term = term + 1;
     }
 
@@ -377,14 +401,39 @@ impl Rig {
             purged.is_none_or(|p| p.index <= marker),
             "{when}: purged above the store: {shown}"
         );
+        for i in marker + 1..self.acked {
+            assert!(
+                ids.contains(&self.id(i)),
+                "{when}: acknowledged entry {i} is lost: {shown}"
+            );
+        }
         for id in ids.iter().filter(|id| id.index <= marker) {
             assert_eq!(*id, self.id(id.index), "{when}: a stale entry: {shown}");
         }
     }
 
+    /// A purge is held by a build inside a batch, the log's volume fills up,
+    /// and the end of the batch releases the purge, which stalls. Returns
+    /// whether there was a purge to stall.
+    fn stall_a_released_purge(&mut self, n: u64, at: u64) -> bool {
+        self.build_inside_a_batch(n, at);
+        self.disk.set_log_full(true);
+        self.script.clear();
+        let node = self.node();
+        let end = Instant::now() + Duration::from_millis(500);
+        while !node.disk_stall.is_stalled(StallSource::LogMeta) {
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
     /// Start again after a crash or a stop, and check at once.
     fn restart(&mut self) {
         self.script.clear();
+        self.disk.set_log_full(false);
         self.tb.node_mut(NODE).restart();
         self.check("after the start");
         let marker = self.applied().unwrap();
@@ -413,6 +462,30 @@ fn a_build_inside_a_batch_does_not_stop_the_node() {
     while rig.node().log_store.last_purged_index().unwrap() != Some(6) {
         assert!(Instant::now() < end, "the held purge never ran");
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Dev re-review of fce1b7b: the released purge meets a full volume on the
+/// state machine's thread and leaves the log's database unusable until it is
+/// reopened. An append beside it must wait, not stop the node.
+#[test]
+fn an_append_beside_a_purge_on_a_full_volume_waits_for_room() {
+    for _ in 0..5 {
+        let mut rig = Rig::new(0, 1);
+        rig.append(3);
+        rig.wait_applied(3);
+        assert!(rig.stall_a_released_purge(5, 3), "the purge stalls");
+        let sent = rig.start_append(2);
+        std::thread::sleep(Duration::from_millis(300));
+        let state = rig.node().metrics().running_state;
+        assert!(state.is_ok(), "the core stopped: {state:?}");
+        assert!(!sent.0.is_finished(), "acknowledged on a full volume");
+        rig.disk.set_log_full(false);
+        rig.end_append(sent).unwrap();
+        rig.append(3);
+        rig.wait_applied(rig.next - 1);
+        rig.check("with room again");
+        assert_eq!(rig.node().log_store.last_purged_index().unwrap(), Some(6));
     }
 }
 
@@ -496,11 +569,37 @@ fn stress(keep: u64, seed: u64, rounds: u64) {
                 rig.script.clear();
                 "build inside a batch"
             }
-            50..=54 => {
+            50..=52 => {
                 rig.build();
                 "build"
             }
-            55..=64 => {
+            53..=56 => {
+                let at = 1 + rig.rand(n);
+                rig.stall_a_released_purge(n + 1, at);
+                let more = 1 + rig.rand(3);
+                let sent = rig.start_append(more);
+                std::thread::sleep(Duration::from_millis(rig.rand(120)));
+                match rig.rand(3) {
+                    0 => {
+                        rig.tb.node_mut(NODE).kill();
+                        let _ = rig.end_append(sent);
+                        rig.restart();
+                    }
+                    1 => {
+                        rig.tb.node_mut(NODE).stop();
+                        let _ = rig.end_append(sent);
+                        rig.restart();
+                    }
+                    _ => {
+                        rig.disk.set_log_full(false);
+                        rig.end_append(sent).unwrap();
+                        rig.append(1);
+                        rig.wait_applied(rig.next - 1);
+                    }
+                }
+                "full log volume"
+            }
+            57..=64 => {
                 // Only a leader of a later term sends the snapshot; with
                 // debug assertions, one at an entry of its own.
                 let (lost, tail) = (n.min(3), 1 + rig.rand(6));

@@ -822,27 +822,40 @@ fn staged_path(store: &Path) -> PathBuf {
 
 /// Remove what an install that never finished left beside the store: the
 /// staged copy, a full one, without whose room a nearly full volume would
-/// refuse the leader's snapshot for good; and, with `old_too` (a
-/// `--data-dir`, where every file is the server's own), the `graph.redb.old`
-/// of a version that swapped the store with two renames. The caller has the
-/// store open, so no other process is installing into it.
-pub fn remove_install_leftovers(store: &Path, old_too: bool) {
-    let mut old = store.as_os_str().to_owned();
-    old.push(".old");
-    let old = old_too.then(|| PathBuf::from(old));
-    for p in std::iter::once(staged_path(store)).chain(old) {
-        match std::fs::remove_file(&p) {
-            Ok(()) => tracing::info!(
-                file = %p.display(),
-                "removed what an interrupted snapshot install left"
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(
-                file = %p.display(),
-                error = %e,
-                "could not remove what an interrupted snapshot install left"
-            ),
-        }
+/// refuse the leader's snapshot for good. The caller has the store open, so
+/// no other process is installing into it.
+pub fn remove_install_leftovers(store: &Path) {
+    let p = staged_path(store);
+    match std::fs::remove_file(&p) {
+        Ok(()) => tracing::info!(
+            file = %p.display(),
+            "removed what an interrupted snapshot install left"
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(
+            file = %p.display(),
+            error = %e,
+            "could not remove what an interrupted snapshot install left"
+        ),
+    }
+}
+
+/// Warn about a `graph.redb.old` beside the store. A version that swapped
+/// the store with two renames could leave one, but so can an operator who
+/// put another store in place, and then it may be the only copy of the live
+/// one: it is never deleted.
+pub fn report_old_store(store: &Path) {
+    let mut p = store.as_os_str().to_owned();
+    p.push(".old");
+    let p = PathBuf::from(p);
+    if let Ok(m) = std::fs::metadata(&p) {
+        tracing::warn!(
+            file = %p.display(),
+            bytes = m.len(),
+            "an old copy of the store takes up space here: an earlier version's snapshot \
+             install may have left it. The server does not use it; delete it if nobody put it \
+             there on purpose"
+        );
     }
 }
 

@@ -236,13 +236,40 @@ fn an_old_store_put_back_by_hand_is_still_refused() {
     tb.node_mut(laggard).restart();
     tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
     tb.node_mut(laggard).stop();
+    // The operator keeps the live store: a start, refused or not, must not
+    // delete the only copy of it.
+    let aside = tb.data_dir(laggard).join("graph.redb.old");
+    std::fs::rename(&store, &aside).unwrap();
+    let live = std::fs::read(&aside).unwrap();
     std::fs::copy(&old, &store).unwrap();
+    let dir = tb.data_dir(laggard);
+    let files = || {
+        let mut v = Vec::new();
+        for d in [dir.clone(), dir.join("snapshots")] {
+            let rd = std::fs::read_dir(d).unwrap();
+            v.extend(
+                rd.map(|e| e.unwrap().path())
+                    .filter(|p| !p.ends_with("LOCK")),
+            );
+        }
+        v.sort();
+        v
+    };
+    let before = files();
     let e = tb.node_mut(laggard).try_restart().unwrap_err().to_string();
     assert!(
         e.contains("older than its Raft log")
             && e.contains(&format!("the Raft log was purged up to index {snap}")),
         "{e}"
     );
+    assert_eq!(files(), before, "a refused start deletes nothing");
+    assert!(std::fs::read(&aside).unwrap() == live);
+
+    // Put back, it starts; one that stays beside the store is left alone.
+    std::fs::copy(&aside, &store).unwrap();
+    tb.node_mut(laggard).restart();
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    assert!(std::fs::read(&aside).unwrap() == live);
 }
 
 /// What a killed install leaves behind is a full copy of the store. With it
@@ -269,7 +296,6 @@ fn what_a_killed_install_leaves_is_removed_at_the_start() {
             all.retain(|p| {
                 let n = p.file_name().unwrap().to_string_lossy().to_string();
                 n.ends_with(".tmp")
-                    || n.ends_with(".old")
                     || (n.starts_with("snap-")
                         && n.ends_with(".redb")
                         && !p.with_extension("meta").exists())
@@ -285,10 +311,8 @@ fn what_a_killed_install_leaves_is_removed_at_the_start() {
         tb.node_mut(laggard).restart();
         tb.node(laggard).wait_fatal(CLUSTER_WAIT);
         tb.node_mut(laggard).stop();
-        // What a version that swapped with two renames could leave.
-        std::fs::copy(dir.join("graph.redb"), dir.join("graph.redb.old")).unwrap();
         let left = leftovers();
-        assert!(left.len() >= 2, "{step:?}: {left:?}");
+        assert!(!left.is_empty(), "{step:?}");
 
         // The snapshot it was sent.
         let sent = tb.data_dir(tb.leader()).join("snapshots");
@@ -302,9 +326,7 @@ fn what_a_killed_install_leaves_is_removed_at_the_start() {
         cfg.testing_install_hook = None;
         let d = dir.clone();
         cfg.free_space_probe = Some(Arc::new(move |_| {
-            let taken: u64 = ["graph.redb.install.tmp", "graph.redb.old"]
-                .iter()
-                .map(|n| d.join(n))
+            let taken: u64 = std::iter::once(d.join("graph.redb.install.tmp"))
                 .chain(
                     std::fs::read_dir(d.join("snapshots"))
                         .into_iter()

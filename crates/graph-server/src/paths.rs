@@ -219,16 +219,39 @@ pub fn sync_parent(path: &Path) {
 }
 
 /// [`sync_parent`] for a caller whose next step relies on the rename having
-/// reached the disk: a failure is an error.
+/// reached the disk: a failure is an error. Except where the file system
+/// has no such sync (some network and FUSE mounts): that is logged once, and
+/// the rename is as durable as that file system makes it.
 pub fn try_sync_parent(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-        std::fs::File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
+        let dir = dir.unwrap_or(Path::new("."));
+        match std::fs::File::open(dir)?.sync_all() {
+            Err(e) if no_dir_sync(&e) => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        error = %e,
+                        "this file system cannot sync a directory: a power cut may undo the \
+                         last rename in it"
+                    );
+                });
+            }
+            r => r?,
+        }
     }
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// The answers of a file system that cannot sync a directory.
+#[cfg(unix)]
+fn no_dir_sync(e: &std::io::Error) -> bool {
+    e.raw_os_error()
+        .is_some_and(|c| [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&c))
 }
 
 impl NodeJson {
@@ -1068,5 +1091,16 @@ mod tests {
         let gone = d.path().join("gone").join("f");
         try_sync_parent(&gone).unwrap_err();
         sync_parent(&gone);
+        for (code, tolerated) in [
+            (libc::EINVAL, true),
+            (libc::ENOTSUP, true),
+            (libc::EOPNOTSUPP, true),
+            (libc::EIO, false),
+            (libc::ENOSPC, false),
+            (libc::EACCES, false),
+        ] {
+            let e = std::io::Error::from_raw_os_error(code);
+            assert_eq!(no_dir_sync(&e), tolerated, "{e}");
+        }
     }
 }

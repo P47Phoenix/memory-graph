@@ -224,18 +224,41 @@ impl DiskStall {
     pub fn retry<T, E: std::error::Error + 'static>(
         &self,
         src: StallSource,
+        f: impl FnMut() -> Result<T, E>,
+        recover: impl FnMut(),
+    ) -> Result<T, E> {
+        self.retry_as(Some(src), f, recover)
+    }
+
+    /// [`retry`](Self::retry) for a read, which can only meet the
+    /// `PreviousIo` that a write on another thread left (or the full disk
+    /// in `recover`). It never touches the stall state: a read that goes
+    /// through says nothing about the write that is still stalled.
+    pub fn retry_read<T, E: std::error::Error + 'static>(
+        &self,
+        f: impl FnMut() -> Result<T, E>,
+        recover: impl FnMut(),
+    ) -> Result<T, E> {
+        self.retry_as(None, f, recover)
+    }
+
+    fn retry_as<T, E: std::error::Error + 'static>(
+        &self,
+        src: Option<StallSource>,
         mut f: impl FnMut() -> Result<T, E>,
         mut recover: impl FnMut(),
     ) -> Result<T, E> {
+        let source = src.map_or("LogRead".to_string(), |s| format!("{s:?}"));
         let mut backoff = FIRST_BACKOFF;
         let mut retries = 0u64;
         let mut previous_io = 0u32;
         loop {
             match f() {
                 Ok(v) => {
+                    let Some(src) = src else { return Ok(v) };
                     if retries > 0 {
                         tracing::warn!(
-                            source = ?src,
+                            source = %source,
                             retries,
                             "disk space is back: the stalled write went through"
                         );
@@ -254,7 +277,7 @@ impl DiskStall {
                     }
                     if previous_io > MAX_PREVIOUS_IO {
                         tracing::error!(
-                            source = ?src,
+                            source = %source,
                             reopens = previous_io - 1,
                             error = %cause,
                             limit = MAX_PREVIOUS_IO,
@@ -265,15 +288,15 @@ impl DiskStall {
                     if !(full || poisoned) || previous_io > MAX_PREVIOUS_IO || self.stopping() {
                         return Err(e);
                     }
-                    if full && self.set(src, &cause) {
+                    if full && src.is_some_and(|src| self.set(src, &cause)) {
                         tracing::error!(
-                            source = ?src,
+                            source = %source,
                             error = %cause,
                             "disk full: retrying in place until space is freed; writes                              answer RESOURCE_EXHAUSTED meanwhile"
                         );
                     }
                     if poisoned {
-                        tracing::warn!(source = ?src, error = %cause, "reopening the database");
+                        tracing::warn!(source = %source, error = %cause, "reopening the database");
                     }
                     retries += 1;
                     std::thread::sleep(backoff);

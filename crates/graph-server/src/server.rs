@@ -117,6 +117,9 @@ pub struct ServeConfig {
     /// backends instead of files (the power-cut tests). Snapshots, installs
     /// and `compact` still use files and are not supported with it.
     pub storage_backend: Option<crate::powercut::BackendFactory>,
+    /// Test-only: the same for the Raft log alone, so that snapshot installs
+    /// still work.
+    pub log_backend: Option<crate::powercut::BackendFactory>,
     /// Test-only: a snapshot install waits at this gate (holding the
     /// store's install state) until the test opens it.
     pub install_gate: Option<crate::slot::InstallGate>,
@@ -289,6 +292,7 @@ impl ServeConfig {
             sysinfo: None,
             testing: TestingHooks::default(),
             storage_backend: None,
+            log_backend: None,
             install_gate: None,
             metrics_listen: None,
             mcp: None,
@@ -904,7 +908,10 @@ pub async fn start(
         .map_err(|e| io_err("LOCK sidecar", e))?;
     // The store is open, so it exists and this process owns it; and nothing
     // measured the free space yet.
-    crate::raft::snapshot_dir::remove_install_leftovers(&paths.store, paths.data_dir.is_some());
+    crate::raft::snapshot_dir::remove_install_leftovers(&paths.store);
+    if paths.data_dir.is_some() {
+        crate::raft::snapshot_dir::report_old_store(&paths.store);
+    }
     let snapshots = Arc::new(SnapshotDir::open_with_mode(
         &paths.snapshots_dir,
         &hash,
@@ -994,7 +1001,7 @@ pub async fn start(
         // also on a later start if a crash came before the initialization
         // (guarded by `is_initialized`, so a no-op once it happened).
         initialize,
-        storage_backend: cfg.storage_backend.clone(),
+        storage_backend: cfg.log_backend.clone().or(cfg.storage_backend.clone()),
         extractors_hash: hash.clone(),
         settings,
         disk,

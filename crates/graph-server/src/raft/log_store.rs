@@ -962,6 +962,12 @@ impl RedbLogStore {
         self.stall.retry(
             src,
             || {
+                if self.closing.load(Ordering::SeqCst) {
+                    // Only the state machine's borrowed handle gets here;
+                    // the close waits for it, so a full disk must not keep
+                    // it.
+                    return Err(write_err(std::io::Error::other("the log is closing")));
+                }
                 // A reopen that failed (redb's repair met the full disk)
                 // is tried again first, and its own error is the answer
                 // (a disk-full one keeps the retry going).
@@ -976,6 +982,38 @@ impl RedbLogStore {
                 }
             },
         )
+    }
+
+    /// The read `f`, for a caller on a runtime worker. A write that met a
+    /// full disk on another thread (a purge the store released, on the state
+    /// machine's, or a compaction) leaves the database answering
+    /// `PreviousIo` until it is reopened, and openraft stops the node on any
+    /// error: the read is then retried like the writes, on the blocking
+    /// pool.
+    async fn reading<T: Send + 'static>(
+        &self,
+        f: impl Fn(&Self) -> Result<T, StorageError> + Send + 'static,
+    ) -> Result<T, StorageError> {
+        match f(self) {
+            Err(e) if graph_proto::error::is_previous_io(&e.to_string()) => {}
+            r => return r,
+        }
+        self.blocking(move |s| {
+            s.stall.retry_read(
+                || {
+                    if s.closed.load(Ordering::SeqCst) {
+                        s.reopen_db().map_err(write_err)?;
+                    }
+                    f(&s)
+                },
+                || {
+                    if let Err(e) = s.reopen_db() {
+                        tracing::warn!(error = %e, "raft log: reopen failed; retrying");
+                    }
+                },
+            )
+        })
+        .await
     }
 
     /// The node's disk-full stall state: an append that fails with a
@@ -1076,9 +1114,26 @@ impl RedbLogStore {
     /// The last log index: the last entry's, else the purge point's.
     pub fn last_index(&self) -> Result<Option<u64>, StoreError> {
         let io = |e: StorageError| StoreError::Storage(format!("raft log: {e}"));
-        let last = self.last_log_id().map_err(io)?;
-        let purged: Option<LogId> = self.meta(K_PURGED).map_err(io)?;
-        Ok(last.or(purged).map(|l| l.index))
+        Ok(self.log_state().map_err(io)?.last_log_id.map(|l| l.index))
+    }
+
+    fn log_state(&self) -> Result<LogState<TypeConfig>, StorageError> {
+        let last_purged_log_id: Option<LogId> = self.meta(K_PURGED)?;
+        Ok(LogState {
+            last_purged_log_id,
+            last_log_id: self.last_log_id()?.or(last_purged_log_id),
+        })
+    }
+
+    fn entries_in(&self, range: (Bound<u64>, Bound<u64>)) -> Result<Vec<Entry>, StorageError> {
+        let rt = self.read_txn().map_err(read_err)?;
+        let t = rt.open_table(LOG).map_err(read_err)?;
+        let mut out = Vec::new();
+        for row in t.range::<u64>(range).map_err(read_err)? {
+            let (_, v) = row.map_err(read_err)?;
+            out.push(decode_entry(v.value()).map_err(read_err)?);
+        }
+        Ok(out)
     }
 
     /// Entries in the log right now (tests and status).
@@ -1151,17 +1206,8 @@ impl RaftLogReader<TypeConfig> for RedbLogStore {
         &mut self,
         range: RB,
     ) -> Result<Vec<Entry>, StorageError> {
-        let rt = self.read_txn().map_err(read_err)?;
-        let t = rt.open_table(LOG).map_err(read_err)?;
-        let mut out = Vec::new();
-        for row in t
-            .range::<u64>((range.start_bound().cloned(), range.end_bound().cloned()))
-            .map_err(read_err)?
-        {
-            let (_, v) = row.map_err(read_err)?;
-            out.push(decode_entry(v.value()).map_err(read_err)?);
-        }
-        Ok(out)
+        let range = (range.start_bound().cloned(), range.end_bound().cloned());
+        self.reading(move |s| s.entries_in(range)).await
     }
 }
 
@@ -1169,15 +1215,7 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, StorageError> {
-        let last_purged_log_id: Option<LogId> = self.meta(K_PURGED)?;
-        let last_log_id = match self.last_log_id()? {
-            Some(id) => Some(id),
-            None => last_purged_log_id,
-        };
-        Ok(LogState {
-            last_purged_log_id,
-            last_log_id,
-        })
+        self.reading(Self::log_state).await
     }
 
     async fn get_log_reader(&mut self) -> Self::LogReader {
@@ -1196,7 +1234,8 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
     }
 
     async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError> {
-        self.meta(K_VOTE)
+        self.reading(|s| s.meta(K_VOTE))
+            .await
             .map_err(|e| StorageIOError::read_vote(AnyError::new(&e)).into())
     }
 
@@ -1210,7 +1249,7 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogId>, StorageError> {
-        self.meta(K_COMMITTED)
+        self.reading(|s| s.meta(K_COMMITTED)).await
     }
 
     async fn append<I>(
@@ -1368,19 +1407,18 @@ impl RedbLogStore {
                 }
                 g.held
             };
-            let next = self
-                .last_index()
-                .map_err(write_err)?
-                .map_or(0, |last| last + 1);
+            let last = self.reading(Self::log_state).await?.last_log_id;
+            let next = last.map_or(0, |last| last.index + 1);
             if first <= next {
                 return Ok(());
             }
             if held.is_none() {
                 return Err(write_err(std::io::Error::other(format!(
-                    "refused to write entries from {first}: this node's Raft log ends before \
-                     {next}, so the entries between are lost (was its data directory put back \
+                    "refused to write entries from {first}: this node's Raft log {}, so the \
+                     entries between are lost (was its data directory put back \
                      to an older copy?). Remove the node from the cluster, clear its data \
-                     directory and join it again"
+                     directory and join it again",
+                    last.map_or("is empty".to_string(), |l| format!("ends at {}", l.index))
                 ))));
             }
             // Cannot fail: `self` keeps the sender.
@@ -1719,6 +1757,97 @@ mod tests {
             .is_err()
     }
 
+    /// A wait that must end now.
+    async fn woken<T>(f: std::pin::Pin<&mut impl std::future::Future<Output = T>>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(20), f)
+            .await
+            .expect("the wait ends")
+    }
+
+    /// While a purge the store released is stalled on a full disk, on
+    /// another thread, everything openraft asks of the log waits like it
+    /// does: an error would stop the node for good.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn log_operations_beside_a_purge_on_a_full_disk_wait_for_room() {
+        for op in 0..9 {
+            let d = tempfile::tempdir().unwrap();
+            let path = d.path().join("raft.redb");
+            let entries: Vec<LogId> = (0..=5).map(|i| at(1, i)).collect();
+            drop(log_of(d.path(), &entries));
+            let disk = crate::full_disk::FullDisk::new();
+            let f = disk.factory();
+            let mut log = RedbLogStore::open_with(&path, Some(f(&path))).unwrap();
+            log.set_reopen_backend(Some(f));
+            let stall = super::super::disk_stall::DiskStall::new();
+            log.set_disk_stall(stall.clone());
+            log.save_vote(&Vote::new(3, 1)).await.unwrap();
+            let progress = log.track_store(Some(1));
+            log.purge(at(1, 3)).await.unwrap();
+            disk.set_log_full(true);
+            let purge = tokio::task::spawn_blocking(move || progress.reached(3).map(|()| progress));
+            tokio::time::timeout(std::time::Duration::from_secs(20), stall.stalled())
+                .await
+                .expect("the purge stalls");
+            let mut l = log.clone();
+            let run = tokio::spawn(async move {
+                match op {
+                    0 => l.wait_for_place(6).await?,
+                    1 => assert_eq!(l.get_log_state().await?.last_log_id, Some(at(1, 5))),
+                    2 => assert_eq!(l.try_get_log_entries(4..6).await?.len(), 2),
+                    3 => assert_eq!(l.read_vote().await?, Some(Vote::new(3, 1))),
+                    4 => assert_eq!(l.read_committed().await?, None),
+                    5 => l.save_vote(&Vote::new(4, 1)).await?,
+                    6 => l.save_committed(Some(at(1, 5))).await?,
+                    7 => l.truncate(at(1, 5)).await?,
+                    _ => l.purge(at(1, 2)).await?,
+                }
+                Ok::<(), StorageError>(())
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            assert!(stall.current().is_some(), "op {op}: the purge is stalled");
+            disk.set_log_full(false);
+            let woken = std::time::Duration::from_secs(20);
+            let r = tokio::time::timeout(woken, run).await.expect("op ends");
+            r.unwrap().unwrap_or_else(|e| panic!("op {op}: {e}"));
+            let r = tokio::time::timeout(woken, purge)
+                .await
+                .expect("purge ends");
+            r.unwrap().unwrap_or_else(|e| panic!("op {op}, purge: {e}"));
+            assert_eq!(
+                log.last_purged_index().unwrap(),
+                Some(if op == 8 { 2 } else { 3 })
+            );
+        }
+    }
+
+    /// Closing the log ends a purge that is stalled on a full disk.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_ends_a_purge_stalled_on_a_full_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("raft.redb");
+        drop(log_of(d.path(), &[at(1, 0), at(1, 1)]));
+        let disk = crate::full_disk::FullDisk::new();
+        let f = disk.factory();
+        let mut log = RedbLogStore::open_with(&path, Some(f(&path))).unwrap();
+        log.set_reopen_backend(Some(f));
+        let stall = super::super::disk_stall::DiskStall::new();
+        log.set_disk_stall(stall.clone());
+        let progress = log.track_store(Some(0));
+        log.purge(at(1, 1)).await.unwrap();
+        disk.set_log_full(true);
+        let purge = tokio::task::spawn_blocking(move || progress.reached(1).is_err());
+        stall.stalled().await;
+        let close = tokio::task::spawn_blocking(move || drop(log));
+        tokio::time::timeout(std::time::Duration::from_secs(20), close)
+            .await
+            .expect("the close ends")
+            .unwrap();
+        assert!(purge.await.unwrap());
+        disk.set_log_full(false);
+        let log = RedbLogStore::open(&path).unwrap();
+        assert_eq!(ids(&log).len(), 2);
+    }
+
     /// An append is refused only when it would leave a hole in the log, and
     /// one above an install's snapshot waits for the install.
     #[tokio::test]
@@ -1743,7 +1872,7 @@ mod tests {
         progress.reached(5).unwrap();
         assert!(waits(append.as_mut()).await, "not there yet");
         progress.reached(9).unwrap();
-        append.await.unwrap();
+        woken(append.as_mut()).await.unwrap();
         assert_eq!(log.last_purged_index().unwrap(), Some(9));
 
         // An install that fails: the append is told.
@@ -1751,9 +1880,9 @@ mod tests {
         let mut append = std::pin::pin!(above.wait_for_place(21));
         assert!(waits(append.as_mut()).await);
         progress.failed();
-        let e = append.await.unwrap_err().to_string();
+        let e = woken(append.as_mut()).await.unwrap_err().to_string();
         assert!(
-            e.contains("refused to write entries from 21") && e.contains("ends before 10"),
+            e.contains("refused to write entries from 21") && e.contains("ends at 9"),
             "{e}"
         );
         // As is one that ends with its state machine.
@@ -1761,7 +1890,7 @@ mod tests {
         let mut append = std::pin::pin!(above.wait_for_place(31));
         assert!(waits(append.as_mut()).await);
         drop(progress);
-        append.await.unwrap_err();
+        woken(append.as_mut()).await.unwrap_err();
 
         // No install at all: entries were lost.
         log.wait_for_place(11).await.unwrap_err();
