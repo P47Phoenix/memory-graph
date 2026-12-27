@@ -372,7 +372,13 @@ impl Rig {
         assert!(state.is_ok(), "{when}: the core stopped: {state:?}");
         // Purged as far as openraft knows; on disk with the next write.
         let pending = node.log_store.pending_purge();
-        let log = node.log_store.contents().unwrap();
+        // A compaction may have been the last to meet a full volume; the next
+        // write of the core would open the log again.
+        let log = node.log_store.contents().or_else(|_| {
+            node.log_store.reopen_db()?;
+            node.log_store.contents()
+        });
+        let log = log.unwrap();
         let purged: Option<LogId> = log
             .meta
             .get("last_purged")
