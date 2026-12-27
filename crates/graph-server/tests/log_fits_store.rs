@@ -475,6 +475,8 @@ fn an_append_beside_a_purge_on_a_full_volume_waits_for_room() {
         rig.append(3);
         rig.wait_applied(3);
         assert!(rig.stall_a_released_purge(5, 3), "the purge stalls");
+        // Past the first reopen, which finds the volume still full.
+        std::thread::sleep(Duration::from_millis(100));
         let sent = rig.start_append(2);
         std::thread::sleep(Duration::from_millis(300));
         let state = rig.node().metrics().running_state;
@@ -577,6 +579,7 @@ fn stress(keep: u64, seed: u64, rounds: u64) {
                 let at = 1 + rig.rand(n);
                 rig.stall_a_released_purge(n + 1, at);
                 let more = 1 + rig.rand(3);
+                std::thread::sleep(Duration::from_millis(rig.rand(120)));
                 let sent = rig.start_append(more);
                 std::thread::sleep(Duration::from_millis(rig.rand(120)));
                 match rig.rand(3) {

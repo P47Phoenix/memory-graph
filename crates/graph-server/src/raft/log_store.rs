@@ -1483,7 +1483,9 @@ impl RedbLogStore {
     }
 
     /// Record the purge point `log_id` and delete the entries up to index
-    /// `upto`, in one transaction.
+    /// `upto`, in one transaction. The purge point never goes back: a purge
+    /// that the store released may run beside a later one of openraft's, and
+    /// a lower point written last would leave a hole up to the first entry.
     fn purge_entries(&self, log_id: LogId, upto: u64) -> Result<(), StorageError> {
         self.retried(super::disk_stall::StallSource::LogMeta, |s| {
             // The purge point and the deletion commit together.
@@ -1491,6 +1493,13 @@ impl RedbLogStore {
             let wt = s.write_txn().map_err(write_err)?;
             {
                 let mut meta = wt.open_table(META).map_err(write_err)?;
+                let purged: Option<LogId> = match meta.get(K_PURGED).map_err(write_err)? {
+                    Some(v) => serde_json::from_slice(v.value()).map_err(write_err)?,
+                    None => None,
+                };
+                if purged.is_some_and(|p| p.index >= log_id.index) {
+                    return Ok(());
+                }
                 meta.insert(K_PURGED, bytes.as_slice()).map_err(write_err)?;
                 let mut t = wt.open_table(LOG).map_err(write_err)?;
                 let keys: Vec<u64> = t
@@ -1647,6 +1656,18 @@ mod tests {
         assert_eq!(log.last_purged_index().unwrap(), Some(0));
     }
 
+    /// Two purges on two threads may commit in either order.
+    #[test]
+    fn the_purge_point_never_goes_back() {
+        let d = tempfile::tempdir().unwrap();
+        let entries: Vec<LogId> = (0..=5).map(|i| at(1, i)).collect();
+        let log = log_of(d.path(), &entries);
+        log.purge_now(at(1, 4)).unwrap();
+        log.purge_now(at(1, 2)).unwrap();
+        assert_eq!(log.last_purged_index().unwrap(), Some(4));
+        assert_eq!(ids(&log), [at(1, 5)]);
+    }
+
     /// The highest purge asked for is the one kept, and the store's position
     /// never goes back.
     #[tokio::test]
@@ -1788,6 +1809,9 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(20), stall.stalled())
                 .await
                 .expect("the purge stalls");
+            // Past the first reopen, which finds the volume still full: from
+            // then on nothing can be read, not even from redb's cache.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             let mut l = log.clone();
             let run = tokio::spawn(async move {
                 match op {
@@ -1813,10 +1837,7 @@ mod tests {
                 .await
                 .expect("purge ends");
             r.unwrap().unwrap_or_else(|e| panic!("op {op}, purge: {e}"));
-            assert_eq!(
-                log.last_purged_index().unwrap(),
-                Some(if op == 8 { 2 } else { 3 })
-            );
+            assert_eq!(log.last_purged_index().unwrap(), Some(3), "op {op}");
         }
     }
 
