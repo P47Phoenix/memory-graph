@@ -2020,7 +2020,12 @@ mod tests {
         progress.failed();
         let e = woken(append.as_mut()).await.unwrap_err().to_string();
         assert!(
-            e.contains("refused to write entries from 21") && e.contains("ends at 9"),
+            e.contains("refused to write entries from 21")
+                && e.contains("ends at 9")
+                && e.contains("data directory put back to an older copy")
+                && e.contains(
+                    "Remove the node from the cluster, clear its data directory and join it again"
+                ),
             "{e}"
         );
         // As is one that ends with its state machine.

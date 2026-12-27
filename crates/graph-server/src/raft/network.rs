@@ -471,6 +471,7 @@ impl RaftNetworkFactory<TypeConfig> for GrpcNetwork {
             addr: node.addr.clone(),
             net: self.clone(),
             inflight: None,
+            acked: Acked::default(),
         }
     }
 }
@@ -554,6 +555,50 @@ pub fn joined_response(
     }
 }
 
+/// The highest log id a peer has acknowledged to this leader, on one
+/// connection (issue #483).
+///
+/// A peer writes entries durably before it acknowledges them, and drops
+/// none of them while the same leader leads. So when it then lacks one, its
+/// data directory was put back to an older copy, or cleared. openraft makes
+/// a new connection for a new term and for every membership change, so a
+/// node that was removed, cleared and added again starts without a mark.
+/// For the same reason a leader elected later cannot tell.
+#[derive(Debug, Default)]
+struct Acked(Option<(Vote<NodeId>, LogId)>);
+
+impl Acked {
+    /// Take in the answer `r` to a request with `vote`, `prev` and `last`
+    /// (the last entry). Returns the acknowledged index that the peer lost,
+    /// once per loss.
+    fn answered(
+        &mut self,
+        vote: Vote<NodeId>,
+        prev: Option<LogId>,
+        last: Option<LogId>,
+        r: &AppendEntriesResponse<NodeId>,
+    ) -> Option<u64> {
+        let has = match r {
+            AppendEntriesResponse::Success => last.or(prev),
+            AppendEntriesResponse::PartialSuccess(upto) => *upto,
+            AppendEntriesResponse::Conflict => {
+                let (v, acked) = self.0?;
+                let lost = v == vote && prev.is_some_and(|p| p <= acked);
+                if lost {
+                    self.0 = None;
+                }
+                return lost.then_some(acked.index);
+            }
+            AppendEntriesResponse::HigherVote(_) => None,
+        };
+        if let Some(has) = has {
+            let before = self.0.filter(|(v, _)| *v == vote).map(|(_, id)| id);
+            self.0 = Some((vote, before.map_or(has, |b| b.max(has))));
+        }
+        None
+    }
+}
+
 type Transfer = tokio::task::JoinHandle<Result<pb::AppendEntriesResponse, String>>;
 
 /// One peer.
@@ -563,6 +608,7 @@ pub struct GrpcConnection {
     net: GrpcNetwork,
     /// The last `AppendEntries` with entries, possibly still under way.
     inflight: Option<(AppendKey, Transfer)>,
+    acked: Acked,
 }
 
 impl Drop for GrpcConnection {
@@ -745,9 +791,24 @@ impl RaftNetwork<TypeConfig> for GrpcConnection {
         } else {
             self.transfer(AppendKey::of(&rpc), req).await?
         };
-        wire::append_resp_from_pb(resp)
+        let r = wire::append_resp_from_pb(resp)
             .map(|r| joined_response(r, upto))
-            .map_err(|e| RPCError::Unreachable(self.failed(e)))
+            .map_err(|e| RPCError::Unreachable(self.failed(e)))?;
+        let last = rpc.entries.last().map(|e| e.log_id);
+        if let Some(acked) = self.acked.answered(rpc.vote, rpc.prev_log_id, last, &r) {
+            // Only reported. To send it nothing would keep a voter on its
+            // old log, and what it lost on fewer nodes, until an operator
+            // acts (and lock out a learner cleared on purpose).
+            tracing::error!(
+                target_node = self.target,
+                acknowledged = acked,
+                "a member lost Raft log entries it had acknowledged: its data directory was put \
+                 back to an older copy, or cleared. Acknowledged writes and its vote are not \
+                 safe: remove the node from the cluster, clear its data directory and join it \
+                 again"
+            );
+        }
+        Ok(r)
     }
 
     async fn vote(
@@ -1320,7 +1381,38 @@ mod tests {
                 stats.clone(),
             ),
             inflight: None,
+            acked: Acked::default(),
         }
+    }
+
+    /// Issue #483: a conflict at or below what the peer acknowledged to the
+    /// same leader means that it lost entries; any other conflict is the
+    /// search for the point where the logs meet.
+    #[test]
+    fn a_peer_that_lacks_what_it_acknowledged_is_noticed_once() {
+        use AppendEntriesResponse::{Conflict, HigherVote, PartialSuccess, Success};
+        let (v, at) = (Vote::new_committed(2, 1), |i| Some(lid(2, i)));
+        let mut a = Acked::default();
+        // The search, before anything was acknowledged.
+        assert_eq!(a.answered(v, at(9), None, &Conflict), None);
+        // Entries, a part of them, and a heartbeat.
+        assert_eq!(a.answered(v, at(3), at(5), &Success), None);
+        assert_eq!(a.answered(v, at(5), at(9), &PartialSuccess(at(7))), None);
+        assert_eq!(a.answered(v, at(8), None, &Conflict), None, "not acked");
+        assert_eq!(a.answered(v, at(6), None, &Success), None);
+        let higher = HigherVote(Vote::new(3, 2));
+        assert_eq!(a.answered(v, at(7), None, &higher), None);
+        assert_eq!(a.answered(v, None, None, &Success), None);
+        assert_eq!(a.answered(v, at(7), at(8), &Conflict), Some(7));
+        assert_eq!(a.answered(v, at(7), at(8), &Conflict), None, "said once");
+        // It acknowledged again, and lost it again.
+        assert_eq!(a.answered(v, at(1), at(8), &Success), None);
+        assert_eq!(a.answered(v, at(4), None, &Conflict), Some(8));
+        // What it acknowledged to an earlier leader says nothing: that one's
+        // entries may have been replaced.
+        assert_eq!(a.answered(v, at(1), at(8), &Success), None);
+        let v3 = Vote::new_committed(3, 1);
+        assert_eq!(a.answered(v3, at(8), None, &Conflict), None);
     }
 
     /// Start `r` as openraft does and give up waiting after a moment (its

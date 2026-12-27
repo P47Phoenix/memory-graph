@@ -290,6 +290,12 @@ progress. Run it against any S3-compatible server with `MG_S3_ENDPOINT=http://ho
 
 ## Restore
 
+**Never restore the data directory of a single member** from an older copy (files, a volume or VM
+snapshot). The node would have forgotten log entries it acknowledged and votes it cast, so
+acknowledged writes can be lost and two leaders can win the same term. Remove the node, clear its
+directory and join it again instead: [why, and how it
+shows](../guide/cluster.md#a-member-put-back-to-an-older-copy).
+
 A restore creates a **new** cluster (a new cluster id and a fresh log) whose store is the backup:
 
 ```sh
