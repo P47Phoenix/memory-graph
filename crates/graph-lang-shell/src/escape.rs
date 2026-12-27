@@ -16,7 +16,9 @@
 //!
 //! A string runs to its own closing quote, over the `$(...)` and `${...}` in
 //! it with their quotes, comments, heredocs and `case` patterns. When one of
-//! them never closes, the plain rule takes over: up to the next `"`.
+//! them never closes, the plain rule takes over: up to the next `"`. A
+//! `${...}` ends at its first `}`, but in zsh, outside strings, at the one that
+//! balances it: `${1//{}/x}`. That is for files read the loose way (`lib.rs`).
 //!
 //! To know where it is, the walk skips comments, `$` words and the rest
 //! exactly as the tokenizer's `shell_words` dialect lexes the masked source;
@@ -36,9 +38,10 @@ pub(crate) struct Masked {
 }
 
 /// `src` with everything masked that the tokenizer would misread, or `None`
-/// when there is nothing.
-pub(crate) fn mask(src: &str) -> Option<Masked> {
-    let mut w = Walk::new(src);
+/// when there is nothing. For `zsh` a `${...}` outside strings ends at the
+/// brace that balances it, for the others at the first `}`.
+pub(crate) fn mask(src: &str, zsh: bool) -> Option<Masked> {
+    let mut w = Walk::new(src, zsh);
     w.run();
     w.masked()
 }
@@ -63,6 +66,8 @@ pub(crate) struct Walk<'a> {
     strings_off: bool,
     /// The same for a `${...}` outside strings.
     parameters_off: bool,
+    /// From where on the `{` in a `${...}` count, as zsh has it.
+    balance_from: usize,
     /// How many heredocs' bodies could not be made strings: not found, mostly.
     /// After [`MISSES`] of them it looks for no more.
     misses: usize,
@@ -72,7 +77,7 @@ pub(crate) struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    pub(crate) fn new(src: &'a str) -> Self {
+    pub(crate) fn new(src: &'a str, zsh: bool) -> Self {
         Self {
             src,
             b: src.as_bytes(),
@@ -85,6 +90,7 @@ impl<'a> Walk<'a> {
             parens: Vec::new(),
             strings_off: false,
             parameters_off: false,
+            balance_from: if zsh { 0 } else { usize::MAX },
             misses: 0,
             #[cfg(test)]
             seen: Vec::new(),
@@ -121,10 +127,7 @@ impl<'a> Walk<'a> {
                     self.i
                 }
                 b'#' if self.comment_at(i) => {
-                    // zsh's `$(( #name + 1 ))`: the code of a character.
-                    let code = self.parens.last() == Some(&true)
-                        && next.is_some_and(|c| !c.is_ascii_whitespace());
-                    if code || glob_flags(self.b, i) {
+                    if no_comment(self.b, i, self.parens.last() == Some(&true)) {
                         self.hide(i);
                         i + 1
                     } else {
@@ -252,7 +255,7 @@ impl<'a> Walk<'a> {
             return end;
         }
         if !self.parameters_off {
-            if let Some(mut end) = self.nested_end(i) {
+            if let Some(mut end) = self.end(i) {
                 let text = &self.b[i + 2..end - 1];
                 if text.contains(&b'\n') {
                     // The tokenizer reads one on one line only.
@@ -329,11 +332,7 @@ impl<'a> Walk<'a> {
     /// The `"` at `i`; returns where its string ends.
     fn double_quoted(&mut self, i: usize) -> usize {
         let plain = quoted_end(self.b, i);
-        let end = if self.strings_off {
-            None
-        } else {
-            self.nested_end(i)
-        };
+        let end = if self.strings_off { None } else { self.end(i) };
         self.strings_off |= end.is_none();
         let to = end.unwrap_or(plain);
         for p in i + 1..to {
@@ -423,7 +422,22 @@ impl<'a> Walk<'a> {
 
     /// The end of the `"..."` or `${...}` at `i`, by the shell's rules for all
     /// that it holds; `None` when anything in it never closes.
-    fn nested_end(&self, i: usize) -> Option<usize> {
+    fn end(&mut self, i: usize) -> Option<usize> {
+        if i >= self.balance_from {
+            let mut open_at = usize::MAX;
+            let end = self.nested_end(i, Some(&mut open_at));
+            if end.is_some() {
+                return end;
+            }
+            // ksh's `${x%{*}`: the ones up to there would fail there too.
+            self.balance_from = open_at;
+        }
+        self.nested_end(i, None)
+    }
+
+    /// [`Self::end`]; with `balance` the braces in a `${...}` outside strings
+    /// count, and it gets the end of the line on which one stays open.
+    fn nested_end(&self, i: usize, mut balance: Option<&mut usize>) -> Option<usize> {
         let b = self.b;
         let mut open: Vec<Nested> = Vec::new();
         let mut p = i;
@@ -463,13 +477,10 @@ impl<'a> Walk<'a> {
                     continue;
                 }
                 (b'$', Some(b'{')) => {
-                    // What starts like this is zsh's only.
-                    let zsh = matches!(b.get(p + 2), Some(b'(' | b'$' | b':'))
-                        || matches!(open.last(), Some(Nested::Parameter { braces, .. }) if braces.is_some());
                     p += 2;
                     open.push(Nested::Parameter {
                         quoted,
-                        braces: (zsh && !quoted).then_some(0),
+                        braces: (balance.is_some() && !quoted).then_some(0),
                     });
                     continue;
                 }
@@ -511,6 +522,10 @@ impl<'a> Walk<'a> {
                     }
                     match (c, braces) {
                         (b'{', Some(n)) => *n += 1,
+                        (b'\n', Some(n)) if *n > 0 => {
+                            **balance.as_mut()? = p;
+                            return None;
+                        }
                         (b'}', Some(n)) if *n > 0 => *n -= 1,
                         (b'}', _) => {
                             p += 1;
@@ -651,7 +666,7 @@ impl Code {
             }
             b'#' if !self.grammar.in_word
                 && !matches!(before, b'<' | b'>')
-                && !glob_flags(b, p) =>
+                && !no_comment(b, p, self.grammar.in_data()) =>
             {
                 eol(b, p)
             }
@@ -687,9 +702,13 @@ fn ends_word(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\r' | b'\n') || b";&|()<>".contains(&c)
 }
 
-/// Whether the `#` at `i` starts zsh's flags for a pattern, such as `(#i)`,
-/// `(#b)`, `(#a1)`, `(#c0,2)` or `(#qN)`, not a comment.
-fn glob_flags(b: &[u8], i: usize) -> bool {
+/// Whether the `#` at `i` is zsh's, and starts no comment: the code of a
+/// character in arithmetic, as in `$(( #name + 1 ))`, or the flags for a
+/// pattern, such as `(#i)`, `(#b)`, `(#a1)`, `(#c0,2)` or `(#qN)`.
+fn no_comment(b: &[u8], i: usize, arithmetic: bool) -> bool {
+    if arithmetic && b.get(i + 1).is_some_and(|c| !c.is_ascii_whitespace()) {
+        return true;
+    }
     if i == 0 || b[i - 1] != b'(' {
         return false;
     }

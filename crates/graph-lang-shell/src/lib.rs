@@ -29,7 +29,10 @@
 //! `f() { echo a }` and `(a|b)c)` patterns, a function with a bare command as
 //! its body, ksh's `typeset -T t=( f() { ...; } )` or a brace too many, the
 //! whole file is read the loose way instead: every `{` and `}` that is a token
-//! of its own counts. So is one with a here-document after a `;;` on its line.
+//! of its own counts, and those in a `${...}` balance. So is one with a
+//! here-document after a `;;` on its line.
+//!
+//! `+x` counts like `-x`; `export -n` declares nothing.
 //!
 //! Known limits: a function whose body is a bare compound command
 //! (`f() if ...; fi`) is not a symbol; `export -f` / `declare -f` and
@@ -37,8 +40,8 @@
 //! `local` are not symbols; nor are zsh's nameless `() { ... }`, its names
 //! made by an expansion (`function {a,b}_c() ...`), and what is declared
 //! inside a string or `` `...` ``. A definition is not found when the body of
-//! a here-document stands between its name and its `{`. The body of a here-document is looked for
-//! on the next line, also when that is inside a `$(` opened after the `<<`.
+//! a here-document stands between its name and its `{`. That body is looked
+//! for on the next line, also when that is inside a `$(` opened after the `<<`.
 use graph_core::scan::{mark_keywords, span_between};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -81,18 +84,9 @@ impl Extractor for ShellExtractor {
     }
 
     fn extract(&self, source: &str) -> Extraction {
-        let masked = escape::mask(source);
-        let (text, blanks) = match &masked {
-            Some(m) => (m.text.as_str(), &m.blanks[..]),
-            None => (source, &[][..]),
-        };
-        let mut tokens = tokenize_with(text, SHELL_TOKENIZER);
-        let symbols = scan(&tokens, blanks);
-        // After the symbol scan, which reads identifiers as it always has.
-        mark_keywords(&mut tokens, KEYWORDS, is_plain_word);
-        if masked.is_some() {
-            escape::unmask(&mut tokens, source);
-        }
+        let (symbols, tokens) = read(source, false)
+            .or_else(|| read(source, true))
+            .unwrap_or_default();
         Extraction {
             symbols,
             tokens,
@@ -101,15 +95,36 @@ impl Extractor for ShellExtractor {
     }
 }
 
+/// The symbols and tokens of `source`, read the strict or the loose way;
+/// `None` when it does not fit the strict one.
+fn read(source: &str, loose: bool) -> Option<(Vec<SymbolDecl>, Vec<TokenDecl>)> {
+    let masked = escape::mask(source, loose);
+    let (text, blanks) = match &masked {
+        Some(m) => (m.text.as_str(), &m.blanks[..]),
+        None => (source, &[][..]),
+    };
+    let mut tokens = tokenize_with(text, SHELL_TOKENIZER);
+    let symbols = scan(&tokens, blanks, loose)?;
+    // After the symbol scan, which reads identifiers as it always has.
+    mark_keywords(&mut tokens, KEYWORDS, is_plain_word);
+    if masked.is_some() {
+        escape::unmask(&mut tokens, source);
+    }
+    Some((symbols, tokens))
+}
+
 /// Symbols in shell tokens (as produced with [`SHELL_TOKENIZER`]; the
 /// extractor hides escaped characters first). A `\` token at the end of a
 /// line is a line continuation.
 pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
-    scan(tokens, &[])
+    scan(tokens, &[], false)
+        .or_else(|| scan(tokens, &[], true))
+        .unwrap_or_default()
 }
 
-/// [`symbols`], with the offsets of the escaped blanks, which end no word.
-fn scan(tokens: &[TokenDecl], blanks: &[usize]) -> Vec<SymbolDecl> {
+/// [`symbols`] by one of the two ways (see [`read`]), with the offsets of the
+/// escaped blanks, which end no word.
+fn scan(tokens: &[TokenDecl], blanks: &[usize], loose: bool) -> Option<Vec<SymbolDecl>> {
     let (code, joined) = code_index(tokens, blanks);
     let mut s = Scanner {
         tokens,
@@ -118,14 +133,14 @@ fn scan(tokens: &[TokenDecl], blanks: &[usize]) -> Vec<SymbolDecl> {
         out: Vec::new(),
         shape: Shape::default(),
     };
-    s.shape = s.strict().unwrap_or_else(|| s.loose());
+    s.shape = if loose { s.loose() } else { s.strict()? };
     for c in 0..code.len() {
         if s.shape.starts[c] {
             s.function(c);
             s.variables(c);
         }
     }
-    drop_overlaps(s.out)
+    Some(drop_overlaps(s.out))
 }
 
 /// How line continuations join a token to the one before it.

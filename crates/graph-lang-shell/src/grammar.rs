@@ -103,6 +103,14 @@ impl Grammar {
         self.open.len()
     }
 
+    /// Whether this is in arithmetic, or in a pattern's parentheses.
+    pub(crate) fn in_data(&self) -> bool {
+        match self.open.last() {
+            None => !self.code,
+            Some(open) => matches!(open, Open::Data(..)),
+        }
+    }
+
     /// Whether commands are read here.
     pub(crate) fn in_code(&self) -> bool {
         match self.open.last() {
@@ -252,6 +260,8 @@ impl Grammar {
                 "fi" | "done" => Start::Reserved,
                 "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "time"
                 | "coproc" => Start::Command,
+                // zsh: `{ ... } always { ... }`.
+                "always" if start == Start::Reserved => Start::Command,
                 _ => Start::No,
             },
             _ => Start::No,
