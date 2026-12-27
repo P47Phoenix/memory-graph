@@ -695,6 +695,15 @@ pub fn failed_first_start(paths: &NodePaths) -> bool {
     }
 }
 
+/// What to do with a node whose data directory cannot be used as it is. Never
+/// to put a member back to an older copy: that has forgotten entries and
+/// votes the other nodes count on (issue #483). Without other nodes there is
+/// nobody to forget them to, and nobody to get the data from.
+pub const REPLACE_MEMBER: &str = "If the cluster has other nodes, remove this one from it \
+     (`cluster remove`), clear its data directory and join it again (`serve --join`); never \
+     put back an older copy of the directory or of a file in it. If this is the only node, \
+     restore a backup into an empty data directory (`serve --bootstrap --restore`)";
+
 /// The start-up consistency check of an initialized data directory (one
 /// with a `node.json`) between its Raft log and its store (ADR 0004 D6).
 /// The log holds the node's vote and term; losing it while keeping the
@@ -715,8 +724,7 @@ pub fn check_log_and_store(
         return Err(StoreError::Rejected(format!(
             "`{}`: the Raft log (raft.redb) is {} but the store has applied entries up to \
              index {marker_index}: this node's vote and log were lost, and starting would let \
-             it vote twice in one term. Refusing to start. Restore raft.redb from the same \
-             backup as the store, or clear the data directory and add the node again",
+             it vote twice in one term. Refusing to start. {REPLACE_MEMBER}",
             dir.display(),
             if log.exists { "empty" } else { "missing" },
         )));
@@ -724,8 +732,7 @@ pub fn check_log_and_store(
     if !store_existed && !log.is_blank() {
         return Err(StoreError::Rejected(format!(
             "`{}`: the store (graph.redb) is missing but the Raft log holds state: the store \
-             was lost. Refusing to start. Restore graph.redb from the same backup as the log, \
-             or clear the data directory and add the node again",
+             was lost. Refusing to start. {REPLACE_MEMBER}",
             dir.display()
         )));
     }

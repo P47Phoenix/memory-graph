@@ -40,6 +40,28 @@ pub fn uncovered_purge(purged: Option<u64>, snapshot: Option<u64>) -> Option<u64
     snapshot.is_none_or(|s| s < p).then_some(p)
 }
 
+/// The index of the snapshot a node is installing, if it is: openraft asks
+/// for the purge up to it (and shows it in its metrics) as soon as the
+/// install is queued, and moves the applied index only when the install has
+/// ended. Outside an install nothing above the applied index is purged:
+/// openraft purges below a snapshot of this store, and the start-up checks
+/// refuse a store behind its log. Both indices must come from one value of
+/// the metrics.
+pub fn installing_to(purged: Option<u64>, applied: Option<u64>) -> Option<u64> {
+    let p = purged?;
+    applied.is_none_or(|a| a < p).then_some(p)
+}
+
+/// [`uncovered_purge`] of `m`.
+pub(crate) fn gap_in(m: &RaftMetrics<NodeId, BasicNode>) -> Option<u64> {
+    uncovered_purge(m.purged.map(|l| l.index), m.snapshot.map(|l| l.index))
+}
+
+/// [`installing_to`] of `m`.
+pub(crate) fn installing_in(m: &RaftMetrics<NodeId, BasicNode>) -> Option<u64> {
+    installing_to(m.purged.map(|l| l.index), m.last_applied.map(|l| l.index))
+}
+
 /// How long a blocking `AddLearner` waits for the learner to catch up.
 pub const ADD_LEARNER_CATCH_UP: Duration = Duration::from_secs(60);
 
@@ -716,7 +738,8 @@ impl RaftNode {
                     ls.save_vote(&down).await.map_err(fatal)?;
                     tracing::warn!(
                         term = down.leader_id().get_term(),
-                        "not resuming as leader: the Raft log is purged and no snapshot                          covers it; starting as a follower"
+                        "not resuming as leader: the Raft log is purged and no snapshot \
+                         covers it; starting as a follower"
                     );
                 }
             }
@@ -742,6 +765,7 @@ impl RaftNode {
             net_stats.clone(),
         )
         .with_auth(Arc::clone(&p.auth));
+        let net_metrics = net.metrics_slot();
         let config = Arc::new(config);
         let raft = match p.faults.clone() {
             Some(plan) => {
@@ -755,6 +779,7 @@ impl RaftNode {
             None => Raft::new(p.node_id, config, net, log_store.clone(), sm).await,
         }
         .map_err(fatal)?;
+        let _ = net_metrics.set(raft.metrics());
         let mut initialized_now = false;
         if p.initialize && !raft.is_initialized().await.map_err(fatal)? {
             let mut members = BTreeMap::new();
@@ -940,18 +965,24 @@ impl RaftNode {
     /// ("snapshot not found") when there is none, so such a node must not
     /// lead a cluster with other members, nor add one, until the snapshot
     /// policy has built the snapshot.
+    ///
+    /// Also the case while a snapshot is being installed, and with the same
+    /// consequences: see [`installing_snapshot`](Self::installing_snapshot).
     pub fn snapshot_gap(&self) -> Option<u64> {
-        let m = self.metrics();
-        uncovered_purge(m.purged.map(|l| l.index), m.snapshot.map(|l| l.index))
+        gap_in(&self.metrics())
+    }
+
+    /// The index of the snapshot this node is installing ([`installing_to`]).
+    pub fn installing_snapshot(&self) -> Option<u64> {
+        installing_in(&self.metrics())
     }
 
     /// Whether this node may campaign: not while [`snapshot_gap`](Self::snapshot_gap)
     /// holds and other voters exist (a sole voter has nobody to send a
     /// snapshot to, and nobody else to lead), nor during a leadership
     /// transfer away from it.
-    pub(crate) fn may_campaign(&self) -> bool {
-        !self.transferring.load(Ordering::SeqCst)
-            && (self.snapshot_gap().is_none() || self.sole_voter())
+    fn may_campaign(&self, m: &RaftMetrics<NodeId, BasicNode>) -> bool {
+        !self.transferring.load(Ordering::SeqCst) && (gap_in(m).is_none() || self.sole_voter())
     }
 
     /// Switch openraft's elections to [`may_campaign`](Self::may_campaign)
@@ -965,7 +996,9 @@ impl RaftNode {
             .elect_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let on = self.may_campaign();
+        // One value, so the message is about what the decision was made on.
+        let m = self.metrics();
+        let on = self.may_campaign(&m);
         if self.elect_on.swap(on, Ordering::SeqCst) == on {
             return;
         }
@@ -977,10 +1010,16 @@ impl RaftNode {
             if self.gap_off.swap(false, Ordering::SeqCst) {
                 tracing::info!("elections back on: a snapshot covers the purged Raft log");
             }
+        } else if let Some(index) = installing_in(&m) {
+            self.gap_off.store(true, Ordering::SeqCst);
+            tracing::info!(
+                snapshot = index,
+                "not campaigning while this node installs a snapshot from the leader"
+            );
         } else {
             self.gap_off.store(true, Ordering::SeqCst);
             tracing::warn!(
-                purged = self.snapshot_gap().unwrap_or(0),
+                purged = gap_in(&m).unwrap_or(0),
                 "not campaigning: the Raft log is purged and no snapshot covers it \
                  (the disk guard refused the build); this node could not send a lagging \
                  member a snapshot. Free disk space so the snapshot policy can build one"
@@ -1617,11 +1656,13 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
     let mut disk_refused = false;
     let mut trigger = BytesTrigger::new(&s);
     loop {
-        let (applied, snap, running) = {
+        let (applied, snap, gap, installing, running) = {
             let m = rx.borrow();
             (
                 m.last_applied.map_or(0, |l| l.index),
                 m.snapshot.map(|l| l.index),
+                gap_in(&m),
+                installing_in(&m).is_some(),
                 m.running_state.is_ok(),
             )
         };
@@ -1630,7 +1671,6 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
         }
         // Issue #354: no campaign while no snapshot covers the purged log.
         node.sync_elect();
-        let gap = node.snapshot_gap().is_some();
         if counted.stale(snap.unwrap_or(0), applied) {
             // Not a reset to "now" on a new snapshot: the entries applied
             // above it (appended while it was built) still count
@@ -1749,8 +1789,11 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
         // after every SNAPSHOT_RETRY.
         // A purged log no snapshot covers (issue #354) needs one now,
         // whatever the triggers say: the node does not campaign until then.
-        let due =
-            applied > snap.unwrap_or(0) && (gap || since >= entries || bytes >= trigger_bytes);
+        // Not while a snapshot is being installed (issue #479): that is the
+        // new snapshot, and a build asked for now runs right after it.
+        let due = !installing
+            && applied > snap.unwrap_or(0)
+            && (gap.is_some() || since >= entries || bytes >= trigger_bytes);
         if !due {
             // Nothing to retry (a snapshot arrived some other way).
             if disk_refused {
@@ -1788,10 +1831,13 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
                 Err(e) => {
                     if !disk_refused {
                         tracing::warn!(error = %e, "snapshot postponed");
-                        if let Some(p) = node.snapshot_gap() {
+                        if let Some(p) = gap {
                             tracing::warn!(
                                 purged = p,
-                                "not campaigning: the Raft log is purged and no snapshot                                  covers it (the disk guard refused the build); this node could                                  not send a lagging member a snapshot. Free disk space so the                                  snapshot policy can build one"
+                                "not campaigning: the Raft log is purged and no snapshot \
+                                 covers it (the disk guard refused the build); this node could \
+                                 not send a lagging member a snapshot. Free disk space so the \
+                                 snapshot policy can build one"
                             );
                         }
                         disk_refused = true;
@@ -2210,7 +2256,7 @@ pub fn set_aside_snapshots_below_purge(
 /// The advice depends on the mode: a `--db` server (`single_node`) may drop
 /// its log and snapshots and start a new log from the store; a `--data-dir`
 /// member must not (its log holds its vote and membership), so it is told
-/// to restore the node or remove it and join again. (A crash inside a
+/// [how to replace it](crate::paths::REPLACE_MEMBER). (A crash inside a
 /// snapshot install does not lead here: the log is purged only once the
 /// store holds the snapshot, issue #480. It did in versions before that.)
 pub fn check_reference_behind_store(
@@ -2276,10 +2322,12 @@ pub fn behind_store_message(
         "Put back the store file that matches, or, to keep this store as it is, stop and \
          remove the Raft log and the snapshots directory next to it (`<db>.raft.redb` and \
          `<db>.snapshots`); the server then starts a new log from the store"
+            .to_string()
     } else {
-        "Do not delete raft.redb: it holds this member's vote and membership. Restore this \
-         node's data directory from a matching backup, or remove the node from the cluster \
-         (`cluster remove`), clear its data directory and join it again (`serve --join`)"
+        format!(
+            "Do not delete raft.redb: it holds this member's vote and membership. {}",
+            crate::paths::REPLACE_MEMBER
+        )
     };
     format!(
         "the store `{}` has applied the Raft log up to index {marker}, but {why}, and the log \

@@ -33,6 +33,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p graph-cli
       - run: python3 scripts/cluster_kill_test.py --bin target/release/memory-graph --rounds 3
+      # In release, where openraft's debug assertion does not end the leader
+      # first: what a rolled-back member does in production (#483).
+      - run: cargo test --release -p graph-server --test rolled_back
   soak:
     # scripts/cluster_soak.py for 5 minutes: 3 nodes under a continuous
     # indexing loop, a node restarted every minute (graceful stop and kill

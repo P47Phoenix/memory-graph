@@ -1563,7 +1563,8 @@ fn restart_refuses_missing_raft_log() {
         ] {
             let e = start(init.clone()).err().expect("refused");
             assert!(
-                matches!(e, StoreError::Rejected(ref m) if m.contains(what)),
+                matches!(e, StoreError::Rejected(ref m) if m.contains(what)
+                    && m.ends_with(graph_server::paths::REPLACE_MEMBER)),
                 "{init:?}: {e:?}"
             );
         }
@@ -4201,6 +4202,125 @@ fn health_answers_not_serving_during_the_start_up_compaction() {
     tb.client(1)
         .index_bytes("o", "r", &f.0, &f.1, None)
         .unwrap();
+}
+
+/// Issue #485: a node that checks its Raft log at the start has no service
+/// but health yet, and answered every other call `UNIMPLEMENTED`: "the
+/// server is too old", exit code 5, and no second try. It says that it is
+/// starting, and clients, joining nodes and peers send the call again.
+#[test]
+fn a_starting_node_is_unavailable_and_not_too_old() {
+    use graph_proto::pb;
+    let _w = watchdog("a_starting_node_is_unavailable_and_not_too_old", TEST_LIMIT);
+    let mut tb = ClusterTestbed::with_config(1, exts(), |_, c| c.raft = Some(recovery_raft()));
+    let endpoint = tb.node(1).endpoint();
+    let known = tb.client(1);
+    let f = small_file(1);
+    known.index_bytes("o", "r", &f.0, &f.1, None).unwrap();
+    tb.node_mut(1).stop();
+    let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(Some((entered_tx, release_rx)));
+    tb.node_mut(1).config_mut().testing_start_compaction_gate = Some(Arc::new(move || {
+        if let Some((entered, release)) = held.lock().unwrap().take() {
+            let _ = entered.send(());
+            let _ = release.recv_timeout(CLUSTER_WAIT * 3);
+        }
+    }));
+    let calls = std::thread::spawn(move || {
+        entered
+            .recv_timeout(CLUSTER_WAIT)
+            .expect("the check of the Raft log began");
+        // The answer itself, from each service a peer or a client calls.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let answers = rt.block_on(async {
+            let ch = graph_client::tls::channel_lazy(&endpoint, None, CLUSTER_WAIT).unwrap();
+            let mut store = pb::store_client::StoreClient::new(ch.clone());
+            let mut admin = pb::admin_client::AdminClient::new(ch.clone());
+            let mut raft = pb::raft_client::RaftClient::new(ch);
+            [
+                store.hello(pb::HelloRequest::default()).await.err(),
+                admin.join(pb::JoinRequest::default()).await.err(),
+                raft.vote(pb::VoteRequest::default()).await.err(),
+            ]
+        });
+        // A client that gives up before the node is ready.
+        let mut short = graph_client::ClientConfig::new(endpoint.clone());
+        short.retry.budget = Duration::from_millis(300);
+        let gave_up = RemoteStore::connect(short).map(|_| ()).unwrap_err();
+        // Clients that wait: a new one, and one that knew the node before.
+        let mut cfg = graph_client::ClientConfig::new(endpoint);
+        cfg.retry.budget = CLUSTER_WAIT;
+        cfg.write_deadline = CLUSTER_WAIT;
+        let new = std::thread::spawn(move || {
+            let c = RemoteStore::connect(cfg)?;
+            c.count_nodes(NodeKind::File)
+        });
+        let old = std::thread::spawn(move || {
+            let f = small_file(2);
+            known.index_bytes("o", "r", &f.0, &f.1, None).map(|_| ())
+        });
+        // Not a wait for anything: both have been refused by now, so that
+        // what follows is a second try. The test is no less right without.
+        std::thread::sleep(Duration::from_millis(500));
+        release.send(()).unwrap();
+        (answers, gave_up, new.join().unwrap(), old.join().unwrap())
+    });
+    tb.node_mut(1).restart();
+    let (answers, gave_up, new, old) = calls.join().unwrap();
+    for st in answers {
+        let st = st.expect("no service answers yet");
+        assert_eq!(st.code(), tonic::Code::Unavailable, "{st:?}");
+        assert!(st.message().contains("this node is starting"), "{st:?}");
+        assert!(st.details().is_empty(), "{st:?}");
+    }
+    assert!(
+        gave_up.to_string().contains("this node is starting")
+            && !matches!(gave_up, StoreError::Protocol(_)),
+        "{gave_up:?}"
+    );
+    old.expect("the write is sent again");
+    assert!((1..=2).contains(&new.expect("the read is sent again")));
+    let files = tb.client(1).count_nodes(NodeKind::File).unwrap();
+    assert_eq!(files, 2);
+}
+
+/// Issue #485: the starting node above ends the connections it has when it
+/// is done, and a `Hello` on one of them ends as canceled. The client sends
+/// it again, as it does when nobody answers.
+#[test]
+fn a_hello_that_lost_its_connection_is_sent_again() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let n = Arc::clone(&calls);
+    let lost = axum::Router::new().fallback(move || {
+        n.fetch_add(1, Ordering::SeqCst);
+        // What the client's own transport answers for such a call.
+        let st = tonic::Status::cancelled("operation was canceled");
+        async move { st.into_http::<tonic::body::Body>() }
+    });
+    rt.spawn(
+        tonic::transport::Server::builder()
+            .add_routes(lost.into())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let mut cfg = graph_client::ClientConfig::new(endpoint);
+    cfg.retry.budget = Duration::from_secs(1);
+    let e = RemoteStore::connect(cfg).map(|_| ()).unwrap_err();
+    assert!(e.to_string().contains("connection lost"), "{e}");
+    let calls = calls.load(Ordering::SeqCst);
+    assert!(calls > 1, "sent {calls} time");
 }
 
 /// `IndexOptions` asking the store to record `revision` (ADR 0015); a

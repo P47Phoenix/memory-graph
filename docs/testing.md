@@ -400,6 +400,8 @@ Power loss and process kill are covered by `tests/durability.rs` (`PowerCutDisk`
 
 `.github/workflows/cluster.yml` (Linux; on push to `main`, nightly, on demand, and on PRs touching any crate the `memory-graph` binary is built from, `Cargo.lock`, the script or the workflow) runs `scripts/cluster_kill_test.py`: three real `memory-graph serve --data-dir` processes (node 1 `--bootstrap`, 2 and 3 `--join <node 1> --auto-promote`; each start retries on a fresh port if its port was taken in the meantime), a writer indexing numbered repos through `--server a,b,c`, alternating one-file `index-file` batches and 20-file `index <dir>` batches, and recording each batch whose command exited 0, and three rounds of: SIGKILL the current leader (`cluster leader --json`), keep writing on the survivors, restart the killed node with no cluster flags, pause the writer and wait until all three report one applied index. At the end every acknowledged batch must be in `describe --json --read local` on every node, and every file of an acknowledged multi-file batch must be there (`describe` file counts per repo). Only processes the script started are killed; every wait has a timeout.
 
+The job then runs `tests/rolled_back.rs` (a member whose data directory was put back to an older copy, issue #483) in release. In a debug build an assertion in openraft ends the leader's Raft core at that point, so only a release build shows what the node does in production.
+
 Locally (Windows uses `TerminateProcess`):
 
 ```sh

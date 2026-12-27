@@ -1707,6 +1707,16 @@ fn settle_advertise_schemes(cfg: &mut ServeConfig) -> Result<(), StoreError> {
 /// A Raft log file smaller than this is never worth a start-up compaction.
 const START_COMPACT_MIN: u64 = 1 << 20;
 
+/// What a node that is still starting answers a call it has no service for
+/// yet (issue #485): `UNAVAILABLE` without details, which clients, joining
+/// nodes and Raft peers already send again. tonic's own answer is
+/// `UNIMPLEMENTED`, which a client takes for a server that is too old and
+/// gives up on.
+async fn starting() -> tonic::codegen::http::Response<tonic::body::Body> {
+    tonic::Status::unavailable("this node is starting: it checks its Raft log; try again")
+        .into_http()
+}
+
 /// The start-up compaction of the Raft log (issues #330, #331):
 /// [`RedbLogStore::compact_on_start`], before the Raft core runs, so its
 /// write lock stalls nobody whatever the live log's size. It can take a
@@ -1714,6 +1724,7 @@ const START_COMPACT_MIN: u64 = 1 << 20;
 /// answers on the main listener: both health names `NOT_SERVING`, at once,
 /// instead of a probe hanging on a listener nobody accepts on (Docker and
 /// Kubernetes probes would time out and could restart the node in a loop).
+/// Every other call is answered [`starting`].
 /// Returns the listener for the real server.
 async fn compact_log_at_start(
     log: &Path,
@@ -1770,7 +1781,12 @@ async fn compact_log_at_start(
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let mut server = tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(health)
+            .add_routes(
+                tonic::service::Routes::new(health)
+                    .into_axum_router()
+                    .fallback(starting)
+                    .into(),
+            )
             .serve_with_incoming_shutdown(
                 tokio_stream::wrappers::ReceiverStream::new(rx),
                 async move {

@@ -1877,8 +1877,11 @@ impl SnapshotDir {
     /// it counts in `cancelled`, not `failed`, and does not touch
     /// `consecutive_failures`.
     ///
+    /// When the current copy already holds everything the store has applied,
+    /// it is the answer and nothing is copied (issue #479).
+    ///
     /// The disk guard ([`set_disk_guard`](Self::set_disk_guard)) is checked
-    /// first: a build without room for one copy of the store is refused
+    /// before a copy: a build without room for one copy of the store is refused
     /// before anything is written (a `disk full: ...` error, issue #348),
     /// logged, and counted as a failed build with that error (so a waiting
     /// `cluster snapshot` answers it at once), but not in
@@ -1995,6 +1998,22 @@ impl SnapshotDir {
             tracing::info!(error = %e, "snapshot build cancelled before it started");
             return Err(e);
         }
+        if let Some((side, path)) = self.already_built(slot) {
+            let took = started.elapsed();
+            self.with_state(|st| {
+                st.finished += 1;
+                st.consecutive_failures = 0;
+                st.last_duration = Some(took);
+            });
+            tracing::info!(
+                index = side.index,
+                "no snapshot built: the current one holds everything this store has applied"
+            );
+            return Ok(Snapshot {
+                meta: side.meta(),
+                snapshot: Box::new(SnapshotFile { path }),
+            });
+        }
         if let Err(e) = self.check_disk() {
             self.with_state(|st| {
                 st.finished += 1;
@@ -2042,6 +2061,27 @@ impl SnapshotDir {
             ),
         }
         r
+    }
+
+    /// The current copy, when it is at the log id the store is at (issue
+    /// #479): a build would copy the whole store only for the promotion to
+    /// drop the copy ([`Promoted::Reused`]). The usual case is a build
+    /// openraft queued behind a snapshot install.
+    ///
+    /// Any applied entry moves the store's log id, a membership change or a
+    /// blank one too, so a match means that nothing is missing. A pair whose
+    /// meta or file is missing, unreadable or of the wrong size is not
+    /// current, and an outdated one does not count: both are built again.
+    /// No purge depends on the copy: openraft drops a built snapshot that is
+    /// not newer than the one it has, so it never purged after this one.
+    fn already_built(&self, slot: &StoreSlot) -> Option<(SnapshotSidecar, PathBuf)> {
+        // A store that cannot be read now is the build's to report.
+        let (last, _) = slot
+            .with_store(super::state_machine::StoreStateMachine::read_applied)
+            .ok()?;
+        let last = last?;
+        self.current()
+            .filter(|(side, _)| side.last_log_id == Some(last) && !self.is_outdated(side))
     }
 
     /// The disk guard's verdict on a build now (`Ok` without a guard).
