@@ -1490,6 +1490,29 @@ mod tests {
         (slot, snaps)
     }
 
+    /// An install that fails at the swap keeps the store and leaves neither
+    /// the staged copy nor the received file, each a full copy.
+    #[test]
+    fn a_failed_install_leaves_no_copy_behind() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, snaps) = with_snapshot_at_1(d.path());
+        let data = SnapshotFile {
+            path: snaps.incoming_path(),
+        };
+        marked_file(&data.path, 5);
+        let mut staged_at = None;
+        let r = snaps.install_with(slot.path(), &meta_at(5), &data, |staged| {
+            assert!(staged.exists());
+            staged_at = Some(staged.to_path_buf());
+            Err(StoreError::Storage("testing: no swap".into()))
+        });
+        assert!(r.unwrap_err().to_string().contains("no swap"));
+        assert!(!staged_at.unwrap().exists());
+        assert!(!data.path.exists());
+        let at = slot.with_store(|s| s.raft_marker()).unwrap().unwrap();
+        assert_eq!(at.index, 1);
+    }
+
     fn files_in(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(dir)
             .unwrap()

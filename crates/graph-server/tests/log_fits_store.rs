@@ -27,6 +27,7 @@ use openraft::{
     BasicNode, CommittedLeaderId, EntryPayload, Membership, Snapshot, StoredMembership, Vote,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -45,6 +46,9 @@ struct Script {
     build_waits: AtomicBool,
     /// The install panics at this step.
     die_at: Mutex<Option<InstallStep>>,
+    /// From this step on nothing can be written at this path (a directory
+    /// is there), as on a volume that filled up.
+    full_at: Mutex<Option<(InstallStep, PathBuf)>>,
 }
 
 impl Script {
@@ -55,6 +59,7 @@ impl Script {
             apply_go: AtomicBool::new(false),
             build_waits: AtomicBool::new(false),
             die_at: Mutex::new(None),
+            full_at: Mutex::new(None),
         })
     }
 
@@ -63,6 +68,9 @@ impl Script {
         self.build_waits.store(false, Ordering::SeqCst);
         self.apply_go.store(true, Ordering::SeqCst);
         *self.die_at.lock().unwrap() = None;
+        if let Some((_, p)) = self.full_at.lock().unwrap().take() {
+            let _ = std::fs::remove_dir_all(p);
+        }
     }
 }
 
@@ -130,6 +138,12 @@ impl Rig {
             }));
             let i = Arc::clone(&s);
             c.testing_install_hook = Some(Arc::new(move |at| {
+                if let Some((step, p)) = &*i.full_at.lock().unwrap() {
+                    if *step == at {
+                        // Not empty: Windows renames a file over an empty one.
+                        std::fs::create_dir_all(p.join("full")).unwrap();
+                    }
+                }
                 if *i.die_at.lock().unwrap() == Some(at) {
                     panic!("testing: the install dies at {at:?}");
                 }
@@ -435,6 +449,33 @@ fn a_lost_entry_of_a_higher_term_does_not_leave_a_hole() {
     }
 }
 
+/// The same state, made by hand so that a debug build can start from it:
+/// the store is the snapshot's, the log still the old one.
+#[test]
+fn a_start_after_the_swap_drops_a_lost_entry_of_a_higher_term() {
+    let mut rig = Rig::new(0, 1);
+    rig.append(8);
+    rig.wait_applied(8);
+    rig.lost_branch(1, 3);
+    rig.tb.node_mut(NODE).stop();
+    {
+        let s = V2Store::open(rig.tb.data_dir(NODE).join("graph.redb")).unwrap();
+        let marker = RaftMarker {
+            term: 1,
+            node_id: LEADER,
+            index: 11,
+        };
+        s.mark_only(marker, None).unwrap();
+    }
+    rig.restart();
+    assert_eq!(rig.node().log_store.last_purged_index().unwrap(), Some(11));
+    rig.append(5);
+    rig.wait_applied(16);
+    rig.check("after more entries");
+    rig.tb.node_mut(NODE).stop();
+    rig.restart();
+}
+
 fn stress(keep: u64, seed: u64, rounds: u64) {
     let mut rig = Rig::new(keep, seed);
     let mut done = BTreeMap::<&str, u32>::new();
@@ -473,7 +514,7 @@ fn stress(keep: u64, seed: u64, rounds: u64) {
             }
             65..=84 => {
                 let at = rig.next + rig.rand(6);
-                let how = rig.rand(4);
+                let how = rig.rand(5);
                 crash_or_install(&mut rig, at, how);
                 "install"
             }
@@ -502,13 +543,33 @@ fn stress(keep: u64, seed: u64, rounds: u64) {
 }
 
 /// `how` 0: the install dies at a random step. 1: the node goes away while
-/// it runs. Else it ends, with an append sent behind it.
+/// it runs. 4: the volume fills up during it. Else it ends, with an append
+/// sent behind it.
 fn crash_or_install(rig: &mut Rig, at: u64, how: u64) {
     match how {
         0 => {
             let steps = &InstallStep::ALL[2..];
             let step = steps[rig.rand(steps.len() as u64) as usize];
             *rig.script.die_at.lock().unwrap() = Some(step);
+            let install = rig.install(at);
+            rig.tb.node(NODE).wait_fatal(CLUSTER_WAIT);
+            let _ = rig.rt.block_on(install);
+            rig.tb.node_mut(NODE).stop();
+            rig.restart();
+        }
+        4 => {
+            let dir = rig.tb.data_dir(NODE);
+            rig.grow(at);
+            let snap = graph_server::raft::snapshot_dir::stem(Some(&rig.id(at)));
+            let full = if rig.rand(2) == 0 {
+                // The copy that the store is swapped for.
+                (InstallStep::HandedOver, dir.join("graph.redb.install.tmp"))
+            } else {
+                // The meta of the node's own snapshot, after the swap.
+                let snap = dir.join("snapshots").join(format!("{snap}.meta"));
+                (InstallStep::Swapped, snap)
+            };
+            *rig.script.full_at.lock().unwrap() = Some(full);
             let install = rig.install(at);
             rig.tb.node(NODE).wait_fatal(CLUSTER_WAIT);
             let _ = rig.rt.block_on(install);

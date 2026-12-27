@@ -537,6 +537,38 @@ fn install_snapshot_then_open_answers_identically() {
     assert!(old.join("in the way").exists() && !snap.exists());
     assert_same_answers(&s, &V2Store::open(&other).unwrap());
 
+    // Nor is the old store removed first: a rename that fails leaves it.
+    // Here the source cannot be renamed away, while the target could be
+    // removed.
+    let held = d.path().join("held");
+    std::fs::create_dir(&held).unwrap();
+    let held_snap = held.join("snap.redb");
+    s.export_snapshot(&held_snap).unwrap();
+    #[cfg(windows)]
+    let hold = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Shared for reading and writing, not for deleting or renaming.
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true).share_mode(1 | 2).open(&held_snap).unwrap()
+    };
+    #[cfg(unix)]
+    let mode = |m| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    #[cfg(unix)]
+    mode(0o555);
+    // Root may write into any directory: nothing to see then.
+    if cfg!(windows) || std::fs::write(held.join("probe"), b"").is_err() {
+        V2Store::install_snapshot(&other, &held_snap).unwrap_err();
+        assert!(other.exists(), "the old store is gone");
+        assert_same_answers(&s, &V2Store::open(&other).unwrap());
+    }
+    #[cfg(windows)]
+    drop(hold);
+    #[cfg(unix)]
+    mode(0o755);
+
     // Not a store: refused, and the target is untouched.
     let junk = d.path().join("junk.redb");
     std::fs::write(&junk, b"not a database").unwrap();

@@ -698,7 +698,8 @@ impl StoreSlot {
             }
             drop(store);
             // Durable before the caller lets the log go (issue #480): the
-            // bytes, then the rename.
+            // bytes, then the rename. Leaving out either sync shows only on
+            // a power cut, and no test here makes one of real files.
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(src)

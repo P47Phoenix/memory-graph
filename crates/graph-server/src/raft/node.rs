@@ -728,10 +728,7 @@ impl RaftNode {
         // Issue #480: no purge gets ahead of the store.
         let marker = p.slot.with_store(|s| s.raft_marker())?;
         let progress = log_store.track_store(marker.map(|m| m.index));
-        // A joining node that stopped before its first entries or snapshot
-        // landed: a leader reached it (so it has a vote, and openraft calls
-        // it initialized), but it has no membership to load (issue #480).
-        let nothing_yet = marker.is_none() && log_store.last_index()?.is_none();
+        let has_membership = has_membership(p.initialize, log_store.last_index()?);
         let sm = StoreStateMachine::new(Arc::clone(&p.slot), Arc::clone(&p.snapshots))
             .with_progress(progress)
             .with_failpoints(p.failpoints)
@@ -795,7 +792,7 @@ impl RaftNode {
         // or a single node could serve before it knows it leads. A joining
         // node with nothing yet has none to wait for: the leader brings it,
         // which it can only once this node serves.
-        if (p.initialize || !nothing_yet) && node.raft.is_initialized().await.map_err(fatal)? {
+        if has_membership && node.raft.is_initialized().await.map_err(fatal)? {
             node.raft
                 .wait(Some(Duration::from_secs(30)))
                 .metrics(
@@ -2073,6 +2070,41 @@ pub const SNAPSHOT_FAILURES_LOUD: u32 = 3;
 /// A successful build that took at least this long makes the next one wait
 /// as long as it took (the duty floor; issue #331).
 pub const DUTY_FLOOR_MIN: Duration = Duration::from_secs(5);
+
+/// Whether an initialized node has a membership to load when it starts. Not
+/// a joining node that stopped before its first entries or snapshot landed
+/// (issue #480): a leader reached it, so it has a vote, and openraft calls it
+/// initialized. `log_last` is of the log as fitted to the store
+/// ([`RedbLogStore::fit_to_store`]), so a store that got its entries from a
+/// snapshot shows there too.
+fn has_membership(initialize: bool, log_last: Option<u64>) -> bool {
+    initialize || log_last.is_some()
+}
+
+#[cfg(test)]
+mod has_membership_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_joiner_with_nothing_yet_has_no_membership_to_wait_for() {
+        assert!(!has_membership(false, None));
+        assert!(has_membership(true, None), "--bootstrap");
+        assert!(has_membership(false, Some(0)), "one entry, not applied yet");
+
+        // Killed after the first snapshot became the store and before the
+        // log's purge: the log is empty until it is fitted to the store.
+        let d = tempfile::tempdir().unwrap();
+        let log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+        assert!(!has_membership(false, log.last_index().unwrap()));
+        let marker = graph_store::RaftMarker {
+            term: 1,
+            node_id: 1,
+            index: 5,
+        };
+        log.fit_to_store(log_id_of(marker)).unwrap();
+        assert!(has_membership(false, log.last_index().unwrap()));
+    }
+}
 
 /// How long `cluster snapshot` gives openraft to publish a build that just
 /// ended before it builds again (issue #408).
