@@ -517,7 +517,7 @@ fn install_snapshot_then_open_answers_identically() {
     V2Store::install_snapshot(&other, &snap).unwrap();
     assert!(!snap.exists());
     let old = d.path().join("other.redb.old");
-    assert!(!old.exists(), "the moved-aside copy is removed on success");
+    assert!(!old.exists(), "nothing is left beside the store");
     let o = V2Store::open(&other).unwrap();
     assert!(o.search(&Query::new("zeta")).unwrap().is_empty());
     assert_same_answers(&s, &o);
