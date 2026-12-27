@@ -537,7 +537,7 @@ fn keywords_are_classed_keyword() {
     assert_eq!(class("import"), [TokenClass::Identifier]);
     assert!(TypeScriptExtractor
         .version()
-        .starts_with("typescript-scan-6+kw1+em1+deep1+tok"));
+        .starts_with("typescript-scan-7+kw1+em1+deep1+tok"));
 }
 
 /// Review of #164: interface and type-literal members with reserved names
@@ -1070,10 +1070,13 @@ fn classes_with_a_dollar_in_their_name() {
     ] {
         let s = syms(&format!("{class}\nfunction g() {{}}"));
         let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
-        assert_eq!(names, ["E", "m", "g"], "{class}");
+        let name = class.split("class ").nth(1).unwrap();
+        let name = name.split(['<', ' ']).next().unwrap();
+        assert_eq!(names, [name, "m", "g"], "{class}");
         assert_eq!(s[0].3, class);
     }
     let src = "interface E$1<T = string> extends B$<T> { a: T }";
+    assert_eq!(syms(src)[0].0, "E$1");
     assert_eq!(syms(src)[0].3, src);
 }
 
@@ -1264,6 +1267,7 @@ proptest! {
             "typeof ", "extends ", "as ", "A ", "B ", "a => ", "= ", ". ", ".", ": ", "| ",
             "() ", "() {} ", "{ ", "} ", "( ", ") ", "; ", ", ", "< ", "> ", "\n", "\n", "@",
             "`", "${", "function g() {}", "...", "satisfies ", "is ", "new ",
+            "$", "$1 ", "var ", "b = ", "&&!", "++", "b class { ", "abstract class ", "function () {} ", "class { ", "implements ", "+ ", "!",
             "get ", "set ", "readonly ", "private ", "override ", "accessor ",
         ][..]), 0..30),
     ) {
@@ -1281,4 +1285,436 @@ fn divisions_in_templates_hide_nothing() {
     assert_eq!(names, ["size", "Box", "draw", "close", "after"]);
     let src = "const s = `${this.of / 2}/${h}`;\nfunction g() {}\nconst t = `a } b`;";
     assert_eq!(syms(src)[0].0, "g");
+}
+
+/// #473: a `{` in the type arguments of a class header is not its body.
+#[test]
+fn type_arguments_of_a_class_header_are_not_its_body() {
+    for header in [
+        "class A extends React.Component<{ a: X }, {}>",
+        "class A extends mix<{ a: string }>(B)",
+        "class A extends B<C<{ a: X; b(): void }>, (a: { b: C }) => { d: E }>",
+        "class A extends B<{\n  a: X\n}>",
+        "class A implements I<{ a: X }>",
+        "class A<T extends { a: X } = {}> extends B<{ a: T }> implements I<{ b: T }>, J<{}>",
+        "export abstract class A extends B<{ a: X }>",
+        "class A extends B$1<{ a: X }>",
+    ] {
+        let src = format!(
+            "{header} {{\n  p: T;\n  m() {{ return 1; }}\n  n(): U {{}}\n}}\nfunction g() {{}}"
+        );
+        let s = syms(&src);
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["A", "p", "m", "n", "g"], "{src}");
+        assert!(
+            s[0].3.starts_with(header) && s[0].3.ends_with("n(): U {}\n}"),
+            "{src}"
+        );
+        assert_eq!(drops(&src), 0, "{src}");
+    }
+    // One that never closes is as before.
+    assert_eq!(
+        syms("class A extends B<{ a: X } { m() {} }")[0].3,
+        "class A extends B<{ a: X }"
+    );
+}
+
+/// #473: what JavaScript mode has too.
+#[test]
+fn modifiers_as_names_and_classes_without_a_name() {
+    for word in ["get", "set", "static", "async", "readonly", "declare"] {
+        let src = format!("class A {{ {word}(k: K): V {{}} static {word}?(): V; {word}<T>(): T {{}} {word}: T; }}");
+        let s = syms(&src);
+        let got: Vec<_> = s[1..]
+            .iter()
+            .map(|s| (s.0.as_str(), s.2.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (word, "method"),
+                (word, "method"),
+                (word, "method"),
+                (word, "field")
+            ],
+            "{src}"
+        );
+    }
+    for head in [
+        "class",
+        "class extends B<{ a: X }>",
+        "class<T> extends B<T>",
+        "class implements I<{ a: X }>",
+        "abstract class extends B",
+    ] {
+        let src = format!("export default {head} {{ p: T = 1; m(): T {{}} }}\nfunction g() {{}}");
+        let names: Vec<_> = syms(&src).into_iter().map(|s| s.0).collect();
+        assert_eq!(names, ["p", "m", "g"], "{src}");
+    }
+    assert_eq!(syms("class implements { m() {} }")[0].0, "implements");
+    // Its members are read as such by both scans.
+    let names: Vec<_> = syms("x = class { enum\n B() {}\n type\n C() {} }")
+        .into_iter()
+        .map(|s| s.0)
+        .collect();
+    assert_eq!(names, ["enum", "B", "type", "C"]);
+    assert_eq!(
+        drops("x = class extends D { enum\n B {}\n interface\n C {} }"),
+        0
+    );
+}
+
+/// #473: `a$1` is three tokens and one name.
+#[test]
+fn names_with_a_dollar() {
+    for name in ["$", "$a", "a$", "a$b", "a$1", "type$1", "$enum"] {
+        for (decl, kind) in [
+            (
+                format!("function {name}<T>(a: {name}): {name} {{}}"),
+                "function",
+            ),
+            (format!("declare function {name}(a: T): void;"), "function"),
+            (format!("class {name}<T> {{}}"), "class"),
+            (
+                format!("const {name}: {name} = (a: T): {name} => a;"),
+                "arrow_fn",
+            ),
+            (
+                format!("interface {name}<T> extends {name}<T> {{}}"),
+                "interface",
+            ),
+            (
+                format!("export type {name}<T> = {name}<T>[] | {name};"),
+                "type",
+            ),
+            (format!("declare const enum {name} {{}}"), "enum"),
+            (format!("namespace {name} {{}}"), "namespace"),
+            (format!("declare namespace b.{name} {{}}"), "namespace"),
+        ] {
+            let src = format!("{decl}\nfunction z() {{}}");
+            let s = syms(&src);
+            assert_eq!(s.len(), 2, "{src}");
+            let want = if decl.contains("b.") {
+                format!("b.{name}")
+            } else {
+                name.to_string()
+            };
+            assert_eq!(
+                (&s[0].0, s[0].2.as_str(), &s[0].3),
+                (&want, kind, &decl),
+                "{src}"
+            );
+            assert_eq!(drops(&src), 0, "{src}");
+        }
+        let src = format!("class A {{ private {name}: {name}<T> = 1; {name}(): {name} {{}} get {name}() {{}} }}\nenum E {{ {name} = 1, b }}");
+        let got: Vec<_> = syms(&src).into_iter().map(|s| (s.0, s.2)).collect();
+        let want = [
+            ("A", "class"),
+            (name, "field"),
+            (name, "method"),
+            (name, "get"),
+            ("E", "enum"),
+            (name, "enum_member"),
+            ("b", "enum_member"),
+        ];
+        assert_eq!(
+            got,
+            want.map(|(a, b)| (a.to_string(), b.to_string())),
+            "{src}"
+        );
+    }
+    for src in [
+        "type$1 A = B;",
+        "$interface A {}",
+        "enum$ A {}",
+        "namespace$ A {}",
+        "$module A {}",
+    ] {
+        assert!(syms(src).is_empty(), "{src}");
+    }
+    // A type goes on to the end of such a name, and no further.
+    let s = syms("type A = B$1\ntype $C = D$\nconst b = 1");
+    assert_eq!(
+        (s[0].3.as_str(), s[1].3.as_str()),
+        ("type A = B$1", "type $C = D$")
+    );
+    assert_eq!(syms("type A = B |\ntype $C = D")[0].3, "type A = B |");
+}
+
+#[test]
+fn declarators_after_the_first() {
+    let src = "export const a: Map<string, number> = f<A, B>(1), b = (c: T): U => c, d: V = async <T>(e: T) => { e; };\nlet f!: T, g = function (): T {};";
+    let s = syms(src);
+    let texts: Vec<_> = s.iter().map(|s| s.3.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "b = (c: T): U => c",
+            "d: V = async <T>(e: T) => { e; };",
+            "g = function (): T {};"
+        ]
+    );
+    assert_eq!(drops(src), 0);
+}
+
+/// What a field's value holds is found, and the field ends with it (#473).
+#[test]
+fn declarations_in_the_fields_of_a_class() {
+    for value in [
+        "(a: T): U => { function i() {} };",
+        "function i<T>(): T {}",
+        "class i<T> extends B<{ a: T }> {}",
+        "f(async function i() {});",
+        "{ a: [function i() {}] };",
+    ] {
+        let src = format!("class A {{ x: T = {value}\n y() {{}} }}\nfunction g() {{}}");
+        let s = syms(&src);
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["A", "x", "i", "y", "g"], "{src}");
+        assert_eq!(s[1].3, format!("x: T = {value}"), "{src}");
+        assert_eq!(drops(&src), 0, "{src}");
+    }
+    for value in ["a++", "b.c!", "<a/>", "d--"] {
+        let s = syms(&format!("class A {{ x = {value}\n y() {{}} }}"));
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["A", "x", "y"], "{value}");
+    }
+    let s = syms("class A { static { function i() {} } [a]() { const j = () => 1; } }");
+    let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["A", "i", "j"]);
+}
+
+/// A run of modifiers is read once, also when no member follows it.
+#[test]
+fn runs_of_modifiers_are_linear() {
+    for (unit, end) in [("#", ""), ("declare #", ""), ("static ", "a<"), ("#", "a(")] {
+        let src = format!("class A {{ {}{end} }}", unit.repeat(300_000 / unit.len()));
+        let t = std::time::Instant::now();
+        TypeScriptExtractor.extract(&src);
+        let took = t.elapsed().as_secs_f64();
+        assert!(took < 5.0, "{unit:?}: {took} s");
+    }
+    let s = syms("class A { static #* a< b() {} static #a() {} }");
+    let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["A", "b", "#a"]);
+}
+
+/// `implements` is a class's name unless a name follows it.
+#[test]
+fn a_class_named_implements() {
+    for (src, want) in [
+        ("class implements { m() {} }", &["implements", "m"][..]),
+        ("class implements B { m() {} }", &["m"]),
+    ] {
+        let s = syms(src);
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, want, "{src}");
+    }
+}
+
+/// The kinds of accessors, and a modifier alone on its line as a field.
+#[test]
+fn accessors_and_modifiers_on_their_own_line() {
+    let kinds = |src: &str| -> Vec<(String, String)> {
+        let x = TypeScriptExtractor.extract(src);
+        x.symbols
+            .iter()
+            .skip(1)
+            .map(|s| (s.name.clone(), s.lang_kind.clone().unwrap_or_default()))
+            .collect()
+    };
+    let own = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        kinds("class A { set a(v) {} static get b(): T {} async c() {} set(d) {} get<T>() {} }"),
+        own(&[
+            ("a", "set"),
+            ("b", "get"),
+            ("c", "method"),
+            ("set", "method"),
+            ("get", "method")
+        ])
+    );
+    assert_eq!(
+        kinds("class A {\n readonly\n a: T\n declare\n b() {} }"),
+        own(&[
+            ("readonly", "field"),
+            ("a", "field"),
+            ("declare", "field"),
+            ("b", "method")
+        ])
+    );
+}
+
+/// After a class's name comes its header or its body, not a word.
+#[test]
+fn class_in_text_is_no_class() {
+    let src = "const a = <A>\n a world class reader and\n <b/> more <C d={1}>{this.e}</C>\n</A>;\nclass B extends C { m() {} }";
+    let s = syms(src);
+    let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["B", "m"]);
+}
+
+/// An expression ends at an `interface`, as at a `type` (found by the soup).
+#[test]
+fn an_interface_ends_an_expression() {
+    for src in [
+        "const b = a => c interface namespace namespace () {} export",
+        "const b = a => as export interface namespace namespace () {} export",
+        "class A { x = c interface namespace namespace () {} }",
+    ] {
+        assert_eq!(drops(src), 0, "{src}");
+    }
+    let s = syms("const b = a => c interface D {}");
+    assert_eq!(s[0].3, "const b = a => c");
+    assert_eq!(s[1].0, "D");
+}
+
+/// `!` ends a field's value only after an operand.
+#[test]
+fn a_prefix_operator_ends_no_field() {
+    for value in [
+        "!",
+        "a &&!",
+        "a =!",
+        "new A(!b) ||!",
+        "a ? !",
+        "typeof!",
+        "a + ++",
+        "a as!",
+    ] {
+        let src = format!("class A {{ x ={value}\n b\n m() {{}} }}");
+        let s = syms(&src);
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["A", "x", "m"], "{src}");
+        assert_eq!(s[1].3, format!("x ={value}\n b"), "{src}");
+    }
+}
+
+/// A class without a name after `abstract`, a cast and a decorator, and the
+/// word in JSX text.
+#[test]
+fn what_is_before_a_class_without_a_name() {
+    for (src, want) in [
+        ("export default abstract class { m() {} }", &["m"][..]),
+        (
+            "export default abstract class<T> extends B<T> { m() {} }",
+            &["m"],
+        ),
+        ("const a = abstract class { m() {} }", &["m"]),
+        ("const a = <any>class { m() {} }", &["m"]),
+        ("const a = @b.c class { m() {} }", &["m"]),
+        ("const a = <p>The CSS class {b} is used</p>;", &[]),
+        ("const a = <p>an abstract class {b}</p>;", &[]),
+        ("const a = <p>pick a class<b>{x}</b></p>;", &[]),
+        ("const a = <p>The class {a.b(c)}</p>;", &[]),
+    ] {
+        let s = syms(&format!("{src}\nclass D {{}}"));
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names[..names.len() - 1], *want, "{src}");
+        assert_eq!(names[names.len() - 1], "D", "{src}");
+    }
+}
+
+/// Where a field and an expression end: at no `,` in type arguments, at no
+/// member or name that spells a word of the language.
+#[test]
+fn what_ends_no_expression() {
+    let s = syms("class A { x: Map<A,\n B> = new Map<A,\n B>(); m() {} }");
+    assert_eq!(s[1].3, "x: Map<A,\n B> = new Map<A,\n B>();");
+    assert_eq!((s.len(), s[2].0.as_str()), (3, "m"));
+    for value in ["a.interface", "a + interface$1", "a.type", "a + interface"] {
+        let s = syms(&format!("const f = () => {value}\nfoo()"));
+        assert_eq!(s.len(), 1, "{value}");
+        assert_eq!(s[0].3, format!("const f = () => {value}"));
+    }
+    let src = "const f = a => async function () { b() }";
+    assert_eq!(syms(src)[0].3, src);
+}
+
+/// Members named by a word and a `$`.
+#[test]
+fn members_with_a_dollar() {
+    let x = TypeScriptExtractor.extract(
+        "class A { get$1 = 1; static$ = 2; set$() {} constructor$1() {} constructor() {} }\nclass extends$1 {}\nconst g = async => 1;",
+    );
+    let got: Vec<_> = x
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.lang_kind.as_deref().unwrap_or("")))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("A", "class"),
+            ("get$1", "field"),
+            ("static$", "field"),
+            ("set$", "method"),
+            ("constructor$1", "method"),
+            ("constructor", "constructor"),
+            ("extends$1", "class"),
+            ("g", "arrow_fn"),
+        ]
+    );
+}
+
+/// The type and the value of an index signature or a computed member are no
+/// fields, but a value can hold declarations.
+#[test]
+fn types_of_members_without_a_name() {
+    for member in [
+        "[k: string]: any;",
+        "[k: string]: any\n",
+        "static readonly [k: string]: B | C;",
+        "[P in 'a']: any;",
+        "[a]: B;",
+        "[a]?: B;",
+        "[a](): B;",
+        "[a](b: C): { d: E } {}",
+        "[a] = b;",
+        "[a]: B = null;",
+        "[a]: B = c\n",
+        "[a]? = new B<C, D>(e);",
+        "@b() static [a]: any = null\n",
+    ] {
+        let src = format!("class A {{ {member} m() {{}} n: T }}\nfunction g() {{}}");
+        let s = syms(&src);
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["A", "m", "n", "g"], "{src}");
+    }
+    let s =
+        syms("class A { [a] = () => { function f() {} }; [b]: C = class D { x = 1 }\n m() {} }");
+    let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["A", "f", "D", "x", "m"]);
+}
+
+/// `abstract` is a member's name in a decorator.
+#[test]
+fn a_decorator_named_abstract() {
+    let s = syms("const a = @b.abstract class { m() {} }\nconst c = @b.d class { n() {} }");
+    let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["m", "n"]);
+}
+
+/// `type` at the end of a line is a field's name after a modifier, so what
+/// follows is no type alias.
+#[test]
+fn a_field_named_type_after_a_modifier() {
+    for modifier in ["static", "readonly", "private static", "declare", "async"] {
+        for class in ["class A", "x = class"] {
+            let src = format!("{class} {{ {modifier} type\n b = 1\n m() {{}} }}");
+            let s = syms(&src);
+            let names: Vec<_> = s.iter().map(|s| (s.0.as_str(), s.2.as_str())).collect();
+            let want = [("type", "field"), ("b", "field"), ("m", "method")];
+            assert_eq!(names[names.len() - 3..], want, "{src}");
+            assert_eq!(drops(&src), 0, "{src}");
+        }
+    }
+    // `declare` is no modifier of a member outside a class, `export` nowhere.
+    let s = syms("function f() { declare type\nC = D; }\nclass E { g() {} export type\nH = I; }");
+    let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["f", "C", "E", "g", "H"]);
 }

@@ -241,9 +241,8 @@ impl Scanner<'_> {
     }
 
     /// Whether a class member can start at `c`: first in its body `lo..`,
-    /// after `;` or `}` (in a `declare class` also `,`), after `@@` or a
-    /// decorator of one word, or on a new line after the end of an expression
-    /// or type.
+    /// after `;` or `}` (in a `declare class` also `,`), or on a new line after
+    /// the end of an expression or type.
     pub(super) fn member_start(&self, c: usize, lo: usize, declared: bool) -> bool {
         if c == lo {
             return true;
@@ -252,7 +251,6 @@ impl Scanner<'_> {
         let before = |text: &str| c >= lo + 2 && self.text(c - 2) == text;
         matches!(prev, ";" | "}")
             || declared && prev == ","
-            || before("@")
             || !self.same_line(c)
                 && (matches!(prev, ")" | "]")
                     // The end of a type, not of a `=>`.
@@ -288,17 +286,6 @@ impl Scanner<'_> {
         c == lo || !self.same_line(c) || matches!(self.text(c - 1), ";" | "{" | "}")
     }
 
-    /// End of the name at `c`: words and `$` with nothing between them, which
-    /// the tokenizer splits (`React$Node`, `$ReadOnly`). `c` if none is there.
-    pub(super) fn name_end(&self, c: usize, hi: usize) -> usize {
-        let part = |k: usize| self.is_ident(k) || self.text(k) == "$";
-        let mut end = c;
-        while end < hi && part(end) && (end == c || self.glued(end)) {
-            end += 1;
-        }
-        end
-    }
-
     /// A declaration only Flow has, at its keyword `kw`; returns where to go
     /// on. `lo` is where the range starts, `first` where the declaration can.
     pub(super) fn flow_declaration(
@@ -313,10 +300,11 @@ impl Scanner<'_> {
             word,
             "type" | "opaque" | "interface" | "component" | "hook" | "module" | "namespace"
         ) || kw + 2 >= hi
-            || !self.same_line(kw + 1)
+            // (`export type` needs a name, wherever it is.)
+            || !(self.same_line(kw + 1) || word == "type" && self.start_of(kw, first) < kw)
             // `type$a` is a name.
             || self.glued(kw + 1)
-            || KEYWORDS.contains(&self.text(kw + 1))
+            || KEYWORDS.contains(&self.word(kw + 1))
         {
             return None;
         }
@@ -341,7 +329,7 @@ impl Scanner<'_> {
                 }
                 let open = self.body_brace(end, hi)?;
                 let close = self.close_of(open).filter(|&p| p < hi)?;
-                self.push_type(out, (kw + 1, end), "interface", (start, close));
+                self.push(out, kw + 1, SymbolKind::Type, "interface", (start, close));
                 Some(close + 1)
             }
             "component" | "hook" => {
@@ -406,19 +394,8 @@ impl Scanner<'_> {
         }
     }
 
-    /// Pushes a type whose name is code tokens `name.0..name.1`.
-    pub(super) fn push_type(
-        &self,
-        out: &mut Vec<SymbolDecl>,
-        name: (usize, usize),
-        lang: &str,
-        span: (usize, usize),
-    ) {
-        self.push_named(out, name, SymbolKind::Type, lang, span);
-    }
-
     /// Pushes a symbol whose name is code tokens `name.0..name.1`.
-    fn push_named(
+    pub(super) fn push_named(
         &self,
         out: &mut Vec<SymbolDecl>,
         name: (usize, usize),
@@ -471,7 +448,7 @@ impl Scanner<'_> {
         }
         let last = if self.at(c, hi, ";") { c } else { c - 1 };
         let lang = if opaque { "opaque_type" } else { "type" };
-        self.push_type(out, (name, name_end), lang, (start, last));
+        self.push(out, name, SymbolKind::Type, lang, (start, last));
         Some(last + 1)
     }
 
@@ -491,22 +468,19 @@ impl Scanner<'_> {
     }
 
     /// A method with type parameters or a return type, `name<T>(...): T {`,
-    /// or in a `declare class` its signature; `at` is where the member starts
-    /// and its name. Returns where to go on.
+    /// or in a `declare class` its signature; `at` is where the member starts,
+    /// its name, and the end of that. Returns where to go on.
     pub(super) fn flow_method(
         &self,
-        at: (usize, usize),
+        at: (usize, usize, usize),
         lang: &str,
         hi: usize,
         declared: bool,
         out: &mut Vec<SymbolDecl>,
     ) -> Option<usize> {
-        let (start, name) = at;
-        if name + 1 >= hi {
-            return None;
-        }
-        let mut paren = name + 1;
-        if self.text(paren) == "<" {
+        let (start, name, name_end) = at;
+        let mut paren = name_end;
+        if self.at(paren, hi, "<") {
             paren = self.angle_close(paren, hi)? + 1;
         }
         if !self.at(paren, hi, "(") {
@@ -520,7 +494,7 @@ impl Scanner<'_> {
                 return None;
             }
         }
-        let lang = if self.text(name) == "constructor" {
+        let lang = if name_end == name + 1 && self.text(name) == "constructor" {
             "constructor"
         } else {
             lang
@@ -600,7 +574,7 @@ impl Scanner<'_> {
             // `(A, B) => C`, or `A => C` without parentheses.
             return (!operand && !arrow).then_some((c + 2, true));
         }
-        let t = self.text(c);
+        let t = self.word(c);
         match t {
             "{" | "(" | "[" => {
                 // `T[]` and `T['key']` go on, on the same line.
@@ -634,7 +608,7 @@ impl Scanner<'_> {
                 // `renders? T`, `renders* T`.
                 let star = t == "renders" && c + 1 < hi && matches!(self.text(c + 1), "?" | "*");
                 let next = c + 1 + usize::from(star);
-                if operand && self.is_type_prefix(c, hi) {
+                if operand && !self.in_longer_name(c) && self.is_type_prefix(c, hi) {
                     Some((next, true))
                 } else if operand && !self.starts_statement(c, hi) {
                     Some((self.name_end(c, hi), false))
