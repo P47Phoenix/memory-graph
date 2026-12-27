@@ -284,6 +284,9 @@ impl Scanner<'_> {
             if c > 0 && !self.same_line(c) {
                 g.line_break();
             }
+            if g.in_array() && self.defines(c) {
+                return None;
+            }
             let glued = c > 0 && self.adjacent(c - 1, c);
             let before = |p: &str| glued && self.is_punct(c - 1, p);
             let after = |p: &str| self.adjacent(c, c + 1) && self.is_punct(c + 1, p);
@@ -348,6 +351,17 @@ impl Scanner<'_> {
             c = end;
         }
         g.complete().then_some(shape)
+    }
+
+    /// Whether a line starts at `c` with `function name {`, as in ksh's
+    /// compound variables.
+    fn defines(&self, c: usize) -> bool {
+        self.is_word(c, "function")
+            && c > 0
+            && !self.same_line(c)
+            && self
+                .name(c + 1)
+                .is_some_and(|(_, last)| self.is_punct(last + 1, "{"))
     }
 
     /// Whether the pattern of a `case` that starts with `(...)`, before `c`,
@@ -497,6 +511,11 @@ impl Scanner<'_> {
         let Some((name, ..)) = names.first() else {
             return;
         };
+        if name.starts_with(".sh.math.") {
+            // ksh: what follows are the parameters.
+            names.truncate(1);
+        }
+        let name = &names[0].0;
         let parens = self.is_punct(k, "(") && self.is_punct(k + 1, ")");
         // zsh's nameless `() { ... }` can follow a word: `then () { ... }`.
         if !keyword && (!parens || !self.same_line(k) || KEYWORDS.contains(&name.as_str())) {

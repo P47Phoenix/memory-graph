@@ -34,6 +34,8 @@ enum Open {
     Code(usize, Start),
     /// `( ... )` around anything else: an array, arithmetic, a pattern.
     Data(usize, Start),
+    /// `a=( ... )`.
+    Array(usize),
     /// `{ ... }`, and what can follow it.
     Brace(usize, Start),
     /// `[[ ... ]]`.
@@ -100,6 +102,11 @@ impl Grammar {
         !self.bad && self.open.is_empty()
     }
 
+    /// How much is open.
+    pub(crate) fn depth(&self) -> usize {
+        self.open.len()
+    }
+
     /// Whether commands are read here.
     pub(crate) fn in_code(&self) -> bool {
         match self.open.last() {
@@ -107,6 +114,11 @@ impl Grammar {
             Some(Open::Code(..) | Open::Brace(..) | Open::Body) => true,
             Some(_) => false,
         }
+    }
+
+    /// Whether this is in an array, or ksh's compound variable: `a=( ... )`.
+    pub(crate) fn in_array(&self) -> bool {
+        matches!(self.open.last(), Some(Open::Array(_)))
     }
 
     /// Whether a word can start right after the last `)`, as in `f(){`.
@@ -161,7 +173,7 @@ impl Grammar {
     /// text, which a reserved word must be.
     pub(crate) fn word(&mut self, at: usize, bare: Option<&str>) -> Word {
         match self.open.last_mut() {
-            Some(Open::Data(..)) => return Word::Other,
+            Some(Open::Data(..) | Open::Array(_)) => return Word::Other,
             Some(Open::Test) => {
                 if bare == Some("]]") {
                     self.open.pop();
@@ -256,6 +268,8 @@ impl Grammar {
     /// another `(` touches it, `empty` when the next thing is its `)`.
     pub(crate) fn paren(&mut self, at: usize, before: Option<char>, double: bool, empty: bool) {
         let substitution = matches!(before, Some('$' | '<' | '>'));
+        // ksh: `typeset -T a=( f() { ...; } )`. No array holds a `()`.
+        self.bad |= empty && self.in_array() && !matches!(before, Some('$' | '<' | '>' | '='));
         let in_code = self.in_code();
         let opened = if substitution {
             if double && before == Some('$') {
@@ -269,7 +283,8 @@ impl Grammar {
                     (*first, *paren) = (false, true);
                     return;
                 }
-                _ if !in_code || before == Some('=') => Open::Data(at, Start::No),
+                _ if before == Some('=') => Open::Array(at),
+                _ if !in_code => Open::Data(at, Start::No),
                 // `f()`, `function f()`, and zsh's nameless `()`.
                 _ if empty => Open::Data(at, Start::Body),
                 _ => match self.start {
@@ -304,6 +319,12 @@ impl Grammar {
                 Some(Open::Code(at, after) | Open::Data(at, after)) => {
                     let at = *at;
                     self.start = *after;
+                    self.open.pop();
+                    return Close::Paren(at);
+                }
+                Some(Open::Array(at)) => {
+                    let at = *at;
+                    self.start = Start::No;
                     self.open.pop();
                     return Close::Paren(at);
                 }

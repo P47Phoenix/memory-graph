@@ -21,7 +21,7 @@
 //! To know where it is, the walk skips comments, `$` words and the rest
 //! exactly as the tokenizer's `shell_words` dialect lexes the masked source;
 //! a test checks that the two agree.
-use crate::grammar::{Close, Grammar, Word};
+use crate::grammar::{Close, Grammar};
 use graph_core::TokenDecl;
 use std::collections::HashMap;
 
@@ -119,7 +119,8 @@ impl<'a> Walk<'a> {
                     self.i
                 }
                 b'#' if self.comment_at(i) => {
-                    if glob_flags(self.b, i) {
+                    let arithmetic = self.parens.last() == Some(&true);
+                    if glob_flags(self.b, i) || arithmetic && character_code(self.b, i) {
                         self.hide(i);
                         i + 1
                     } else {
@@ -488,7 +489,10 @@ impl<'a> Walk<'a> {
                 continue;
             }
             let next = b.get(p + 1).copied();
-            let quoted = matches!(open.last(), Some(Nested::Quote | Nested::Parameter(true)));
+            let quoted = matches!(
+                open.last(),
+                Some(Nested::Quote | Nested::Parameter { quoted: true, .. })
+            );
             if matches!(c, b'"' | b'\'' | b'`' | b'$') {
                 if let Some(Nested::Code(code)) = open.last_mut() {
                     code.word(None);
@@ -508,8 +512,14 @@ impl<'a> Walk<'a> {
                     continue;
                 }
                 (b'$', Some(b'{')) => {
+                    // What starts like this is zsh's only.
+                    let zsh = matches!(b.get(p + 2), Some(b'(' | b'$' | b':'))
+                        || matches!(open.last(), Some(Nested::Parameter { braces, .. }) if braces.is_some());
                     p = parameter_flags(b, p + 2);
-                    open.push(Nested::Parameter(quoted));
+                    open.push(Nested::Parameter {
+                        quoted,
+                        braces: (zsh && !quoted).then_some(0),
+                    });
                     continue;
                 }
                 (b'$', Some(b'(')) => {
@@ -532,13 +542,13 @@ impl<'a> Walk<'a> {
                 _ => {}
             }
             let closed = match open.last_mut() {
-                None | Some(Nested::Parameter(_)) if c == b'"' => {
+                None | Some(Nested::Parameter { .. }) if c == b'"' => {
                     open.push(Nested::Quote);
                     false
                 }
                 None => return None,
                 Some(Nested::Quote) => c == b'"',
-                Some(Nested::Parameter(quoted)) => {
+                Some(Nested::Parameter { quoted, braces }) => {
                     if c == b'\'' {
                         p = if *quoted {
                             // An apostrophe in `"${x:?can't}"` for POSIX
@@ -552,7 +562,20 @@ impl<'a> Walk<'a> {
                             find(b, p + 1, b'\'')?
                         };
                     }
-                    c == b'}'
+                    match (c, braces) {
+                        (b'{', Some(n)) => *n += 1,
+                        (b'}', Some(n)) if *n > 0 => *n -= 1,
+                        (b'}', _) => {
+                            p += 1;
+                            open.pop();
+                            if open.is_empty() {
+                                return Some(p);
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    false
                 }
                 Some(Nested::Code(code)) => match c {
                     b'"' => {
@@ -567,11 +590,13 @@ impl<'a> Walk<'a> {
                         open.pop();
                         continue;
                     }
+                    // Whatever touches it: `"${ a; }"`. ksh takes `${ a }` too.
+                    b'}' if code.braces && !code.in_word && code.grammar.depth() == 1 => {
+                        open.pop();
+                        false
+                    }
                     _ => {
                         p = code.step(self.src, p)?;
-                        if code.ended {
-                            open.pop();
-                        }
                         continue;
                     }
                 },
@@ -637,8 +662,14 @@ struct Braces {
 enum Nested {
     /// `"..."`.
     Quote,
-    /// `${...}`, and whether it is in a `"..."`.
-    Parameter(bool),
+    /// `${...}`.
+    Parameter {
+        /// It is in a `"..."`.
+        quoted: bool,
+        /// How many `{` are open in it, if they count: outside strings zsh
+        /// counts them; for the others the first `}` ends it.
+        braces: Option<usize>,
+    },
     /// `$(...)`.
     Code(Code),
 }
@@ -646,12 +677,12 @@ enum Nested {
 /// The commands of a `$(...)`.
 struct Code {
     grammar: Grammar,
+    /// It is no `$((...))`.
+    commands: bool,
     /// Within a word.
     in_word: bool,
     /// This is a `${ ...; }`.
     braces: bool,
-    /// Its `}` was read.
-    ended: bool,
     /// The heredocs whose bodies start at the next line.
     heredocs: Vec<(String, bool)>,
 }
@@ -660,9 +691,9 @@ impl Code {
     fn new(code: bool) -> Self {
         Self {
             grammar: Grammar::new(code),
+            commands: code,
             in_word: false,
             braces: false,
-            ended: false,
             heredocs: Vec::new(),
         }
     }
@@ -670,8 +701,7 @@ impl Code {
     /// Something that belongs to a word, or starts one.
     fn word(&mut self, bare: Option<&str>) {
         if !std::mem::replace(&mut self.in_word, true) {
-            let word = self.grammar.word(0, bare);
-            self.ended = self.braces && word != Word::Other && self.grammar.complete();
+            self.grammar.word(0, bare);
         }
     }
 
@@ -713,7 +743,13 @@ impl Code {
                     end
                 }
             }
-            b'#' if !self.in_word && !redirected && !glob_flags(b, p) => eol(b, p),
+            b'#' if !self.in_word
+                && !redirected
+                && !glob_flags(b, p)
+                && (self.commands || !character_code(b, p)) =>
+            {
+                eol(b, p)
+            }
             b'\'' => find(b, p + 1, b'\'')? + 1,
             b'(' => {
                 let before = (self.in_word || redirected).then(|| char::from(b[p - 1]));
@@ -818,6 +854,14 @@ fn glob_flags(b: &[u8], i: usize) -> bool {
             Some(_) => flags.iter().all(|c| b"iIlbBmMseuU".contains(c)),
             None => false,
         }
+}
+
+/// Whether the `#` at `i`, in arithmetic, is zsh's code of a character, as in
+/// `$(( #name + 1 ))`, not a comment in a `( (...) )`.
+fn character_code(b: &[u8], i: usize) -> bool {
+    let rest = &b[i + 1..b.len().min(i + 80)];
+    let line = rest.split(|&c| c == b'\n').next().unwrap_or(rest);
+    line.first().is_some_and(|c| !c.is_ascii_whitespace()) && line.windows(2).any(|w| w == b"))")
 }
 
 /// Whether the `${` at `i` holds commands, as in ksh and bash 5.3.
