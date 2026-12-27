@@ -548,9 +548,6 @@ fn three_processes_form_replicate_fail_over_and_catch_up() {
     eprintln!("cluster e2e done in {:?}", t0.elapsed());
 }
 
-/// `serve --data-dir` refusals that need no cluster: an empty directory
-/// without `--bootstrap`, `--restore` without `--bootstrap`, a different
-/// `--node-id` on restart.
 /// Holds a stopped node's port and drops every connection to it. Without
 /// it, an append sent to the dead node can still be connecting when the node
 /// is back (Windows retries a refused connect for about 2 s), and hand it the
@@ -731,6 +728,9 @@ fn a_node_killed_during_a_snapshot_install_starts_again() {
     }
 }
 
+/// `serve --data-dir` refusals that need no cluster: an empty directory
+/// without `--bootstrap`, `--restore` without `--bootstrap`, a different
+/// `--node-id` on restart.
 #[test]
 fn data_dir_refusals() {
     let d = tempfile::tempdir().unwrap();

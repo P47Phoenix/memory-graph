@@ -244,3 +244,84 @@ fn an_old_store_put_back_by_hand_is_still_refused() {
         "{e}"
     );
 }
+
+/// What a killed install leaves behind is a full copy of the store. With it
+/// still there a nearly full volume would refuse the leader's snapshot, or
+/// the start-up repair, for good. The disk here has room for exactly what is
+/// needed without the leftovers.
+#[test]
+fn what_a_killed_install_leaves_is_removed_at_the_start() {
+    for (step, half_copies) in [
+        // The next install: the received file and its staged copy.
+        (InstallStep::Staged, 5),
+        // The start-up repair: a snapshot of the swapped store.
+        (InstallStep::Renamed, 3),
+    ] {
+        let (mut tb, laggard, _) = cluster_with_a_laggard();
+        let dir = tb.data_dir(laggard);
+        let leftovers = || {
+            let files = |d: &Path| -> Vec<_> {
+                let rd = std::fs::read_dir(d).into_iter().flatten().flatten();
+                rd.map(|e| e.path()).collect()
+            };
+            let mut all = files(&dir);
+            all.extend(files(&dir.join("snapshots")));
+            all.retain(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().to_string();
+                n.ends_with(".tmp")
+                    || n.ends_with(".old")
+                    || (n.starts_with("snap-")
+                        && n.ends_with(".redb")
+                        && !p.with_extension("meta").exists())
+            });
+            all.sort();
+            all
+        };
+        tb.node_mut(laggard).config_mut().testing_install_hook = Some(Arc::new(move |at| {
+            if at == step {
+                panic!("testing: the install dies at {step:?}");
+            }
+        }));
+        tb.node_mut(laggard).restart();
+        tb.node(laggard).wait_fatal(CLUSTER_WAIT);
+        tb.node_mut(laggard).stop();
+        // What a version that swapped with two renames could leave.
+        std::fs::copy(dir.join("graph.redb"), dir.join("graph.redb.old")).unwrap();
+        let left = leftovers();
+        assert!(left.len() >= 2, "{step:?}: {left:?}");
+
+        // The snapshot it was sent.
+        let sent = tb.data_dir(tb.leader()).join("snapshots");
+        let copy = std::fs::read_dir(&sent)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .max()
+            .unwrap();
+        eprintln!("{step:?}: a copy is {copy} bytes, left: {left:?}");
+        let cfg = tb.node_mut(laggard).config_mut();
+        cfg.testing_install_hook = None;
+        let d = dir.clone();
+        cfg.free_space_probe = Some(Arc::new(move |_| {
+            let taken: u64 = ["graph.redb.install.tmp", "graph.redb.old"]
+                .iter()
+                .map(|n| d.join(n))
+                .chain(
+                    std::fs::read_dir(d.join("snapshots"))
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.path()),
+                )
+                .filter_map(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .sum();
+            Some((copy * half_copies / 2).saturating_sub(taken))
+        }));
+        tb.node_mut(laggard).restart();
+        tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+        let files = tb.client(laggard).count_nodes(NodeKind::File).unwrap();
+        assert_eq!(files, 2, "{step:?}");
+        tb.node_mut(laggard).stop();
+        assert_eq!(leftovers(), Vec::<std::path::PathBuf>::new(), "{step:?}");
+    }
+}

@@ -813,6 +813,39 @@ pub(super) enum Promoted {
     Reused,
 }
 
+/// The copy of a received snapshot that an install swaps the store for.
+fn staged_path(store: &Path) -> PathBuf {
+    let mut p = store.as_os_str().to_owned();
+    p.push(".install.tmp");
+    PathBuf::from(p)
+}
+
+/// Remove what an install that never finished left beside the store: the
+/// staged copy, a full one, without whose room a nearly full volume would
+/// refuse the leader's snapshot for good; and, with `old_too` (a
+/// `--data-dir`, where every file is the server's own), the `graph.redb.old`
+/// of a version that swapped the store with two renames. The caller has the
+/// store open, so no other process is installing into it.
+pub fn remove_install_leftovers(store: &Path, old_too: bool) {
+    let mut old = store.as_os_str().to_owned();
+    old.push(".old");
+    let old = old_too.then(|| PathBuf::from(old));
+    for p in std::iter::once(staged_path(store)).chain(old) {
+        match std::fs::remove_file(&p) {
+            Ok(()) => tracing::info!(
+                file = %p.display(),
+                "removed what an interrupted snapshot install left"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                file = %p.display(),
+                error = %e,
+                "could not remove what an interrupted snapshot install left"
+            ),
+        }
+    }
+}
+
 /// Called with each newly built snapshot pair (not a reused one).
 pub type OnBuilt = std::sync::Arc<dyn Fn(&SnapshotSidecar, &Path) + Send + Sync>;
 
@@ -822,8 +855,11 @@ impl SnapshotDir {
         Self::open_with_mode(dir, extractors_hash, SnapshotMode::Copy)
     }
 
-    /// Create the directory if needed and drop leftover temp files (an
-    /// interrupted build, install or on-demand export). Refuses a directory
+    /// Create the directory if needed and drop what an interrupted build,
+    /// install or on-demand export left: temp files, and a `snap-*.redb`
+    /// whose meta was not written yet. Nothing reads one without its meta,
+    /// and it is a full copy of the store, which the start-up repair of an
+    /// interrupted install needs the room for (issue #480). Refuses a directory
     /// holding a sidecar in a format above [`SIDECAR_FORMAT_MAX`] (written
     /// by a newer binary): skipping it would leave openraft without a
     /// snapshot over a purged log.
@@ -834,11 +870,19 @@ impl SnapshotDir {
     ) -> Result<Self, StoreError> {
         std::fs::create_dir_all(dir)
             .map_err(|e| StoreError::Storage(format!("creating `{}`: {e}", dir.display())))?;
+        let mut no_meta = Vec::new();
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
                 if name.ends_with(".tmp") {
                     let _ = std::fs::remove_file(e.path());
+                    continue;
+                }
+                if name.starts_with("snap-")
+                    && name.ends_with(".redb")
+                    && matches!(meta_path_of(&e.path()).try_exists(), Ok(false))
+                {
+                    no_meta.push(e.path());
                     continue;
                 }
                 if !(name.starts_with("snap-") && name.ends_with(".meta")) {
@@ -858,6 +902,11 @@ impl SnapshotDir {
                     )));
                 }
             }
+        }
+        // Only now that no newer binary's files are here.
+        for p in no_meta {
+            tracing::info!(file = %p.display(), "removing a snapshot file that has no meta");
+            let _ = std::fs::remove_file(&p);
         }
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -2502,9 +2551,7 @@ impl SnapshotDir {
         // received file plus the staged copy (the Raft service checks
         // that against the disk guard before receiving).
         self.at_install_step(InstallStep::HandedOver);
-        let mut staged = store_path.as_os_str().to_owned();
-        staged.push(".install.tmp");
-        let staged = PathBuf::from(staged);
+        let staged = staged_path(store_path);
         let _ = std::fs::remove_file(&staged);
         let r = std::fs::copy(&data.path, &staged)
             .map_err(|e| StoreError::Storage(format!("staging the snapshot: {e}")))

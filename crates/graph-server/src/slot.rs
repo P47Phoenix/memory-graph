@@ -705,7 +705,9 @@ impl StoreSlot {
                 .and_then(|f| f.sync_all())
                 .map_err(|e| StoreError::Storage(format!("syncing the staged snapshot: {e}")))?;
             V2Store::install_snapshot(&self.path, src)?;
-            crate::paths::sync_parent(&self.path);
+            crate::paths::try_sync_parent(&self.path).map_err(|e| {
+                StoreError::Storage(format!("syncing the installed snapshot's directory: {e}"))
+            })?;
             let store = self.reopen()?;
             Ok((store, ()))
         })
@@ -1131,6 +1133,34 @@ mod tests {
                 &mut |_| {},
             )
             .unwrap();
+    }
+
+    /// The staged file is synced before the rename makes it the store: one
+    /// that cannot be fails the install, and the old store stays and
+    /// answers (issue #480).
+    #[test]
+    fn an_install_whose_staged_file_cannot_be_synced_leaves_the_old_store() {
+        let d = tempfile::tempdir().unwrap();
+        let slot = small_slot(d.path());
+        let src = d.path().join("staged.redb");
+        slot.with_store(|s| s.export_snapshot(&src)).unwrap();
+        slot.with_store(|s| s.mark_only(marker(7), None)).unwrap();
+        let mode = |readonly| {
+            let mut p = std::fs::metadata(&src).unwrap().permissions();
+            p.set_readonly(readonly);
+            std::fs::set_permissions(&src, p).unwrap();
+        };
+        mode(true);
+        if std::fs::OpenOptions::new().write(true).open(&src).is_ok() {
+            return; // root: every file can be opened
+        }
+        let e = slot.install_snapshot(&src).unwrap_err().to_string();
+        assert!(e.contains("syncing the staged snapshot"), "{e}");
+        assert!(src.exists(), "not renamed");
+        let at = slot.with_store(|s| s.raft_marker()).unwrap();
+        assert_eq!(at, Some(marker(7)), "the old store answers");
+        mode(false);
+        slot.install_snapshot(&src).unwrap();
     }
 
     /// Issue #336 (QA review): a reopen after an I/O error (say a full disk

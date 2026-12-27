@@ -902,6 +902,9 @@ pub async fn start(
     };
     let lock = LockFile::create_at(&paths.lock, &addr.to_string())
         .map_err(|e| io_err("LOCK sidecar", e))?;
+    // The store is open, so it exists and this process owns it; and nothing
+    // measured the free space yet.
+    crate::raft::snapshot_dir::remove_install_leftovers(&paths.store, paths.data_dir.is_some());
     let snapshots = Arc::new(SnapshotDir::open_with_mode(
         &paths.snapshots_dir,
         &hash,

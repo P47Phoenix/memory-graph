@@ -528,6 +528,15 @@ fn install_snapshot_then_open_answers_identically() {
     );
     drop(o);
 
+    // One rename over the old store, never by way of another name, between
+    // which a crash would leave no store at all (issue #480): it goes
+    // through although `<path>.old` cannot be used.
+    std::fs::create_dir_all(old.join("in the way")).unwrap();
+    s.export_snapshot(&snap).unwrap();
+    V2Store::install_snapshot(&other, &snap).unwrap();
+    assert!(old.join("in the way").exists() && !snap.exists());
+    assert_same_answers(&s, &V2Store::open(&other).unwrap());
+
     // Not a store: refused, and the target is untouched.
     let junk = d.path().join("junk.redb");
     std::fs::write(&junk, b"not a database").unwrap();

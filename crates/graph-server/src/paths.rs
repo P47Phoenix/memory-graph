@@ -215,14 +215,20 @@ pub fn durable_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// fsync the directory holding `path` (Unix; Windows has no directory
 /// handle to sync, and NTFS journals the rename's metadata itself).
 pub fn sync_parent(path: &Path) {
+    let _ = try_sync_parent(path);
+}
+
+/// [`sync_parent`] for a caller whose next step relies on the rename having
+/// reached the disk: a failure is an error.
+pub fn try_sync_parent(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+    {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        std::fs::File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
 }
 
 impl NodeJson {
@@ -1049,5 +1055,18 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, mint_cluster_id());
+    }
+
+    /// A directory that cannot be synced is an error for a caller that
+    /// relies on the rename, and none for the others (issue #480).
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_directory_sync_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        try_sync_parent(&d.path().join("f")).unwrap();
+        try_sync_parent(Path::new("f")).unwrap();
+        let gone = d.path().join("gone").join("f");
+        try_sync_parent(&gone).unwrap_err();
+        sync_parent(&gone);
     }
 }

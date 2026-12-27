@@ -7,7 +7,7 @@ use super::log_store::{AppendObserver, RedbLogStore};
 use super::network::{FaultPlan, FaultyNetwork, GrpcNetwork, NetStats, Prober};
 use super::snapshot_dir::{SnapshotDir, SnapshotMode};
 use super::state_machine::{SmFailpoints, StoreStateMachine};
-use super::types::{LogRequest, LogResponse, NodeId, TypeConfig};
+use super::types::{log_id_of, LogRequest, LogResponse, NodeId, TypeConfig};
 use crate::disk::DiskGuard;
 use crate::paths::ClusterIdentity;
 use crate::slot::StoreSlot;
@@ -678,6 +678,11 @@ impl RaftNode {
                          the snapshot policy will replace it"
                     );
                 }
+                // Issue #480: after the repair, so a snapshot covers what
+                // this purges.
+                if let Some(m) = slot.with_store(|s| s.raft_marker())? {
+                    log.fit_to_store(log_id_of(m))?;
+                }
                 Ok::<(), StoreError>(())
             })
             .await
@@ -722,7 +727,7 @@ impl RaftNode {
         };
         // Issue #480: no purge gets ahead of the store.
         let marker = p.slot.with_store(|s| s.raft_marker())?;
-        let progress = log_store.track_store(marker.map_or(0, |m| m.index))?;
+        let progress = log_store.track_store(marker.map(|m| m.index));
         // A joining node that stopped before its first entries or snapshot
         // landed: a leader reached it (so it has a vote, and openraft calls
         // it initialized), but it has no membership to load (issue #480).
@@ -2081,8 +2086,9 @@ const EXPLICIT_REBUILD_GRACE: Duration = Duration::from_millis(200);
 /// this node's snapshot while its applied state is N; a laggard it later
 /// leads would get M and then need entries this node never had, forever.
 /// So when the store's marker is above the current snapshot and the log
-/// does not reach the marker, a snapshot of the store is built now, before
-/// openraft starts. Returns whether it built one. Without room for that
+/// does not reach the marker ([`RedbLogStore::reaches`]: a log can end
+/// above it and still hold another entry there, or none), a snapshot of the
+/// store is built now, before openraft starts. Returns whether it built one. Without room for that
 /// copy the disk guard refuses the build at once (issue #348) and the start
 /// fails with its `disk full` error, which tells the operator to free space
 /// or lower `--min-free-disk`: serving without the snapshot is not safe.
@@ -2094,15 +2100,15 @@ pub fn repair_stale_snapshot(
     snaps: &SnapshotDir,
     log: &RedbLogStore,
 ) -> Result<bool, StoreError> {
-    let marker = slot.with_store(|s| s.raft_marker())?.map_or(0, |m| m.index);
+    let Some(at) = slot.with_store(|s| s.raft_marker())? else {
+        return Ok(false);
+    };
+    let marker = at.index;
     let snap = snaps.current().map_or(0, |(s, _)| s.index);
-    if marker == 0 || snap >= marker {
+    if marker == 0 || snap >= marker || log.reaches(&log_id_of(at))? {
         return Ok(false);
     }
     let log_last = log.last_index()?.unwrap_or(0);
-    if log_last >= marker {
-        return Ok(false);
-    }
     tracing::warn!(
         marker,
         snapshot = snap,

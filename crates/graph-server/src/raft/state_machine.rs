@@ -521,7 +521,7 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         let snaps = Arc::clone(&self.snapshots);
         let meta = meta.clone();
         let progress = self.progress.clone();
-        tokio::task::spawn_blocking(move || {
+        let r = tokio::task::spawn_blocking(move || {
             // Cancels running builds and compacts once the snapshot passed
             // validation (issues #336, #337, #366).
             snaps
@@ -539,7 +539,14 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
             Ok(())
         })
         .await
-        .map_err(|e| sm_err(std::io::Error::other(format!("install task: {e}"))))?
+        .map_err(|e| sm_err(std::io::Error::other(format!("install task: {e}"))))
+        .and_then(|r| r);
+        if let (Err(_), Some(p)) = (&r, &self.progress) {
+            // openraft stops the node on this error; an append that waits
+            // for the install must not keep it from doing so.
+            p.failed();
+        }
+        r
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, StorageError> {
