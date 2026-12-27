@@ -12,6 +12,7 @@ use graph_store::{
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub type R<T> = Result<T, StoreError>;
@@ -380,4 +381,67 @@ pub fn pad_raft_log(log: &Path) {
     let wt = db.begin_write().unwrap();
     wt.delete_table(PAD).unwrap();
     wt.commit().unwrap();
+}
+
+/// Everything this process logs, one line per event.
+#[derive(Clone, Default)]
+pub struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Lines {
+    pub fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    /// The lines that contain `what`.
+    pub fn having(&self, what: &str) -> Vec<String> {
+        let all = String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned();
+        let lines = all.lines().filter(|l| l.contains(what));
+        lines.map(str::to_string).collect()
+    }
+}
+
+/// The log, from here on, for one test at a time.
+pub fn logged() -> (MutexGuard<'static, ()>, Lines) {
+    static ONE: Mutex<()> = Mutex::new(());
+    static LINES: OnceLock<Lines> = OnceLock::new();
+    let one = ONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lines = LINES.get_or_init(|| {
+        let l = Lines::default();
+        let w = l.clone();
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || w.clone())
+            .init();
+        l
+    });
+    lines.clear();
+    (one, lines.clone())
+}
+
+/// Polls `f` until it holds, for at most [`CLUSTER_WAIT`].
+pub fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + CLUSTER_WAIT;
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Writes small file `i` through the leader.
+pub fn write(tb: &ClusterTestbed, i: usize) {
+    let (path, bytes) = small_file(i);
+    tb.write_via_leader(|c| c.index_bytes("o", "r", &path, &bytes, None).unwrap());
 }

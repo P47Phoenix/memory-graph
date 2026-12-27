@@ -12,66 +12,9 @@ use graph_proto::pb;
 use graph_server::raft::snapshot_dir::InstallStep;
 use graph_server::testing::{ClusterTestbed, CLUSTER_WAIT, TEST_RAFT};
 use graph_server::RaftSettings;
-use graph_store::{Store, StoreRead};
+use graph_store::StoreRead;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
-
-/// Everything this process logs, one line per event.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Lines {
-    fn having(&self, what: &str) -> Vec<String> {
-        let all = String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned();
-        let lines = all.lines().filter(|l| l.contains(what));
-        lines.map(str::to_string).collect()
-    }
-}
-
-/// The log, from here on, for one test at a time.
-fn logged() -> (MutexGuard<'static, ()>, Lines) {
-    static ONE: Mutex<()> = Mutex::new(());
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    let one = ONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let lines = LINES.get_or_init(|| {
-        let l = Lines::default();
-        let w = l.clone();
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || w.clone())
-            .init();
-        l
-    });
-    lines.0.lock().unwrap().clear();
-    (one, lines.clone())
-}
-
-fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + CLUSTER_WAIT;
-    while !f() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn write(tb: &ClusterTestbed, i: usize) {
-    let (path, bytes) = small_file(i);
-    tb.write_via_leader(|c| c.index_bytes("o", "r", &path, &bytes, None).unwrap());
-}
+use std::sync::{mpsc, Arc, Mutex};
 
 /// A follower held in the middle of an install.
 struct Installing {
@@ -238,7 +181,7 @@ fn a_refused_build_still_says_that_the_disk_guard_refused_it() {
     tb.node_mut(id).stop();
     std::fs::remove_dir_all(tb.data_dir(id).join("snapshots")).unwrap();
     tb.node_mut(id).config_mut().free_space_probe = Some(Arc::new(|_| Some(1)));
-    log.0.lock().unwrap().clear();
+    log.clear();
     tb.node_mut(id).restart();
     wait_until("the reason", || {
         let said = log.having("not campaigning");

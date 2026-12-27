@@ -51,6 +51,7 @@
 //! the outcome (a guard).
 use super::{status, Ctx};
 use crate::forward::{forward_error, Route};
+use crate::raft::node::{gap_in, installing_in};
 use crate::raft::{NodeId, RaftSettings};
 use crate::SERVER_VERSION;
 use graph_proto::{pb, PROTOCOL_VERSION};
@@ -1032,17 +1033,7 @@ impl pb::admin_server::Admin for AdminService {
             snapshot_index: m.snapshot.map_or(0, |s| s.index),
             purged_index: m.purged.map_or(0, |p| p.index),
             // Not a gap: the snapshot that is being installed covers it.
-            snapshot_gap: crate::raft::node::uncovered_purge(
-                m.purged.map(|l| l.index),
-                m.snapshot.map(|l| l.index),
-            )
-            .filter(|_| {
-                crate::raft::node::installing_to(
-                    m.purged.map(|l| l.index),
-                    m.last_applied.map(|l| l.index),
-                )
-                .is_none()
-            }),
+            snapshot_gap: gap_in(&m).filter(|_| installing_in(&m).is_none()),
             members: members_of(&self.ctx),
             replication,
             log_bytes: self.ctx.raft.log_bytes(),

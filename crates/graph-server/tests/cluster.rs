@@ -1563,7 +1563,8 @@ fn restart_refuses_missing_raft_log() {
         ] {
             let e = start(init.clone()).err().expect("refused");
             assert!(
-                matches!(e, StoreError::Rejected(ref m) if m.contains(what)),
+                matches!(e, StoreError::Rejected(ref m) if m.contains(what)
+                    && m.ends_with(graph_server::paths::REPLACE_MEMBER)),
                 "{init:?}: {e:?}"
             );
         }

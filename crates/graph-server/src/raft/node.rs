@@ -53,12 +53,12 @@ pub fn installing_to(purged: Option<u64>, applied: Option<u64>) -> Option<u64> {
 }
 
 /// [`uncovered_purge`] of `m`.
-fn gap_in(m: &RaftMetrics<NodeId, BasicNode>) -> Option<u64> {
+pub(crate) fn gap_in(m: &RaftMetrics<NodeId, BasicNode>) -> Option<u64> {
     uncovered_purge(m.purged.map(|l| l.index), m.snapshot.map(|l| l.index))
 }
 
 /// [`installing_to`] of `m`.
-fn installing_in(m: &RaftMetrics<NodeId, BasicNode>) -> Option<u64> {
+pub(crate) fn installing_in(m: &RaftMetrics<NodeId, BasicNode>) -> Option<u64> {
     installing_to(m.purged.map(|l| l.index), m.last_applied.map(|l| l.index))
 }
 
@@ -765,6 +765,7 @@ impl RaftNode {
             net_stats.clone(),
         )
         .with_auth(Arc::clone(&p.auth));
+        let net_metrics = net.metrics_slot();
         let config = Arc::new(config);
         let raft = match p.faults.clone() {
             Some(plan) => {
@@ -778,6 +779,7 @@ impl RaftNode {
             None => Raft::new(p.node_id, config, net, log_store.clone(), sm).await,
         }
         .map_err(fatal)?;
+        let _ = net_metrics.set(raft.metrics());
         let mut initialized_now = false;
         if p.initialize && !raft.is_initialized().await.map_err(fatal)? {
             let mut members = BTreeMap::new();
@@ -2254,7 +2256,7 @@ pub fn set_aside_snapshots_below_purge(
 /// The advice depends on the mode: a `--db` server (`single_node`) may drop
 /// its log and snapshots and start a new log from the store; a `--data-dir`
 /// member must not (its log holds its vote and membership), so it is told
-/// to restore the node or remove it and join again. (A crash inside a
+/// [how to replace it](crate::paths::REPLACE_MEMBER). (A crash inside a
 /// snapshot install does not lead here: the log is purged only once the
 /// store holds the snapshot, issue #480. It did in versions before that.)
 pub fn check_reference_behind_store(
@@ -2320,10 +2322,12 @@ pub fn behind_store_message(
         "Put back the store file that matches, or, to keep this store as it is, stop and \
          remove the Raft log and the snapshots directory next to it (`<db>.raft.redb` and \
          `<db>.snapshots`); the server then starts a new log from the store"
+            .to_string()
     } else {
-        "Do not delete raft.redb: it holds this member's vote and membership. Restore this \
-         node's data directory from a matching backup, or remove the node from the cluster \
-         (`cluster remove`), clear its data directory and join it again (`serve --join`)"
+        format!(
+            "Do not delete raft.redb: it holds this member's vote and membership. {}",
+            crate::paths::REPLACE_MEMBER
+        )
     };
     format!(
         "the store `{}` has applied the Raft log up to index {marker}, but {why}, and the log \

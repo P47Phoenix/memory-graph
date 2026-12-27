@@ -2130,6 +2130,34 @@ mod tests {
         assert!(e.contains("disk full"), "{e}");
     }
 
+    /// #479: a build that needs no copy ends the back-off after failed ones,
+    /// as any successful build does.
+    #[test]
+    fn a_build_that_copies_nothing_ends_the_back_off() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, snaps) = with_snapshot_at_1(d.path());
+        let kept: Vec<_> = files_in(snaps.dir())
+            .into_iter()
+            .map(|f| snaps.dir().join(f))
+            .map(|p| (std::fs::read(&p).unwrap(), p))
+            .collect();
+        for (_, p) in &kept {
+            std::fs::remove_file(p).unwrap();
+        }
+        snaps.set_build_hook(Some(Arc::new(|_| {
+            Err(StoreError::Rejected("a failed copy".into()))
+        })));
+        snaps.build(&slot).unwrap_err();
+        assert_eq!(snaps.build_state().consecutive_failures, 1);
+        for (bytes, p) in &kept {
+            std::fs::write(p, bytes).unwrap();
+        }
+        // The hook would fail a copy.
+        snaps.build(&slot).unwrap();
+        let now = snaps.build_state();
+        assert_eq!((now.consecutive_failures, now.failed), (0, 1));
+    }
+
     /// #479: a membership change moves the store without changing its data.
     /// The snapshot before it lacks the membership, so it is not enough.
     #[test]
@@ -2751,7 +2779,7 @@ mod tests {
         );
         assert!(matches!(&e, StoreError::Rejected(m) if *m == want), "{e:?}");
         // A --data-dir member is never told to delete its log (its vote and
-        // membership): it is told to restore or re-join.
+        // membership), nor to put it back to an older copy (#483).
         let e = check_reference_behind_store(&slot, &refs, &log, false).unwrap_err();
         let want = behind_store_message(
             slot.path(),
@@ -2761,9 +2789,13 @@ mod tests {
         );
         assert!(matches!(&e, StoreError::Rejected(m) if *m == want), "{e:?}");
         assert!(
-            want.contains("Do not delete raft.redb")
-                && want.contains("cluster remove")
-                && !want.contains("remove the Raft log"),
+            want.ends_with(
+                "Do not delete raft.redb: it holds this member's vote and membership. If the \
+                 cluster has other nodes, remove this one from it (`cluster remove`), clear its \
+                 data directory and join it again (`serve --join`); never put back an older copy \
+                 of the directory or of a file in it. If this is the only node, restore a backup \
+                 into an empty data directory (`serve --bootstrap --restore`)"
+            ),
             "{want}"
         );
         assert!(!want.contains("  "), "{want}");

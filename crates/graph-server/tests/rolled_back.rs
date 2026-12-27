@@ -9,65 +9,7 @@ use support::*;
 use graph_core::NodeKind;
 use graph_server::testing::{ClusterTestbed, CLUSTER_WAIT, TEST_RAFT};
 use graph_server::{InitMode, JoinSpec, RaftSettings};
-use graph_store::{Store, StoreRead};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
-
-/// Everything this process logs, one line per event.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Lines {
-    fn having(&self, what: &str) -> Vec<String> {
-        let all = String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned();
-        let lines = all.lines().filter(|l| l.contains(what));
-        lines.map(str::to_string).collect()
-    }
-}
-
-/// The log, from here on, for one test at a time.
-fn logged() -> (MutexGuard<'static, ()>, Lines) {
-    static ONE: Mutex<()> = Mutex::new(());
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    let one = ONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let lines = LINES.get_or_init(|| {
-        let l = Lines::default();
-        let w = l.clone();
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || w.clone())
-            .init();
-        l
-    });
-    lines.0.lock().unwrap().clear();
-    (one, lines.clone())
-}
-
-fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + CLUSTER_WAIT;
-    while !f() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn write(tb: &ClusterTestbed, i: usize) {
-    let (path, bytes) = small_file(i);
-    tb.write_via_leader(|c| c.index_bytes("o", "r", &path, &bytes, None).unwrap());
-}
+use graph_store::StoreRead;
 
 /// Rolls a voter back to a copy of its data directory from before 5 writes
 /// (`purged`: which the leader's log no longer holds), and follows the
@@ -173,7 +115,7 @@ fn roll_back(purged: bool) {
     join.auto_promote = true;
     join.timeout = CLUSTER_WAIT;
     tb.node_mut(id).config_mut().init = InitMode::Join(join);
-    log.0.lock().unwrap().clear();
+    log.clear();
     tb.node_mut(id).restart();
     tb.wait_voters(&tb.ids(), CLUSTER_WAIT);
     write(&tb, 7);
@@ -182,6 +124,108 @@ fn roll_back(purged: bool) {
     assert_eq!(c.count_nodes(NodeKind::File).unwrap(), files + 1);
     assert_eq!(summary(&c), summary(&tb.client(tb.leader())));
     assert_eq!(log.having(LOST), Vec::<String>::new());
+}
+
+/// QA on #490: a learner cleared and joined again with its usual command
+/// line, without a `cluster remove` (the membership does not change, so the
+/// leader still knows what it had acknowledged). No vote and no write counts
+/// on a learner, so that is no error. `purged`: the leader's log no longer
+/// holds all it lacks.
+fn clear_a_learner(purged: bool) {
+    let (_one, log) = logged();
+    let knobs = RaftSettings {
+        snapshot_log_entries: u64::MAX,
+        snapshot_log_bytes: u64::MAX,
+        log_keep_entries: 0,
+        purge_batch_size: 1,
+        election_min_ms: 3000,
+        election_max_ms: 5000,
+        ..TEST_RAFT
+    };
+    let mut tb = ClusterTestbed::with_config(3, exts(), |_, c| c.raft = Some(knobs));
+    tb.form();
+    let leader = tb.leader();
+    let via = tb.ids().into_iter().find(|i| *i != leader).unwrap();
+    let mut join = JoinSpec::new(tb.node(via).endpoint());
+    join.timeout = CLUSTER_WAIT;
+    let mut cfg = tb.node_config(4, InitMode::Join(join.clone()));
+    cfg.raft = Some(knobs);
+    tb.add_node(4, cfg, exts()).unwrap();
+    for i in 0..3 {
+        write(&tb, i);
+    }
+    if purged {
+        tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+        let upto = tb.leader_last_log_index();
+        tb.client(leader).admin_trigger_snapshot(None).unwrap();
+        let node = tb.node(leader).raft().unwrap().clone();
+        wait_until("the purge", || {
+            node.metrics().purged.is_some_and(|p| p.index >= upto)
+        });
+        write(&tb, 3);
+    }
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    assert_eq!(tb.leader(), leader, "a leader change: nobody could notice");
+    assert!(tb.membership(leader).1.contains(&4));
+
+    tb.node_mut(4).stop();
+    std::fs::remove_dir_all(tb.data_dir(4)).unwrap();
+    tb.node_mut(4).config_mut().init = InitMode::Join(join);
+    tb.node_mut(4).restart();
+    const LOST: &str = "lost Raft log entries it had acknowledged";
+    wait_until("the leader to notice", || !log.having(LOST).is_empty());
+    if cfg!(debug_assertions) {
+        // As in `roll_back`: openraft's assertion ends the leader's core.
+        let l = tb.node(leader).raft().unwrap().raft.clone();
+        wait_until("openraft's assertion", || {
+            l.metrics().has_changed().is_err()
+        });
+        tb.node_mut(leader).stop();
+        tb.node_mut(leader).restart();
+    } else if purged {
+        // The leader still sends what comes after the acknowledged entries,
+        // and no longer has those: the learner stops, and says what to do.
+        tb.node(4).wait_fatal(CLUSTER_WAIT);
+        let e = tb.node(4).raft().unwrap().metrics().running_state;
+        let e = e.unwrap_err().to_string();
+        assert!(
+            e.contains("so the entries between are lost") && e.contains("join it again"),
+            "{e}"
+        );
+        tb.client(leader).admin_remove(4, false).unwrap();
+        tb.node_mut(4).stop();
+        std::fs::remove_dir_all(tb.data_dir(4)).unwrap();
+        tb.node_mut(4).restart();
+    }
+    tb.wait_leader(CLUSTER_WAIT);
+    write(&tb, 4);
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    let leader = tb.leader();
+    assert!(tb.membership(leader).1.contains(&4), "still a learner");
+    assert_eq!(summary(&tb.client(4)), summary(&tb.client(leader)));
+    let said = log.having(LOST);
+    assert!(
+        said.len() == 1
+            && said[0].contains(" WARN ")
+            && said[0].contains("a learner lost")
+            && said[0].contains("target_node=4"),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_learner_cleared_and_joined_again_is_no_error() {
+    let _w = watchdog("a_learner_cleared_and_joined_again_is_no_error", TEST_LIMIT);
+    clear_a_learner(false);
+}
+
+#[test]
+fn a_learner_cleared_below_the_leaders_purge_point_is_no_error() {
+    let _w = watchdog(
+        "a_learner_cleared_below_the_leaders_purge_point_is_no_error",
+        TEST_LIMIT,
+    );
+    clear_a_learner(true);
 }
 
 #[test]

@@ -56,12 +56,13 @@ use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, VoteRequest, VoteResponse,
 };
-use openraft::{Snapshot, Vote};
+use openraft::{RaftMetrics, Snapshot, Vote};
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::io::Read;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::sync::watch;
 use tonic::service::interceptor::InterceptedService;
 use tonic::service::Interceptor;
 use tonic::transport::Channel;
@@ -413,7 +414,12 @@ pub struct GrpcNetwork {
     connect_timeout: Duration,
     stats: NetStats,
     auth: Arc<crate::auth::Auth>,
+    metrics: MetricsSlot,
 }
+
+/// This node's Raft metrics, set once its Raft core runs (the core is made
+/// with the network, so the network cannot get them at the start).
+pub type MetricsSlot = Arc<OnceLock<watch::Receiver<RaftMetrics<NodeId, BasicNode>>>>;
 
 impl GrpcNetwork {
     pub fn new(identity: Arc<ClusterIdentity>, extractors_hash: &str, stats: NetStats) -> Self {
@@ -424,7 +430,23 @@ impl GrpcNetwork {
             connect_timeout: Duration::from_secs(2),
             stats,
             auth: crate::auth::Auth::disabled(),
+            metrics: MetricsSlot::default(),
         }
+    }
+
+    /// Where the node puts its metrics.
+    pub fn metrics_slot(&self) -> MetricsSlot {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Whether `target` is a learner now, by this node's metrics. One that is
+    /// being made a voter is none any more.
+    fn is_learner(&self, target: NodeId) -> bool {
+        self.metrics.get().is_some_and(|m| {
+            let m = m.borrow();
+            let members = m.membership_config.membership();
+            members.get_node(&target).is_some() && members.voter_ids().all(|v| v != target)
+        })
     }
 
     /// Send this node's cluster secret on every Raft RPC (ADR 0012 D3).
@@ -799,14 +821,27 @@ impl RaftNetwork<TypeConfig> for GrpcConnection {
             // Only reported. To send it nothing would keep a voter on its
             // old log, and what it lost on fewer nodes, until an operator
             // acts (and lock out a learner cleared on purpose).
-            tracing::error!(
-                target_node = self.target,
-                acknowledged = acked,
-                "a member lost Raft log entries it had acknowledged: its data directory was put \
-                 back to an older copy, or cleared. Acknowledged writes and its vote are not \
-                 safe: remove the node from the cluster, clear its data directory and join it \
-                 again"
-            );
+            if self.net.is_learner(self.target) {
+                tracing::warn!(
+                    target_node = self.target,
+                    acknowledged = acked,
+                    "a learner lost Raft log entries it had acknowledged: its data directory was \
+                     cleared, or put back to an older copy. A learner has no vote and no write \
+                     counts on it, so nothing is at risk and the leader catches it up. If it was \
+                     cleared on purpose there is nothing to do, unless the learner stops because \
+                     entries are lost: then remove it from the cluster, clear its data directory \
+                     and join it again"
+                );
+            } else {
+                tracing::error!(
+                    target_node = self.target,
+                    acknowledged = acked,
+                    "a member lost Raft log entries it had acknowledged: its data directory was \
+                     put back to an older copy, or cleared. Acknowledged writes and its vote are \
+                     not safe: remove the node from the cluster, clear its data directory and \
+                     join it again"
+                );
+            }
         }
         Ok(r)
     }
@@ -1173,6 +1208,7 @@ impl<C: RaftNetwork<TypeConfig>> RaftNetwork<TypeConfig> for FaultyConnection<C>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn payload_cap_keeps_at_least_one_entry() {
@@ -1413,6 +1449,35 @@ mod tests {
         assert_eq!(a.answered(v, at(1), at(8), &Success), None);
         let v3 = Vote::new_committed(3, 1);
         assert_eq!(a.answered(v3, at(8), None, &Conflict), None);
+        // A new connection to a peer that has everything: only a heartbeat
+        // has said what it holds.
+        let mut a = Acked::default();
+        assert_eq!(a.answered(v, at(6), None, &Success), None);
+        assert_eq!(a.answered(v, at(6), None, &Conflict), Some(6));
+    }
+
+    /// QA on #490: what a loss means depends on what the peer is when it
+    /// shows, not on what it was when it acknowledged the entries.
+    #[test]
+    fn a_peer_is_a_learner_by_the_membership_of_the_moment() {
+        let c = connection("127.0.0.1:1", &NetStats::default());
+        assert!(!c.net.is_learner(2), "nothing known: taken for a voter");
+        let (tx, rx) = watch::channel(RaftMetrics::new_initial(1));
+        c.net.metrics_slot().set(rx).unwrap();
+        assert!(!c.net.is_learner(2), "not a member");
+        let set = |voters: Vec<BTreeSet<NodeId>>| {
+            let nodes: BTreeMap<_, _> = [1, 2].map(|i| (i, BasicNode::new("a"))).into();
+            let m = openraft::Membership::new(voters, nodes);
+            let m = openraft::StoredMembership::new(Some(lid(2, 5)), m);
+            tx.send_modify(|x| x.membership_config = Arc::new(m));
+        };
+        set(vec![[1].into()]);
+        assert!(c.net.is_learner(2));
+        assert!(!c.net.is_learner(1));
+        set(vec![[1].into(), [1, 2].into()]);
+        assert!(!c.net.is_learner(2), "being promoted");
+        set(vec![[1, 2].into()]);
+        assert!(!c.net.is_learner(2), "promoted");
     }
 
     /// Start `r` as openraft does and give up waiting after a moment (its
