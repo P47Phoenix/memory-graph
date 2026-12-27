@@ -272,7 +272,7 @@ fn keywords_are_classed_keyword() {
     );
     assert!(JavaScriptExtractor
         .version()
-        .starts_with("javascript-scan-4+kw1+deep1+tok"));
+        .starts_with("javascript-scan-5+kw1+deep1+tok"));
 }
 
 /// Review of #164: `default:` in a switch body is the keyword; reserved
@@ -2093,8 +2093,9 @@ fn class_in_text_is_no_class() {
 #[test]
 fn a_prefix_operator_ends_no_line() {
     for before in [
-        "a &&!", "a ||!", "a ? b :!", "a = !", "a =!", "a !=!", "!!", "a + ++", "a - --", "a,++",
-        "a +!", "a[0]+", "a[0] -", "a &&++", "typeof!", "void!", "await!", "(a) ||!", "[a] &&--",
+        "a &&!", "a &&!!", "a = !!!", "a ||!", "a ? b :!", "a = !", "a =!", "a !=!", "!!",
+        "a + ++", "a - --", "a,++", "a +!", "a[0]+", "a[0] -", "a &&++", "typeof!", "void!",
+        "await!", "(a) ||!", "[a] &&--",
     ] {
         // (A `,` ends the arrow function.)
         let before = before.replace("a,", "a |");
@@ -2105,6 +2106,8 @@ fn a_prefix_operator_ends_no_line() {
     }
     for value in [
         "(a)!",
+        "a!!",
+        "a[0]!!!",
         "[a]!",
         "({})!",
         "1++",
@@ -2136,6 +2139,10 @@ fn text_before_a_class_without_a_name() {
         "<p>One. class {b(c) {}}</p>",
         "<p>One; class {b(c) {}}</p>",
         "<p>US$ class {b(c) {}}</p>",
+        "<p>a$1 class {b(c) {}}</p>",
+        "<p>@a b class {b(c) {}}</p>",
+        "<p>a.b. class {b(c) {}}</p>",
+        "<p>@a .. class {b(c) {}}</p>",
         "<p>a.new class {b(c) {}}</p>",
         "<p>a.b.c class {b(c) {}}</p>",
         "<p>The class extends {b(c) {}}</p>",
@@ -2173,6 +2180,14 @@ fn text_before_a_class_without_a_name() {
         "x = @a.b.c ",
         "x = @a() ",
         "x = @a.abstract ",
+        "x = @$ ",
+        "x = @a$ ",
+        "x = @a.$b ",
+        "x = @a$b.c ",
+        "x = @a$1 ",
+        "x = @a$1.b$.$ ",
+        "f(...",
+        "x = [a, ...",
         "export default @a.new ",
         "",
     ] {
