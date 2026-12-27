@@ -429,14 +429,14 @@ impl<'a> Walk<'a> {
             if end.is_some() {
                 return end;
             }
-            // ksh's `${x%{*}`: the ones up to there would fail there too.
+            // ksh's `${x%{*}`: the ones up to there would not end either.
             self.balance_from = open_at;
         }
         self.nested_end(i, None)
     }
 
     /// [`Self::end`]; with `balance` the braces in a `${...}` outside strings
-    /// count, and it gets the end of the line on which one stays open.
+    /// count, and it gets the end of the line on which one does not end.
     fn nested_end(&self, i: usize, mut balance: Option<&mut usize>) -> Option<usize> {
         let b = self.b;
         let mut open: Vec<Nested> = Vec::new();
@@ -522,7 +522,7 @@ impl<'a> Walk<'a> {
                     }
                     match (c, braces) {
                         (b'{', Some(n)) => *n += 1,
-                        (b'\n', Some(n)) if *n > 0 => {
+                        (b'\n', Some(_)) => {
                             **balance.as_mut()? = p;
                             return None;
                         }

@@ -914,6 +914,7 @@ fn heredocs_end_at_their_word() {
         functions("f() {\n case $x in a) cat <<E;;\n}\nE\n esac\n}\ng() { :; }\n"),
         ["f", "g"]
     );
+    assert_eq!(functions("cat <<<A-B\nf() { :; }\nA-B\n"), ["f"]);
     // Without its end it is no heredoc, and a shift never is one.
     assert_eq!(functions("a[1<<2-3]=3\nf() { :; }\n"), ["f"]);
     assert_eq!(functions("cat <<A-B\nf() { :; }\n"), ["f"]);
@@ -959,6 +960,8 @@ fn reserved_words_count_where_a_command_starts() {
         "select x in }; do echo; done",
         "time { echo; }",
         "{ echo; } always { echo; }",
+        "always { b",
+        "case $x in a) ;; +(case|{)) ;; esac",
         "until false; do { echo; }; done | { cat; }",
         "echo function f; echo x function g",
         "echo x &>y } | cat 2>|z } & wait",
@@ -1121,7 +1124,10 @@ fn zsh_and_ksh_code() {
             "a() { case $x in (#i)b|(c|d)e) echo ;; esac }\nb() { : }\n",
             &["a", "b"],
         ),
-        ("a() { [[ $x = (#b)(*) ]]; }\nb() { :; }\n", &["a", "b"]),
+        (
+            "a() { [[ $x = (#b)(*)(#c0,2) ]]; }\nb() { :; }\n",
+            &["a", "b"],
+        ),
         (
             "a() { (( #x + 1 )); echo $(( #x )); }\nb() { :; }\n",
             &["a", "b"],
@@ -1150,7 +1156,10 @@ fn zsh_and_ksh_code() {
              c=${x#{a}b}\n d=${x/{b}/c}\n}\ng() { : }\n",
             &["f", "g"],
         ),
-        ("f() { a=${(L)$(( [##16] #c ))} }\ng() { : }\n", &["f", "g"]),
+        (
+            "f() { a=${(L)$(( [##16] #c ))} b=${x:-'}'} }\ng() { : }\n",
+            &["f", "g"],
+        ),
         // Not in ksh, where they need not balance; the next line is tried again.
         (
             "f() {\n a=${x%{*} b=${x#*{}\n c=${x#{a}b}\n}\ng() { : }\n",
@@ -1160,6 +1169,7 @@ fn zsh_and_ksh_code() {
             "f() { a=\"${x%{*}$(b ${x%{*})\"; }\ng() { : }\n",
             &["f", "g"],
         ),
+        ("f() {\n a=${x%{*}\n}\ng() { : }\n", &["f", "g"]),
         // The next `function` reads its own names.
         ("z() { : }\nfunction a do function b { :; }\n", &["z", "b"]),
         // No `()`: a pattern.
@@ -1181,6 +1191,7 @@ fn parameters_in_loosely_read_code() {
         "${:-{a}b}",
         "${${x}#}",
         "${x//{}/y}",
+        "${(L)$(( [##16] #c ))}",
         "\"$(a ${${x:-{{b}}c}} \")\")\"",
     ] {
         let tokens = ShellExtractor
@@ -1311,6 +1322,7 @@ fn quoted_words_are_one_token() {
         "\"$(a # it's \" )\n)\"",
         "\"$(# it's \" )\n)\"",
         "\"$(a;# it's \" )\n)\"",
+        "\"$(a;#it's \" )\n)\"",
         "\"$( (# it's \" )\na) )\"",
         "\"$(a# ')' b#c \\#d $#e '#' f)\"",
         "\"$(a (#i)b ')')\"",
@@ -1519,9 +1531,11 @@ fn unclosed_text_degrades() {
     }
     assert_eq!(functions("echo ${x:-'a}\ng() { :; }\n"), ["g"]);
     // After one that never closes, all end at the next quote.
-    let tokens = ShellExtractor.extract("\"$(a\" \"$(b \"c\")\"").tokens;
+    let tokens = ShellExtractor
+        .extract("\"$(a <<E\n)\" \"$(b \"c\")\"")
+        .tokens;
     let texts: Vec<_> = tokens.iter().map(|t| t.text.as_str()).collect();
-    assert_eq!(texts, ["\"$(a\"", "\"$(b \"", "c", "\")\""]);
+    assert_eq!(texts, ["\"$(a <<E\n)\"", "\"$(b \"", "c", "\")\""]);
     assert_eq!(functions("echo \"$(\" ; g() { :; }\n"), ["g"]);
 }
 
