@@ -946,6 +946,8 @@ fn values_and_names_of_exports() {
             "export A=\"$(echo \"a b\")\" B\n",
             vec!["export A=\"$(echo \"a b\")\"", "B"],
         ),
+        ("export -a;-f A\n", vec![]),
+        ("export -- A\n", vec!["export -- A"]),
         // Another word than `export`, `function`.
         ("export=1 A=2\n", vec![]),
         ("export\"\" A\n", vec![]),
@@ -1086,6 +1088,9 @@ fn hostile_shapes_are_linear() {
         "function a ",
         "case a in (",
         "$((#a",
+        "=(export -",
+        "cat <<A \\\n b\né",
+        "<<''\né\n",
         "(#i",
     ] {
         let src = unit.repeat(1_000_000 / unit.len());

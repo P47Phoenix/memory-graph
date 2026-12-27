@@ -67,6 +67,8 @@ pub(crate) struct Walk<'a> {
     strings_off: bool,
     /// The same for a `${...}` outside strings.
     parameters_off: bool,
+    /// The same for a heredoc's body that could not be made a string.
+    bodies_off: bool,
     /// The strings, comments, `${...}` and heredoc bodies it saw.
     #[cfg(test)]
     pub(crate) seen: Vec<(usize, usize)>,
@@ -87,6 +89,7 @@ impl<'a> Walk<'a> {
             parens: Vec::new(),
             strings_off: false,
             parameters_off: false,
+            bodies_off: false,
             #[cfg(test)]
             seen: Vec::new(),
         }
@@ -433,7 +436,7 @@ impl<'a> Walk<'a> {
         }
         for doc in &docs {
             let start = self.i;
-            if start >= self.b.len() {
+            if start >= self.b.len() || hidden && self.bodies_off {
                 break;
             }
             // The word as the tokenizer reads it.
@@ -467,6 +470,7 @@ impl<'a> Walk<'a> {
                     self.seen.push((from, from + body.len()));
                 } else if !body.is_empty() {
                     // Read as code, as the tokenizer will.
+                    self.bodies_off = true;
                     break;
                 }
             }

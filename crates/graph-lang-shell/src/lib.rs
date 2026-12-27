@@ -9,25 +9,34 @@
 //!
 //! A function's span runs from its first token (`function` or the name)
 //! through the end of its `{ ... }` or `( ... )` body; functions defined
-//! inside functions nest. Names may contain `-`, `:`, `.` and `@`
-//! (`foo-bar::baz()`). A variable's span runs from the keyword (the name
+//! inside functions nest. Names may contain `-`, `:`, `.`, `@`, `+`, `/` and
+//! the like (`foo-bar::baz()`). Of zsh's `function a b { ... }` the first name
+//! has the whole definition as its span, each other one its own word. A variable's span runs from the keyword (the name
 //! for the second and later names of one command) through its value.
-//! Declarations are recognized in command position only (line start or
-//! after `;` `&` `|` `{` `(` `then` `do` `else`).
+//! Declarations are recognized where a command starts only, also after the
+//! `)` of a `case` pattern.
 //! A declaration nested in [`MAX_DEPTH`] (64) or more others is not a
 //! symbol; what follows the nest is found as usual.
 //!
 //! A backslash outside quotes escapes the next character: `\"` opens no
 //! string, `\{`, `\(`, `\;` and `\#` are plain text, and one before a line
-//! break joins the two lines (see `escape.rs`).
+//! break joins the two lines. Strings, `${...}` and here-documents end where
+//! the shell ends them (see `escape.rs`).
+//!
+//! A file is read by the rules of POSIX shells and bash first (`grammar.rs`):
+//! reserved words, `{` and `}` count only where a command starts, so
+//! `echo case }` hides nothing. When anything does not fit, such as zsh's
+//! `f() { echo a }`, a function with a bare command as its body, ksh's
+//! `typeset -T t=( f() { ...; } )` or a brace too many, the whole file is read
+//! the loose way instead: every `{` and `}` that is a token of its own counts.
 //!
 //! Known limits: a function whose body is a bare compound command
 //! (`f() if ...; fi`) is not a symbol; `export -f` / `declare -f` and
-//! `declare` without `-r`/`-x` are ignored; a `case` word used as a plain
-//! argument (`echo case`) confuses the matching of `)` inside a `(...)`
-//! body; plain `NAME=value` assignments and `local` are not symbols; zsh's
-//! multi-name `function a b c { ... }` is not a symbol (only one name per
-//! definition is recognized).
+//! `declare` without `-r`/`-x` are ignored; plain `NAME=value` assignments and
+//! `local` are not symbols; nor are zsh's nameless `() { ... }`, its names
+//! made by an expansion (`function {a,b}_c() ...`), and what is declared
+//! inside a string or `` `...` ``. The body of a here-document is looked for
+//! on the next line, also when that is inside a `$(` opened after the `<<`.
 use graph_core::scan::{mark_keywords, span_between};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -413,14 +422,14 @@ impl Scanner<'_> {
     fn loose(&self) -> Shape {
         let n = self.code.len();
         let mut closers = vec![None; n];
-        let mut starts = vec![false; n];
+        let mut starts = Vec::with_capacity(n);
         let (mut parens, mut braces): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
         // How many parentheses were open at each `case`.
         let mut cases: Vec<usize> = Vec::new();
         // The `(` and the `)` of the last pattern.
         let (mut first, mut last) = (None, None);
         for k in 0..n {
-            starts[k] = self.command_position(k) || k > 0 && last == Some(k - 1);
+            starts.push(self.command_position(k) || k > 0 && last == Some(k - 1));
             match (self.tok(k).class, self.text(k)) {
                 (TokenClass::Identifier, "case") => cases.push(parens.len()),
                 (TokenClass::Identifier, "esac") => {
@@ -594,7 +603,10 @@ impl Scanner<'_> {
         // Options: `-rx`, `+x`, `--`.
         while self.same_line(k) && matches!(self.text(k), "-" | "+") {
             let mut e = k;
-            while self.adjacent(e, e + 1) && self.tok(e + 1).class != TokenClass::Literal {
+            while self.adjacent(e, e + 1)
+                && self.tok(e + 1).class != TokenClass::Literal
+                && !self.is_meta(e + 1)
+            {
                 e += 1;
                 flags.push_str(self.text(e));
             }
