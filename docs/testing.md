@@ -194,8 +194,8 @@ send, kept across `heal`), a fake free-space probe, the apply gate
 `testing_*` hooks are for tests only: `#[doc(hidden)]`, not a supported API,
 and they may change without notice.
 
-**Test-only environment variables.** `memory-graph serve` reads two
-variables that exist only for `serve_e2e` and are not features; a server
+**Test-only environment variables.** `memory-graph serve` reads a few
+variables that exist only for `serve_e2e` and `cluster_e2e` and are not features; a server
 started with any `TestingHooks` set logs a warning at start:
 
 - `MEMORY_GRAPH_TESTING_STALL_WRITES_AFTER=<n>`: let n write proposals
@@ -203,6 +203,10 @@ started with any `TestingHooks` set logs a warning at start:
   mid-write.
 - `MEMORY_GRAPH_TESTING_WITHHOLD_LEADER` (any value): act as if no leader
   were known (writes and linearizable reads answer `NoLeader`).
+- `MEMORY_GRAPH_TESTING_PAUSE_INSTALL_AT=<step>`: stop a snapshot install
+  for good at this step (`receiving`, `received`, `handed-over`, `staged`,
+  `swapped`, `renamed`, `promoted` or `released`) and print a line, so a test
+  can kill the server there (issue #480).
 
 5. **Cluster testbed** (`cargo test -p graph-server --test cluster`):
    `graph_server::testing::ClusterTestbed` runs n in-process nodes on
@@ -387,6 +391,8 @@ well under 30 s (the slowest, the partition, about 5 s):
 - `snapshot_reads_stay_on_the_node_that_opened_the_handle`: the client rotated to another endpoint (a `NoLeader`); reads through the handle still go to its node.
 - `client_moves_on_when_its_node_dies` and `a_dead_first_endpoint_is_skipped_fast` (a dead first endpoint costs one 250 ms quick connect, not the 30 s retry budget).
 - `history_checker`: three writer threads (one repo each, clients over all three endpoints) and three linearizable reader threads (clients over all three endpoints, each starting on another node) for 10 s, while a seeded fault schedule runs: `AppendEntries` to a random node dropped for 0.3-1.2 s, a leadership transfer to a random voter, or a random node (the leader too) partitioned away for 0.3-1.2 s, each healed before the next. Checked for every read: every write acknowledged before it started is visible to it (linearizability as observed); a read fails only with `NoLeader`/`NotLeader`, never another error, and is never `stale_possible`; `applied_index` never goes back per client per node (a client may move between nodes, which may be at different indexes). Seed and length: `MEMORY_GRAPH_HISTORY_SEED`, `MEMORY_GRAPH_HISTORY_SECS`; a failure prints the seed and the fault list.
+
+`tests/install_crash.rs` and `tests/log_fits_store.rs` cover a node that stops inside a snapshot install (issue #480). The second drives one real node with a made-up leader through random batches, snapshot builds inside a batch, installs, kills, restarts and log writes that meet a full volume (one at a time: a volume that fills up while redb repairs the file can damage it, issue #486), for `--log-keep-entries` 0, 1 and 1000, and checks after every step that the Raft log has no hole and no lost entry, is purged no further than the store, and that the core runs. `LOG_FITS_STORE_ROUNDS` (default 40) makes it longer and `LOG_FITS_STORE_SEED` changes it. openraft's debug assertions reject one legal case, a lost entry of a higher term under a snapshot, so run it in a release build for that one: `LOG_FITS_STORE_ROUNDS=2000 cargo test --release -p graph-server --test log_fits_store`.
 
 Power loss and process kill are covered by `tests/durability.rs` (`PowerCutDisk`: an acked write survives a power cut of every node, a cut mid-write leaves no torn state) and `tests/process_kill.rs` (a killed child process keeps every acked write).
 

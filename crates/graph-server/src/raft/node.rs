@@ -7,7 +7,7 @@ use super::log_store::{AppendObserver, RedbLogStore};
 use super::network::{FaultPlan, FaultyNetwork, GrpcNetwork, NetStats, Prober};
 use super::snapshot_dir::{SnapshotDir, SnapshotMode};
 use super::state_machine::{SmFailpoints, StoreStateMachine};
-use super::types::{LogRequest, LogResponse, NodeId, TypeConfig};
+use super::types::{log_id_of, LogRequest, LogResponse, NodeId, TypeConfig};
 use crate::disk::DiskGuard;
 use crate::paths::ClusterIdentity;
 use crate::slot::StoreSlot;
@@ -678,6 +678,11 @@ impl RaftNode {
                          the snapshot policy will replace it"
                     );
                 }
+                // Issue #480: after the repair, so a snapshot covers what
+                // this purges.
+                if let Some(m) = slot.with_store(|s| s.raft_marker())? {
+                    log.fit_to_store(log_id_of(m))?;
+                }
                 Ok::<(), StoreError>(())
             })
             .await
@@ -720,7 +725,12 @@ impl RaftNode {
             enable_elect: elect_at_start,
             ..config
         };
+        // Issue #480: no purge gets ahead of the store.
+        let marker = p.slot.with_store(|s| s.raft_marker())?;
+        let progress = log_store.track_store(marker.map(|m| m.index));
+        let has_membership = has_membership(p.initialize, log_store.last_index()?);
         let sm = StoreStateMachine::new(Arc::clone(&p.slot), Arc::clone(&p.snapshots))
+            .with_progress(progress)
             .with_failpoints(p.failpoints)
             .with_disk_stall(disk_stall.clone())
             .with_obs(Arc::clone(&p.obs))
@@ -779,8 +789,10 @@ impl RaftNode {
         // The metrics are published by the Raft task, so right after
         // `Raft::new`/`initialize` they may not show the membership yet:
         // wait for it on an initialized node before asking `sole_voter`,
-        // or a single node could serve before it knows it leads.
-        if node.raft.is_initialized().await.map_err(fatal)? {
+        // or a single node could serve before it knows it leads. A joining
+        // node with nothing yet has none to wait for: the leader brings it,
+        // which it can only once this node serves.
+        if has_membership && node.raft.is_initialized().await.map_err(fatal)? {
             node.raft
                 .wait(Some(Duration::from_secs(30)))
                 .metrics(
@@ -2059,6 +2071,41 @@ pub const SNAPSHOT_FAILURES_LOUD: u32 = 3;
 /// as long as it took (the duty floor; issue #331).
 pub const DUTY_FLOOR_MIN: Duration = Duration::from_secs(5);
 
+/// Whether an initialized node has a membership to load when it starts. Not
+/// a joining node that stopped before its first entries or snapshot landed
+/// (issue #480): a leader reached it, so it has a vote, and openraft calls it
+/// initialized. `log_last` is of the log as fitted to the store
+/// ([`RedbLogStore::fit_to_store`]), so a store that got its entries from a
+/// snapshot shows there too.
+fn has_membership(initialize: bool, log_last: Option<u64>) -> bool {
+    initialize || log_last.is_some()
+}
+
+#[cfg(test)]
+mod has_membership_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_joiner_with_nothing_yet_has_no_membership_to_wait_for() {
+        assert!(!has_membership(false, None));
+        assert!(has_membership(true, None), "--bootstrap");
+        assert!(has_membership(false, Some(0)), "one entry, not applied yet");
+
+        // Killed after the first snapshot became the store and before the
+        // log's purge: the log is empty until it is fitted to the store.
+        let d = tempfile::tempdir().unwrap();
+        let log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+        assert!(!has_membership(false, log.last_index().unwrap()));
+        let marker = graph_store::RaftMarker {
+            term: 1,
+            node_id: 1,
+            index: 5,
+        };
+        log.fit_to_store(log_id_of(marker)).unwrap();
+        assert!(has_membership(false, log.last_index().unwrap()));
+    }
+}
+
 /// How long `cluster snapshot` gives openraft to publish a build that just
 /// ended before it builds again (issue #408).
 const EXPLICIT_REBUILD_GRACE: Duration = Duration::from_millis(200);
@@ -2071,8 +2118,9 @@ const EXPLICIT_REBUILD_GRACE: Duration = Duration::from_millis(200);
 /// this node's snapshot while its applied state is N; a laggard it later
 /// leads would get M and then need entries this node never had, forever.
 /// So when the store's marker is above the current snapshot and the log
-/// does not reach the marker, a snapshot of the store is built now, before
-/// openraft starts. Returns whether it built one. Without room for that
+/// does not reach the marker ([`RedbLogStore::reaches`]: a log can end
+/// above it and still hold another entry there, or none), a snapshot of the
+/// store is built now, before openraft starts. Returns whether it built one. Without room for that
 /// copy the disk guard refuses the build at once (issue #348) and the start
 /// fails with its `disk full` error, which tells the operator to free space
 /// or lower `--min-free-disk`: serving without the snapshot is not safe.
@@ -2084,15 +2132,15 @@ pub fn repair_stale_snapshot(
     snaps: &SnapshotDir,
     log: &RedbLogStore,
 ) -> Result<bool, StoreError> {
-    let marker = slot.with_store(|s| s.raft_marker())?.map_or(0, |m| m.index);
+    let Some(at) = slot.with_store(|s| s.raft_marker())? else {
+        return Ok(false);
+    };
+    let marker = at.index;
     let snap = snaps.current().map_or(0, |(s, _)| s.index);
-    if marker == 0 || snap >= marker {
+    if marker == 0 || snap >= marker || log.reaches(&log_id_of(at))? {
         return Ok(false);
     }
     let log_last = log.last_index()?.unwrap_or(0);
-    if log_last >= marker {
-        return Ok(false);
-    }
     tracing::warn!(
         marker,
         snapshot = snap,
@@ -2153,7 +2201,8 @@ pub fn set_aside_snapshots_below_purge(
 /// store's marker must be at or above the log's purge point (the entries
 /// below it are gone, so a store behind it can never get them) and at or
 /// above a current reference snapshot (which says "the store holds
-/// everything up to here", and lets openraft purge up to it). An older
+/// everything up to here", and lets openraft purge up to it), and the log
+/// must hold what the store lacks of any other current snapshot. An older
 /// `graph.redb` copied back over the live one breaks that; refused before
 /// openraft starts (which would otherwise fail with an opaque re-apply
 /// error, or skip entries), in either mode, with what to do.
@@ -2161,8 +2210,9 @@ pub fn set_aside_snapshots_below_purge(
 /// The advice depends on the mode: a `--db` server (`single_node`) may drop
 /// its log and snapshots and start a new log from the store; a `--data-dir`
 /// member must not (its log holds its vote and membership), so it is told
-/// to restore the node or remove it and join again. (Under `--data-dir`
-/// the purge-point case can follow a crash inside a snapshot install.)
+/// to restore the node or remove it and join again. (A crash inside a
+/// snapshot install does not lead here: the log is purged only once the
+/// store holds the snapshot, issue #480. It did in versions before that.)
 pub fn check_reference_behind_store(
     slot: &StoreSlot,
     snaps: &SnapshotDir,
@@ -2188,9 +2238,24 @@ pub fn check_reference_behind_store(
             format!("the Raft log was purged up to index {purged}"),
         ),
     };
-    if marker >= needed {
-        return Ok(());
-    }
+    // openraft counts a purge as done that the log runs only with its next
+    // write (issue #480), so the purge point can still be below a snapshot
+    // whose entries never were in this log.
+    let missing = match snaps.current() {
+        Some((side, _)) if side.index > marker => match &side.last_log_id {
+            Some(last) if log.reaches(last)? => None,
+            _ => Some(side.index),
+        },
+        _ => None,
+    };
+    let why = match missing {
+        _ if marker < needed => why,
+        Some(index) => format!(
+            "the current snapshot is at index {index} and the Raft log does not hold the \
+             entries up to it"
+        ),
+        None => return Ok(()),
+    };
     Err(StoreError::Rejected(behind_store_message(
         slot.path(),
         marker,
@@ -2219,7 +2284,8 @@ pub fn behind_store_message(
     format!(
         "the store `{}` has applied the Raft log up to index {marker}, but {why}, and the log \
          entries below that may be gone: the store file is older than its Raft log (was it \
-         restored or copied back, or did a snapshot install crash?). {advice}",
+         restored or copied back, or did an older version crash in a snapshot install?). \
+         {advice}",
         store.display()
     )
 }

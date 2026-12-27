@@ -292,6 +292,9 @@ pub struct SnapshotDir {
     pub(crate) fail_before_meta: std::sync::atomic::AtomicBool,
     /// Held across a whole promotion (rename, meta, prune).
     promote_lock: std::sync::Mutex<()>,
+    /// Promotions that got as far as removing the older pairs
+    /// ([`Self::current`]).
+    promotions: AtomicU64,
     /// Makes temp names unique within this process.
     temp_seq: AtomicU64,
     /// What the builds did so far (issues #330, #331): the snapshot policy
@@ -338,6 +341,8 @@ pub struct SnapshotDir {
     stall_resumes: std::sync::Arc<AtomicU64>,
     /// Received snapshots handed to openraft (tests).
     handed_over: AtomicU64,
+    /// Test hook run at each step of an install ([`InstallHook`]).
+    install_hook: std::sync::RwLock<Option<InstallHook>>,
 }
 
 /// The running builds' latest progress, by build id.
@@ -512,6 +517,72 @@ impl Drop for TempFile {
 /// cooperative one, which a swap or close of the store cancels and waits
 /// for).
 pub type BuildHook = std::sync::Arc<dyn Fn(&Path) -> Result<(), StoreError> + Send + Sync>;
+
+/// A step of a snapshot install on the receiving node, in order (issue
+/// #480): where the test-only [`InstallHook`] is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallStep {
+    /// Part of the snapshot was written to the received (temp) file.
+    Receiving,
+    /// The received file is complete and verified; openraft has not been
+    /// told about it.
+    Received,
+    /// openraft's state machine took the file; nothing is replaced yet.
+    HandedOver,
+    /// The staged copy beside the store is complete; the store is the old one.
+    Staged,
+    /// The store is the snapshot's; the snapshot is not the current one.
+    Swapped,
+    /// The received file has its final name, but no meta yet.
+    Renamed,
+    /// The snapshot is the current one.
+    Promoted,
+    /// The log's purge up to the snapshot is released (openraft's next write
+    /// to the log runs it); openraft has not been answered.
+    Released,
+}
+
+impl InstallStep {
+    pub const ALL: [InstallStep; 8] = [
+        Self::Receiving,
+        Self::Received,
+        Self::HandedOver,
+        Self::Staged,
+        Self::Swapped,
+        Self::Renamed,
+        Self::Promoted,
+        Self::Released,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Receiving => "receiving",
+            Self::Received => "received",
+            Self::HandedOver => "handed-over",
+            Self::Staged => "staged",
+            Self::Swapped => "swapped",
+            Self::Renamed => "renamed",
+            Self::Promoted => "promoted",
+            Self::Released => "released",
+        }
+    }
+}
+
+impl std::str::FromStr for InstallStep {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|k| k.as_str() == s)
+            .ok_or_else(|| format!("`{s}`: not a step of a snapshot install"))
+    }
+}
+
+/// Test hook run on a blocking thread at each step of a snapshot install
+/// (issue #480). One that never returns holds the install there until the
+/// process is killed; one that panics fails the install there, which stops
+/// the node with the files as they are.
+pub type InstallHook = std::sync::Arc<dyn Fn(InstallStep) + Send + Sync>;
 
 /// A running build logs its progress this often by default.
 pub const BUILD_PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
@@ -746,6 +817,52 @@ pub(super) enum Promoted {
     Reused,
 }
 
+/// The copy of a received snapshot that an install swaps the store for.
+fn staged_path(store: &Path) -> PathBuf {
+    let mut p = store.as_os_str().to_owned();
+    p.push(".install.tmp");
+    PathBuf::from(p)
+}
+
+/// Remove what an install that never finished left beside the store: the
+/// staged copy, a full one, without whose room a nearly full volume would
+/// refuse the leader's snapshot for good. The caller has the store open, so
+/// no other process is installing into it.
+pub fn remove_install_leftovers(store: &Path) {
+    let p = staged_path(store);
+    match std::fs::remove_file(&p) {
+        Ok(()) => tracing::info!(
+            file = %p.display(),
+            "removed what an interrupted snapshot install left"
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(
+            file = %p.display(),
+            error = %e,
+            "could not remove what an interrupted snapshot install left"
+        ),
+    }
+}
+
+/// Warn about a `graph.redb.old` beside the store. A version that swapped
+/// the store with two renames could leave one, but so can an operator who
+/// put another store in place, and then it may be the only copy of the live
+/// one: it is never deleted.
+pub fn report_old_store(store: &Path) {
+    let mut p = store.as_os_str().to_owned();
+    p.push(".old");
+    let p = PathBuf::from(p);
+    if let Ok(m) = std::fs::metadata(&p) {
+        tracing::warn!(
+            file = %p.display(),
+            bytes = m.len(),
+            "an old copy of the store takes up space here: an earlier version's snapshot \
+             install may have left it. The server does not use it; delete it if nobody put it \
+             there on purpose"
+        );
+    }
+}
+
 /// Called with each newly built snapshot pair (not a reused one).
 pub type OnBuilt = std::sync::Arc<dyn Fn(&SnapshotSidecar, &Path) + Send + Sync>;
 
@@ -755,8 +872,11 @@ impl SnapshotDir {
         Self::open_with_mode(dir, extractors_hash, SnapshotMode::Copy)
     }
 
-    /// Create the directory if needed and drop leftover temp files (an
-    /// interrupted build, install or on-demand export). Refuses a directory
+    /// Create the directory if needed and drop what an interrupted build,
+    /// install or on-demand export left: temp files, and a `snap-*.redb`
+    /// whose meta was not written yet. Nothing reads one without its meta,
+    /// and it is a full copy of the store, which the start-up repair of an
+    /// interrupted install needs the room for (issue #480). Refuses a directory
     /// holding a sidecar in a format above [`SIDECAR_FORMAT_MAX`] (written
     /// by a newer binary): skipping it would leave openraft without a
     /// snapshot over a purged log.
@@ -767,11 +887,19 @@ impl SnapshotDir {
     ) -> Result<Self, StoreError> {
         std::fs::create_dir_all(dir)
             .map_err(|e| StoreError::Storage(format!("creating `{}`: {e}", dir.display())))?;
+        let mut no_meta = Vec::new();
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
                 if name.ends_with(".tmp") {
                     let _ = std::fs::remove_file(e.path());
+                    continue;
+                }
+                if name.starts_with("snap-")
+                    && name.ends_with(".redb")
+                    && matches!(meta_path_of(&e.path()).try_exists(), Ok(false))
+                {
+                    no_meta.push(e.path());
                     continue;
                 }
                 if !(name.starts_with("snap-") && name.ends_with(".meta")) {
@@ -792,6 +920,11 @@ impl SnapshotDir {
                 }
             }
         }
+        // Only now that no newer binary's files are here.
+        for p in no_meta {
+            tracing::info!(file = %p.display(), "removing a snapshot file that has no meta");
+            let _ = std::fs::remove_file(&p);
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
             extractors_hash: extractors_hash.to_string(),
@@ -804,6 +937,7 @@ impl SnapshotDir {
             #[cfg(test)]
             fail_before_meta: Default::default(),
             promote_lock: std::sync::Mutex::new(()),
+            promotions: AtomicU64::new(0),
             temp_seq: AtomicU64::new(0),
             state: Default::default(),
             build_hook: std::sync::RwLock::new(None),
@@ -830,6 +964,7 @@ impl SnapshotDir {
             stall_warnings: Default::default(),
             stall_resumes: Default::default(),
             handed_over: AtomicU64::new(0),
+            install_hook: std::sync::RwLock::new(None),
         })
     }
 
@@ -1248,6 +1383,36 @@ impl SnapshotDir {
         self.handed_over.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Install (or clear) the test-only [`InstallHook`].
+    #[doc(hidden)]
+    pub fn set_install_hook(&self, f: Option<InstallHook>) {
+        *self
+            .install_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = f;
+    }
+
+    fn install_hook(&self) -> Option<InstallHook> {
+        self.install_hook
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Run the [`InstallHook`], if one is set (blocking).
+    pub(crate) fn at_install_step(&self, step: InstallStep) {
+        if let Some(h) = self.install_hook() {
+            h(step);
+        }
+    }
+
+    /// [`at_install_step`](Self::at_install_step) from async code.
+    pub(crate) async fn at_install_step_async(&self, step: InstallStep) {
+        if let Some(h) = self.install_hook() {
+            let _ = tokio::task::spawn_blocking(move || h(step)).await;
+        }
+    }
+
     /// A fresh temp path for a snapshot being received.
     pub fn incoming_path(&self) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -1274,11 +1439,19 @@ impl SnapshotDir {
 
     /// The complete snapshot pairs, highest index first.
     fn pairs(&self) -> Vec<(SnapshotSidecar, PathBuf)> {
+        self.pairs_with(&|| ())
+    }
+
+    /// [`Self::pairs`], calling `listed` between the listing of the
+    /// directory and the read of its files (a test seam).
+    fn pairs_with(&self, listed: &dyn Fn()) -> Vec<(SnapshotSidecar, PathBuf)> {
         let mut out = Vec::new();
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
             return out;
         };
-        for e in rd.flatten() {
+        let entries: Vec<_> = rd.flatten().collect();
+        listed();
+        for e in entries {
             let name = e.file_name().to_string_lossy().to_string();
             if !(name.starts_with("snap-") && name.ends_with(".meta")) {
                 continue;
@@ -1323,7 +1496,22 @@ impl SnapshotDir {
 
     /// The current snapshot: the highest-index complete pair.
     pub fn current(&self) -> Option<(SnapshotSidecar, PathBuf)> {
-        self.pairs().into_iter().next()
+        self.current_with(&|| ())
+    }
+
+    /// Readers take no lock (a promotion holds its lock while it hashes a
+    /// whole copy), so a promotion can remove the pair that was just listed,
+    /// and the one that replaces it was not there yet. Finding nothing
+    /// while a promotion got to its pruning is therefore no answer: look
+    /// again.
+    fn current_with(&self, listed: &dyn Fn()) -> Option<(SnapshotSidecar, PathBuf)> {
+        loop {
+            let before = self.promotions.load(Ordering::SeqCst);
+            let found = self.pairs_with(listed).into_iter().next();
+            if found.is_some() || self.promotions.load(Ordering::SeqCst) == before {
+                return found;
+            }
+        }
     }
 
     /// Issue #377: set aside every complete pair whose index is below
@@ -1410,6 +1598,15 @@ impl SnapshotDir {
         }
     }
 
+    /// Test-only: [`Self::current`] with a seam after its listing.
+    #[cfg(test)]
+    pub(super) fn testing_current_with(
+        &self,
+        listed: &dyn Fn(),
+    ) -> Option<(SnapshotSidecar, PathBuf)> {
+        self.current_with(listed)
+    }
+
     pub fn current_snapshot(&self) -> Option<Snapshot<TypeConfig>> {
         self.current().map(|(side, path)| Snapshot {
             meta: side.meta(),
@@ -1426,6 +1623,8 @@ impl SnapshotDir {
     /// removes its own temp file, and [`SnapshotDir::open`] sweeps any
     /// left by a crash.
     fn prune_except(&self, keep: &Path) {
+        // `keep` has its meta: a reader that starts from here on finds it.
+        self.promotions.fetch_add(1, Ordering::SeqCst);
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
             return;
         };
@@ -1454,7 +1653,11 @@ impl SnapshotDir {
         membership: StoredMembership,
         snapshot_id: String,
     ) -> Result<(SnapshotSidecar, PathBuf, Promoted), StoreError> {
-        self.promote_with(data, last, membership, snapshot_id, false, &|_| {})
+        self.promote_with(data, last, membership, snapshot_id, false, &|phase| {
+            if phase == PHASE_FSYNC {
+                self.at_install_step(InstallStep::Renamed);
+            }
+        })
     }
 
     /// [`Self::promote`] for a build: if a complete pair of this build
@@ -2399,18 +2602,21 @@ impl SnapshotDir {
         // corrupt the snapshot). An install therefore needs room for the
         // received file plus the staged copy (the Raft service checks
         // that against the disk guard before receiving).
-        let mut staged = store_path.as_os_str().to_owned();
-        staged.push(".install.tmp");
-        let staged = PathBuf::from(staged);
+        self.at_install_step(InstallStep::HandedOver);
+        let staged = staged_path(store_path);
         let _ = std::fs::remove_file(&staged);
         let r = std::fs::copy(&data.path, &staged)
             .map_err(|e| StoreError::Storage(format!("staging the snapshot: {e}")))
-            .and_then(|_| swap(&staged));
+            .and_then(|_| {
+                self.at_install_step(InstallStep::Staged);
+                swap(&staged)
+            });
         let _ = std::fs::remove_file(&staged);
         if let Err(e) = r {
             cleanup();
             return Err(e);
         }
+        self.at_install_step(InstallStep::Swapped);
         let promoted = if received {
             self.promote(
                 &data.path,

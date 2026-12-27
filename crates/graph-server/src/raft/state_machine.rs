@@ -59,7 +59,8 @@
 //! `Delete` by construction (a second delete finds nothing and is a no-op), and `IngestExtraction` when the extraction is identical,
 //! which a retry of the same request is (ADR 0004 D2/D7).
 use super::disk_stall::{DiskStall, StallSource};
-use super::snapshot_dir::SnapshotDir;
+use super::log_store::StoreProgress;
+use super::snapshot_dir::{InstallStep, SnapshotDir};
 use super::types::{
     log_id_of, marker_of, Entry, ErrDetail, LogId, LogResponse, SnapshotFile, SnapshotMeta,
     StorageError, StorageIOError, StoredMembership, TypeConfig,
@@ -88,6 +89,9 @@ pub struct StoreStateMachine {
     obs: Arc<crate::observe::Observability>,
     testing_apply_gate: Option<TestingApplyGate>,
     stall: DiskStall,
+    /// Told how far the store is, so the log never purges past it (issue
+    /// #480); `None` for a state machine on its own (unit tests).
+    progress: Option<Arc<StoreProgress>>,
 }
 
 /// Testing only, not a supported API (#[doc(hidden)]): called (on the
@@ -132,7 +136,15 @@ impl StoreStateMachine {
             obs: Arc::default(),
             testing_apply_gate: None,
             stall: DiskStall::new(),
+            progress: None,
         }
+    }
+
+    /// Report every durable change of the store to the log
+    /// ([`RedbLogStore::track_store`](super::log_store::RedbLogStore::track_store)).
+    pub fn with_progress(mut self, progress: StoreProgress) -> Self {
+        self.progress = Some(Arc::new(progress));
+        self
     }
 
     /// Testing only: see [`TestingApplyGate`].
@@ -469,6 +481,7 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         let obs = Arc::clone(&self.obs);
         let gate = self.testing_apply_gate.clone();
         let stall = self.stall.clone();
+        let progress = self.progress.clone();
         // Parsing and committing block; keep them off the runtime workers.
         // On a thread with the extractor stack (issue #443): a chunk of one
         // file, a one-CPU node and a commit-time re-extraction all parse on
@@ -476,7 +489,12 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         // have (`EXTRACT_STACK_BYTES`), or a deep file would abort one node
         // and not another.
         on_extract_stack(move || {
-            Self::apply_all_with(&slot, entries, fp, &obs, gate.as_ref(), &stall)
+            let last = entries.last().map(|e| e.log_id.index);
+            let out = Self::apply_all_with(&slot, entries, fp, &obs, gate.as_ref(), &stall)?;
+            if let (Some(p), Some(last)) = (&progress, last) {
+                p.reached(last);
+            }
+            Ok(out)
         })
         .await
     }
@@ -485,6 +503,7 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         SnapshotBuilder {
             slot: Arc::clone(&self.slot),
             snapshots: Arc::clone(&self.snapshots),
+            progress: self.progress.clone(),
         }
     }
 
@@ -502,17 +521,33 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         let slot = Arc::clone(&self.slot);
         let snaps = Arc::clone(&self.snapshots);
         let meta = meta.clone();
-        tokio::task::spawn_blocking(move || {
+        let progress = self.progress.clone();
+        let r = tokio::task::spawn_blocking(move || {
             // Cancels running builds and compacts once the snapshot passed
             // validation (issues #336, #337, #366).
             snaps
                 .install_cancelling(slot.path(), &meta, &snapshot, |staged| {
                     slot.install_snapshot(staged)
                 })
-                .map_err(sm_err)
+                .map_err(sm_err)?;
+            snaps.at_install_step(InstallStep::Promoted);
+            // Releases the purge openraft asked for when it queued this
+            // install: only now does nothing need those entries any more.
+            if let (Some(p), Some(last)) = (&progress, &meta.last_log_id) {
+                p.reached(last.index);
+            }
+            snaps.at_install_step(InstallStep::Released);
+            Ok(())
         })
         .await
-        .map_err(|e| sm_err(std::io::Error::other(format!("install task: {e}"))))?
+        .map_err(|e| sm_err(std::io::Error::other(format!("install task: {e}"))))
+        .and_then(|r| r);
+        if let (Err(_), Some(p)) = (&r, &self.progress) {
+            // openraft stops the node on this error; an append that waits
+            // for the install must not keep it from doing so.
+            p.failed();
+        }
+        r
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, StorageError> {
@@ -526,6 +561,7 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
 pub struct SnapshotBuilder {
     slot: Arc<StoreSlot>,
     snapshots: Arc<SnapshotDir>,
+    progress: Option<Arc<StoreProgress>>,
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
@@ -552,8 +588,17 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError> {
         let slot = Arc::clone(&self.slot);
         let snaps = Arc::clone(&self.snapshots);
+        let progress = self.progress.clone();
         let r = tokio::task::spawn_blocking(move || match snaps.build(&slot) {
-            Ok(s) => s,
+            Ok(s) => {
+                // The build may have taken its view inside a batch that is
+                // still being applied. What it saw is durable, so openraft's
+                // purge up to it need not wait for the end of the batch.
+                if let (Some(p), Some(last)) = (&progress, &s.meta.last_log_id) {
+                    p.reached(last.index);
+                }
+                s
+            }
             Err(_) => not_built(&snaps),
         })
         .await;
@@ -1456,6 +1501,29 @@ mod tests {
         (slot, snaps)
     }
 
+    /// An install that fails at the swap keeps the store and leaves neither
+    /// the staged copy nor the received file, each a full copy.
+    #[test]
+    fn a_failed_install_leaves_no_copy_behind() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, snaps) = with_snapshot_at_1(d.path());
+        let data = SnapshotFile {
+            path: snaps.incoming_path(),
+        };
+        marked_file(&data.path, 5);
+        let mut staged_at = None;
+        let r = snaps.install_with(slot.path(), &meta_at(5), &data, |staged| {
+            assert!(staged.exists());
+            staged_at = Some(staged.to_path_buf());
+            Err(StoreError::Storage("testing: no swap".into()))
+        });
+        assert!(r.unwrap_err().to_string().contains("no swap"));
+        assert!(!staged_at.unwrap().exists());
+        assert!(!data.path.exists());
+        let at = slot.with_store(|s| s.raft_marker()).unwrap().unwrap();
+        assert_eq!(at.index, 1);
+    }
+
     fn files_in(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
@@ -1574,6 +1642,68 @@ mod tests {
         log.insert_for_test(&blank(6));
         assert!(!crate::raft::node::repair_stale_snapshot(&slot, &snaps, &log).unwrap());
         assert_eq!(snaps.current().unwrap().0.index, 5);
+    }
+
+    /// Issue #480: a log that ends above the store's marker need not hold
+    /// the store's past. With another entry at the marker, or none, a
+    /// snapshot of the store is built all the same.
+    #[test]
+    fn a_longer_log_without_the_stores_entry_gets_a_fresh_snapshot_too() {
+        for at_marker in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let (slot, snaps) = with_snapshot_at_1(d.path());
+            StoreStateMachine::apply_all(&slot, vec![blank(5)], NO_FP, &Default::default(), None)
+                .unwrap();
+            let log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+            for index in 2..=7 {
+                if index != 5 || at_marker {
+                    log.insert_for_test(&Entry {
+                        log_id: LogId::new(openraft::CommittedLeaderId::new(2, 1), index),
+                        payload: EntryPayload::Blank,
+                    });
+                }
+            }
+            let built = crate::raft::node::repair_stale_snapshot(&slot, &snaps, &log).unwrap();
+            assert!(built, "an entry at the marker: {at_marker}");
+            assert_eq!(snaps.current().unwrap().0.index, 5);
+        }
+    }
+
+    /// Issue #480: an install that fails, or dies, ends the wait of an
+    /// append above its snapshot; openraft could not stop the node before.
+    #[tokio::test]
+    async fn a_failed_install_ends_the_wait_of_an_append() {
+        use openraft::storage::{RaftLogStorage, RaftLogStorageExt};
+        for dies in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let (_slot, sm) = sm_at(d.path());
+            let mut log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+            log.insert_for_test(&blank(0));
+            let mut sm = sm.with_progress(log.track_store(None));
+            log.purge(log_id(9)).await.unwrap();
+            let mut l = log.clone();
+            let mut append = std::pin::pin!(l.blocking_append([blank(10)]));
+            let wait = tokio::time::timeout(Duration::from_millis(100), append.as_mut());
+            assert!(wait.await.is_err(), "it waits for the install");
+
+            let path = sm.snapshots.incoming_path();
+            if dies {
+                marked_file(&path, 9);
+                sm.snapshots.set_install_hook(Some(Arc::new(|at| {
+                    if at == InstallStep::Staged {
+                        panic!("testing: the install dies");
+                    }
+                })));
+            }
+            let file = Box::new(SnapshotFile { path });
+            sm.install_snapshot(&meta_at(9), file).await.unwrap_err();
+            let e = tokio::time::timeout(Duration::from_secs(20), append.as_mut())
+                .await
+                .expect("the wait ends")
+                .unwrap_err();
+            assert!(e.to_string().contains("entries from 10"), "{e}");
+            assert_eq!(log.len().unwrap(), 1, "nothing written");
+        }
     }
 
     /// Issue #348: the interrupted-install repair checks the disk guard too.
@@ -1905,6 +2035,32 @@ mod tests {
         let mut expected = before;
         expected.retain(|f| f != "older.redb.tmp");
         assert_eq!(files_in(snaps.dir()), expected);
+    }
+
+    /// Found by the stress test of #480: a build that ends right after a
+    /// reader listed the directory removes the pair on that list. The reader
+    /// must find the new one, never no snapshot.
+    #[test]
+    fn a_reader_finds_a_snapshot_while_a_build_replaces_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, snaps) = with_snapshot_at_1(d.path());
+        let looks = std::cell::Cell::new(0);
+        let found = snaps.testing_current_with(&|| {
+            looks.set(looks.get() + 1);
+            if looks.get() == 1 {
+                StoreStateMachine::apply_all(
+                    &slot,
+                    vec![blank(2)],
+                    NO_FP,
+                    &Default::default(),
+                    None,
+                )
+                .unwrap();
+                snaps.build(&slot).unwrap();
+            }
+        });
+        assert_eq!(found.map(|(s, _)| s.index), Some(2));
+        assert_eq!(looks.get(), 2);
     }
 
     /// #217: a build's promote of a second file at the current pair's index

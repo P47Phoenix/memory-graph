@@ -57,11 +57,18 @@ fn raw_vacuum_code(tb: &ClusterTestbed, id: u64) -> tonic::Code {
         .build()
         .unwrap();
     rt.block_on(async {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{endpoint}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ep = tonic::transport::Endpoint::from_shared(format!("http://{endpoint}")).unwrap();
+        // Windows can answer 10048 (AddrInUse) to a connect while other
+        // tests open many connections: the local port it picked is still
+        // taken for this address. Another try gets another port.
+        let deadline = Instant::now() + CLUSTER_WAIT;
+        let ch = loop {
+            match ep.connect().await {
+                Ok(ch) => break ch,
+                Err(e) => assert!(Instant::now() < deadline, "connect: {e:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         let mut w = graph_proto::pb::write_client::WriteClient::new(ch);
         match w.vacuum(graph_proto::pb::VacuumRequest {}).await {
             Ok(_) => tonic::Code::Ok,
@@ -443,7 +450,9 @@ fn redb_apply_disk_full_reopens_the_store_and_recovers() {
     assert!(graph_proto::error::is_disk_full(&e.to_string()), "{e:?}");
     let st = stall(&tb, l);
     assert!(st.is_stalled(StallSource::Apply));
-    assert_eq!(tb.node(l).applied_index(), marker, "marker unchanged");
+    // Not from the store: it cannot be opened again while the volume is full.
+    let applied = tb.node(l).raft().unwrap().metrics().last_applied;
+    assert_eq!(applied.map(|a| a.index), Some(marker), "nothing applied");
     assert!(raft_running(&tb, l));
     disk.set_store_full(false);
     wait_until("the stall to clear", || st.current().is_none());

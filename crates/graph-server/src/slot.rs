@@ -697,7 +697,18 @@ impl StoreSlot {
                 gate();
             }
             drop(store);
+            // Durable before the caller lets the log go (issue #480): the
+            // bytes, then the rename. Leaving out either sync shows only on
+            // a power cut, and no test here makes one of real files.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(src)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| StoreError::Storage(format!("syncing the staged snapshot: {e}")))?;
             V2Store::install_snapshot(&self.path, src)?;
+            crate::paths::try_sync_parent(&self.path).map_err(|e| {
+                StoreError::Storage(format!("syncing the installed snapshot's directory: {e}"))
+            })?;
             let store = self.reopen()?;
             Ok((store, ()))
         })
@@ -1102,7 +1113,10 @@ mod tests {
         assert!(!dest.exists());
         let mut old = slot.path().as_os_str().to_owned();
         old.push(".old");
-        assert!(!PathBuf::from(old).exists(), "the old file was removed");
+        assert!(
+            !PathBuf::from(old).exists(),
+            "nothing is left beside the store"
+        );
         assert_eq!(files(&slot), 2);
         assert_eq!(
             slot.with_store(|s| s.raft_marker()).unwrap(),
@@ -1120,6 +1134,60 @@ mod tests {
                 &mut |_| {},
             )
             .unwrap();
+    }
+
+    /// The staged file is synced before the rename makes it the store: one
+    /// that cannot be fails the install, and the old store stays and
+    /// answers (issue #480).
+    #[test]
+    fn an_install_whose_staged_file_cannot_be_synced_leaves_the_old_store() {
+        let d = tempfile::tempdir().unwrap();
+        let slot = small_slot(d.path());
+        let src = d.path().join("staged.redb");
+        slot.with_store(|s| s.export_snapshot(&src)).unwrap();
+        slot.with_store(|s| s.mark_only(marker(7), None)).unwrap();
+        let mode = |readonly| {
+            let mut p = std::fs::metadata(&src).unwrap().permissions();
+            p.set_readonly(readonly);
+            std::fs::set_permissions(&src, p).unwrap();
+        };
+        mode(true);
+        if std::fs::OpenOptions::new().write(true).open(&src).is_ok() {
+            return; // root: every file can be opened
+        }
+        let e = slot.install_snapshot(&src).unwrap_err().to_string();
+        assert!(e.contains("syncing the staged snapshot"), "{e}");
+        assert!(src.exists(), "not renamed");
+        let at = slot.with_store(|s| s.raft_marker()).unwrap();
+        assert_eq!(at, Some(marker(7)), "the old store answers");
+        mode(false);
+        slot.install_snapshot(&src).unwrap();
+    }
+
+    /// The rename may not be on disk when the directory cannot be synced:
+    /// the install fails, so the log keeps its entries (issue #480). Here
+    /// the directory cannot even be opened, but it can be written to.
+    #[cfg(unix)]
+    #[test]
+    fn an_install_whose_directory_cannot_be_synced_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("store");
+        std::fs::create_dir(&dir).unwrap();
+        let slot = small_slot(&dir);
+        let src = dir.join("staged.redb");
+        slot.with_store(|s| s.export_snapshot(&src)).unwrap();
+        let mode = |m| std::fs::set_permissions(&dir, PermissionsExt::from_mode(m)).unwrap();
+        mode(0o300);
+        if std::fs::File::open(&dir).is_ok() {
+            mode(0o700);
+            return; // root: every directory can be opened
+        }
+        let r = slot.install_snapshot(&src);
+        mode(0o700);
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("snapshot's directory"), "{e}");
+        assert!(!src.exists(), "the swap itself was done");
     }
 
     /// Issue #336 (QA review): a reopen after an I/O error (say a full disk

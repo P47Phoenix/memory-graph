@@ -117,6 +117,9 @@ pub struct ServeConfig {
     /// backends instead of files (the power-cut tests). Snapshots, installs
     /// and `compact` still use files and are not supported with it.
     pub storage_backend: Option<crate::powercut::BackendFactory>,
+    /// Test-only: the same for the Raft log alone, so that snapshot installs
+    /// still work.
+    pub log_backend: Option<crate::powercut::BackendFactory>,
     /// Test-only: a snapshot install waits at this gate (holding the
     /// store's install state) until the test opens it.
     pub install_gate: Option<crate::slot::InstallGate>,
@@ -148,6 +151,12 @@ pub struct ServeConfig {
     /// a running node's directory dies with it).
     #[doc(hidden)]
     pub testing_snapshot_build_hook: Option<crate::raft::snapshot_dir::BuildHook>,
+    /// Testing only, not a supported API: the snapshot install hook
+    /// ([`crate::raft::snapshot_dir::InstallHook`]) of this node. `serve`
+    /// sets it only from the test-only `MEMORY_GRAPH_TESTING_PAUSE_INSTALL_AT`
+    /// environment variable.
+    #[doc(hidden)]
+    pub testing_install_hook: Option<crate::raft::snapshot_dir::InstallHook>,
     /// `--backup-url` and friends (ADR 0006): upload snapshots; `None`: off.
     pub backup: Option<crate::backup::BackupConfig>,
     /// `--snapshot-mode` (ADR 0014): what snapshot builds make. `None`: the
@@ -283,6 +292,7 @@ impl ServeConfig {
             sysinfo: None,
             testing: TestingHooks::default(),
             storage_backend: None,
+            log_backend: None,
             install_gate: None,
             metrics_listen: None,
             mcp: None,
@@ -290,6 +300,7 @@ impl ServeConfig {
             testing_apply_gate: None,
             testing_start_compaction_gate: None,
             testing_snapshot_build_hook: None,
+            testing_install_hook: None,
             backup: None,
             snapshot_mode: None,
             restore_allow_extractor_mismatch: false,
@@ -895,12 +906,19 @@ pub async fn start(
     };
     let lock = LockFile::create_at(&paths.lock, &addr.to_string())
         .map_err(|e| io_err("LOCK sidecar", e))?;
+    // The store is open, so it exists and this process owns it; and nothing
+    // measured the free space yet.
+    crate::raft::snapshot_dir::remove_install_leftovers(&paths.store);
+    if paths.data_dir.is_some() {
+        crate::raft::snapshot_dir::report_old_store(&paths.store);
+    }
     let snapshots = Arc::new(SnapshotDir::open_with_mode(
         &paths.snapshots_dir,
         &hash,
         snapshot_mode,
     )?);
     snapshots.set_build_hook(cfg.testing_snapshot_build_hook.clone());
+    snapshots.set_install_hook(cfg.testing_install_hook.clone());
     let mode_reason = if cfg.snapshot_mode.is_some() {
         "--snapshot-mode"
     } else if paths.data_dir.is_some() {
@@ -983,7 +1001,7 @@ pub async fn start(
         // also on a later start if a crash came before the initialization
         // (guarded by `is_initialized`, so a no-op once it happened).
         initialize,
-        storage_backend: cfg.storage_backend.clone(),
+        storage_backend: cfg.log_backend.clone().or(cfg.storage_backend.clone()),
         extractors_hash: hash.clone(),
         settings,
         disk,

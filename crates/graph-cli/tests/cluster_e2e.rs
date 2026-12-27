@@ -68,6 +68,7 @@ fn cmd() -> Command {
         .env_remove("MEMORY_GRAPH_READ")
         .env_remove("MEMORY_GRAPH_WRITE_DEADLINE")
         .env_remove("MEMORY_GRAPH_TESTING_STALL_WRITES_AFTER")
+        .env_remove("MEMORY_GRAPH_TESTING_PAUSE_INSTALL_AT")
         .env("MEMORY_GRAPH_LOCK_WAIT_MS", "300");
     c
 }
@@ -545,6 +546,186 @@ fn three_processes_form_replicate_fail_over_and_catch_up() {
         assert!(again == 1 || rest.iter().any(|n| n.id == again), "{again}");
     }
     eprintln!("cluster e2e done in {:?}", t0.elapsed());
+}
+
+/// Holds a stopped node's port and drops every connection to it. Without
+/// it, an append sent to the dead node can still be connecting when the node
+/// is back (Windows retries a refused connect for about 2 s), and hand it the
+/// entry it should need a snapshot for.
+struct Closed {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Closed {
+    fn at(addr: &str) -> Self {
+        let l = std::net::TcpListener::bind(addr).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = std::sync::Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if l.accept().is_err() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        Closed {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+/// Start a `serve` that stops for good at `step` of the snapshot install it
+/// is sent (`MEMORY_GRAPH_TESTING_PAUSE_INSTALL_AT`), and kill it there. It
+/// may get there before it prints its listening line, so this waits for the
+/// pause alone.
+fn kill_in_install(dir: &Path, listen: &str, step: &str, extra: &[&str]) {
+    use std::io::{BufRead, BufReader};
+    let mut c = cmd();
+    c.arg("serve")
+        .arg("--data-dir")
+        .arg(dir)
+        .args(["--listen", listen])
+        .args(RAFT_TIMING)
+        .args(["--min-free-disk", "1"])
+        .args(extra)
+        .env("MEMORY_GRAPH_TESTING_PAUSE_INSTALL_AT", step)
+        .stdout(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    let out = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let paused = format!("snapshot install paused at {step}");
+    let deadline = Instant::now() + WAIT;
+    let reached = loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) if line.contains(&paused) => break true,
+            Ok(_) => {}
+            Err(_) => break false,
+        }
+    };
+    if reached {
+        // Not a wait for a condition: time for a purge that does not wait
+        // for the install (#480) to reach the disk. It never hides a pass.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    assert!(reached, "the install never paused at {step}");
+}
+
+/// Issue #480: a node killed at any step of a snapshot install starts again
+/// with its usual command line and catches up: a follower, and a learner
+/// that joins.
+#[test]
+fn a_node_killed_during_a_snapshot_install_starts_again() {
+    const STEPS: [&str; 8] = [
+        "receiving",
+        "received",
+        "handed-over",
+        "staged",
+        "swapped",
+        "renamed",
+        "promoted",
+        "released",
+    ];
+    // Snapshots only on request, and nothing kept in the log below them.
+    const PURGE: [&str; 2] = ["--log-keep-entries", "0"];
+    let d = tempfile::tempdir().unwrap();
+    let dir = |i: u64| d.path().join(format!("n{i}"));
+    let n1 = Node::start(
+        1,
+        &dir(1),
+        "127.0.0.1:0",
+        &[&PURGE[..], &["--bootstrap"]].concat(),
+    );
+    wait_for("node 1 to elect itself", || {
+        (n1.leader() == Some(1)).then_some(())
+    });
+    let join = [&PURGE[..], &["--join", &n1.addr, "--standby"]].concat();
+    let n2 = Node::start(2, &dir(2), "127.0.0.1:0", &join);
+    let mut n3 = Node::start(3, &dir(3), "127.0.0.1:0", &join);
+    for n in [&n2, &n3] {
+        ok(&[
+            "--server",
+            &n1.addr,
+            "cluster",
+            "promote",
+            &n.id.to_string(),
+        ]);
+    }
+    // One file more, and a snapshot of it on both running nodes, whichever
+    // of them leads: a node without it can only be sent that snapshot.
+    let src = d.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let write = |i: usize| -> u64 {
+        std::fs::write(
+            src.join(format!("f{i}.rs")),
+            format!("fn step_{i}() {{}}\n"),
+        )
+        .unwrap();
+        let src = src.to_str().unwrap();
+        ok(&[
+            "--server", &n1.addr, "index", "--org", "o", "--repo", "r", src,
+        ]);
+        let upto = committed(&n1);
+        for n in [&n1, &n2] {
+            wait_applied(n, upto);
+            ok(&["--server", &n.addr, "cluster", "snapshot"]);
+            wait_for(&format!("node {} to purge its log", n.id), || {
+                (n.status()?["purged_index"].as_u64()? >= upto).then_some(())
+            });
+        }
+        upto
+    };
+    let same = |n: &Node, i: usize, step: &str| {
+        let q = ["symbols", "step_*", "--json"];
+        let ask = |n: &Node| normalize(&ok(&[&["--server", &n.addr], &q[..]].concat()));
+        let (got, want) = (ask(n), ask(&n1));
+        assert!(want.contains(&format!("step_{i}")), "{want}");
+        assert_eq!(got, want, "node {} after a kill at {step}", n.id);
+    };
+    write(0);
+    wait_applied(&n3, committed(&n1));
+    for (k, step) in STEPS.iter().enumerate() {
+        let i = k + 1;
+        n3.kill();
+        let closed = Closed::at(&n3.addr);
+        let upto = write(i);
+        drop(closed);
+        kill_in_install(&n3.dir, &n3.addr, step, &PURGE);
+        n3.restart(&PURGE);
+        wait_applied(&n3, upto);
+        same(&n3, i, step);
+
+        // A learner's first start, repeated with the same command line.
+        let id = 10 + k as u64;
+        let id_s = id.to_string();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = port.local_addr().unwrap().to_string();
+        drop(port);
+        let first = [&join[..], &["--node-id", &id_s]].concat();
+        kill_in_install(&dir(id), &addr, step, &first);
+        let learner = Node::start(id, &dir(id), &addr, &join);
+        wait_applied(&learner, upto);
+        same(&learner, i, step);
+        drop(learner);
+        ok(&["--server", &n1.addr, "cluster", "remove", &id_s, "--force"]);
+    }
 }
 
 /// `serve --data-dir` refusals that need no cluster: an empty directory

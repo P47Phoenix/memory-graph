@@ -35,10 +35,12 @@
 //! with the RPC, also when the sender gives up in the middle (it stepped
 //! down, its connection dropped). After it the file outlives the RPC: a task
 //! of its own waits for openraft's answer, and removes the file if openraft
-//! did not install it.
+//! did not install it. If the answer is that the Raft core stopped, the file
+//! stays, because the install may still be running: it takes the file, or the
+//! next start removes it.
 use crate::disk::DiskGuard;
 use crate::paths::{ClusterIdentity, CLUSTER_ID_HEADER, EXTRACTORS_HASH_HEADER};
-use crate::raft::snapshot_dir::{hex, SnapshotDir, TempFile};
+use crate::raft::snapshot_dir::{hex, InstallStep, SnapshotDir, TempFile};
 use crate::raft::types::{SnapshotFile, SnapshotMeta};
 use crate::raft::{wire, TypeConfig};
 use graph_proto::pb;
@@ -254,6 +256,7 @@ impl RaftService {
             let mut file = std::fs::File::create(path).map_err(io)?;
             let mut h = Sha256::new();
             let mut n = 0u64;
+            let mut first = true;
             while let Some(msg) = stream.next().await {
                 match msg?.msg {
                     Some(pb::install_snapshot_request::Msg::Chunk(c)) => {
@@ -266,6 +269,11 @@ impl RaftService {
                         }
                         h.update(&c);
                         file.write_all(&c).map_err(io)?;
+                        if std::mem::take(&mut first) {
+                            self.snapshots
+                                .at_install_step_async(InstallStep::Receiving)
+                                .await;
+                        }
                     }
                     _ => return Err(bad("a second header in the InstallSnapshot stream")),
                 }
@@ -282,6 +290,9 @@ impl RaftService {
         }
         .await;
         received?;
+        self.snapshots
+            .at_install_step_async(InstallStep::Received)
+            .await;
         // From here the file is openraft's to install, whether or not the
         // sender still waits. If it goes away, tonic drops this future: the
         // cleanup below would never run and leave a refused file behind

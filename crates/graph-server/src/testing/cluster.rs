@@ -124,10 +124,17 @@ impl TestNode {
     /// The store's `RAFT_SM` marker index (0: none); panics when stopped.
     pub fn applied_index(&self) -> u64 {
         let r = self.running.as_ref().expect("node is running");
-        r.slot
-            .with_store(|s| s.raft_marker())
-            .expect("marker readable")
-            .map_or(0, |m| m.index)
+        let deadline = Instant::now() + CLUSTER_WAIT;
+        loop {
+            match r.slot.with_store(|s| s.raft_marker()) {
+                Ok(m) => return m.map_or(0, |m| m.index),
+                // The store is being opened again after an I/O error.
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("node {}: the marker is not readable: {e}", self.id),
+            }
+        }
     }
 
     /// Graceful stop: the server drains, the Raft node shuts down, the
