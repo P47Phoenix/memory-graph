@@ -17,3 +17,4 @@ cc 09c08b21b5e7853885ac06f2d2806010d4465afa66c40b436b3d679b1519735c # shrinks to
 cc 91d111c75d5d7b822e7a1add79983d1ab80e32e285f304da48a0adb6c75d6de0 # shrinks to parts = ["class", "export", "{", "@", "type", "export", "=", "(", ")", ",", "}"]
 cc a3a8f8dfb6c77766cec60787d0a578260a11a433f787c1ebeb28ff85889304f7 # shrinks to parts = ["type ", "export ", "= ", "is ", "type ", "satisfies ", "= ", "export ", ". "]
 cc 515e0930f367b8ee4668e33abec92c4784d74cc1577cc46b5c4d7b1f69e01da4 # shrinks to parts = ["class { ", "async ", "type ", "\n", "satisfies ", "= ", "export ", "} "]
+cc ed55e942454f6a61d7cda6496d45c277709cffad8222982ca7637965cf502525 # shrinks to parts = ["interface ", "function f(): ", "{ ", "} ", "typeof ", "() {} "]

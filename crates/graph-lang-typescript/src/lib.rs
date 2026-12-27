@@ -8,7 +8,7 @@
 //! | `abstract class Name {...}` | Type | `abstract_class` |
 //! | typed class fields (`private x: T = ...;`) | Variable | `field` |
 //! | method signatures (`abstract m(): void;`, overloads) | Method | `method` |
-//! | `declare function f(): T;` | Function | `function` |
+//! | `declare function f(): T;` and overloads, with or without the `;` | Function | `function` |
 //! | `interface Name {...}` | Type | `interface` |
 //! | `type Name<T> = ...;` | Type | `type` |
 //! | `enum Name {...}` / `const enum` / `declare enum` | Type | `enum` |
@@ -74,7 +74,8 @@ impl Extractor for TypeScriptExtractor {
         // of the next (#476).
         // `scan-7`: a `{` in a type argument of a class header is not the
         // body, and what `scan-4` of JavaScript changes (#473).
-        format!("typescript-scan-7+kw1+em1+deep1+tok{TOKENIZER_VERSION}")
+        // `scan-8`: a function without a body needs no `;` (#481).
+        format!("typescript-scan-8+kw1+em1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
@@ -253,6 +254,7 @@ impl Scanner<'_> {
             // Not after a member of that name: `x = a.class`, then `enum B {}`.
             if c > 0
                 && !(c > 1 && self.text(c - 2) == ".")
+                && self.tok(c - 1).span.end_line == self.tok(c).span.start_line
                 && matches!(
                     self.text(c - 1),
                     "class" | "interface" | "enum" | "function" | "namespace" | "module" | "type"
@@ -269,11 +271,16 @@ impl Scanner<'_> {
                 "interface" | "enum" | "namespace" | "module"
                     if (in_class || in_enum) && !self.stands_alone(c) => {}
                 "type" if in_enum => {}
-                // `static type`, then `a = 1` on the next line: two fields.
-                "type"
-                    if in_class
-                        && self.tok(c).span.end_line < self.tok(c + 1).span.start_line
-                        && graph_lang_javascript::is_member_modifier(self.text(c - 1)) => {}
+                // `(module: T): module is { a: U }`.
+                "namespace" | "module"
+                    if c > 0
+                        && self.text(c + 1) == "is"
+                        && matches!(self.text(c - 1), ":" | "asserts")
+                        && self.tok(c - 1).span.end_line == self.tok(c).span.start_line => {}
+                // Names, unless their own follows on the line: in a class
+                // `type`, then `a = 1` on the next line, are two fields.
+                "type" | "namespace" | "module"
+                    if self.tok(c).span.end_line < self.tok(c + 1).span.start_line => {}
                 "interface" => self.interface(c, hi, out),
                 "type" => self.type_alias(c, hi, out),
                 "enum" => enum_ends.extend(self.enum_decl(c, hi, out)),
@@ -358,6 +365,11 @@ impl Scanner<'_> {
             return;
         }
         let name_end = self.name_end(name);
+        // `interface function f(): {} ...`: an interface without its name,
+        // whose body would be the function's return type.
+        if self.text(name) == "function" && name_end < hi && self.is_name(name_end) {
+            return;
+        }
         let Some(open) = self.body_open(name_end, hi) else {
             return;
         };

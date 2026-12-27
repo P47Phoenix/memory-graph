@@ -537,7 +537,7 @@ fn keywords_are_classed_keyword() {
     assert_eq!(class("import"), [TokenClass::Identifier]);
     assert!(TypeScriptExtractor
         .version()
-        .starts_with("typescript-scan-7+kw1+em1+deep1+tok"));
+        .starts_with("typescript-scan-8+kw1+em1+deep1+tok"));
 }
 
 /// Review of #164: interface and type-literal members with reserved names
@@ -1225,11 +1225,11 @@ fn a_word_of_the_declaration_before_is_no_modifier() {
             assert_eq!(find(&s, "G").3, decl, "{src}");
         }
     }
-    // A function without a body is no symbol outside a class; its type still
-    // ends before the next declaration.
+    // A function without a body or a `;` ends before the next declaration.
     for decl in ["enum G { H }", "interface G {}", "function G() {}"] {
         let s = syms(&format!("declare function f(): B.default\n{decl}"));
-        assert_eq!((s[0].0.as_str(), s[0].3.as_str()), ("G", decl));
+        assert_eq!(s[0].3, "declare function f(): B.default");
+        assert_eq!((s[1].0.as_str(), s[1].3.as_str()), ("G", decl));
     }
     // A modifier may stand on a line of its own if it is a reserved word.
     let s = syms("export\ndefault\ninterface G {}");
@@ -1266,7 +1266,7 @@ proptest! {
             "class ", "const ", "type ", "interface ", "enum ", "namespace ", "module ", "'m' ",
             "typeof ", "extends ", "as ", "A ", "B ", "a => ", "= ", ". ", ".", ": ", "| ",
             "() ", "() {} ", "{ ", "} ", "( ", ") ", "; ", ", ", "< ", "> ", "\n", "\n", "@",
-            "`", "${", "function g() {}", "...", "satisfies ", "is ", "new ",
+            "`", "${", "function g() {}", "...", "satisfies ", "is ", "new ", "function f()", "function f(): ", "asserts ", "infer ", "unique ", "keyof ", "- ", "=> ", "( ", "? ", "[ ", "] ",
             "$", "$1 ", "var ", "b = ", "&&!", "++", "b class { ", "abstract class ", "function () {} ", "class { ", "implements ", "+ ", "!",
             "get ", "set ", "readonly ", "private ", "override ", "accessor ",
         ][..]), 0..30),
@@ -1499,6 +1499,32 @@ fn runs_of_modifiers_are_linear() {
     assert_eq!(names, ["A", "b", "#a"]);
 }
 
+/// The same for functions without a body, whatever their return types.
+#[test]
+fn runs_of_signatures_are_linear() {
+    for unit in [
+        "function f()\n",
+        "function f(): ",
+        "function f(): T |\n",
+        "function f<",
+        "function f(): (",
+        "function f(): (a) => ",
+        "function f(): abstract\n",
+        "type is ",
+        ": module is {",
+        "asserts ",
+        "T\n<",
+        "T\n[",
+        "z.infer<",
+    ] {
+        let src = unit.repeat(300_000 / unit.len());
+        let t = std::time::Instant::now();
+        TypeScriptExtractor.extract(&src);
+        let took = t.elapsed().as_secs_f64();
+        assert!(took < 5.0, "{unit:?}: {took} s");
+    }
+}
+
 /// `implements` is a class's name unless a name follows it.
 #[test]
 fn a_class_named_implements() {
@@ -1713,8 +1739,593 @@ fn a_field_named_type_after_a_modifier() {
             assert_eq!(drops(&src), 0, "{src}");
         }
     }
-    // `declare` is no modifier of a member outside a class, `export` nowhere.
-    let s = syms("function f() { declare type\nC = D; }\nclass E { g() {} export type\nH = I; }");
+    // Without a modifier too, and nowhere an alias, a namespace or a module.
+    let s = syms("class A { type\n x = 1\n y = type\n z = 2 }");
+    let names: Vec<_> = s.iter().map(|s| (s.0.as_str(), s.3.as_str())).collect();
+    let want = [
+        ("type", "type"),
+        ("x", "x = 1"),
+        ("y", "y = type"),
+        ("z", "z = 2"),
+    ];
+    assert_eq!(names[1..], want);
+    assert!(syms("type\nA = B;\nnamespace\nC {}\nmodule\nD {}").is_empty());
+}
+
+/// #481: a function without a body needs no `;` before a line break, a `}` or
+/// the end of the file, wherever its return type ends.
+#[test]
+fn functions_without_a_body_or_semicolon() {
+    let types = [
+        "",
+        ": T",
+        ": void",
+        ":\n  | A\n  | B",
+        ": A |\n  B",
+        ": A\n  & B",
+        ": { a: T;\n b(): U }",
+        ": { a: T }[]",
+        ": (a: T) => U",
+        ": (a: T)\n  => { b: U }",
+        ": new () => T",
+        ": abstract new (a: T) => U",
+        ": <V>(a: V) => V",
+        ": A extends B ? C : D",
+        ": A extends (infer U)[]\n  ? U\n  : A extends { b: infer V }\n    ? V\n    : never",
+        ": keyof T",
+        ": keyof typeof a",
+        ": typeof a.b",
+        ": typeof a\n  .default",
+        ": readonly T[]",
+        ": unique symbol",
+        ": import('x').Y<T>",
+        ": typeof import('x')",
+        ": a is T",
+        ": type is T",
+        ": module is T[]",
+        ": this is T",
+        ": asserts a is T",
+        ": asserts a",
+        ": asserts type is T",
+        ": type is { a: T }",
+        ": asserts module is { a: T }",
+        ": module is <V>(a: V) => T",
+        ": abstract\n  new () => T",
+        ": asserts",
+        ": is",
+        ": [a: T, b?: U, ...c: V[]]",
+        ": `a${T}b`",
+        ": 'a' | -1",
+        ": Promise<\n  A,\n  B<C>\n>",
+        ": z.infer<typeof a>",
+        ": T['a'][number]",
+        ": type",
+        ": async",
+        ": abstract",
+        ": A.type",
+        ": $T",
+        ": T$1<U>",
+        "\n  : T",
+    ];
+    for t in types {
+        for before in [
+            "",
+            "declare ",
+            "export ",
+            "export declare ",
+            "export default ",
+        ] {
+            for args in ["()", "<T,\n U>(a: T,\n b = c)"] {
+                let decl = format!("{before}function f{args}{t}");
+                for after in [
+                    "",
+                    "\n",
+                    "\ng()",
+                    "\n[a].b()",
+                    "\n(a)",
+                    "\n`c`",
+                    "\n@b class G {}",
+                    "\nexport { a }",
+                    "\nexport function f() {}",
+                    "\nfunction f() {}",
+                    "\nabstract class G {}",
+                    "\ntype G = A",
+                    "\nconst a = 1",
+                    "\ndeclare const a: T",
+                    "\ninterface G {}",
+                    "\nenum G {}",
+                    "\nnamespace G {}",
+                    "\n// a\nx",
+                    " // a",
+                    " /* a */ /* b\n */ x",
+                ] {
+                    let src = format!("{decl}{after}");
+                    let s = syms(&src);
+                    let (name, kind, text) = (s[0].0.as_str(), s[0].2.as_str(), s[0].3.as_str());
+                    assert_eq!(
+                        (name, kind, text),
+                        ("f", "function", decl.as_str()),
+                        "{src}"
+                    );
+                    let more = usize::from(after.contains('G') || after.contains("f()"));
+                    assert_eq!(s.len(), 1 + more, "{src}");
+                    assert_eq!(drops(&src), 0, "{src}");
+                }
+                // In a block, and with the `;`.
+                let src =
+                    format!("declare namespace A {{ {decl} }}\ndeclare global {{\n{decl};\n}}");
+                let s = syms(&src);
+                assert_eq!(s.len(), 3, "{src}");
+                assert_eq!(
+                    (s[1].3.as_str(), &s[2].3),
+                    (decl.as_str(), &format!("{decl};"))
+                );
+            }
+        }
+    }
+}
+
+/// Overloads, then the implementation: one symbol each, as with a `;`.
+#[test]
+fn overloads_without_semicolons() {
+    for end in ["", ";"] {
+        let src = format!("export function f(a: A): B{end}\nexport function f(a: C): D{end}\nexport function f(a: any): any {{ function g() {{}} }}\nfunction h() {{}}");
+        let s = syms(&src);
+        let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["f", "f", "f", "g", "h"]);
+        assert_eq!(s[1].3, format!("export function f(a: C): D{end}"));
+    }
+    let s = syms("abstract class A { abstract m(): T\n [a](): U\n abstract n(): a is T\n abstract o(): type\n p(): X\n <V>(): W\n q(a) {} }");
+    let names: Vec<_> = s.iter().map(|s| (s.0.as_str(), s.3.as_str())).collect();
+    assert_eq!(names[1], ("m", "abstract m(): T"));
+    assert_eq!(names[2], ("n", "abstract n(): a is T"));
+    assert_eq!(names[3], ("o", "abstract o(): type"));
+    assert_eq!(names[4], ("p", "p(): X"));
+    assert_eq!(names[5], ("q", "q(a) {}"));
+}
+
+/// What is no function without a body, and the return types of those with one.
+#[test]
+fn functions_with_a_body_or_none_at_all() {
+    for src in [
+        "function f(a) b",
+        "function f(a): T b",
+        "x = function f(a)\ng()",
+        "x = function f(a): T",
+        "(function f(a)\n)",
+        "<p>a function f(a)\n b</p>",
+        "function f(a",
+        "function f",
+        "function f(a): T = 1",
+    ] {
+        assert!(syms(src).is_empty(), "{src}");
+    }
+    for ret in [
+        "type is T",
+        "asserts module is T",
+        "a is { b: T }",
+        "z.infer<(typeof a)[T]>",
+        "A.is",
+        "a.keyof<T>",
+        "T",
+        "T\n",
+    ] {
+        let src = format!("function f(type: any): {ret} {{ function g() {{}} }}");
+        let s = syms(&src);
+        assert_eq!(s.len(), 2, "{src}");
+        assert_eq!(s[0].3, src);
+        let src = format!(
+            "const f = (type: any): {} => {{ function g() {{}} }}",
+            ret.trim()
+        );
+        assert_eq!(syms(&src).len(), 2, "{src}");
+    }
+    // Still declarations.
+    for src in [
+        "type A = B |\ntype is = C",
+        "type A = B |\ntype is<U> = C",
+        "type A = B |\nmodule is.a {}",
+        "type A = B |\nmodule is {}",
+    ] {
+        assert_eq!((syms(src).len(), drops(src)), (2, 0), "{src}");
+        assert_eq!(syms(src)[0].3, "type A = B |", "{src}");
+    }
+    assert_eq!(syms("a: module M {}\nb: namespace N {}").len(), 2);
+    assert_eq!(syms("module is {}\nlet a:\nmodule is {}").len(), 2);
+    let s = syms("let a: T\ntype is = B\ntype is<U> = C\nnamespace is {}\nmodule is.a {}");
     let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
-    assert_eq!(names, ["f", "C", "E", "g", "H"]);
+    assert_eq!(names, ["is", "is", "is", "is.a"]);
+}
+
+/// `a!!` ends a value, and a class can follow `...`.
+#[test]
+fn double_assertions_and_spread_classes() {
+    let s = syms("class A { a = c!!\n m() {}\n b = [...class extends B { n() {} }] }");
+    let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["A", "a", "m", "b", "n"]);
+}
+
+/// A parameter that is checked can have any name, a word of types included,
+/// and so can a type.
+#[test]
+fn words_of_types_as_names() {
+    for word in [
+        "is",
+        "asserts",
+        "unique",
+        "keyof",
+        "infer",
+        "readonly",
+        "abstract",
+        "as",
+        "type",
+        "module",
+        "namespace",
+        "async",
+        "declare",
+        "this",
+        "a",
+        "newer",
+        "new$",
+        "typeof$a",
+    ] {
+        for ret in [
+            format!("{word} is T"),
+            format!("{word} is {{ a: T }}"),
+            format!("asserts {word} is T"),
+            format!("asserts {word} is {{ a: T }}"),
+            format!("asserts {word}"),
+            format!("typeof {word}"),
+            format!("typeof {word}.{word}"),
+            format!("A.{word}"),
+            format!("A | A.{word}<T>"),
+        ] {
+            // (That checks a parameter `asserts`, for TypeScript too.)
+            if ret.starts_with("asserts is") {
+                continue;
+            }
+            for (src, more) in [
+                (
+                    format!("function f({word}: any): {ret} {{ function g() {{}} }}"),
+                    1,
+                ),
+                (format!("declare function f({word}: any): {ret};"), 0),
+                (format!("declare function f({word}: any): {ret}"), 0),
+                (
+                    format!("const f = ({word}: any): {ret} => {{ function g() {{}} }}"),
+                    1,
+                ),
+            ] {
+                let after = format!("{src}\nfunction h() {{}}");
+                let s = syms(&after);
+                assert_eq!(
+                    (s[0].0.as_str(), s[0].3.as_str()),
+                    ("f", src.as_str()),
+                    "{after}"
+                );
+                assert_eq!(s.len(), 2 + more, "{after}");
+                assert_eq!(drops(&after), 0, "{after}");
+            }
+        }
+    }
+    for ty in [
+        "is", "asserts", "unique", "infer", "as", "abstract", "async", "type", "module",
+    ] {
+        for ty in [
+            ty.to_string(),
+            format!("{ty}[]"),
+            format!("A | {ty}<B>"),
+            format!("{ty}.a"),
+        ] {
+            let src = format!("function f(): {ty} {{ function g() {{}} }}");
+            assert_eq!(syms(&src).len(), 2, "{src}");
+        }
+    }
+    // Still operators.
+    for ty in [
+        "unique symbol",
+        "keyof { a: T }",
+        "readonly { a: T }[]",
+        "keyof\n  T",
+        "infer U",
+        "typeof is",
+        "new () => { a: T }",
+        "A extends (infer is)[] ? is : { a: T }",
+        "asserts a is keyof { a: T }",
+        "asserts is T",
+    ] {
+        let src = format!("function f(): {ty} {{ function g() {{}} }}");
+        assert_eq!(syms(&src).len(), 2, "{src}");
+    }
+}
+
+/// `typeof a.class`: a member can have the name of any keyword.
+#[test]
+fn keywords_as_members_in_types() {
+    for word in [
+        "class",
+        "function",
+        "enum",
+        "interface",
+        "new",
+        "typeof",
+        "import",
+        "const",
+    ] {
+        for ty in [
+            format!("typeof a.{word}"),
+            format!("a\n .{word}<T>"),
+            format!("a.{word}.b[]"),
+        ] {
+            let src = format!("function f(): {ty} {{}}\ntype A = {ty};\nclass C {{ a: {ty}; b(): {ty} {{}} }}\ndeclare function g(): {ty}\nenum D {{}}");
+            let s = syms(&src);
+            let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+            assert_eq!(names, ["f", "A", "C", "a", "b", "g", "D"], "{src}");
+            assert_eq!(s[1].3, format!("type A = {ty};"));
+            assert_eq!(s[5].3, format!("declare function g(): {ty}"));
+        }
+    }
+}
+
+/// `+` and `-` on a new line start the next statement, unless a type is due.
+#[test]
+fn a_sign_on_a_new_line_ends_a_type() {
+    for next in ["++x", "--x", "-x", "+x", "- 1", "+(a)"] {
+        for decl in [
+            "type f = B",
+            "type f = B[]",
+            "declare function f(): T",
+            "declare function f(): A<B>",
+        ] {
+            let src = format!("{decl}\n{next}");
+            assert_eq!(syms(&src)[0].3, decl, "{src}");
+        }
+    }
+    for decl in [
+        "type f = 1 |\n -1",
+        "type f =\n -1",
+        "type f = -1\n | -2",
+        "type f = {\n -readonly [K in T]+?: X\n}",
+        "type f = {\n +readonly [K in T]\n -?: X\n}",
+        "type f = A extends B ? {\n -readonly [K in T]-?: X\n}\n : never",
+    ] {
+        assert_eq!(syms(&format!("{decl}\nx"))[0].3, decl);
+    }
+}
+
+/// An arrow function's return type in parentheses, and function types.
+#[test]
+fn arrow_functions_that_return_functions() {
+    for ret in [
+        "(() => T)",
+        "((a: T) => U)",
+        "((a) => { b: T })",
+        "(() => T) | U",
+        "(A | B)",
+        "(A | B)[]",
+        "(A)[]",
+        "(new () => T)",
+        "(typeof a)",
+        "(<V>(a: V) => V)",
+        "([A, B])[]",
+        "({ a: T })[]",
+        "(A.B)",
+        "('a')",
+        "(keyof T)",
+        "(() => T)\n ",
+        // Whole function types.
+        "() => T",
+        "(a: T) => U",
+        "(a) => U",
+        "(a, b) => U",
+        "(a?) => U",
+        "(...a) => U",
+        "({ a }) => U",
+        "([a]: B) => U",
+        "($a: T) => U",
+        "(a$1) => (() => T)",
+        "(this: T) => U",
+        "(public B) => U",
+        "(private) => U",
+        "new (a: T) => U",
+        "<V>(a: V) => V",
+        "Promise<(() => T)>",
+    ] {
+        for body in ["{ function g() {} }", "(b) => { function g() {} }"] {
+            let src =
+                format!("const f = (a: A): {ret} => {body};\nclass C {{ x = (): {ret} => 1; }}");
+            let s = syms(&src);
+            let names: Vec<_> = s.iter().map(|s| s.0.as_str()).collect();
+            assert_eq!(names, ["f", "g", "C", "x"], "{src}");
+            assert_eq!(s[0].3, src[..src.find(";\n").unwrap() + 1], "{src}");
+        }
+    }
+    // Where the type ends shows in a function with a body and in an alias.
+    for ty in [
+        "({ a }) => U",
+        "([a]) => U",
+        "([a]: B) => U",
+        "({ a }, b) => U",
+        "({ a }: B) => U",
+        "(public a) => U",
+        "(private a, b) => U",
+        "(protected a: T) => U",
+        "(public) => U",
+        "(public: T) => U",
+        "(a = 1) => U",
+        "(a?: T) => U",
+        "() => U",
+        "(...a) => U",
+    ] {
+        let src = format!("function f(): {ty} {{ function g() {{}} }}\ntype A = {ty}\nlet x;");
+        let s = syms(&src);
+        assert_eq!(
+            (s[0].0.as_str(), s[1].0.as_str(), s.len()),
+            ("f", "g", 3),
+            "{src}"
+        );
+        assert_eq!(s[2].3, format!("type A = {ty}"));
+    }
+    let s =
+        syms("type A = (B) => C;\ntype D = (B)\nlet a: (() => T) = b;\nfunction f(): (() => T) {}");
+    assert_eq!(
+        (s[0].3.as_str(), s[1].3.as_str(), s.len()),
+        ("type A = (B) => C;", "type D = (B)", 3)
+    );
+}
+
+/// `as is B<A>` (fp-ts), and the same for every word that can be read as part
+/// of a type, in every declaration with a return type.
+#[test]
+fn predicates_on_words_of_types() {
+    for word in [
+        "as", "infer", "readonly", "keyof", "unique", "asserts", "in", "is", "abstract",
+    ] {
+        for ret in [
+            format!("{word} is T"),
+            format!("{word} is B<A>"),
+            format!("{word} is z.B<A> & {{ a: T }}"),
+            format!("{word} is T[]"),
+            format!("asserts {word} is B<A>"),
+            format!("asserts {word}"),
+        ] {
+            if ret.starts_with("asserts is") {
+                continue;
+            }
+            let names = |src: &str| -> Vec<String> { syms(src).into_iter().map(|s| s.0).collect() };
+            let arrow = format!("export const f = <A>({word}: B<A>): {ret} => {word}.length > 0;");
+            let s = syms(&format!("{arrow}\nfunction k() {{}}"));
+            assert_eq!((s[0].3.as_str(), s.len()), (arrow.as_str(), 2), "{arrow}");
+            let block = format!(
+                "const f = ({word}: any): {ret} => {{ function g() {{}} }};\nfunction k() {{}}"
+            );
+            assert_eq!(names(&block), ["f", "g", "k"], "{block}");
+            let body =
+                format!("function f({word}: any): {ret} {{ function g() {{}} }} function k() {{}}");
+            assert_eq!(names(&body), ["f", "g", "k"], "{body}");
+            let method = format!("f({word}: any): {ret} {{ function g() {{}} }}");
+            let class = format!("class C {{ {method} k() {{}} }}");
+            assert_eq!(names(&class), ["C", "f", "g", "k"], "{class}");
+            assert_eq!(syms(&class)[1].3, method);
+            for end in ["", ";"] {
+                let declare = format!("declare function f({word}: any): {ret}{end}");
+                let s = syms(&format!("{declare}\nfunction k() {{}}"));
+                assert_eq!(
+                    (s[0].3.as_str(), s.len()),
+                    (declare.as_str(), 2),
+                    "{declare}"
+                );
+            }
+        }
+    }
+}
+
+/// A `[` or `<` on a new line goes on with a type that needs an operand.
+#[test]
+fn an_operand_on_a_new_line() {
+    for decl in [
+        "type f =\n  [A, B]",
+        "type f =\n  <T>(a: T) => T",
+        "type f = A |\n  [B]",
+        "type f = A &\n  <T>(a: T) => T",
+        "type f = keyof\n  [A]",
+        "type f<S> = S extends `${string}`\n  ? [A]\n  :\n  [B]",
+        "type f = () =>\n  <T>(a: T) => T",
+    ] {
+        let s = syms(&format!("{decl}\nfunction g() {{}}"));
+        assert_eq!((s[0].3.as_str(), s.len()), (decl, 2));
+    }
+    let s = syms("function f():\n  [A] { function g() {} }");
+    assert_eq!(s.len(), 2);
+}
+
+/// A signature without a `;` can follow another statement on its line.
+#[test]
+fn a_signature_after_a_statement_on_its_line() {
+    for before in [
+        "const w = 1; ",
+        "{ } ",
+        "function v() { } ",
+        "namespace N { ",
+    ] {
+        for decl in ["declare function u9(): A", "function u9(a)"] {
+            let src = format!("{before}{decl}");
+            assert_eq!(syms(&src).last().unwrap().3, decl, "{src}");
+        }
+    }
+}
+
+/// An operator before a type does not go on with the type before it.
+#[test]
+fn a_type_ends_before_a_prefix_operator() {
+    for word in [
+        "typeof", "keyof", "infer", "unique", "readonly", "new", "asserts", "abstract",
+    ] {
+        let src = format!("declare function f(): {{ }} {word} () {{}} ");
+        assert_eq!(drops(&src), 0, "{src}");
+        let src = format!("interface function f(): {{ }} {word} () {{}} ");
+        assert_eq!(drops(&src), 0, "{src}");
+        let src = format!("type A = B {word} C");
+        assert_eq!(syms(&src)[0].3, "type A = B", "{src}");
+    }
+}
+
+/// Keywords without their name before a function whose return type has braces.
+#[test]
+fn keywords_before_a_function() {
+    for kw in [
+        "interface",
+        "enum",
+        "namespace",
+        "module",
+        "type",
+        "class",
+        "abstract class",
+    ] {
+        for ret in ["{ }", "{ } | T", "A<{ }>", "typeof a.b", "T"] {
+            for tail in [
+                "extends", "is", "as", "in", "typeof", "keyof", "|", "", "\n",
+            ] {
+                for body in ["() {} ", "{} ", "{ a: T } {} ", "T {} "] {
+                    let src = format!("{kw} function f(): {ret} {tail} {body}");
+                    assert_eq!(drops(&src), 0, "{src}");
+                }
+            }
+        }
+    }
+    assert_eq!(
+        syms("interface function f(): { } { function g() {} }")[0].0,
+        "f"
+    );
+}
+
+/// `static` is a modifier on a line of its own too; no other word is.
+#[test]
+fn static_on_a_line_of_its_own() {
+    for member in [
+        "get y() {}",
+        "y() {}",
+        "y = 1;",
+        "*y() {}",
+        "readonly y: T;",
+    ] {
+        let s = syms(&format!("class A {{\n static\n {member}\n}}"));
+        assert_eq!((s.len(), s[1].0.as_str()), (2, "y"), "{member}");
+        assert_eq!(s[1].3, format!("static\n {member}"));
+        for word in [
+            "readonly", "public", "declare", "override", "abstract", "async",
+        ] {
+            let s = syms(&format!("class A {{\n {word}\n {member}\n}}"));
+            assert_eq!(
+                (s[1].0.as_str(), s[2].0.as_str()),
+                (word, "y"),
+                "{word} {member}"
+            );
+        }
+    }
+    assert_eq!(syms("class A { static\n}")[1].0, "static");
+    assert_eq!(
+        syms("class A {\n static\n { function f() {} }\n}")[1].0,
+        "f"
+    );
 }
