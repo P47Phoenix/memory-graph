@@ -746,6 +746,8 @@ fn an_escaped_parameter_opens_no_group() {
         "a\\${b}c",
         "\\$a",
         "\\${\"a\"\\}",
+        "\\${ x",
+        "$([[ $x == *\\${* ]])",
     ] {
         for f in [
             format!("f() {{ echo {arg}; }}"),
@@ -755,6 +757,8 @@ fn an_escaped_parameter_opens_no_group() {
             assert_eq!(functions(&src), ["f", "g"], "{arg}");
             // To its own `}`, not to one of the argument.
             assert_eq!(syms(&src)[0].3, f, "{arg}");
+            // Also when the file is read the loose way.
+            assert_eq!(syms(&format!("{f}\ng() {{ echo a }}\n"))[0].3, f, "{arg}");
         }
     }
 }
@@ -879,6 +883,10 @@ fn heredocs_end_at_their_word() {
         assert_fits(&format!("cat <<{marker}\r\n{text}{end}\r\n"));
     }
     assert_fits(&format!("# {}\ncat <<A-B\n}}\nA-B", "x".repeat(300)));
+    // A long word, and one after shifts that look like heredocs.
+    let word = "A-".repeat(75);
+    assert_fits(&format!("cat <<{word}\n}}\n{word}"));
+    assert_fits(&format!("{}cat <<!\n}}\n!", "a[1<<2]=3\n".repeat(50)));
     // A body with nothing in it, as short as its word.
     assert_eq!(functions("cat <<!\n!\nf() { :; }\n"), ["f"]);
     assert_fits("cat <<A-B <<''\nx\nA-B\n}\n\n");
@@ -1205,6 +1213,26 @@ fn parameters_in_loosely_read_code() {
             .extract(&format!("z() {{ : }}\necho {word} x\n"))
             .tokens;
         assert!(tokens.iter().any(|t| t.text == word), "{word}: {tokens:?}");
+    }
+}
+
+/// The whole function, not only its name, in what a review tried.
+#[test]
+fn loosely_read_functions_end_at_their_brace() {
+    for value in [
+        "${${x//\n/ }//{}/z}",
+        "${(@)x/(#s)/\n${y}{\n}}",
+        "${${(f)x}:#(a|\n{b,c})}",
+        "${x:-\n {a}\n}",
+        "\\${ x",
+        "\\${",
+        "\\${x}",
+        "$x; [[ $x == *\\${* ]]",
+    ] {
+        let f = format!("f() {{\n a={value}\n export B=1\n}}");
+        let got = syms(&format!("{f}\ng() {{ echo a }}\n"));
+        assert_eq!(got[0].3, f, "{value}");
+        assert_eq!(got.len(), 3, "{value}");
     }
 }
 

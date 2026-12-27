@@ -40,8 +40,9 @@ pub(crate) struct Masked {
     pub(crate) bodies: Vec<usize>,
 }
 
-/// `src` with everything masked that the tokenizer would misread. For `zsh` a `${...}` outside strings ends at the
-/// brace that balances it, for the others at the first `}`.
+/// `src` with everything masked that the tokenizer would misread. For `zsh` a
+/// `${...}` outside strings ends at the brace that balances it, for the others
+/// at the first `}`.
 pub(crate) fn mask(src: &str, zsh: bool) -> Masked {
     let mut w = Walk::new(src, zsh);
     w.run();
@@ -208,6 +209,10 @@ impl<'a> Walk<'a> {
                 self.hide(i);
                 if c.is_ascii_punctuation() && c != b'_' {
                     self.hide(i + 1);
+                    if c == b'$' && self.lone_brace(i + 2) {
+                        self.hide(i + 2);
+                        return i + 3;
+                    }
                     return i + 2;
                 }
                 // Nothing to hide: a letter or a blank opens nothing.
@@ -222,6 +227,15 @@ impl<'a> Walk<'a> {
                 i + 1
             }
         }
+    }
+
+    /// Whether a `{` at `i`, after `\$`, is not closed in its word.
+    fn lone_brace(&self, i: usize) -> bool {
+        self.b.get(i) == Some(&b'{')
+            && self.b[i + 1..]
+                .iter()
+                .find(|&&c| c == b'}' || c.is_ascii_whitespace() || b"\\\"'`;&|()<>{".contains(&c))
+                != Some(&b'}')
     }
 
     /// The line break at `i` after a `\`.
@@ -440,7 +454,7 @@ impl<'a> Walk<'a> {
     }
 
     /// [`Self::end`]; with `balance` the braces in a `${...}` outside strings
-    /// count, and it gets the end of the line on which one does not end.
+    /// count, and it gets the end of the line on which one had to end.
     fn nested_end(&self, i: usize, mut balance: Option<&mut usize>) -> Option<usize> {
         let b = self.b;
         let mut open: Vec<Nested> = Vec::new();
@@ -485,6 +499,7 @@ impl<'a> Walk<'a> {
                     open.push(Nested::Parameter {
                         quoted,
                         braces: (balance.is_some() && !quoted).then_some(0),
+                        one_line: None,
                     });
                     continue;
                 }
@@ -510,7 +525,11 @@ impl<'a> Walk<'a> {
                 }
                 None => return None,
                 Some(Nested::Quote) => c == b'"',
-                Some(Nested::Parameter { quoted, braces }) => {
+                Some(Nested::Parameter {
+                    quoted,
+                    braces,
+                    one_line,
+                }) => {
                     if c == b'\'' {
                         p = if *quoted {
                             // An apostrophe in `"${x:?can't}"` for POSIX
@@ -525,8 +544,11 @@ impl<'a> Walk<'a> {
                         };
                     }
                     match (c, braces) {
-                        (b'{', Some(n)) => *n += 1,
-                        (b'\n', Some(_)) => {
+                        (b'{', Some(n)) => {
+                            *n += 1;
+                            one_line.get_or_insert(true);
+                        }
+                        (b'\n', Some(_)) if *one_line.get_or_insert(false) => {
                             **balance.as_mut()? = p;
                             return None;
                         }
@@ -625,6 +647,9 @@ enum Nested {
         /// How many `{` are open in it, if they count: outside strings zsh
         /// counts them; for the others the first `}` ends it.
         braces: Option<usize>,
+        /// Whether a `{` in it came before a line break. Then it has to end on
+        /// that line: ksh's `${x%{*}` would take in what follows.
+        one_line: Option<bool>,
     },
     /// `$(...)`.
     Code(Code),
