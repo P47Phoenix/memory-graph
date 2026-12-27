@@ -220,7 +220,7 @@ fn keywords_are_classed_keyword() {
     assert_eq!(class("echo"), [TokenClass::Identifier]);
     assert!(ShellExtractor
         .version()
-        .starts_with("shell-scan-3+kw1+deep1+tok"));
+        .starts_with("shell-scan-4+kw1+deep1+tok"));
 }
 
 fn classes_of(toks: &[TokenDecl], text: &str) -> Vec<TokenClass> {
@@ -492,6 +492,21 @@ const ESCAPE_PIECES: &[&str] = &[
     "<<'E'",
     "<<\"E\"",
     "<<'",
+    "<<E-F",
+    "<<-1.2",
+    "<<E\"-\"F",
+    "<<''",
+    "\nE-F\n",
+    "\nE_F\n",
+    "\n\t1.2\n",
+    "\n\n",
+    "$(",
+    "\"$(",
+    "\"${",
+    "${x#",
+    "case a in ",
+    " esac",
+    "(#i)",
     "\nE\n",
     "\n\tE\n",
     "\r\nE\r\n",
@@ -518,30 +533,28 @@ const ESCAPE_PIECES: &[&str] = &[
 
 proptest! {
     /// [`escape::mask`] and the tokenizer agree on what is outside quotes:
-    /// a `\` left as a token is a line continuation, and masking hides no
-    /// character that a token does not start at or hold after its first.
+    /// each string, comment, `${...}` and heredoc body of the walk is one
+    /// token, and a `\` left as a token is a line continuation.
     #[test]
     fn masks_agree_with_the_tokenizer(
         parts in proptest::collection::vec(proptest::sample::select(ESCAPE_PIECES), 0..40)
     ) {
         let src = parts.concat();
-        let Some(masked) = escape::mask(&src) else { return Ok(()); };
+        let mut walk = escape::Walk::new(&src);
+        walk.run();
+        let seen = std::mem::take(&mut walk.seen);
+        let masked = walk.masked().map_or(src.clone(), |m| m.text);
         prop_assert_eq!(masked.len(), src.len());
         let toks = tokenize_with(&masked, SHELL_TOKENIZER);
         for t in &toks {
-            let (s, e) = (t.span.start as usize, t.span.end as usize);
             if t.text == "\\" {
-                let rest = &src[e..];
-                prop_assert!(rest.is_empty() || rest.starts_with(['\n', '\r']), "{:?} at {}", src, s);
+                let rest = &src[t.span.end as usize..];
+                prop_assert!(rest.is_empty() || rest.starts_with(['\n', '\r']), "{:?}", src);
             }
-            // A mask inside a longer token is only ever an escaped brace.
-            if e - s > 1 {
-                for p in s..e {
-                    if masked.as_bytes()[p] != src.as_bytes()[p] {
-                        prop_assert!(matches!(src.as_bytes()[p], b'{' | b'}'), "{:?} at {}", src, p);
-                    }
-                }
-            }
+        }
+        for (from, to) in seen {
+            let one = toks.iter().any(|t| (t.span.start as usize, t.span.end as usize) == (from, to));
+            prop_assert!(one, "{:?} at {}..{}", src, from, to);
         }
         // The tokens still cover the source, each with its exact text.
         let ex = ShellExtractor.extract(&src);
@@ -651,8 +664,10 @@ proptest! {
         )
     ) {
         let tokens = tokenize_with(&parts.join(" "), SHELL_TOKENIZER);
-        let (code, _) = code_index(&tokens);
-        let table = paren_table(&tokens, &code);
+        let (code, joined) = code_index(&tokens, &[]);
+        let shape = Shape::default();
+        let s = Scanner { tokens: &tokens, code: &code, joined: &joined, out: Vec::new(), shape };
+        let table = s.loose().closers;
         for (c, &i) in code.iter().enumerate() {
             if tokens[i].text == "(" {
                 prop_assert_eq!(table[c], close_by_scan(&tokens, &code, c), "{:?} at {}", parts, c);
@@ -673,7 +688,7 @@ fn nested_value_lists() {
     for (src, want) in [
         ("export A=x-export B=2\n", ["export A=x-export", "B=2"]),
         ("export A={x-y B=2\n", ["export A={x-y", "B=2"]),
-        ("export A={export B=2\n", ["export A={", "export B=2"]),
+        ("export A={export B=2\n", ["export A={export", "B=2"]),
     ] {
         let got: Vec<_> = syms(src).into_iter().map(|s| s.3).collect();
         assert_eq!(got, want, "{src}");

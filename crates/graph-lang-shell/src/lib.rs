@@ -28,11 +28,14 @@
 //! body; plain `NAME=value` assignments and `local` are not symbols; zsh's
 //! multi-name `function a b c { ... }` is not a symbol (only one name per
 //! definition is recognized).
-use graph_core::scan::{mark_keywords, span_between, NestedEnds, Step};
+use graph_core::scan::{mark_keywords, span_between};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
 
 mod escape;
+mod grammar;
+
+use grammar::{Close, Grammar, Word};
 
 pub struct ShellExtractor;
 
@@ -61,13 +64,19 @@ impl Extractor for ShellExtractor {
         // `deep1`: symbols nest to `MAX_DEPTH` at most (#463).
         // `scan-3`: a backslash outside quotes escapes the next character and
         // joins lines (#471).
-        format!("shell-scan-3+kw1+deep1+tok{TOKENIZER_VERSION}")
+        // `scan-4`: quotes, heredocs and commands are read by the shell's own
+        // rules (#473).
+        format!("shell-scan-4+kw1+deep1+tok{TOKENIZER_VERSION}")
     }
 
     fn extract(&self, source: &str) -> Extraction {
         let masked = escape::mask(source);
-        let mut tokens = tokenize_with(masked.as_deref().unwrap_or(source), SHELL_TOKENIZER);
-        let symbols = symbols(&tokens);
+        let (text, blanks) = match &masked {
+            Some(m) => (m.text.as_str(), &m.blanks[..]),
+            None => (source, &[][..]),
+        };
+        let mut tokens = tokenize_with(text, SHELL_TOKENIZER);
+        let symbols = scan(&tokens, blanks);
         // After the symbol scan, which reads identifiers as it always has.
         mark_keywords(&mut tokens, KEYWORDS, is_plain_word);
         if masked.is_some() {
@@ -85,17 +94,22 @@ impl Extractor for ShellExtractor {
 /// extractor hides escaped characters first). A `\` token at the end of a
 /// line is a line continuation.
 pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
-    let (code, joined) = code_index(tokens);
+    scan(tokens, &[])
+}
+
+/// [`symbols`], with the offsets of the escaped blanks, which end no word.
+fn scan(tokens: &[TokenDecl], blanks: &[usize]) -> Vec<SymbolDecl> {
+    let (code, joined) = code_index(tokens, blanks);
     let mut s = Scanner {
         tokens,
         code: &code,
         joined: &joined,
         out: Vec::new(),
-        braces: NestedEnds::new(),
-        parens: paren_table(tokens, &code),
+        shape: Shape::default(),
     };
+    s.shape = s.strict().unwrap_or_else(|| s.loose());
     for c in 0..code.len() {
-        if s.command_position(c) {
+        if s.shape.starts[c] {
             s.function(c);
             s.variables(c);
         }
@@ -109,14 +123,16 @@ enum Join {
     No,
     /// They are on one line.
     Line,
-    /// They are one word: `a\` and, at the start of the next line, `b`.
+    /// They are one word: `a\` and, at the start of the next line, `b`; or
+    /// `a\ b`.
     Word,
 }
 
 /// The tokens that are neither comments nor line continuations, and how a
-/// continuation joins each to the token before it.
-fn code_index(tokens: &[TokenDecl]) -> (Vec<usize>, Vec<Join>) {
+/// continuation or an escaped blank joins each to the token before it.
+fn code_index(tokens: &[TokenDecl], blanks: &[usize]) -> (Vec<usize>, Vec<Join>) {
     let (mut code, mut joined) = (Vec::new(), Vec::new());
+    let mut blanks = blanks;
     // Last line of the last code token, and the line a continuation joins to it.
     let (mut last, mut next) = (None, None);
     // Where the word of that token goes on: at its end, or after a `\` there
@@ -128,6 +144,12 @@ fn code_index(tokens: &[TokenDecl]) -> (Vec<usize>, Vec<Join>) {
             continue;
         }
         let touches = |end| end == Some((line, t.span.start_col));
+        let start = t.span.start as usize;
+        while blanks.first().is_some_and(|&b| b + 1 < start) {
+            blanks = &blanks[1..];
+        }
+        // The blank follows its `\`, the token before.
+        let escaped = blanks.first().is_some_and(|&b| b + 1 == start);
         let ends_line = tokens.get(i + 1).is_none_or(|n| n.span.start_line > line);
         if t.text == "\\" && ends_line {
             word_end = touches(word_end).then_some((line + 1, 1));
@@ -135,7 +157,9 @@ fn code_index(tokens: &[TokenDecl]) -> (Vec<usize>, Vec<Join>) {
             continue;
         }
         code.push(i);
-        joined.push(if next != Some(line) {
+        joined.push(if escaped {
+            Join::Word
+        } else if next != Some(line) {
             Join::No
         } else if touches(word_end) {
             Join::Word
@@ -181,36 +205,18 @@ struct Scanner<'a> {
     /// Whether a line continuation joins each code token to the one before.
     joined: &'a [Join],
     out: Vec<SymbolDecl>,
-    /// `{` closers, remembered between lookups.
-    braces: NestedEnds,
-    /// `(` closers.
-    parens: Vec<Option<usize>>,
+    shape: Shape,
 }
 
-/// The code position of the `)` closing each `(`. Only parentheses count; a
-/// `)` directly inside `case ... esac` ends a pattern, it closes nothing.
-fn paren_table(tokens: &[TokenDecl], code: &[usize]) -> Vec<Option<usize>> {
-    let mut out = vec![None; code.len()];
-    let mut open: Vec<usize> = Vec::new();
-    // How many parentheses were open at each `case`.
-    let mut cases: Vec<usize> = Vec::new();
-    for (k, &i) in code.iter().enumerate() {
-        match (tokens[i].class, tokens[i].text.as_str()) {
-            (TokenClass::Identifier, "case") => cases.push(open.len()),
-            (TokenClass::Identifier, "esac") => {
-                cases.pop();
-            }
-            (TokenClass::Identifier | TokenClass::Literal, _) => {}
-            (_, "(") => open.push(k),
-            (_, ")") if cases.last() != Some(&open.len()) => {
-                if let Some(o) = open.pop() {
-                    out[o] = Some(k);
-                }
-            }
-            _ => {}
-        }
-    }
-    out
+/// What the tokens are to the shell, by code position.
+#[derive(Debug, Default)]
+struct Shape {
+    /// Whether a command starts there.
+    starts: Vec<bool>,
+    /// The `)` or `}` closing each `(` and `{`.
+    closers: Vec<Option<usize>>,
+    /// Read as bash reads it: a `}` within a command is a character.
+    strict: bool,
 }
 
 impl Scanner<'_> {
@@ -246,9 +252,191 @@ impl Scanner<'_> {
     fn is_separator(&self, c: usize) -> bool {
         c < self.code.len()
             && self.tok(c).class != TokenClass::Literal
-            && matches!(self.text(c), ";" | "&" | "|" | ")" | "}")
+            && match self.text(c) {
+                ";" | "&" | "|" | ")" => true,
+                // zsh: `{ export A=1 }`.
+                "}" => !self.shape.strict,
+                _ => false,
+            }
     }
 
+    /// Whether the word before `c` ends there, though `c` touches it.
+    fn is_meta(&self, c: usize) -> bool {
+        self.tok(c).class != TokenClass::Literal
+            && (matches!(self.text(c), ";" | "&" | "|" | "(" | ")" | "<" | ">")
+                || self.text(c).starts_with("<<"))
+    }
+
+    /// Reads the file by the rules of POSIX shells and bash, with reserved
+    /// words only where a command starts. `None` when it does not fit them:
+    /// zsh ends a group at any `}` (`f() { echo a }`), and odd text at any
+    /// place.
+    fn strict(&self) -> Option<Shape> {
+        let n = self.code.len();
+        let mut shape = Shape {
+            starts: vec![false; n],
+            closers: vec![None; n],
+            strict: true,
+        };
+        let mut g = Grammar::new(true);
+        let mut c = 0;
+        while c < n {
+            if c > 0 && !self.same_line(c) {
+                g.line_break();
+            }
+            let glued = c > 0 && self.adjacent(c - 1, c);
+            let before = |p: &str| glued && self.is_punct(c - 1, p);
+            let after = |p: &str| self.adjacent(c, c + 1) && self.is_punct(c + 1, p);
+            let mut end = c + 1;
+            let text = match self.tok(c).class {
+                TokenClass::Literal | TokenClass::Identifier => "",
+                _ => self.text(c),
+            };
+            match text {
+                "{" if glued && self.text(c - 1).as_bytes() == [escape::COMMANDS] => {
+                    g.substitution(c);
+                }
+                ";" if after(";") || after("&") || after("|") => {
+                    g.case_separator();
+                    end = c + 2;
+                    if self.is_punct(c + 1, ";") && self.adjacent(c + 1, end) {
+                        end += usize::from(self.is_punct(end, "&"));
+                    }
+                }
+                "&" if before("<") || before(">") || after(">") => {}
+                "|" if before(">") => {}
+                ";" | "&" | "|" => g.separator(),
+                "(" => {
+                    let touching = glued.then(|| self.text(c - 1).chars().next_back());
+                    let touching = touching.flatten();
+                    // `; (`: an operator is no part of a word.
+                    let touching = touching.filter(|&t| !";&|()".contains(t));
+                    let empty = self.is_punct(c + 1, ")") && self.same_line(c + 1);
+                    g.paren(c, touching, after("("), empty);
+                }
+                ")" => match g.close(|| self.pattern_goes_on(c + 1)) {
+                    Close::Paren(open) => shape.closers[open] = Some(c),
+                    Close::Pattern | Close::Group => {}
+                    Close::Nothing => return None,
+                },
+                _ if text == "<" || text == ">" || text.starts_with("<<") => g.redirect(),
+                _ => {
+                    let starts = !glued
+                        || self.is_meta(c - 1) && (!self.is_punct(c - 1, ")") || g.expects_word());
+                    if starts {
+                        // `[[` and `]]` are two tokens.
+                        let two = match text {
+                            "[" if after("[") => Some("[["),
+                            "]" if after("]") => Some("]]"),
+                            _ => None,
+                        };
+                        let last = c + usize::from(two.is_some());
+                        let whole = !self.adjacent(last, last + 1) || self.is_meta(last + 1);
+                        let literal = self.tok(c).class == TokenClass::Literal;
+                        let bare = (whole && !literal).then(|| two.unwrap_or(self.text(c)));
+                        match g.word(c, bare) {
+                            Word::First => shape.starts[c] = true,
+                            Word::Closes(open) => shape.closers[open] = Some(c),
+                            Word::Other => {}
+                        }
+                    }
+                }
+            }
+            if g.bad {
+                return None;
+            }
+            c = end;
+        }
+        g.complete().then_some(shape)
+    }
+
+    /// Whether the pattern of a `case` that starts with `(...)`, before `c`,
+    /// goes on: zsh's `(a|b)c)`.
+    fn pattern_goes_on(&self, c: usize) -> bool {
+        if c >= self.code.len() || !self.same_line(c) {
+            return false;
+        }
+        if self.is_punct(c, ")") || self.is_punct(c, "|") && !self.is_punct(c + 1, "|") {
+            return true;
+        }
+        let mut open = 0usize;
+        let mut k = c;
+        while self.adjacent(k - 1, k) && !self.is_punct(k, ";") && !self.is_punct(k, "&") {
+            if self.is_punct(k, "(") {
+                open += 1;
+            } else if self.is_punct(k, ")") {
+                match open.checked_sub(1) {
+                    Some(n) => open = n,
+                    None => return true,
+                }
+            }
+            k += 1;
+        }
+        false
+    }
+
+    /// Reads what [`Self::strict`] does not: every `{` and `}` that is a token
+    /// counts, and so do `case` and `esac` anywhere. A `)` directly inside
+    /// `case ... esac` ends a pattern, it closes nothing.
+    fn loose(&self) -> Shape {
+        let n = self.code.len();
+        let mut closers = vec![None; n];
+        let mut starts = vec![false; n];
+        let (mut parens, mut braces): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        // How many parentheses were open at each `case`.
+        let mut cases: Vec<usize> = Vec::new();
+        // The `(` and the `)` of the last pattern.
+        let (mut first, mut last) = (None, None);
+        for k in 0..n {
+            starts[k] = self.command_position(k) || k > 0 && last == Some(k - 1);
+            match (self.tok(k).class, self.text(k)) {
+                (TokenClass::Identifier, "case") => cases.push(parens.len()),
+                (TokenClass::Identifier, "esac") => {
+                    cases.pop();
+                }
+                (TokenClass::Identifier | TokenClass::Literal, _) => {}
+                (_, "(") => {
+                    if cases.last() == Some(&parens.len()) && self.starts_pattern(k) {
+                        first = Some(k);
+                    }
+                    parens.push(k);
+                }
+                (_, ")") if cases.last() == Some(&parens.len()) => last = Some(k),
+                (_, ")") => {
+                    if let Some(open) = parens.pop() {
+                        closers[open] = Some(k);
+                        if first == Some(open) && !self.pattern_goes_on(k + 1) {
+                            last = Some(k);
+                        }
+                    }
+                }
+                // `{)` is a `case` pattern: no group starts with `)`.
+                (_, "{") if !self.is_punct(k + 1, ")") => braces.push(k),
+                (_, "}") => {
+                    if let Some(open) = braces.pop() {
+                        closers[open] = Some(k);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Shape {
+            starts,
+            closers,
+            strict: false,
+        }
+    }
+
+    /// Whether a pattern of a `case` can start at `c`: after `in` or `;;`.
+    fn starts_pattern(&self, c: usize) -> bool {
+        c > 0 && self.is_word(c - 1, "in")
+            || c > 1
+                && self.is_punct(c - 2, ";")
+                && self.adjacent(c - 2, c - 1)
+                && matches!(self.text(c - 1), ";" | "&" | "|")
+    }
+
+    /// Whether a command starts at `c`, by the token before it.
     fn command_position(&self, c: usize) -> bool {
         if c == 0 || !self.same_line(c) {
             return true;
@@ -259,99 +447,84 @@ impl Scanner<'_> {
             || ["then", "do", "else"].iter().any(|w| self.is_word(p, w))
     }
 
-    /// A function name starting at `c`: adjacent identifier pieces joined by
-    /// `-` `:` `.` `@`. Returns (name, last code position of the name).
+    /// A function name starting at `c`: adjacent pieces that are neither
+    /// quoted nor expanded. Returns (name, last code position of the name).
     fn name(&self, c: usize) -> Option<(String, usize)> {
-        let ok_start = |k: usize| {
+        let piece = |k: usize| {
             let t = self.tok(k);
-            t.class == TokenClass::Identifier && !t.text.starts_with('$')
+            match t.class {
+                TokenClass::Identifier => !t.text.starts_with('$'),
+                // A number, not a quoted string.
+                TokenClass::Literal => t.text.starts_with(|c: char| c.is_ascii_digit()),
+                TokenClass::Comment => false,
+                // What `escape.rs` puts in place of others is not here.
+                _ => {
+                    matches!(
+                        t.text.as_str(),
+                        "-" | ":" | "." | "@" | "+" | "/" | "~" | "!" | "^" | "?" | "#"
+                    ) || !t.text.is_ascii()
+                }
+            }
         };
-        if c >= self.code.len() || !ok_start(c) {
+        if c >= self.code.len() || !piece(c) {
             return None;
         }
         let mut name = self.text(c).to_string();
         let mut last = c;
-        while self.adjacent(last, last + 1) {
-            let k = last + 1;
-            let t = self.tok(k);
-            let piece = matches!(t.text.as_str(), "-" | ":" | "." | "@" | "+")
-                || (t.class == TokenClass::Identifier && !t.text.starts_with('$'))
-                || (t.class == TokenClass::Literal && t.text.bytes().all(|b| b.is_ascii_digit()));
-            if !piece {
-                break;
-            }
-            name.push_str(&t.text);
-            last = k;
+        while self.adjacent(last, last + 1) && piece(last + 1) {
+            last += 1;
+            name.push_str(self.text(last));
         }
         Some((name, last))
     }
 
-    /// `name() body` or `function name [()] body` at `c`.
+    /// `name() body` or `function name... [()] body` at `c`.
     fn function(&mut self, c: usize) {
         let keyword = self.is_word(c, "function");
-        let (name, mut k) = if keyword {
-            if !self.same_line(c + 1) {
-                return;
+        let mut k = c + usize::from(keyword);
+        // zsh gives one body several names.
+        let mut names = Vec::new();
+        while names.is_empty() || keyword {
+            if k > c && !self.same_line(k) {
+                break;
             }
-            match self.name(c + 1) {
-                Some((n, last)) => (n, last + 1),
-                None => return,
-            }
-        } else {
-            match self.name(c) {
-                Some((n, last)) => (n, last + 1),
-                None => return,
-            }
+            let Some((name, last)) = self.name(k) else {
+                break;
+            };
+            names.push((name, k, last));
+            k = last + 1;
+        }
+        let Some((name, ..)) = names.first() else {
+            return;
         };
         let parens = self.is_punct(k, "(") && self.is_punct(k + 1, ")");
+        // zsh's nameless `() { ... }` can follow a word: `then () { ... }`.
+        if !keyword && (!parens || !self.same_line(k) || KEYWORDS.contains(&name.as_str())) {
+            return;
+        }
         if parens {
             k += 2;
-        } else if !keyword {
-            return;
         }
-        if name == "function" && !keyword {
-            return;
-        }
-        // `{)` opens nothing (see `close_of`).
+        // `{)` opens nothing (see `loose`).
         let group = self.is_punct(k, "{") && !self.is_punct(k + 1, ")");
         if !(group || self.is_punct(k, "(")) {
             return;
         }
-        let Some(close) = self.close_of(k) else {
+        let Some(close) = self.shape.closers[k] else {
             return;
         };
-        let span = span_between(&self.tok(c).span, &self.tok(close).span);
-        self.out.push(SymbolDecl {
-            owner: None,
-            name,
-            kind: SymbolKind::Function,
-            lang_kind: Some("function".into()),
-            span,
-        });
-    }
-
-    /// The code position closing the `{` or `(` at `open`. Only the same
-    /// kind of delimiter counts; inside `case ... esac` a `)` that would close
-    /// below the `case`'s own depth is a pattern terminator.
-    fn close_of(&self, open: usize) -> Option<usize> {
-        if self.text(open) == "{" {
-            // Memoized: one `{` scan per `function f() {` over a long
-            // unclosed run would be quadratic.
-            return self.braces.find(open, self.code.len(), |k| {
-                let t = self.tok(k);
-                match t.text.as_str() {
-                    _ if matches!(t.class, TokenClass::Identifier | TokenClass::Literal) => {
-                        Step::Other
-                    }
-                    // `{)` is a `case` pattern: no group starts with `)`.
-                    "{" if self.is_punct(k + 1, ")") => Step::Other,
-                    "{" => Step::Open,
-                    "}" => Step::Close,
-                    _ => Step::Other,
-                }
+        for (n, (name, from, last)) in names.into_iter().enumerate() {
+            // The first name has the body, the others their own word, as in
+            // `export A=1 B=2`.
+            let (from, to) = if n == 0 { (c, close) } else { (from, last) };
+            self.out.push(SymbolDecl {
+                owner: None,
+                name,
+                kind: SymbolKind::Function,
+                lang_kind: Some("function".into()),
+                span: span_between(&self.tok(from).span, &self.tok(to).span),
             });
         }
-        self.parens[open]
     }
 
     /// Whether the word at `c` starts a declaration read by `variables`.
@@ -393,24 +566,30 @@ impl Scanner<'_> {
         while k < n && self.same_line(k) {
             // The next declaration reads the rest (`export A={export B=...`
             // on one long line would be read once per `export`).
-            if self.is_separator(k) || self.declares(k) && self.command_position(k) {
+            if self.is_separator(k) || self.declares(k) && self.shape.starts[k] {
                 break;
             }
             let start = k;
             // The word runs through adjacent tokens (and groups after `$`/`=`).
             let mut last = k;
             let mut e = k;
+            // `{` open in it, as in `A={a,b}`.
+            let mut braces = 0usize;
             loop {
                 if self.is_punct(e, "(") && e > start {
-                    match self.close_of(e) {
+                    match self.shape.closers[e] {
                         Some(close) => e = close,
                         None => break,
                     }
+                } else if self.is_punct(e, "{") {
+                    braces += 1;
                 }
                 last = e;
+                let closes = braces > 0 && self.is_punct(e + 1, "}");
+                braces -= usize::from(closes);
                 if !self.adjacent(e, e + 1)
-                    || self.is_separator(e + 1)
-                    || self.declares(e + 1) && self.command_position(e + 1)
+                    || self.is_separator(e + 1) && !closes
+                    || self.declares(e + 1) && self.shape.starts[e + 1]
                 {
                     break;
                 }

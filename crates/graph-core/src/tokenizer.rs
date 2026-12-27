@@ -1303,8 +1303,12 @@ fn heredoc_marker(rest: &str) -> Option<(usize, String, bool)> {
     let word = &rest[p..];
     let q = word.chars().next()?;
     if q == '\'' || q == '"' {
-        let close = word[1..line_len(word)].find(q)?;
+        // Only as far as the quote: a line can hold many markers.
+        let close = word[1..].find([q, '\n'])?;
         let delim = &word[1..1 + close];
+        if !word[1 + close..].starts_with(q) {
+            return None;
+        }
         return (!delim.is_empty()).then(|| (p + close + 2, delim.to_string(), strip));
     }
     let (skip, word) = match word.strip_prefix('\\') {
