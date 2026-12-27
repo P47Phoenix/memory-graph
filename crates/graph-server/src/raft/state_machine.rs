@@ -2090,6 +2090,100 @@ mod tests {
         assert_eq!(snaps.built(), built);
     }
 
+    /// Counts the copies `snaps` makes: the hook runs once a build has
+    /// copied the store.
+    fn count_copies(snaps: &SnapshotDir) -> Arc<std::sync::atomic::AtomicU64> {
+        let n = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let n2 = Arc::clone(&n);
+        snaps.set_build_hook(Some(Arc::new(move |_| {
+            n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })));
+        n
+    }
+
+    /// #479: a build with nothing to add to the current snapshot copies
+    /// nothing, so it needs no room either, and ends as a successful one.
+    #[test]
+    fn a_build_at_the_current_index_copies_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, snaps) = with_snapshot_at_1(d.path());
+        let copies = count_copies(&snaps);
+        snaps.set_on_built(Some(Arc::new(|side, _| panic!("told of {}", side.index))));
+        snaps.set_disk_guard(Some(refusing_guard(d.path(), &slot)));
+        let pair = snaps.current().unwrap();
+        let before = snaps.build_state();
+        let snap = snaps.build(&slot).unwrap();
+        assert_eq!(snap.meta, pair.0.meta());
+        assert_eq!(snap.snapshot.path, pair.1);
+        assert_eq!(snaps.current().unwrap(), pair);
+        assert_eq!(copies.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let now = snaps.build_state();
+        assert_eq!(
+            (now.started, now.finished, now.failed, now.cancelled),
+            (before.started + 1, before.finished + 1, 0, 0)
+        );
+        // One entry more, and the guard is asked again.
+        StoreStateMachine::apply_all(&slot, vec![blank(2)], NO_FP, &Default::default(), None)
+            .unwrap();
+        let e = snaps.build(&slot).unwrap_err().to_string();
+        assert!(e.contains("disk full"), "{e}");
+    }
+
+    /// #479: a membership change moves the store without changing its data.
+    /// The snapshot before it lacks the membership, so it is not enough.
+    #[test]
+    fn a_membership_entry_makes_the_current_snapshot_too_old() {
+        let d = tempfile::tempdir().unwrap();
+        let (slot, snaps) = with_snapshot_at_1(d.path());
+        let copies = count_copies(&snaps);
+        let m = openraft::Membership::new(vec![std::collections::BTreeSet::from([1, 2])], None);
+        let entry = Entry {
+            log_id: log_id(2),
+            payload: EntryPayload::Membership(m),
+        };
+        StoreStateMachine::apply_all(&slot, vec![entry], NO_FP, &Default::default(), None).unwrap();
+        let snap = snaps.build(&slot).unwrap();
+        assert_eq!(copies.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(snap.meta.last_log_id, Some(log_id(2)));
+        let voters: Vec<_> = snap.meta.last_membership.voter_ids().collect();
+        assert_eq!(voters, [1, 2]);
+    }
+
+    /// #479: a pair with a missing or damaged half is not a snapshot, and
+    /// the next build replaces it although the store has not moved.
+    #[test]
+    fn a_damaged_pair_at_the_current_index_is_built_again() {
+        type Damage = fn(&Path, &Path);
+        let damages: [(&str, Damage); 4] = [
+            ("no file", |data, _| std::fs::remove_file(data).unwrap()),
+            ("no meta", |_, meta| std::fs::remove_file(meta).unwrap()),
+            ("a cut file", |data, _| {
+                let f = std::fs::OpenOptions::new().write(true).open(data).unwrap();
+                f.set_len(f.metadata().unwrap().len() / 2).unwrap();
+            }),
+            ("a cut meta", |_, meta| std::fs::write(meta, "{").unwrap()),
+        ];
+        for (what, damage) in damages {
+            let d = tempfile::tempdir().unwrap();
+            let (slot, snaps) = with_snapshot_at_1(d.path());
+            let copies = count_copies(&snaps);
+            let (_, path) = snaps.current().unwrap();
+            damage(&path, &path.with_extension("meta"));
+            assert!(snaps.current().is_none(), "{what}");
+            let snap = snaps.build(&slot).unwrap();
+            assert_eq!(
+                copies.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{what}"
+            );
+            assert_eq!(snap.meta.last_log_id, Some(log_id(1)), "{what}");
+            let (side, path) = snaps.current().unwrap();
+            let (sha, size) = super::super::snapshot_dir::sha256_file(&path).unwrap();
+            assert_eq!((side.sha256, side.size), (sha, size), "{what}");
+        }
+    }
+
     /// #217: two builds at the same index racing on two threads leave one
     /// pair, both return its (valid) meta, and no temp file is left.
     #[test]

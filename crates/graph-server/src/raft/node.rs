@@ -40,6 +40,18 @@ pub fn uncovered_purge(purged: Option<u64>, snapshot: Option<u64>) -> Option<u64
     snapshot.is_none_or(|s| s < p).then_some(p)
 }
 
+/// The index of the snapshot a node is installing, if it is: openraft asks
+/// for the purge up to it (and shows it in its metrics) as soon as the
+/// install is queued, and moves the applied index only when the install has
+/// ended. Outside an install nothing above the applied index is purged:
+/// openraft purges below a snapshot of this store, and the start-up checks
+/// refuse a store behind its log. Both indices must come from one value of
+/// the metrics.
+pub fn installing_to(purged: Option<u64>, applied: Option<u64>) -> Option<u64> {
+    let p = purged?;
+    applied.is_none_or(|a| a < p).then_some(p)
+}
+
 /// How long a blocking `AddLearner` waits for the learner to catch up.
 pub const ADD_LEARNER_CATCH_UP: Duration = Duration::from_secs(60);
 
@@ -1617,11 +1629,15 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
     let mut disk_refused = false;
     let mut trigger = BytesTrigger::new(&s);
     loop {
-        let (applied, snap, running) = {
+        let (applied, snap, gap, installing, running) = {
             let m = rx.borrow();
+            let purged = m.purged.map(|l| l.index);
+            let snap = m.snapshot.map(|l| l.index);
             (
                 m.last_applied.map_or(0, |l| l.index),
-                m.snapshot.map(|l| l.index),
+                snap,
+                uncovered_purge(purged, snap).is_some(),
+                installing_to(purged, m.last_applied.map(|l| l.index)).is_some(),
                 m.running_state.is_ok(),
             )
         };
@@ -1630,7 +1646,6 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
         }
         // Issue #354: no campaign while no snapshot covers the purged log.
         node.sync_elect();
-        let gap = node.snapshot_gap().is_some();
         if counted.stale(snap.unwrap_or(0), applied) {
             // Not a reset to "now" on a new snapshot: the entries applied
             // above it (appended while it was built) still count
@@ -1749,8 +1764,11 @@ async fn snapshot_policy(node: RaftNode, s: RaftSettings) {
         // after every SNAPSHOT_RETRY.
         // A purged log no snapshot covers (issue #354) needs one now,
         // whatever the triggers say: the node does not campaign until then.
-        let due =
-            applied > snap.unwrap_or(0) && (gap || since >= entries || bytes >= trigger_bytes);
+        // Not while a snapshot is being installed (issue #479): that is the
+        // new snapshot, and a build asked for now runs right after it.
+        let due = !installing
+            && applied > snap.unwrap_or(0)
+            && (gap || since >= entries || bytes >= trigger_bytes);
         if !due {
             // Nothing to retry (a snapshot arrived some other way).
             if disk_refused {
