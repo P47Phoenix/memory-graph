@@ -29,8 +29,7 @@
 //! `f() { echo a }` and `(a|b)c)` patterns, a function with a bare command as
 //! its body, ksh's `typeset -T t=( f() { ...; } )` or a brace too many, the
 //! whole file is read the loose way instead: every `{` and `}` that is a token
-//! of its own counts, and those in a `${...}` balance. So is one with a
-//! here-document after a `;;` on its line.
+//! of its own counts, and those in a `${...}` balance.
 //!
 //! `+x` counts like `-x`; `export -n` declares nothing.
 //!
@@ -39,9 +38,8 @@
 //! `declare` without `-r`/`-x` are ignored; plain `NAME=value` assignments and
 //! `local` are not symbols; nor are zsh's nameless `() { ... }`, its names
 //! made by an expansion (`function {a,b}_c() ...`), and what is declared
-//! inside a string or `` `...` ``. A definition is not found when the body of
-//! a here-document stands between its name and its `{`. That body is looked
-//! for on the next line, also when that is inside a `$(` opened after the `<<`.
+//! inside a string or `` `...` ``. The body of a here-document is looked for
+//! on the next line, also when that is inside a `$(` opened after the `<<`.
 use graph_core::scan::{mark_keywords, span_between};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
 use graph_core::{Extraction, Extractor, SymbolDecl, SymbolKind, TokenClass, TokenDecl};
@@ -99,15 +97,12 @@ impl Extractor for ShellExtractor {
 /// `None` when it does not fit the strict one.
 fn read(source: &str, loose: bool) -> Option<(Vec<SymbolDecl>, Vec<TokenDecl>)> {
     let masked = escape::mask(source, loose);
-    let (text, blanks) = match &masked {
-        Some(m) => (m.text.as_str(), &m.blanks[..]),
-        None => (source, &[][..]),
-    };
+    let text = masked.text.as_deref().unwrap_or(source);
     let mut tokens = tokenize_with(text, SHELL_TOKENIZER);
-    let symbols = scan(&tokens, blanks, loose)?;
+    let symbols = scan(&tokens, &masked.blanks, &masked.bodies, loose)?;
     // After the symbol scan, which reads identifiers as it always has.
     mark_keywords(&mut tokens, KEYWORDS, is_plain_word);
-    if masked.is_some() {
+    if masked.text.is_some() {
         escape::unmask(&mut tokens, source);
     }
     Some((symbols, tokens))
@@ -117,15 +112,20 @@ fn read(source: &str, loose: bool) -> Option<(Vec<SymbolDecl>, Vec<TokenDecl>)> 
 /// extractor hides escaped characters first). A `\` token at the end of a
 /// line is a line continuation.
 pub fn symbols(tokens: &[TokenDecl]) -> Vec<SymbolDecl> {
-    scan(tokens, &[], false)
-        .or_else(|| scan(tokens, &[], true))
+    scan(tokens, &[], &[], false)
+        .or_else(|| scan(tokens, &[], &[], true))
         .unwrap_or_default()
 }
 
 /// [`symbols`] by one of the two ways (see [`read`]), with the offsets of the
-/// escaped blanks, which end no word.
-fn scan(tokens: &[TokenDecl], blanks: &[usize], loose: bool) -> Option<Vec<SymbolDecl>> {
-    let (code, joined) = code_index(tokens, blanks);
+/// escaped blanks, which end no word, and of the bodies of here-documents.
+fn scan(
+    tokens: &[TokenDecl],
+    blanks: &[usize],
+    bodies: &[usize],
+    loose: bool,
+) -> Option<Vec<SymbolDecl>> {
+    let (code, joined) = code_index(tokens, blanks, bodies);
     let mut s = Scanner {
         tokens,
         code: &code,
@@ -154,9 +154,10 @@ enum Join {
     Word,
 }
 
-/// The tokens that are neither comments nor line continuations, and how a
-/// continuation or an escaped blank joins each to the token before it.
-fn code_index(tokens: &[TokenDecl], blanks: &[usize]) -> (Vec<usize>, Vec<Join>) {
+/// The tokens that are no comments, line continuations or bodies of
+/// here-documents, and how a continuation or an escaped blank joins each to
+/// the token before it.
+fn code_index(tokens: &[TokenDecl], blanks: &[usize], bodies: &[usize]) -> (Vec<usize>, Vec<Join>) {
     let (mut code, mut joined) = (Vec::new(), Vec::new());
     let mut blanks = blanks;
     // Last line of the last code token, and the line a continuation joins to it.
@@ -166,11 +167,11 @@ fn code_index(tokens: &[TokenDecl], blanks: &[usize]) -> (Vec<usize>, Vec<Join>)
     let mut word_end = None;
     for (i, t) in tokens.iter().enumerate() {
         let line = t.span.start_line;
-        if t.class == TokenClass::Comment {
+        let start = t.span.start as usize;
+        if t.class == TokenClass::Comment || bodies.binary_search(&start).is_ok() {
             continue;
         }
         let touches = |end| end == Some((line, t.span.start_col));
-        let start = t.span.start as usize;
         while blanks.first().is_some_and(|&b| b + 1 < start) {
             blanks = &blanks[1..];
         }

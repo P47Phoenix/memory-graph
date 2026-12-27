@@ -31,16 +31,18 @@ pub(crate) const COMMANDS: u8 = 1;
 
 /// A source as the tokenizer reads it.
 pub(crate) struct Masked {
-    /// As long as the source, with the same line breaks.
-    pub(crate) text: String,
+    /// As long as the source, with the same line breaks; `None` when nothing
+    /// is masked.
+    pub(crate) text: Option<String>,
     /// Offsets of the escaped blanks, in order: `a\ b` is one word.
     pub(crate) blanks: Vec<usize>,
+    /// Offsets of the bodies of here-documents, in order.
+    pub(crate) bodies: Vec<usize>,
 }
 
-/// `src` with everything masked that the tokenizer would misread, or `None`
-/// when there is nothing. For `zsh` a `${...}` outside strings ends at the
+/// `src` with everything masked that the tokenizer would misread. For `zsh` a `${...}` outside strings ends at the
 /// brace that balances it, for the others at the first `}`.
-pub(crate) fn mask(src: &str, zsh: bool) -> Option<Masked> {
+pub(crate) fn mask(src: &str, zsh: bool) -> Masked {
     let mut w = Walk::new(src, zsh);
     w.run();
     w.masked()
@@ -54,6 +56,8 @@ pub(crate) struct Walk<'a> {
     masks: Vec<(usize, u8)>,
     /// See [`Masked::blanks`].
     blanks: Vec<usize>,
+    /// See [`Masked::bodies`].
+    bodies: Vec<usize>,
     braces: Braces,
     /// Heredocs whose bodies start at the next line.
     heredocs: Vec<Heredoc>,
@@ -84,6 +88,7 @@ impl<'a> Walk<'a> {
             i: 0,
             masks: Vec::new(),
             blanks: Vec::new(),
+            bodies: Vec::new(),
             braces: Braces::default(),
             heredocs: Vec::new(),
             continued: false,
@@ -97,20 +102,20 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// The source with the masks applied, if there are any.
-    pub(crate) fn masked(self) -> Option<Masked> {
-        if self.masks.is_empty() {
-            return None;
+    /// The source with the masks applied.
+    pub(crate) fn masked(self) -> Masked {
+        let mut out = Vec::new();
+        if !self.masks.is_empty() {
+            out.extend_from_slice(self.b);
         }
-        let mut out = self.b.to_vec();
         for (p, c) in self.masks {
             out[p] = c;
         }
-        let text = String::from_utf8(out).ok()?;
-        Some(Masked {
-            text,
+        Masked {
+            text: String::from_utf8(out).ok().filter(|t| !t.is_empty()),
             blanks: self.blanks,
-        })
+            bodies: self.bodies,
+        }
     }
 
     pub(crate) fn run(&mut self) {
@@ -387,28 +392,27 @@ impl<'a> Walk<'a> {
             if start >= self.b.len() || hidden && self.misses == MISSES {
                 break;
             }
-            let end = doc.body_end(self.src, start);
+            let end = match doc.body_end(self.src, start) {
+                None if hidden => start,
+                // As the tokenizer has it.
+                end => end.unwrap_or(self.b.len()),
+            };
+            let mut body = self.src[start..end].trim_start_matches(is_gap);
+            let from = end - body.len();
             if hidden {
-                let to = end.unwrap_or(start);
-                let body = self.src[start..to].trim_start_matches(is_gap);
-                let from = to - body.len();
-                let body = body.trim_end_matches(is_gap);
+                body = body.trim_end_matches(is_gap);
                 let lines = body.contains('\n') || body.starts_with(|c: char| c.is_ascii());
-                if lines && body.ends_with(|c: char| c.is_ascii()) {
-                    self.literal(from, from + body.len());
-                    #[cfg(test)]
-                    self.seen.push((from, from + body.len()));
-                } else {
+                if !lines || !body.ends_with(|c: char| c.is_ascii()) {
                     // Read as code: `a[1<<2]=3` holds no heredoc.
                     self.misses += 1;
                     continue;
                 }
+                self.literal(from, from + body.len());
             }
-            let end = end.unwrap_or(self.b.len());
+            self.bodies.push(from);
             #[cfg(test)]
-            if !hidden && !self.src[start..end].trim_matches(is_gap).is_empty() {
-                let body = self.src[start..end].trim_start_matches(is_gap);
-                self.seen.push((end - body.len(), end));
+            if !body.is_empty() {
+                self.seen.push((from, from + body.len()));
             }
             self.i = end;
             // Past the terminator's line break, to the next body.
@@ -753,11 +757,16 @@ impl Heredoc {
                 None if c.is_ascii() && ends_word(c as u8) => break,
                 Some('\'') if c != '\'' && c != '\n' => delimiter.push(c),
                 _ if c == '\n' || p - start > 200 => return None,
-                // Other kinds of quotes: `<<$'a'`.
-                None if c == '$' && matches!(next, Some('\'' | '"')) => {}
+                // `$'...'`, marked by the `\\` that escapes in it, and `$"..."`.
+                None if c == '$' && next == Some('\'') => {
+                    quote = Some('\\');
+                    p += 1;
+                }
+                None if c == '$' && next == Some('"') => {}
+                Some('\\') if c == '\'' => quote = None,
                 _ if c == '\\' => {
                     let next = next.filter(|c| *c != '\n')?;
-                    if quote.is_some() && !"$`\"\\".contains(next) {
+                    if quote == Some('"') && !"$`\"\\".contains(next) {
                         delimiter.push(c);
                     }
                     delimiter.push(next);

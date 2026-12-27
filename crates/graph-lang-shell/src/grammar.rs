@@ -18,6 +18,8 @@ enum Start {
     Body,
     /// After `for` or `select`: the variable.
     For,
+    /// After `coproc`: its name, or a command.
+    Coproc,
     /// An argument.
     No,
 }
@@ -213,9 +215,13 @@ impl Grammar {
             None | Some(Open::Code(..) | Open::Brace(..) | Open::Body) => {}
         }
         let mut start = self.start;
+        let body = bare.is_some_and(|w| BODIES.contains(&w));
+        if start == Start::Coproc {
+            start = if body { Start::Reserved } else { Start::For };
+        }
         if start == Start::Body {
             // Not for zsh, where `f() echo a` and `f() {echo a}` are functions.
-            self.bad |= !bare.is_some_and(|w| BODIES.contains(&w));
+            self.bad |= !body;
             start = Start::Reserved;
         }
         self.start = match (start, bare) {
@@ -258,8 +264,10 @@ impl Grammar {
                 "function" => Start::Names,
                 "for" | "select" => Start::For,
                 "fi" | "done" => Start::Reserved,
-                "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "time"
-                | "coproc" => Start::Command,
+                "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "time" => {
+                    Start::Command
+                }
+                "coproc" => Start::Coproc,
                 // zsh: `{ ... } always { ... }`.
                 "always" if start == Start::Reserved => Start::Command,
                 _ => Start::No,
@@ -297,12 +305,14 @@ impl Grammar {
                 // `f()`, `function f()`, and zsh's nameless `()`.
                 _ if empty => Open::Data(at, Start::Body),
                 _ => match self.start {
-                    Start::Command | Start::Reserved | Start::Body if double => {
+                    Start::Command | Start::Reserved | Start::Body | Start::Coproc if double => {
                         Open::Data(at, Start::Reserved)
                     }
-                    Start::Command | Start::Reserved | Start::Body | Start::Names => {
-                        Open::Code(at, Start::Reserved)
-                    }
+                    Start::Command
+                    | Start::Reserved
+                    | Start::Body
+                    | Start::Names
+                    | Start::Coproc => Open::Code(at, Start::Reserved),
                     Start::For => Open::Data(at, Start::Reserved),
                     Start::No => Open::Data(at, Start::No),
                 },

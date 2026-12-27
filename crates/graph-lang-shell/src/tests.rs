@@ -546,7 +546,7 @@ proptest! {
         let mut walk = escape::Walk::new(&src, zsh);
         walk.run();
         let seen = std::mem::take(&mut walk.seen);
-        let masked = walk.masked().map_or(src.clone(), |m| m.text);
+        let masked = walk.masked().text.unwrap_or(src.clone());
         prop_assert_eq!(masked.len(), src.len());
         let toks = tokenize_with(&masked, SHELL_TOKENIZER);
         for t in &toks {
@@ -667,7 +667,7 @@ proptest! {
         )
     ) {
         let tokens = tokenize_with(&parts.join(" "), SHELL_TOKENIZER);
-        let (code, joined) = code_index(&tokens, &[]);
+        let (code, joined) = code_index(&tokens, &[], &[]);
         let shape = Shape::default();
         let s = Scanner { tokens: &tokens, code: &code, joined: &joined, out: Vec::new(), shape };
         let table = s.loose().closers;
@@ -859,6 +859,7 @@ fn heredocs_end_at_their_word() {
         ("'a\\b'", "a\\b"),
         ("'a\\'", "a\\"),
         ("$'A B'", "A B"),
+        ("$'E\\'F'", "E'F"),
         ("$\"A\"", "A"),
         ("\"\"", ""),
         ("'}'", "}"),
@@ -877,6 +878,7 @@ fn heredocs_end_at_their_word() {
         assert_fits(&format!("cat <<{marker} | \\\n  tr a b\n{text}{end}\n"));
         assert_fits(&format!("cat <<{marker}\r\n{text}{end}\r\n"));
     }
+    assert_fits(&format!("# {}\ncat <<A-B\n}}\nA-B", "x".repeat(300)));
     // A body with nothing in it, as short as its word.
     assert_eq!(functions("cat <<!\n!\nf() { :; }\n"), ["f"]);
     assert_fits("cat <<A-B <<''\nx\nA-B\n}\n\n");
@@ -909,9 +911,10 @@ fn heredocs_end_at_their_word() {
         assert_eq!(ex.tokens[1].text, marker);
         assert_eq!(ex.tokens.len(), 3, "{marker}");
     }
-    // One where a pattern can start is read the loose way.
+    // One where a pattern can start, and one before a function's body.
+    assert_fits("case $x in a) cat <<E;;\n}\nE\nesac");
     assert_eq!(
-        functions("f() {\n case $x in a) cat <<E;;\n}\nE\n esac\n}\ng() { :; }\n"),
+        functions("cat <<E; f()\nit's {\nE\n{ :; }\ng() { :; }\n"),
         ["f", "g"]
     );
     assert_eq!(functions("cat <<<A-B\nf() { :; }\nA-B\n"), ["f"]);
@@ -979,6 +982,10 @@ fn reserved_words_count_where_a_command_starts() {
         "for x in a b;do(c)done;for y do(d)done",
         "a=<(b) c >(d) $((1)) $(( (1) + 2 )) ((e))",
         "coproc { a; }",
+        "coproc W { cat; }",
+        "coproc W (cat); coproc (cat); coproc ((case + 1))",
+        "coproc cat { }",
+        "coproc while a; do b; done; coproc W case a in b) ;; esac",
         "case-x a; done.sh b; if=1; {a,b} c; [[a b",
         "x=(function f { a); y=(\n function\n functions f {\n)",
         "echo #a)) it's",
