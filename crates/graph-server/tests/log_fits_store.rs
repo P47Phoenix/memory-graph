@@ -6,7 +6,8 @@
 //! snapshots, dies and starts again.
 //!
 //! Checked all along ([`Rig::check`]): the log has no hole and no entry that
-//! lost, its purge point is at or below the store's marker, and the core runs.
+//! lost, its purge point is at or below the store's marker and the node's
+//! snapshot, and the core runs.
 //!
 //! openraft's debug assertions reject one legal case (a snapshot over a
 //! shorter log whose last entry has a higher term), so that one is only
@@ -351,6 +352,12 @@ impl Rig {
         for (want, id) in (purged.map_or(0, |p| p.index + 1)..).zip(&ids) {
             assert_eq!(id.index, want, "{when}: a hole in the log: {shown}");
         }
+        // What is purged, this node can still send as a snapshot.
+        let snap = node.snapshots.current().map(|(s, _)| s.index);
+        assert!(
+            purged.is_none_or(|p| snap.is_some_and(|s| p.index <= s)),
+            "{when}: purged above the snapshot at {snap:?}: {shown}"
+        );
         let Some(marker) = marker else { return };
         assert!(
             purged.is_none_or(|p| p.index <= marker),
@@ -455,7 +462,7 @@ fn stress(keep: u64, seed: u64, rounds: u64) {
             55..=64 => {
                 // Only a leader of a later term sends the snapshot; with
                 // debug assertions, one at an entry of its own.
-                let (lost, tail) = (n.min(3), n.min(3) + 1 + rig.rand(3));
+                let (lost, tail) = (n.min(3), 1 + rig.rand(6));
                 rig.lost_branch(lost, tail);
                 let own = rig.terms.len() as u64;
                 let old = !cfg!(debug_assertions) && rig.rand(3) > 0;
