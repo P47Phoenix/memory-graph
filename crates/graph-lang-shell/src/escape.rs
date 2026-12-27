@@ -399,7 +399,7 @@ impl<'a> Walk<'a> {
                     self.literal(from, from + body.len());
                     #[cfg(test)]
                     self.seen.push((from, from + body.len()));
-                } else if end.is_none() || !body.is_empty() {
+                } else {
                     // Read as code: `a[1<<2]=3` holds no heredoc.
                     self.misses += 1;
                     continue;
@@ -482,12 +482,8 @@ impl<'a> Walk<'a> {
                     p = closed_end(b, p + 1)?;
                     continue;
                 }
-                (b'$', Some(b'$' | b'#')) => {
+                (b'$', Some(b'$')) => {
                     p += 2;
-                    continue;
-                }
-                (b'$', _) => {
-                    p += 1;
                     continue;
                 }
                 _ => {}
@@ -638,14 +634,14 @@ impl Code {
     fn step(&mut self, src: &str, p: usize) -> Option<(usize, bool)> {
         let b = src.as_bytes();
         let (c, before) = (b[p], b[p - 1]);
-        let next = [1, 2].map(|k| b.get(p + k).copied().unwrap_or(0));
+        let next = b.get(p + 1).copied().unwrap_or(0);
         let end = match c {
             b' ' | b'\t' | b'\r' => {
                 self.grammar.in_word = false;
                 p + 1
             }
             b'\n' => {
-                self.grammar.line_break();
+                self.grammar.separator();
                 let mut end = p;
                 for doc in std::mem::take(&mut self.heredocs) {
                     end = eol(b, doc.body_end(src, end + 1)?);
@@ -660,14 +656,10 @@ impl Code {
                 eol(b, p)
             }
             b'\'' => find(b, p + 1, b'\'')? + 1,
-            b'<' if before != b'<' && next[0] == b'<' && self.grammar.in_code() => {
-                self.grammar.redirect();
-                let doc = Heredoc::at(src, p);
-                let end = doc.as_ref().map_or(p + 1, |d| d.end);
-                self.heredocs.extend(doc);
-                end
-            }
             _ if b";&|()<>".contains(&c) => {
+                if c == b'<' && before != b'<' && self.grammar.in_code() {
+                    self.heredocs.extend(Heredoc::at(src, p));
+                }
                 let gap = b[p + 1..].iter().find(|c| !matches!(c, b' ' | b'\t'));
                 let empty = c == b'(' && gap == Some(&b')');
                 let (len, closed) = self.grammar.operator(0, c, before, next, empty);
@@ -684,14 +676,10 @@ impl Code {
     }
 }
 
-/// The word at `p` when it is short and plain text: a reserved word is.
+/// The word at `p` when it is as short as the reserved words.
 fn bare_word(src: &str, p: usize) -> Option<&str> {
-    let b = &src.as_bytes()[p..];
-    let n = b.iter().take(9).take_while(|&&c| !ends_word(c)).count();
-    let bare = b[..n]
-        .iter()
-        .all(|c| c.is_ascii_alphabetic() || b"{}[]!".contains(c));
-    (bare && b.get(n).is_none_or(|&c| ends_word(c))).then(|| &src[p..p + n])
+    let word = src.as_bytes()[p..].iter().take(9);
+    src.get(p..p + word.take_while(|&&c| !ends_word(c)).count())
 }
 
 /// A blank, a line break or an operator character.
@@ -745,9 +733,9 @@ impl Heredoc {
             match quote {
                 None if c.is_ascii() && ends_word(c as u8) => break,
                 Some('\'') if c != '\'' && c != '\n' => delimiter.push(c),
-                _ if c == '\n' || c == '`' || p - start > 200 => return None,
-                // Another kind of quotes: `<<$'a'`.
-                None if c == '$' && next == Some('\'') => return None,
+                _ if c == '\n' || p - start > 200 => return None,
+                // Other kinds of quotes: `<<$'a'`.
+                None if c == '$' && matches!(next, Some('\'' | '"')) => {}
                 _ if c == '\\' => {
                     let next = next.filter(|c| *c != '\n')?;
                     if quote.is_some() && !"$`\"\\".contains(next) {

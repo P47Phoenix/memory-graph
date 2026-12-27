@@ -12,8 +12,6 @@ enum Start {
     Command,
     /// After `}`, `fi`, `)` and the like: a reserved word only.
     Reserved,
-    /// After a command's first word: `()` makes it a function's name.
-    Named,
     /// After `function`: names, up to the body.
     Names,
     /// After `f()` or `function f`: the function's body.
@@ -119,24 +117,10 @@ impl Grammar {
         matches!(self.open.last(), Some(Open::Array(_)))
     }
 
-    /// `;`, `&` or `|`.
-    fn separator(&mut self) {
-        if self.in_code() {
-            // A function without a body.
-            self.bad |= matches!(self.start, Start::Body | Start::Names);
-            self.start = Start::Command;
-        }
-    }
-
-    /// A line break.
-    pub(crate) fn line_break(&mut self) {
+    /// A line break, `;`, `&` or `|`.
+    pub(crate) fn separator(&mut self) {
+        self.start = Start::Command;
         self.in_word = false;
-        if self.in_code() {
-            self.start = match self.start {
-                Start::Body | Start::Names => Start::Body,
-                _ => Start::Command,
-            };
-        }
     }
 
     /// The `{` of a `${ command; }` (ksh, bash 5.3) at `at`, wherever it is.
@@ -154,12 +138,6 @@ impl Grammar {
         }
     }
 
-    /// `<` or `>`, whose file is the next word.
-    pub(crate) fn redirect(&mut self) {
-        self.start = Start::No;
-        self.in_word = false;
-    }
-
     /// The operator character `c` at `at`; `before` and `next` are those that
     /// touch it (0 for none), and `empty` tells that a `(` is that of `()`.
     /// Returns how many characters the operator has, and what it closes.
@@ -168,30 +146,27 @@ impl Grammar {
         at: usize,
         c: u8,
         before: u8,
-        next: [u8; 2],
+        next: u8,
         empty: bool,
     ) -> (usize, Close) {
         self.in_word = false;
         match (c, next) {
-            (b';', [b';', b'&']) => {
-                self.case_separator();
-                return (3, Close::Nothing);
-            }
-            (b';', [b';' | b'&' | b'|', _]) => {
+            // What follows the `;;` of a `;;&` does not matter.
+            (b';', b';' | b'&' | b'|') => {
                 self.case_separator();
                 return (2, Close::Nothing);
             }
-            (b'(', _) => self.paren(at, before, next[0] == b'(', empty),
+            (b'(', _) => self.paren(at, before, next == b'(', empty),
             (b')', _) => {
                 let closed = self.close();
                 // `f(){` and `(a)then`, but `$(a)b`.
-                self.in_word = !(self.in_code()
-                    && matches!(self.start, Start::Command | Start::Reserved | Start::Body));
+                self.in_word = self.start == Start::No;
                 return (1, closed);
             }
-            (b'<' | b'>', _) => self.redirect(),
+            // The file is the next word.
+            (b'<' | b'>', _) => self.start = Start::No,
             // `2>&1`, `&>x`, `>|x`.
-            (b'&', _) if matches!(before, b'<' | b'>') || next[0] == b'>' => {}
+            (b'&', _) if matches!(before, b'<' | b'>') || next == b'>' => {}
             (b'|', _) if before == b'>' => {}
             _ => self.separator(),
         }
@@ -227,7 +202,6 @@ impl Grammar {
                 }
                 return Word::Other;
             }
-            None if !self.code => return Word::Other,
             None | Some(Open::Code(..) | Open::Brace(..) | Open::Body) => {}
         }
         let mut start = self.start;
@@ -278,11 +252,9 @@ impl Grammar {
                 "fi" | "done" => Start::Reserved,
                 "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "time"
                 | "coproc" => Start::Command,
-                _ if start == Start::Command => Start::Named,
                 _ => Start::No,
             },
-            (Start::Command, None) => Start::Named,
-            (Start::Reserved | Start::Named | Start::No | Start::Body, _) => Start::No,
+            _ => Start::No,
         };
         if start == Start::Command {
             Word::First
@@ -296,7 +268,7 @@ impl Grammar {
     fn paren(&mut self, at: usize, before: u8, double: bool, empty: bool) {
         let substitution = matches!(before, b'$' | b'<' | b'>');
         // ksh: `typeset -T a=( f() { ...; } )`. No array holds a `()`.
-        self.bad |= empty && self.in_array() && !substitution && before != b'=';
+        self.bad |= empty && self.in_array() && !substitution;
         let in_code = self.in_code();
         let opened = if substitution {
             if double && before == b'$' {
@@ -322,7 +294,7 @@ impl Grammar {
                         Open::Code(at, Start::Reserved)
                     }
                     Start::For => Open::Data(at, Start::Reserved),
-                    Start::Named | Start::No => Open::Data(at, Start::No),
+                    Start::No => Open::Data(at, Start::No),
                 },
             }
         };

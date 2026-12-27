@@ -856,12 +856,16 @@ fn heredocs_end_at_their_word() {
         ("'a\"b'", "a\"b"),
         ("\"a'b\"", "a'b"),
         ("'a\\b'", "a\\b"),
+        ("'a\\'", "a\\"),
+        ("$'A B'", "A B"),
+        ("$\"A\"", "A"),
         ("\"\"", ""),
         ("'}'", "}"),
         ("\"E-F\"", "E-F"),
     ] {
         let text = "it's } \" ` $( ${ ) x() {\nEnd_Of_Usage\nE_F\n_x\nE_O_F\n_\nit's } \"\n";
         assert_fits(&format!("cat <<{marker}\n{text}{end}\n"));
+        assert_fits(&format!("cat <<{marker}\n{{\n\"\n{end}\n"));
         assert_fits(&format!("cat << {marker} | tr a b\n{text}{end}\n"));
         assert_fits(&format!("cat <<-{marker}\n{text}\t{end}\n"));
         // Several on one line, of every style.
@@ -874,9 +878,32 @@ fn heredocs_end_at_their_word() {
     }
     // A body with nothing in it, as short as its word.
     assert_eq!(functions("cat <<!\n!\nf() { :; }\n"), ["f"]);
-    // Another kind of quotes: no heredoc, and nothing after it is hidden.
-    assert_eq!(functions("cat <<$'a\\'b'\nf() { :; }\n"), ["f"]);
-    assert_eq!(functions("cat <<a$'\\''\nf() { :; }\n"), ["f"]);
+    assert_fits("cat <<A-B <<''\nx\nA-B\nit's }\n\n");
+    assert_fits("cat \\<<<A-B\nit's }\nA-B");
+    // No heredocs, so nothing after them is hidden.
+    for marker in ["$'a\\'b'", "a$'\\''", "", "'A"] {
+        assert_eq!(
+            functions(&format!("cat <<{marker}\nf() {{ :; }}\n\nA\n")),
+            ["f"],
+            "{marker}"
+        );
+    }
+    // Text that is not ASCII at the ends of a body.
+    assert_eq!(
+        functions("cat <<''\na\n\u{e9}\n\necho \\\"\nf() { :; }\n"),
+        ["f"]
+    );
+    assert_eq!(functions("cat <<''\n\u{e9}\nx\n\nf() { :; }\n"), ["f"]);
+    let ex = ShellExtractor.extract("cat <<''\n\u{e9} x\n\nb");
+    let x = ex.tokens.iter().find(|t| t.text.ends_with('x')).unwrap();
+    assert_eq!((x.span.end_line, x.span.end_col), (2, 4));
+    // The marker of a common one is one token.
+    for marker in ["<<EOF", "<<E_1", "<<_E", "<<\\EOF", "<<'E F'", "<<\"}\""] {
+        let end = marker.trim_matches(|c: char| "<\\'\"".contains(c));
+        let ex = ShellExtractor.extract(&format!("cat {marker}\nx\n{end}\n"));
+        assert_eq!(ex.tokens[1].text, marker);
+        assert_eq!(ex.tokens.len(), 3, "{marker}");
+    }
     // One where a pattern can start is read the loose way.
     assert_eq!(
         functions("f() {\n case $x in a) cat <<E;;\n}\nE\n esac\n}\ng() { :; }\n"),
@@ -906,6 +933,17 @@ fn reserved_words_count_where_a_command_starts() {
         "arr=({ } case)",
         "case } in {) echo } ;; }|{) ;; (case) ;; esac",
         "case in in in) ;; esac",
+        "case in in esac",
+        "case $x in +(a|b)) echo ;; @(c)d) ;; esac",
+        "[ $# ; { a; }",
+        "> case; < } x",
+        "{ if a; then b; fi }",
+        "{ for x in y; do z; done }",
+        "echo $((case + 1)) $(( (case) + 1 )); (( case > 1 ))",
+        "cat <((a); case x in b) ;; esac)",
+        "x=( $( ) <( ) )",
+        "echo \\;#\"}\n}\"",
+        "echo \"${x:?can't}\" \"$(echo \" } \")\"",
         "case $x in esac",
         "case $x in a) ;;& b) ;& c) esac",
         "case $x in a) (echo) ;; b) $(echo) ;; esac",
@@ -985,6 +1023,12 @@ fn values_and_names_of_exports() {
         ),
         ("export -a;-f A\n", vec![]),
         ("export -- A\n", vec!["export -- A"]),
+        ("export A+=b C-d $E\n", vec!["export A+=b"]),
+        // After `;` a `(` starts no pattern.
+        (
+            "z() { : }\ncase $x in a) b; (c) export A=1;; esac\n",
+            vec!["z() { : }"],
+        ),
         // Another word than `export`, `function`.
         ("export=1 A=2\n", vec![]),
         ("export\"\" A\n", vec![]),
@@ -1081,6 +1125,14 @@ fn zsh_and_ksh_code() {
             "typeset -T T=(\n function g {\n :\n }\n)\nh() { :; }\n",
             &["g", "h"],
         ),
+        (
+            "typeset -T T=(\n f() {\n :\n }\n)\nh() { :; }\n",
+            &["f", "h"],
+        ),
+        // The next `function` reads its own names.
+        ("z() { : }\nfunction a do function b { :; }\n", &["z", "b"]),
+        // No `()`: a pattern.
+        ("z() { : }\ncase $x in\n a\"b\") { :; } ;;\nesac\n", &["z"]),
         ("a() {\n :\n}\n}\nb() { :; }\n", &["a", "b"]),
         ("a() {\n (\n}\nb() { :; }\n", &["a", "b"]),
     ] {
@@ -1237,6 +1289,14 @@ fn quoted_words_are_one_token() {
         "\"$(a $$ $# $? \")\")\"",
         "\"$(a \\\n case b in \")\")\"",
         "\"$(a ${${x:-{{b}}c}} \")\")\"",
+        "\"$(\\\ncase a in b) \")\";; esac)\"",
+        "\"$(\\a case b in; echo \")\")\"",
+        "\"$$(a\"",
+        "\"$(a \"$'\" \")\")\"",
+        "\"$((1 << 2\n))$(b \")\")\"",
+        "\"$(cat <<<a\nb \")\")\"",
+        "\"$(cat <<''\nit's \")\n\n)\"",
+        "\"$(a $(b)#c \")\")\"",
         // Commands without a subshell.
         "\"${ a \"}\"; }\"",
         "\"${ { a; }; b \"}\"; }\"",
@@ -1295,6 +1355,8 @@ fn what_follows_is_code() {
     assert_eq!(texts("${x:-{}}}"), ["${x:-{}}", "}"]);
     assert_eq!(texts("${x:-{{}}}}"), ["${x:-{{}}}", "}"]);
     assert_eq!(texts("${x:-{} }"), ["${x:-{}", "}"]);
+    assert_eq!(texts("${x:-{\"{\"}}"), ["${x:-{\"{\"}}"]);
+    assert_eq!(texts("${x:-a\n}\"b }\"")[1..], ["\"b }\""]);
 }
 
 /// Text that is cut off, or that no shell reads, ends at the next quote.

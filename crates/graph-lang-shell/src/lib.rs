@@ -247,9 +247,10 @@ impl Scanner<'_> {
         c < self.code.len() && self.tok(c).class == TokenClass::Identifier && self.text(c) == w
     }
 
-    /// Whether `w` is all of the word at `c`: `export`, not `export=1`.
+    /// Whether `w` is all of the word at `c`: `export`, not `export=1`, and
+    /// nothing touches it.
     fn is_whole_word(&self, c: usize, w: &str) -> bool {
-        self.is_word(c, w) && (!self.adjacent(c, c + 1) || self.is_meta(c + 1))
+        self.is_word(c, w) && !self.adjacent(c, c + 1)
     }
 
     fn adjacent(&self, a: usize, b: usize) -> bool {
@@ -298,7 +299,7 @@ impl Scanner<'_> {
         let mut c = 0;
         while c < n {
             if c > 0 && !self.same_line(c) {
-                g.line_break();
+                g.separator();
             }
             if g.in_array() && self.defines(c) {
                 return None;
@@ -322,7 +323,7 @@ impl Scanner<'_> {
             match self.text(c).as_bytes()[0] {
                 b'{' if plain && before == escape::COMMANDS => g.substitution(c),
                 op if plain && b";&|()<>".contains(&op) => {
-                    let next = [touching(c + 1), touching(c + 2)];
+                    let next = touching(c + 1);
                     let empty = self.is_punct(c + 1, ")") && self.same_line(c + 1);
                     let (len, closed) = g.operator(c, op, before, next, empty);
                     end = c + len;
@@ -360,7 +361,6 @@ impl Scanner<'_> {
     /// compound variables.
     fn defines(&self, c: usize) -> bool {
         self.is_whole_word(c, "function")
-            && c > 0
             && !self.same_line(c)
             && self
                 .name(c + 1)
@@ -377,28 +377,27 @@ impl Scanner<'_> {
         let (mut parens, mut braces): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
         // How many parentheses were open at each `case`.
         let mut cases: Vec<usize> = Vec::new();
-        // The `(` and the `)` of the last pattern.
-        let (mut first, mut last) = (None, None);
+        // The `(` of the last pattern, and what follows it.
+        let (mut first, mut after) = (None, None);
         for k in 0..n {
-            starts.push(self.command_position(k) || k > 0 && last == Some(k - 1));
+            starts.push(self.command_position(k) || after == Some(k));
             match (self.tok(k).class, self.text(k)) {
                 (TokenClass::Identifier, "case") => cases.push(parens.len()),
                 (TokenClass::Identifier, "esac") => {
                     cases.pop();
                 }
-                (TokenClass::Identifier | TokenClass::Literal, _) => {}
                 (_, "(") => {
                     if cases.last() == Some(&parens.len()) && self.starts_pattern(k) {
                         first = Some(k);
                     }
                     parens.push(k);
                 }
-                (_, ")") if cases.last() == Some(&parens.len()) => last = Some(k),
+                (_, ")") if cases.last() == Some(&parens.len()) => after = Some(k + 1),
                 (_, ")") => {
                     if let Some(open) = parens.pop() {
                         closers[open] = Some(k);
                         if first == Some(open) {
-                            last = Some(k);
+                            after = Some(k + 1);
                         }
                     }
                 }
@@ -421,7 +420,7 @@ impl Scanner<'_> {
 
     /// Whether a pattern of a `case` can start at `c`: after `in` or `;;`.
     fn starts_pattern(&self, c: usize) -> bool {
-        c > 0 && self.is_word(c - 1, "in")
+        self.is_word(c - 1, "in")
             || c > 1
                 && self.is_punct(c - 2, ";")
                 && self.adjacent(c - 2, c - 1)
@@ -448,7 +447,6 @@ impl Scanner<'_> {
                 TokenClass::Identifier => !t.text.starts_with('$'),
                 // A number, not a quoted string.
                 TokenClass::Literal => t.text.starts_with(|c: char| c.is_ascii_digit()),
-                TokenClass::Comment => false,
                 // What `escape.rs` puts in place of others is not here.
                 _ => {
                     matches!(
@@ -478,7 +476,7 @@ impl Scanner<'_> {
         let mut names = Vec::new();
         while names.is_empty() || keyword {
             // The next `function` reads the rest, as in `variables`.
-            let next = k > c + 1 && self.shape.starts.get(k) == Some(&true);
+            let next = self.shape.starts.get(k) == Some(&true);
             if k > c && !self.same_line(k) || next && self.is_whole_word(k, "function") {
                 break;
             }
@@ -584,7 +582,7 @@ impl Scanner<'_> {
             // `{` open in it, as in `A={a,b}`.
             let mut braces = 0usize;
             loop {
-                if self.is_punct(e, "(") && e > start {
+                if self.is_punct(e, "(") {
                     match self.shape.closers[e] {
                         Some(close) => e = close,
                         None => break,
