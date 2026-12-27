@@ -128,3 +128,26 @@ fn the_failpoint_error_reads_as_disk_full() {
     assert!(graph_proto::error::is_disk_full(&e.to_string()), "{e}");
     assert!(s.injected(StallSource::LogAppend).is_none());
 }
+
+/// A read that is retried beside a stalled write neither ends that write's
+/// stall nor reports one of its own.
+#[test]
+fn a_retried_read_leaves_the_stall_state_alone() {
+    let s = DiskStall::new();
+    let calls = AtomicU32::new(0);
+    let read = || {
+        s.retry_read(
+            || match calls.fetch_add(1, Ordering::SeqCst) % 3 {
+                0 => Err(io::Error::other(redb::StorageError::PreviousIo.to_string())),
+                1 => Err(full()),
+                _ => Ok(7),
+            },
+            || assert_eq!(s.sources().is_empty(), calls.load(Ordering::SeqCst) < 4),
+        )
+    };
+    assert_eq!(read().unwrap(), 7);
+    assert_eq!(s.current(), None);
+    s.set(StallSource::LogMeta, "no space");
+    assert_eq!(read().unwrap(), 7);
+    assert!(s.is_stalled(StallSource::LogMeta));
+}

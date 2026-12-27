@@ -2201,7 +2201,8 @@ pub fn set_aside_snapshots_below_purge(
 /// store's marker must be at or above the log's purge point (the entries
 /// below it are gone, so a store behind it can never get them) and at or
 /// above a current reference snapshot (which says "the store holds
-/// everything up to here", and lets openraft purge up to it). An older
+/// everything up to here", and lets openraft purge up to it), and the log
+/// must hold what the store lacks of any other current snapshot. An older
 /// `graph.redb` copied back over the live one breaks that; refused before
 /// openraft starts (which would otherwise fail with an opaque re-apply
 /// error, or skip entries), in either mode, with what to do.
@@ -2237,9 +2238,24 @@ pub fn check_reference_behind_store(
             format!("the Raft log was purged up to index {purged}"),
         ),
     };
-    if marker >= needed {
-        return Ok(());
-    }
+    // openraft counts a purge as done that the log runs only with its next
+    // write (issue #480), so the purge point can still be below a snapshot
+    // whose entries never were in this log.
+    let missing = match snaps.current() {
+        Some((side, _)) if side.index > marker => match &side.last_log_id {
+            Some(last) if log.reaches(last)? => None,
+            _ => Some(side.index),
+        },
+        _ => None,
+    };
+    let why = match missing {
+        _ if marker < needed => why,
+        Some(index) => format!(
+            "the current snapshot is at index {index} and the Raft log does not hold the \
+             entries up to it"
+        ),
+        None => return Ok(()),
+    };
     Err(StoreError::Rejected(behind_store_message(
         slot.path(),
         marker,

@@ -33,6 +33,24 @@ impl FullDisk {
         self.log.store(on, Ordering::SeqCst);
     }
 
+    /// Fill the Raft log's volume up and empty it again, for a few
+    /// milliseconds each time, until `stop` (blocking); it ends empty.
+    pub fn flap_log(&self, seed: u64, stop: &AtomicBool) {
+        let mut x = seed | 1;
+        let mut wait = |below: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            std::thread::sleep(std::time::Duration::from_micros(x % below));
+        };
+        while !stop.load(Ordering::SeqCst) {
+            wait(60_000);
+            self.set_log_full(true);
+            wait(4_000);
+            self.set_log_full(false);
+        }
+    }
+
     /// The factory for `ServeConfig::storage_backend`: each path opens its
     /// real file (created if missing, locked like redb's own backend).
     pub fn factory(&self) -> BackendFactory {

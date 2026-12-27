@@ -492,7 +492,7 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
             let last = entries.last().map(|e| e.log_id.index);
             let out = Self::apply_all_with(&slot, entries, fp, &obs, gate.as_ref(), &stall)?;
             if let (Some(p), Some(last)) = (&progress, last) {
-                p.reached(last)?;
+                p.reached(last);
             }
             Ok(out)
         })
@@ -503,6 +503,7 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
         SnapshotBuilder {
             slot: Arc::clone(&self.slot),
             snapshots: Arc::clone(&self.snapshots),
+            progress: self.progress.clone(),
         }
     }
 
@@ -530,12 +531,12 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
                 })
                 .map_err(sm_err)?;
             snaps.at_install_step(InstallStep::Promoted);
-            // The purge openraft asked for when it queued this install:
-            // only now is there nothing left that needs those entries.
+            // Releases the purge openraft asked for when it queued this
+            // install: only now does nothing need those entries any more.
             if let (Some(p), Some(last)) = (&progress, &meta.last_log_id) {
-                p.reached(last.index)?;
+                p.reached(last.index);
             }
-            snaps.at_install_step(InstallStep::Purged);
+            snaps.at_install_step(InstallStep::Released);
             Ok(())
         })
         .await
@@ -560,6 +561,7 @@ impl RaftStateMachine<TypeConfig> for StoreStateMachine {
 pub struct SnapshotBuilder {
     slot: Arc<StoreSlot>,
     snapshots: Arc<SnapshotDir>,
+    progress: Option<Arc<StoreProgress>>,
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
@@ -586,8 +588,17 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError> {
         let slot = Arc::clone(&self.slot);
         let snaps = Arc::clone(&self.snapshots);
+        let progress = self.progress.clone();
         let r = tokio::task::spawn_blocking(move || match snaps.build(&slot) {
-            Ok(s) => s,
+            Ok(s) => {
+                // The build may have taken its view inside a batch that is
+                // still being applied. What it saw is durable, so openraft's
+                // purge up to it need not wait for the end of the batch.
+                if let (Some(p), Some(last)) = (&progress, &s.meta.last_log_id) {
+                    p.reached(last.index);
+                }
+                s
+            }
             Err(_) => not_built(&snaps),
         })
         .await;

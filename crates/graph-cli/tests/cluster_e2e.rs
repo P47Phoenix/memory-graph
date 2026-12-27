@@ -641,7 +641,7 @@ fn a_node_killed_during_a_snapshot_install_starts_again() {
         "swapped",
         "renamed",
         "promoted",
-        "purged",
+        "released",
     ];
     // Snapshots only on request, and nothing kept in the log below them.
     const PURGE: [&str; 2] = ["--log-keep-entries", "0"];

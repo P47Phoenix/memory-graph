@@ -21,14 +21,17 @@
 //! node killed then has neither the entries nor the snapshot. So:
 //!
 //! - the log knows how far the store is ([`PurgeGate`]) and holds back a
-//!   purge above it, until the state machine reports the store there
-//!   ([`StoreProgress::reached`]). A purge may also be held for a moment
-//!   with no install about: a snapshot build can take its view in the middle
-//!   of a batch, and the store is reported at the end of it. That is
-//!   harmless: the entries just stay a little longer;
+//!   purge above it. When the state machine reports the store there
+//!   ([`StoreProgress::reached`]) the purge is only released: the next
+//!   write that openraft makes to the log carries it out, in the same
+//!   transaction. So openraft's core stays the one writer of this file
+//!   while it runs, but for the compaction, which excludes everything else.
+//!   (redb needs that: a transaction that waited behind another one whose
+//!   commit met a full disk panics.) On a node that is idle after an
+//!   install the old entries stay until then, which harms nothing;
 //! - an append never leaves a hole in the log
 //!   ([`RedbLogStore::wait_for_place`]);
-//! - what a crash between the swap of the store and the held purge leaves is
+//! - what a stop between the swap of the store and the held purge leaves is
 //!   put right at the next start ([`RedbLogStore::fit_to_store`]).
 use super::types::{Entry, LogId, LogRequest, NodeId, StorageError, StorageIOError, TypeConfig};
 use graph_store::StoreError;
@@ -172,9 +175,6 @@ struct PurgeGate {
     state: Mutex<PurgeGateState>,
     /// Counts the changes that can end an append's wait.
     changed: tokio::sync::watch::Sender<u64>,
-    /// Held while a purge the store released runs over a borrowed handle
-    /// of the database, so closing the log waits for it.
-    purging: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -182,8 +182,19 @@ struct PurgeGateState {
     /// The store durably holds everything below this index. `None`: nobody
     /// reports it (a log store on its own), and every purge runs at once.
     store_next: Option<u64>,
-    /// A purge asked for at or above `store_next`, not done yet.
+    /// A purge asked for above the store at that time, not done yet.
     held: Option<LogId>,
+}
+
+impl PurgeGateState {
+    fn allows(&self, upto: LogId) -> bool {
+        self.store_next.is_none_or(|next| upto.index < next)
+    }
+
+    /// The held purge, if the store has got there since.
+    fn released(&self) -> Option<LogId> {
+        self.held.filter(|h| self.allows(*h))
+    }
 }
 
 impl Default for PurgeGate {
@@ -191,7 +202,6 @@ impl Default for PurgeGate {
         Self {
             state: Mutex::default(),
             changed: tokio::sync::watch::channel(0).0,
-            purging: Mutex::default(),
         }
     }
 }
@@ -203,92 +213,52 @@ impl PurgeGate {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn purging(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.purging
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn notify(&self) {
-        self.changed.send_modify(|n| *n += 1);
-    }
-
-    /// Whether the purge up to `upto` must wait for the store; if so it is
-    /// kept for [`reached`](Self::reached).
-    fn hold(&self, upto: LogId) -> bool {
+    /// openraft asks for the purge up to `upto`: what to purge now. If the
+    /// store is not there yet, `upto` is kept, and the answer is the purge
+    /// released before it, if that has not run.
+    fn ask(&self, upto: LogId) -> Option<LogId> {
         let mut g = self.lock();
-        if g.store_next.is_none_or(|next| upto.index < next) {
-            return false;
+        if g.allows(upto) {
+            return Some(upto);
         }
-        if g.held.is_none_or(|h| h.index < upto.index) {
-            g.held = Some(upto);
-        }
-        true
+        let released = g.released();
+        g.held = Some(upto);
+        released
     }
 
-    /// The store holds everything up to `index`: the held purge that this
-    /// allows, if any.
-    fn reached(&self, index: u64) -> Option<LogId> {
-        let mut g = self.lock();
-        let next = g.store_next.map_or(index + 1, |n| n.max(index + 1));
-        g.store_next = Some(next);
-        g.held.filter(|h| h.index < next)
+    fn released(&self) -> Option<LogId> {
+        self.lock().released()
     }
 
-    /// The held purge up to `upto` is on disk.
+    /// The purge up to `upto` is on disk.
     fn done(&self, upto: LogId) {
         self.lock().held.take_if(|h| h.index <= upto.index);
-        self.notify();
-    }
-
-    /// Nothing will report the store any more, so a held purge never runs
-    /// (the next start puts the log right).
-    fn abandon(&self) {
-        self.lock().held = None;
-        self.notify();
     }
 }
 
 /// The state machine's side of the log's purge gate: it reports how far the
-/// store is. It does not keep the log's file open, so an install still
-/// running when the node stops does not either.
+/// store is, and never touches the log itself.
 pub struct StoreProgress {
-    db: std::sync::Weak<RwLock<Database>>,
-    parts: LogParts,
+    gate: Arc<PurgeGate>,
 }
 
 impl StoreProgress {
-    /// The store durably holds everything up to `index`. Runs the purge
-    /// that waited for it, if one did, and returns once that is durable
-    /// (blocking, inside the runtime). With the log already closed there is
-    /// nothing to do: the next start purges it.
-    pub fn reached(&self, index: u64) -> Result<(), StorageError> {
-        let gate = &self.parts.purge_gate;
-        let Some(held) = gate.reached(index) else {
-            return Ok(());
-        };
-        // Closing the log waits for this lock, and nothing is borrowed
-        // once it is closing (see `Owner`).
-        let _purging = gate.purging();
-        if self.parts.closing.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let Some(db) = self.db.upgrade() else {
-            return Ok(());
-        };
-        let log = RedbLogStore {
-            db,
-            parts: self.parts.clone(),
-        };
-        log.purge_now(held)?;
-        gate.done(held);
-        log.compact_in_background();
-        Ok(())
+    /// The store durably holds everything up to `index`: a purge that
+    /// waited for it runs with the next write to the log.
+    pub fn reached(&self, index: u64) {
+        let mut g = self.gate.lock();
+        g.store_next = g.store_next.max(Some(index + 1));
+        drop(g);
+        self.gate.changed.send_modify(|n| *n += 1);
     }
 
-    /// The store will not get there: its install failed.
+    /// The store will not get to a purge that is still held: its install
+    /// failed. The purge never runs (the next start puts the log right).
     pub fn failed(&self) {
-        self.parts.purge_gate.abandon();
+        let mut g = self.gate.lock();
+        g.held = g.released();
+        drop(g);
+        self.gate.changed.send_modify(|n| *n += 1);
     }
 }
 
@@ -331,14 +301,11 @@ impl Drop for ProgressTicker {
 struct Owner {
     busy: Arc<Busy>,
     closing: Arc<AtomicBool>,
-    purge_gate: Arc<PurgeGate>,
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::SeqCst);
-        // A purge the store released may be running over a borrowed handle.
-        drop(self.purge_gate.purging());
         if !self.busy.wait_idle(COMPACT_DRAIN) {
             tracing::warn!(
                 drain_ms = COMPACT_DRAIN.as_millis() as u64,
@@ -354,12 +321,6 @@ pub struct RedbLogStore {
     /// takes the write side, so no transaction of ours is open while redb
     /// moves pages.
     db: Arc<RwLock<Database>>,
-    parts: LogParts,
-}
-
-/// Everything of a [`RedbLogStore`] but the database itself.
-#[derive(Clone)]
-pub struct LogParts {
     path: PathBuf,
     /// The file size right after the last compaction (0: none yet).
     compacted_bytes: Arc<AtomicU64>,
@@ -389,13 +350,6 @@ pub struct LogParts {
     /// compacting (`None`: it compacted, or none ran yet).
     #[cfg(test)]
     last_skip: Arc<std::sync::Mutex<Option<&'static str>>>,
-}
-
-impl std::ops::Deref for RedbLogStore {
-    type Target = LogParts;
-    fn deref(&self) -> &LogParts {
-        &self.parts
-    }
 }
 
 /// A redb transaction together with the read guard of the store's lock it
@@ -509,14 +463,13 @@ impl RedbLogStore {
         wt.commit()?;
         let compacting = Arc::new(Busy::default());
         let closing = Arc::new(AtomicBool::new(false));
-        let purge_gate = Arc::<PurgeGate>::default();
-        let parts = LogParts {
+        Ok(Self {
+            db: Arc::new(RwLock::new(db)),
             path: path.to_path_buf(),
             compacted_bytes: Arc::new(AtomicU64::new(0)),
             owner: Some(Arc::new(Owner {
                 busy: Arc::clone(&compacting),
                 closing: Arc::clone(&closing),
-                purge_gate: Arc::clone(&purge_gate),
             })),
             compacting,
             closing,
@@ -526,15 +479,11 @@ impl RedbLogStore {
             stall: super::disk_stall::DiskStall::new(),
             closed: Arc::new(AtomicBool::new(false)),
             reopen_backend: None,
-            purge_gate,
+            purge_gate: Arc::default(),
             #[cfg(test)]
             compact_gate: Arc::default(),
             #[cfg(test)]
             last_skip: Arc::default(),
-        };
-        Ok(Self {
-            db: Arc::new(RwLock::new(db)),
-            parts,
         })
     }
 
@@ -669,13 +618,17 @@ impl RedbLogStore {
         if self.closing.load(Ordering::SeqCst) {
             return self.skip("closing");
         }
-        if self.closed.load(Ordering::SeqCst) {
-            return self.skip("closed for a reopen");
-        }
         let file = self.file_bytes();
         let floor = self.compacted_bytes.load(Ordering::Relaxed);
         if file < floor.saturating_add(COMPACT_SLACK) && !self.gated() {
             return self.skip("under the floor");
+        }
+        // Exclusive from the first commit on: a write of openraft's that
+        // waited behind one of these inside redb, and saw it fail on a full
+        // disk, would panic. It waits out here instead.
+        let mut db = self.db.write().unwrap_or_else(|p| p.into_inner());
+        if self.closed.load(Ordering::SeqCst) {
+            return self.skip("closed for a reopen");
         }
         let live = {
             // A purge's pages are released only by later commits: two
@@ -683,12 +636,12 @@ impl RedbLogStore {
             // exact.
             let release = || -> Result<(), redb::Error> {
                 for _ in 0..2 {
-                    self.write_txn()?.commit()?;
+                    db.begin_write()?.commit()?;
                 }
                 Ok(())
             };
             let stats = release().and_then(|()| {
-                let wt = self.write_txn()?;
+                let wt = db.begin_write()?;
                 let s = wt.stats();
                 wt.abort()?;
                 Ok(s?)
@@ -718,7 +671,6 @@ impl RedbLogStore {
             );
             return self.skip("above the cap");
         }
-        let mut db = self.db.write().unwrap_or_else(|p| p.into_inner());
         #[cfg(test)]
         {
             let gate = self
@@ -934,13 +886,25 @@ impl RedbLogStore {
             .create_with_backend(redb::backends::InMemoryBackend::new())
             .map_err(|e| open_err(&self.path, e))?;
         drop(std::mem::replace(&mut *g, placeholder));
-        let db = match &self.reopen_backend {
+        let open = || match &self.reopen_backend {
             Some(f) => {
                 Database::builder().create_with_backend(crate::powercut::DynBackend(f(&self.path)))
             }
             None => Database::create(&self.path),
-        }
-        .map_err(|e| open_err(&self.path, e))?;
+        };
+        // redb 2.6.3 can panic in here when the volume fills up during its
+        // repair (an assertion as it rolls the repair back). Nothing of that
+        // database is left, and opening it again repairs it again, so it
+        // counts as one more `PreviousIo`: tried again, but not for ever.
+        let db = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open))
+            .map_err(|p| {
+                StoreError::Storage(format!(
+                    "opening the raft log panicked ({}): {}",
+                    graph_store::panic_message(&*p),
+                    redb::StorageError::PreviousIo
+                ))
+            })?
+            .map_err(|e| open_err(&self.path, e))?;
         *g = db;
         self.closed.store(false, Ordering::SeqCst);
         tracing::warn!(path = %self.path.display(), "raft log reopened after an I/O error");
@@ -949,7 +913,7 @@ impl RedbLogStore {
 
     /// Test-only: [`reopen_db`](Self::reopen_db) opens this backend.
     pub fn set_reopen_backend(&mut self, f: Option<crate::powercut::BackendFactory>) {
-        self.parts.reopen_backend = f;
+        self.reopen_backend = f;
     }
 
     /// `f`, retried in place on a full disk (and on `PreviousIo`, after a
@@ -962,12 +926,6 @@ impl RedbLogStore {
         self.stall.retry(
             src,
             || {
-                if self.closing.load(Ordering::SeqCst) {
-                    // Only the state machine's borrowed handle gets here;
-                    // the close waits for it, so a full disk must not keep
-                    // it.
-                    return Err(write_err(std::io::Error::other("the log is closing")));
-                }
                 // A reopen that failed (redb's repair met the full disk)
                 // is tried again first, and its own error is the answer
                 // (a disk-full one keeps the retry going).
@@ -985,11 +943,11 @@ impl RedbLogStore {
     }
 
     /// The read `f`, for a caller on a runtime worker. A write that met a
-    /// full disk on another thread (a purge the store released, on the state
-    /// machine's, or a compaction) leaves the database answering
-    /// `PreviousIo` until it is reopened, and openraft stops the node on any
-    /// error: the read is then retried like the writes, on the blocking
-    /// pool.
+    /// full disk leaves the database answering `PreviousIo` until it is
+    /// reopened. The core retries its own writes, but a leader's
+    /// replication tasks read the log beside them, a compaction can be the
+    /// write that failed, and openraft stops the node on any error of a
+    /// read: it is then retried like the writes, on the blocking pool.
     async fn reading<T: Send + 'static>(
         &self,
         f: impl Fn(&Self) -> Result<T, StorageError> + Send + 'static,
@@ -1019,12 +977,12 @@ impl RedbLogStore {
     /// The node's disk-full stall state: an append that fails with a
     /// disk-full error is retried in place instead of stopping the node.
     pub fn set_disk_stall(&mut self, stall: super::disk_stall::DiskStall) {
-        self.parts.stall = stall;
+        self.stall = stall;
     }
 
     /// Record every append's commit and flush callback (tests only).
     pub fn set_observer(&mut self, observer: Option<AppendObserver>) {
-        self.parts.observer = observer;
+        self.observer = observer;
     }
 
     /// The last committed index this node persisted (`save_committed`).
@@ -1059,7 +1017,7 @@ impl RedbLogStore {
             let mut t = wt.open_table(META).map_err(write_err)?;
             t.insert(key, bytes.as_slice()).map_err(write_err)?;
         }
-        wt.commit().map_err(write_err)
+        self.commit(wt)
     }
 
     fn last_log_id(&self) -> Result<Option<LogId>, StorageError> {
@@ -1072,6 +1030,21 @@ impl RedbLogStore {
         };
         drop(last);
         Ok(out)
+    }
+
+    /// Commit a write of openraft's, with the purge the store has released
+    /// since the last one, if any.
+    fn commit(&self, wt: Guarded<'_, WriteTransaction>) -> Result<(), StorageError> {
+        let released = self.purge_gate.released();
+        if let Some(upto) = released {
+            Self::purge_in(&wt, upto, upto.index)?;
+        }
+        wt.commit().map_err(write_err)?;
+        if let Some(upto) = released {
+            self.purge_gate.done(upto);
+            self.compact_in_background();
+        }
+        Ok(())
     }
 
     /// Delete `range` of indexes in one transaction.
@@ -1089,7 +1062,7 @@ impl RedbLogStore {
                 t.remove(k).map_err(write_err)?;
             }
         }
-        wt.commit().map_err(write_err)
+        self.commit(wt)
     }
 
     /// Put `e` in the log directly (unit tests: openraft's flush callback
@@ -1215,7 +1188,7 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, StorageError> {
-        self.reading(Self::log_state).await
+        self.log_state()
     }
 
     async fn get_log_reader(&mut self) -> Self::LogReader {
@@ -1234,8 +1207,7 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
     }
 
     async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError> {
-        self.reading(|s| s.meta(K_VOTE))
-            .await
+        self.meta(K_VOTE)
             .map_err(|e| StorageIOError::read_vote(AnyError::new(&e)).into())
     }
 
@@ -1249,7 +1221,7 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogId>, StorageError> {
-        self.reading(|s| s.meta(K_COMMITTED)).await
+        self.meta(K_COMMITTED)
     }
 
     async fn append<I>(
@@ -1311,7 +1283,7 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
                     // entries are fsynced, and only then is the flush
                     // reported (D7).
                     let encoded = started.map(|t| t.elapsed());
-                    wt.commit().map_err(write_err)?;
+                    s.commit(wt)?;
                     if let (Some(t), Some(encode)) = (started, encoded) {
                         // Issue #319: encode+insert vs the commit (fsync).
                         super::profile::record_append(encode, t.elapsed() - encode);
@@ -1350,15 +1322,22 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
     }
 
     /// Durable on return, unless the store does not hold everything up to
-    /// `log_id` yet (a snapshot install under way, or a batch not reported
-    /// yet): then it is done when the store does
-    /// ([`StoreProgress::reached`], see the module docs).
+    /// `log_id` yet (a snapshot install under way): then it is done with the
+    /// first write to the log after the store does (see the module docs).
     async fn purge(&mut self, log_id: LogId) -> Result<(), StorageError> {
-        if self.purge_gate.hold(log_id) {
+        let now = self.purge_gate.ask(log_id);
+        if now != Some(log_id) {
             tracing::debug!(upto = log_id.index, "the log purge waits for the store");
-            return Ok(());
         }
-        self.blocking(move |s| s.purge_now(log_id)).await?;
+        let Some(upto) = now else {
+            return Ok(());
+        };
+        self.blocking(move |s| {
+            s.purge_entries(upto, upto.index)?;
+            s.purge_gate.done(upto);
+            Ok(())
+        })
+        .await?;
         self.compact_in_background();
         Ok(())
     }
@@ -1371,12 +1350,14 @@ impl RedbLogStore {
     pub fn track_store(&self, store_at: Option<u64>) -> StoreProgress {
         self.purge_gate.lock().store_next = Some(store_at.map_or(0, |at| at + 1));
         StoreProgress {
-            db: Arc::downgrade(&self.db),
-            parts: LogParts {
-                owner: None,
-                ..self.parts.clone()
-            },
+            gate: Arc::clone(&self.purge_gate),
         }
+    }
+
+    /// The index of a purge that openraft counts as done and that has not
+    /// run yet: nothing reads the entries up to it any more.
+    pub fn pending_purge(&self) -> Option<u64> {
+        self.purge_gate.lock().held.map(|h| h.index)
     }
 
     /// Return once an entry at `first` can be written without leaving a
@@ -1389,7 +1370,8 @@ impl RedbLogStore {
     /// install (or its failure). openraft 0.9.25 should never come to that:
     /// right after the purge it queues its answer to the leader, which waits
     /// for the install, and every later command waits behind it. Every other
-    /// append, also one while a purge is held, goes ahead.
+    /// append, also one while a purge is held, goes ahead; a purge that is
+    /// released runs with the append, so it leaves no hole.
     ///
     /// Any other hole is an error, before anything is written: entries were
     /// lost (say, the data directory was put back to an older copy while the
@@ -1400,15 +1382,17 @@ impl RedbLogStore {
         let mut changed = self.purge_gate.changed.subscribe();
         loop {
             changed.borrow_and_update();
-            let held = {
+            let (held, released) = {
                 let g = self.purge_gate.lock();
                 if g.store_next.is_none() {
                     return Ok(());
                 }
-                g.held
+                (g.held, g.released())
             };
             let last = self.reading(Self::log_state).await?.last_log_id;
-            let next = last.map_or(0, |last| last.index + 1);
+            // By index: a lost entry of a higher term may be the last one.
+            let next = [last, released].into_iter().flatten().map(|l| l.index + 1);
+            let next = next.max().unwrap_or(0);
             if first <= next {
                 return Ok(());
             }
@@ -1477,43 +1461,31 @@ impl RedbLogStore {
         Ok(true)
     }
 
-    /// Purge up to `log_id`, inclusive; durable on return (blocking).
-    fn purge_now(&self, log_id: LogId) -> Result<(), StorageError> {
-        self.purge_entries(log_id, log_id.index)
-    }
-
     /// Record the purge point `log_id` and delete the entries up to index
-    /// `upto`, in one transaction. The purge point never goes back: a purge
-    /// that the store released may run beside a later one of openraft's, and
-    /// a lower point written last would leave a hole up to the first entry.
+    /// `upto`, in one transaction, durable on return (blocking).
     fn purge_entries(&self, log_id: LogId, upto: u64) -> Result<(), StorageError> {
         self.retried(super::disk_stall::StallSource::LogMeta, |s| {
-            // The purge point and the deletion commit together.
-            let bytes = serde_json::to_vec(&log_id).map_err(write_err)?;
             let wt = s.write_txn().map_err(write_err)?;
-            {
-                let mut meta = wt.open_table(META).map_err(write_err)?;
-                let purged: Option<LogId> = match meta.get(K_PURGED).map_err(write_err)? {
-                    Some(v) => serde_json::from_slice(v.value()).map_err(write_err)?,
-                    None => None,
-                };
-                if purged.is_some_and(|p| p.index >= log_id.index) {
-                    return Ok(());
-                }
-                meta.insert(K_PURGED, bytes.as_slice()).map_err(write_err)?;
-                let mut t = wt.open_table(LOG).map_err(write_err)?;
-                let keys: Vec<u64> = t
-                    .range::<u64>(..=upto)
-                    .map_err(write_err)?
-                    .map(|r| r.map(|(k, _)| k.value()))
-                    .collect::<Result<_, _>>()
-                    .map_err(write_err)?;
-                for k in keys {
-                    t.remove(k).map_err(write_err)?;
-                }
-            }
+            Self::purge_in(&wt, log_id, upto)?;
             wt.commit().map_err(write_err)
         })
+    }
+
+    fn purge_in(wt: &WriteTransaction, log_id: LogId, upto: u64) -> Result<(), StorageError> {
+        let bytes = serde_json::to_vec(&log_id).map_err(write_err)?;
+        let mut meta = wt.open_table(META).map_err(write_err)?;
+        meta.insert(K_PURGED, bytes.as_slice()).map_err(write_err)?;
+        let mut t = wt.open_table(LOG).map_err(write_err)?;
+        let keys: Vec<u64> = t
+            .range::<u64>(..=upto)
+            .map_err(write_err)?
+            .map(|r| r.map(|(k, _)| k.value()))
+            .collect::<Result<_, _>>()
+            .map_err(write_err)?;
+        for k in keys {
+            t.remove(k).map_err(write_err)?;
+        }
+        Ok(())
     }
 
     /// [`compact_if_sparse`](Self::compact_if_sparse) after a purge.
@@ -1526,7 +1498,7 @@ impl RedbLogStore {
     fn compact_in_background(&self) {
         if self.compacting.start() {
             let mut s = self.clone();
-            s.parts.owner = None;
+            s.owner = None;
             let done = BusyGuard(Arc::clone(&self.compacting));
             tokio::task::spawn_blocking(move || {
                 s.compact_if_sparse();
@@ -1600,46 +1572,108 @@ mod tests {
         assert_eq!(decode_entry(&encode_entry(&e)).unwrap(), e);
     }
 
-    fn id(index: u64) -> LogId {
-        LogId::new(CommittedLeaderId::new(1, 1), index)
-    }
-
     fn blank(index: u64) -> Entry {
         Entry {
-            log_id: id(index),
+            log_id: at(1, index),
             payload: EntryPayload::Blank,
         }
     }
 
+    /// A log of `n` entries (from 0) over a volume that can fill up.
+    fn log_on_a_disk(d: &Path, n: u64) -> (RedbLogStore, crate::full_disk::FullDisk) {
+        let path = d.join("raft.redb");
+        let entries: Vec<LogId> = (0..n).map(|i| at(1, i)).collect();
+        drop(log_of(d, &entries));
+        let disk = crate::full_disk::FullDisk::new();
+        let f = disk.factory();
+        let mut log = RedbLogStore::open_with(&path, Some(f(&path))).unwrap();
+        log.set_reopen_backend(Some(f));
+        (log, disk)
+    }
+
     /// Issue #480: a purge above the store is held back, on disk too, until
-    /// the store is reported there; one the store covers runs at once.
+    /// the store is reported there, and then runs with openraft's next
+    /// write; one the store covers runs at once.
     #[tokio::test]
     async fn a_purge_waits_for_the_store() {
         let d = tempfile::tempdir().unwrap();
-        let mut log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
-        for i in 1..=6 {
-            log.insert_for_test(&blank(i));
-        }
+        let entries: Vec<LogId> = (0..=6).map(|i| at(1, i)).collect();
+        let mut log = log_of(d.path(), &entries);
         let progress = log.track_store(Some(3));
-        log.purge(id(2)).await.unwrap();
+        let vote = Vote::new(1, 1);
+        log.purge(at(1, 2)).await.unwrap();
         assert_eq!(log.last_purged_index().unwrap(), Some(2));
-        log.purge(id(9)).await.unwrap();
+        assert_eq!(log.pending_purge(), None);
+        log.purge(at(1, 9)).await.unwrap();
+        progress.reached(8);
+        log.save_vote(&vote).await.unwrap();
         assert_eq!(log.last_purged_index().unwrap(), Some(2));
-        assert_eq!(log.len().unwrap(), 4, "every entry above 2 is still there");
-        progress.reached(8).unwrap();
-        assert_eq!(log.last_purged_index().unwrap(), Some(2));
-        progress.reached(9).unwrap();
+        assert_eq!(ids(&log), entries[3..], "every entry above 2 is there");
+        progress.reached(9);
+        assert_eq!(log.last_purged_index().unwrap(), Some(2), "only released");
+        assert_eq!(log.pending_purge(), Some(9));
+        log.save_vote(&vote).await.unwrap();
         assert_eq!(log.last_purged_index().unwrap(), Some(9));
         assert!(log.is_empty().unwrap());
-        // Done once: a later report purges nothing more.
+        assert_eq!(log.pending_purge(), None);
+        // Once.
         log.insert_for_test(&blank(10));
-        progress.reached(10).unwrap();
+        progress.reached(10);
+        log.save_vote(&vote).await.unwrap();
         assert_eq!(log.last_purged_index().unwrap(), Some(9));
-        // A closed log is not kept open by the state machine's side.
-        log.purge(id(20)).await.unwrap();
-        drop(log);
-        progress.reached(20).unwrap();
-        let log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+    }
+
+    /// Every write that openraft makes carries out a released purge, in its
+    /// own transaction.
+    #[tokio::test]
+    async fn every_write_runs_a_released_purge() {
+        use openraft::storage::RaftLogStorageExt;
+        for op in 0..5 {
+            let d = tempfile::tempdir().unwrap();
+            let entries: Vec<LogId> = (0..=5).map(|i| at(1, i)).collect();
+            let mut log = log_of(d.path(), &entries);
+            let progress = log.track_store(Some(1));
+            log.purge(at(1, 3)).await.unwrap();
+            progress.reached(3);
+            let mut left = vec![at(1, 4), at(1, 5)];
+            match op {
+                0 => {
+                    woken(std::pin::pin!(log.blocking_append([blank(6)])))
+                        .await
+                        .unwrap();
+                    left.push(at(1, 6));
+                }
+                1 => log.save_vote(&Vote::new(4, 1)).await.unwrap(),
+                2 => log.save_committed(Some(at(1, 5))).await.unwrap(),
+                3 => {
+                    log.truncate(at(1, 5)).await.unwrap();
+                    left.pop();
+                }
+                // Itself held: the one released before it still runs.
+                _ => log.purge(at(1, 8)).await.unwrap(),
+            }
+            assert_eq!(log.last_purged_index().unwrap(), Some(3), "op {op}");
+            assert_eq!(ids(&log), left, "op {op}");
+            assert_eq!(log.pending_purge(), (op == 4).then_some(8), "op {op}");
+        }
+    }
+
+    /// The log ends with an entry of a deposed leader's higher term below an
+    /// installed snapshot: the first append above it purges that too.
+    #[tokio::test]
+    async fn an_append_after_an_install_drops_a_lost_entry() {
+        use openraft::storage::RaftLogStorageExt;
+        let d = tempfile::tempdir().unwrap();
+        let mut log = log_of(d.path(), &[at(1, 0), at(1, 1), at(3, 2)]);
+        let progress = log.track_store(Some(1));
+        log.purge(at(2, 9)).await.unwrap();
+        progress.reached(9);
+        let mut next = blank(10);
+        next.log_id = at(4, 10);
+        woken(std::pin::pin!(log.blocking_append([next])))
+            .await
+            .unwrap();
+        assert_eq!(ids(&log), [at(4, 10)]);
         assert_eq!(log.last_purged_index().unwrap(), Some(9));
     }
 
@@ -1647,104 +1681,90 @@ mod tests {
     #[tokio::test]
     async fn a_purge_at_0_waits_for_a_store_with_no_marker() {
         let d = tempfile::tempdir().unwrap();
-        let mut log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
-        log.insert_for_test(&blank(0));
+        let mut log = log_of(d.path(), &[at(1, 0)]);
         let progress = log.track_store(None);
-        log.purge(id(0)).await.unwrap();
+        log.purge(at(1, 0)).await.unwrap();
+        log.save_vote(&Vote::new(1, 1)).await.unwrap();
         assert_eq!(log.last_purged_index().unwrap(), None);
-        progress.reached(0).unwrap();
+        progress.reached(0);
+        log.save_vote(&Vote::new(1, 1)).await.unwrap();
         assert_eq!(log.last_purged_index().unwrap(), Some(0));
     }
 
-    /// Two purges on two threads may commit in either order.
-    #[test]
-    fn the_purge_point_never_goes_back() {
-        let d = tempfile::tempdir().unwrap();
-        let entries: Vec<LogId> = (0..=5).map(|i| at(1, i)).collect();
-        let log = log_of(d.path(), &entries);
-        log.purge_now(at(1, 4)).unwrap();
-        log.purge_now(at(1, 2)).unwrap();
-        assert_eq!(log.last_purged_index().unwrap(), Some(4));
-        assert_eq!(ids(&log), [at(1, 5)]);
-    }
-
-    /// The highest purge asked for is the one kept, and the store's position
-    /// never goes back.
+    /// The store's position never goes back, and neither does the purge
+    /// point: a purge that runs at once leaves no older one to run later.
     #[tokio::test]
-    async fn the_gate_keeps_the_highest_purge_and_store_position() {
+    async fn neither_the_store_nor_the_purge_point_goes_back() {
         let d = tempfile::tempdir().unwrap();
         let entries: Vec<LogId> = (0..=9).map(|i| at(1, i)).collect();
         let mut log = log_of(d.path(), &entries);
         let progress = log.track_store(Some(1));
         log.purge(at(1, 7)).await.unwrap();
-        log.purge(at(1, 4)).await.unwrap();
-        progress.reached(5).unwrap();
-        assert_eq!(log.last_purged_index().unwrap(), None);
-        progress.reached(8).unwrap();
-        assert_eq!(log.last_purged_index().unwrap(), Some(7));
-        progress.reached(2).unwrap();
+        progress.reached(8);
+        progress.reached(2);
         log.purge(at(1, 8)).await.unwrap();
         assert_eq!(log.last_purged_index().unwrap(), Some(8), "not held");
+        log.save_vote(&Vote::new(1, 1)).await.unwrap();
+        assert_eq!(log.last_purged_index().unwrap(), Some(8));
+        assert_eq!(ids(&log), [at(1, 9)]);
     }
 
-    /// A held purge that frees most of the file compacts it, like any other.
+    /// A released purge that frees most of the file compacts it, like any
+    /// other.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_held_purge_compacts_the_log() {
+    async fn a_released_purge_compacts_the_log() {
         let d = tempfile::tempdir().unwrap();
         let mut log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
         fill_24_mib(&log);
         let before = log.file_bytes();
         let progress = log.track_store(Some(0));
         log.purge(at(1, 22)).await.unwrap();
+        log.save_vote(&Vote::new(1, 1)).await.unwrap();
         wait_compacted(&log);
-        assert_eq!(log.file_bytes(), before, "held");
-        let progress = tokio::task::spawn_blocking(move || {
-            progress.reached(22).unwrap();
-            progress
-        });
-        let _progress = progress.await.unwrap();
+        assert!(log.file_bytes() >= before, "held");
+        progress.reached(22);
+        log.save_vote(&Vote::new(1, 1)).await.unwrap();
         wait_compacted(&log);
         let after = log.file_bytes();
         assert!(after < 12 << 20, "{after} B left of {before} B");
     }
 
-    /// The volume is full when the store releases the purge: it is retried
-    /// until there is room, and a stop meanwhile ends it and leaves a log
-    /// that the next start fits to the store.
+    /// The volume is full when a released purge runs: the write it runs with
+    /// is retried until there is room for both, and a stop meanwhile leaves
+    /// a log that the next start fits to the store.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_held_purge_on_a_full_disk_waits_for_room_or_the_stop() {
+    async fn a_released_purge_on_a_full_disk_waits_for_room_or_the_stop() {
         for stop in [false, true] {
             let d = tempfile::tempdir().unwrap();
-            let path = d.path().join("raft.redb");
-            let entries: Vec<LogId> = (0..=5).map(|i| at(1, i)).collect();
-            drop(log_of(d.path(), &entries));
-            let disk = crate::full_disk::FullDisk::new();
-            let f = disk.factory();
-            let mut log = RedbLogStore::open_with(&path, Some(f(&path))).unwrap();
-            log.set_reopen_backend(Some(f));
+            let (mut log, disk) = log_on_a_disk(d.path(), 6);
             let stall = super::super::disk_stall::DiskStall::new();
             log.set_disk_stall(stall.clone());
             let progress = log.track_store(Some(5));
             log.purge(at(1, 9)).await.unwrap();
+            progress.reached(9);
             disk.set_log_full(true);
-            let reached = tokio::task::spawn_blocking(move || progress.reached(9));
+            let mut l = log.clone();
+            let vote = Vote::new(4, 1);
+            let write = tokio::spawn(async move { l.save_vote(&vote).await });
             tokio::time::timeout(std::time::Duration::from_secs(20), stall.stalled())
                 .await
-                .expect("the purge stalls");
-            assert!(!reached.is_finished());
+                .expect("the write stalls");
+            assert!(!write.is_finished());
+            assert_eq!(log.pending_purge(), Some(9));
             if stop {
                 stall.stop();
-                assert!(reached.await.unwrap().is_err());
+                assert!(write.await.unwrap().is_err());
                 disk.set_log_full(false);
                 drop(log);
-                let log = RedbLogStore::open(&path).unwrap();
-                assert_eq!(ids(&log), entries, "the log as it was");
+                let log = RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
+                assert_eq!(ids(&log).len(), 6, "the log as it was");
                 assert!(log.fit_to_store(at(1, 9)).unwrap());
                 assert_eq!(log.last_purged_index().unwrap(), Some(9));
             } else {
                 disk.set_log_full(false);
-                reached.await.unwrap().unwrap();
+                write.await.unwrap().unwrap();
                 assert_eq!(log.last_purged_index().unwrap(), Some(9));
+                assert_eq!(log.read_vote().await.unwrap(), Some(vote));
                 assert!(log.is_empty().unwrap());
             }
         }
@@ -1785,88 +1805,132 @@ mod tests {
             .expect("the wait ends")
     }
 
-    /// While a purge the store released is stalled on a full disk, on
-    /// another thread, everything openraft asks of the log waits like it
-    /// does: an error would stop the node for good.
+    /// While a write of the core is stalled on a full disk, a read on
+    /// another task (a leader's replication) waits like it does: an error
+    /// would stop the node for good. It says nothing about the stall.
     #[tokio::test(flavor = "multi_thread")]
-    async fn log_operations_beside_a_purge_on_a_full_disk_wait_for_room() {
-        for op in 0..9 {
-            let d = tempfile::tempdir().unwrap();
-            let path = d.path().join("raft.redb");
-            let entries: Vec<LogId> = (0..=5).map(|i| at(1, i)).collect();
-            drop(log_of(d.path(), &entries));
-            let disk = crate::full_disk::FullDisk::new();
-            let f = disk.factory();
-            let mut log = RedbLogStore::open_with(&path, Some(f(&path))).unwrap();
-            log.set_reopen_backend(Some(f));
-            let stall = super::super::disk_stall::DiskStall::new();
-            log.set_disk_stall(stall.clone());
-            log.save_vote(&Vote::new(3, 1)).await.unwrap();
-            let progress = log.track_store(Some(1));
-            log.purge(at(1, 3)).await.unwrap();
-            disk.set_log_full(true);
-            let purge = tokio::task::spawn_blocking(move || progress.reached(3).map(|()| progress));
-            tokio::time::timeout(std::time::Duration::from_secs(20), stall.stalled())
-                .await
-                .expect("the purge stalls");
-            // Past the first reopen, which finds the volume still full: from
-            // then on nothing can be read, not even from redb's cache.
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            let mut l = log.clone();
-            let run = tokio::spawn(async move {
-                match op {
-                    0 => l.wait_for_place(6).await?,
-                    1 => assert_eq!(l.get_log_state().await?.last_log_id, Some(at(1, 5))),
-                    2 => assert_eq!(l.try_get_log_entries(4..6).await?.len(), 2),
-                    3 => assert_eq!(l.read_vote().await?, Some(Vote::new(3, 1))),
-                    4 => assert_eq!(l.read_committed().await?, None),
-                    5 => l.save_vote(&Vote::new(4, 1)).await?,
-                    6 => l.save_committed(Some(at(1, 5))).await?,
-                    7 => l.truncate(at(1, 5)).await?,
-                    _ => l.purge(at(1, 2)).await?,
-                }
-                Ok::<(), StorageError>(())
-            });
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            assert!(stall.current().is_some(), "op {op}: the purge is stalled");
-            disk.set_log_full(false);
-            let woken = std::time::Duration::from_secs(20);
-            let r = tokio::time::timeout(woken, run).await.expect("op ends");
-            r.unwrap().unwrap_or_else(|e| panic!("op {op}: {e}"));
-            let r = tokio::time::timeout(woken, purge)
-                .await
-                .expect("purge ends");
-            r.unwrap().unwrap_or_else(|e| panic!("op {op}, purge: {e}"));
-            assert_eq!(log.last_purged_index().unwrap(), Some(3), "op {op}");
-        }
+    async fn a_read_beside_a_write_on_a_full_disk_waits_for_room() {
+        use super::super::disk_stall::{DiskStall, StallSource};
+        use openraft::storage::RaftLogStorageExt;
+        let d = tempfile::tempdir().unwrap();
+        let (mut log, disk) = log_on_a_disk(d.path(), 6);
+        let stall = DiskStall::new();
+        log.set_disk_stall(stall.clone());
+        let _progress = log.track_store(Some(1));
+        disk.set_log_full(true);
+        let mut l = log.clone();
+        let write = tokio::spawn(async move { l.blocking_append([blank(6)]).await });
+        tokio::time::timeout(std::time::Duration::from_secs(20), stall.stalled())
+            .await
+            .expect("the append stalls");
+        // Past the first reopen, which finds the volume still full: from
+        // then on nothing can be read, not even from redb's cache.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut l = log.clone();
+        let read = tokio::spawn(async move { l.try_get_log_entries(4..6).await });
+        let l = log.clone();
+        let place = tokio::spawn(async move { l.wait_for_place(6).await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!read.is_finished() && !place.is_finished());
+        assert!(stall.is_stalled(StallSource::LogAppend));
+        assert!(!stall.is_stalled(StallSource::LogMeta), "set by a read");
+        disk.set_log_full(false);
+        let end = std::time::Duration::from_secs(20);
+        let r = tokio::time::timeout(end, read)
+            .await
+            .expect("the read ends");
+        assert_eq!(r.unwrap().unwrap().len(), 2);
+        let r = tokio::time::timeout(end, place).await.expect("it ends");
+        r.unwrap().unwrap();
+        let r = tokio::time::timeout(end, write).await.expect("it ends");
+        r.unwrap().unwrap();
     }
 
-    /// Closing the log ends a purge that is stalled on a full disk.
+    /// A compaction and a write wait for the same transaction to end, and the
+    /// volume is full by then. Were both waiting inside redb, the commit of
+    /// the first would fail and the second panic.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_close_ends_a_purge_stalled_on_a_full_disk() {
+    async fn a_compaction_is_no_second_writer_on_a_full_disk() {
         let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("raft.redb");
-        drop(log_of(d.path(), &[at(1, 0), at(1, 1)]));
-        let disk = crate::full_disk::FullDisk::new();
-        let f = disk.factory();
-        let mut log = RedbLogStore::open_with(&path, Some(f(&path))).unwrap();
-        log.set_reopen_backend(Some(f));
-        let stall = super::super::disk_stall::DiskStall::new();
-        log.set_disk_stall(stall.clone());
-        let progress = log.track_store(Some(0));
-        log.purge(at(1, 1)).await.unwrap();
+        let (log, disk) = log_on_a_disk(d.path(), 1);
+        fill_24_mib(&log);
+        let before = log.write_txn().unwrap();
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
+        let l = log.clone();
+        let compaction = std::thread::spawn(move || l.compact_if_sparse());
+        pause();
+        let mut l = log.clone();
+        let write = tokio::spawn(async move { l.save_vote(&Vote::new(4, 1)).await });
+        pause();
         disk.set_log_full(true);
-        let purge = tokio::task::spawn_blocking(move || progress.reached(1).is_err());
-        stall.stalled().await;
-        let close = tokio::task::spawn_blocking(move || drop(log));
-        tokio::time::timeout(std::time::Duration::from_secs(20), close)
-            .await
-            .expect("the close ends")
-            .unwrap();
-        assert!(purge.await.unwrap());
+        before.abort().unwrap();
+        pause();
         disk.set_log_full(false);
-        let log = RedbLogStore::open(&path).unwrap();
-        assert_eq!(ids(&log).len(), 2);
+        compaction.join().expect("the compaction panicked");
+        write.await.unwrap().unwrap();
+    }
+
+    /// The volume fills up and empties at any moment of appends, purges
+    /// (held, released, direct), and the compactions they start, with a
+    /// reader beside them, as openraft drives them: one write at a time. No
+    /// call may fail, and the log stays whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_volume_that_fills_up_and_empties_fails_no_call() {
+        use openraft::storage::RaftLogStorageExt;
+        let rounds = std::env::var("LOG_FLAP_ROUNDS")
+            .ok()
+            .and_then(|r| r.parse().ok())
+            .unwrap_or(60);
+        let d = tempfile::tempdir().unwrap();
+        let (mut log, disk) = log_on_a_disk(d.path(), 1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flap = std::thread::spawn({
+            let (stop, disk) = (Arc::clone(&stop), disk.clone());
+            move || disk.flap_log(7, &stop)
+        });
+        let reader = tokio::spawn({
+            let (stop, mut l) = (Arc::clone(&stop), log.clone());
+            async move {
+                while !stop.load(Ordering::SeqCst) {
+                    l.try_get_log_entries(..).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }
+        });
+        let progress = log.track_store(Some(0));
+        let mut next = 1;
+        let mut purged = None;
+        for round in 0..rounds {
+            let ok = |r: Result<(), StorageError>, what| {
+                r.unwrap_or_else(|e| panic!("round {round}, {what}: {e}"))
+            };
+            let batch: Vec<Entry> = (next..next + 3)
+                .map(|index| Entry {
+                    log_id: at(1, index),
+                    payload: EntryPayload::Normal(LogRequest {
+                        command: vec![index as u8; 1 << 20],
+                    }),
+                })
+                .collect();
+            next += 3;
+            ok(log.blocking_append(batch).await, "append");
+            let upto = next - 2;
+            if round % 2 == 0 {
+                progress.reached(upto);
+            }
+            ok(log.purge(at(1, upto)).await, "purge");
+            progress.reached(upto);
+            ok(log.save_committed(Some(at(1, next - 1))).await, "commit");
+            purged = Some(upto);
+        }
+        stop.store(true, Ordering::SeqCst);
+        flap.join().unwrap();
+        reader.await.unwrap();
+        wait_compacted(&log);
+        // The last compaction may have left the database to be reopened.
+        log.save_vote(&Vote::new(9, 1)).await.unwrap();
+        assert_eq!(log.last_purged_index().unwrap(), purged);
+        assert_eq!(ids(&log), [at(1, next - 1)]);
     }
 
     /// An append is refused only when it would leave a hole in the log, and
@@ -1890,10 +1954,11 @@ mod tests {
         let above = log.clone();
         let mut append = std::pin::pin!(above.wait_for_place(10));
         assert!(waits(append.as_mut()).await);
-        progress.reached(5).unwrap();
+        progress.reached(5);
         assert!(waits(append.as_mut()).await, "not there yet");
-        progress.reached(9).unwrap();
+        progress.reached(9);
         woken(append.as_mut()).await.unwrap();
+        log.save_vote(&Vote::new(1, 1)).await.unwrap();
         assert_eq!(log.last_purged_index().unwrap(), Some(9));
 
         // An install that fails: the append is told.
@@ -1941,33 +2006,10 @@ mod tests {
         let mut append = std::pin::pin!(l.blocking_append([entry(10)]));
         assert!(waits(append.as_mut()).await);
         assert_eq!(ids(&log), before, "written before the install ended");
-        progress.reached(9).unwrap();
+        progress.reached(9);
         woken(append.as_mut()).await.unwrap();
         assert_eq!(ids(&log), [at(1, 10)]);
         assert_eq!(log.last_purged_index().unwrap(), Some(9));
-    }
-
-    /// Closing the log waits while a released purge has its database
-    /// borrowed, and a purge released once it is closing borrows nothing.
-    #[test]
-    fn a_close_and_a_released_purge_wait_for_each_other() {
-        let d = tempfile::tempdir().unwrap();
-        let before = [at(1, 0), at(1, 1)];
-        let log = log_of(d.path(), &before);
-        let progress = log.track_store(Some(0));
-        assert!(log.purge_gate.hold(at(1, 1)));
-        log.closing.store(true, Ordering::SeqCst);
-        progress.reached(1).unwrap();
-        assert_eq!(ids(&log), before, "purged a log that is closing");
-
-        let gate = Arc::clone(&log.purge_gate);
-        let running = gate.purging();
-        let close = std::thread::spawn(move || drop(log));
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(!close.is_finished(), "closed under a running purge");
-        drop(running);
-        close.join().unwrap();
-        RedbLogStore::open(&d.path().join("raft.redb")).unwrap();
     }
 
     /// What a crash between an install's swap and its purge leaves, put
@@ -2020,35 +2062,9 @@ mod tests {
         // Purged beyond the store: not for this function to judge.
         let d = tempfile::tempdir().unwrap();
         let log = log_of(d.path(), &[at(1, 12)]);
-        log.purge_now(at(1, 11)).unwrap();
+        log.purge_entries(at(1, 11), 11).unwrap();
         assert!(!log.fit_to_store(at(1, 9)).unwrap());
         assert_eq!(log.last_purged_index().unwrap(), Some(11));
-    }
-
-    /// Closing the log waits for a purge the store just released, so the
-    /// file is free for the next start.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_released_purge_and_a_close_do_not_leave_the_file_locked() {
-        let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("raft.redb");
-        for i in 0..30u64 {
-            let mut log = RedbLogStore::open(&path).unwrap();
-            let progress = log.track_store(Some(i));
-            log.purge(at(1, i + 1)).await.unwrap();
-            let t = std::thread::spawn({
-                let rt = tokio::runtime::Handle::current();
-                move || {
-                    let _rt = rt.enter();
-                    progress.reached(i + 1).unwrap();
-                }
-            });
-            if i % 2 == 0 {
-                std::thread::yield_now();
-            }
-            drop(log);
-            RedbLogStore::open(&path).unwrap_or_else(|e| panic!("round {i}: {e}"));
-            t.join().unwrap();
-        }
     }
 
     /// A purge that frees most of the file compacts it: `raft.redb` does

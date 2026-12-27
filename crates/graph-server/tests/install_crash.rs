@@ -137,8 +137,8 @@ fn an_install_that_dies_at_any_step_leaves_a_node_that_starts_again() {
         );
         let swapped = !matches!(step, InstallStep::HandedOver | InstallStep::Staged);
         assert_eq!(store, if swapped { snap } else { before }, "{step:?}");
-        let done = step == InstallStep::Purged;
-        assert_eq!(purged >= snap, done, "{step:?}: purged to {purged}");
+        // Even a released purge runs only with a write that follows.
+        assert!(purged < snap, "{step:?}: purged to {purged}");
 
         tb.node_mut(laggard).restart();
         tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
@@ -208,8 +208,8 @@ fn a_stop_that_closes_the_store_before_the_swap_leaves_a_node_that_starts_again(
     assert_eq!(tb.client(laggard).count_nodes(NodeKind::File).unwrap(), 2);
 }
 
-/// An install that completes leaves the log purged on disk by the time
-/// openraft hears of it, as before.
+/// An install that completes releases the log's purge, and the next write
+/// to the log carries it out.
 #[test]
 fn a_completed_install_purges_the_log() {
     let (mut tb, laggard, snap) = cluster_with_a_laggard();
@@ -252,7 +252,7 @@ fn an_old_store_put_back_by_hand_is_still_refused() {
     let e = tb.node_mut(laggard).try_restart().unwrap_err().to_string();
     assert!(
         e.contains("older than its Raft log")
-            && e.contains(&format!("the Raft log was purged up to index {snap}")),
+            && e.contains(&format!("the current snapshot is at index {snap}")),
         "{e}"
     );
     assert_unchanged(&dir, &before);

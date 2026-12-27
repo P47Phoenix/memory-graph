@@ -370,6 +370,8 @@ impl Rig {
         let node = self.node();
         let state = node.metrics().running_state;
         assert!(state.is_ok(), "{when}: the core stopped: {state:?}");
+        // Purged as far as openraft knows; on disk with the next write.
+        let pending = node.log_store.pending_purge();
         let log = node.log_store.contents().unwrap();
         let purged: Option<LogId> = log
             .meta
@@ -407,27 +409,33 @@ impl Rig {
                 "{when}: acknowledged entry {i} is lost: {shown}"
             );
         }
-        for id in ids.iter().filter(|id| id.index <= marker) {
+        let live = ids.iter().filter(|id| Some(id.index) > pending);
+        for id in live.filter(|id| id.index <= marker) {
             assert_eq!(*id, self.id(id.index), "{when}: a stale entry: {shown}");
         }
     }
 
-    /// A purge is held by a build inside a batch, the log's volume fills up,
-    /// and the end of the batch releases the purge, which stalls. Returns
-    /// whether there was a purge to stall.
-    fn stall_a_released_purge(&mut self, n: u64, at: u64) -> bool {
-        self.build_inside_a_batch(n, at);
-        self.disk.set_log_full(true);
-        self.script.clear();
-        let node = self.node();
-        let end = Instant::now() + Duration::from_millis(500);
-        while !node.disk_stall.is_stalled(StallSource::LogMeta) {
-            if Instant::now() > end {
-                return false;
+    /// An install that ends, so that its purge waits for the next write to
+    /// the log.
+    fn install_with_a_purge_to_come(&mut self, at: u64) {
+        let install = self.install(at);
+        assert!(self.rt.block_on(install).unwrap(), "the install failed");
+        assert_eq!(self.node().log_store.pending_purge(), Some(at));
+    }
+
+    /// Run `f` while the log's volume fills up and empties again and again.
+    fn flapping(&mut self, f: impl FnOnce(&mut Self)) {
+        let stop = AtomicBool::new(false);
+        let (disk, seed) = (self.disk.clone(), self.rand(u64::MAX));
+        std::thread::scope(|s| {
+            s.spawn(|| disk.flap_log(seed, &stop));
+            // Also when `f` panics, or the scope never ends.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+            stop.store(true, Ordering::SeqCst);
+            if let Err(p) = r {
+                std::panic::resume_unwind(p);
             }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        true
+        });
     }
 
     /// Start again after a crash or a stop, and check at once.
@@ -453,41 +461,55 @@ fn a_build_inside_a_batch_does_not_stop_the_node() {
     rig.build_inside_a_batch(5, 3);
     let purged = rig.node().metrics().purged.map(|p| p.index);
     assert_eq!(purged, Some(6), "openraft's purge reached into the batch");
+    // The build's view is durable: nothing to wait for.
+    assert_eq!(rig.node().log_store.last_purged_index().unwrap(), Some(6));
     let r = rig.try_append(2);
     rig.script.clear();
-    r.expect("an append while a purge is held");
+    r.expect("an append while the batch runs");
     rig.wait_applied(rig.next - 1);
     rig.check("after the batch");
-    let end = Instant::now() + CLUSTER_WAIT;
-    while rig.node().log_store.last_purged_index().unwrap() != Some(6) {
-        assert!(Instant::now() < end, "the held purge never ran");
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
-/// Dev re-review of fce1b7b: the released purge meets a full volume on the
-/// state machine's thread and leaves the log's database unusable until it is
-/// reopened. An append beside it must wait, not stop the node.
+/// The write that carries out a released purge meets a full volume: it
+/// waits for room, and the node goes on.
 #[test]
-fn an_append_beside_a_purge_on_a_full_volume_waits_for_room() {
-    for _ in 0..5 {
-        let mut rig = Rig::new(0, 1);
-        rig.append(3);
-        rig.wait_applied(3);
-        assert!(rig.stall_a_released_purge(5, 3), "the purge stalls");
-        // Past the first reopen, which finds the volume still full.
-        std::thread::sleep(Duration::from_millis(100));
-        let sent = rig.start_append(2);
-        std::thread::sleep(Duration::from_millis(300));
-        let state = rig.node().metrics().running_state;
-        assert!(state.is_ok(), "the core stopped: {state:?}");
-        assert!(!sent.0.is_finished(), "acknowledged on a full volume");
-        rig.disk.set_log_full(false);
-        rig.end_append(sent).unwrap();
-        rig.append(3);
+fn an_append_with_a_released_purge_on_a_full_volume_waits_for_room() {
+    let mut rig = Rig::new(0, 1);
+    rig.append(3);
+    rig.wait_applied(3);
+    rig.install_with_a_purge_to_come(6);
+    rig.check("the purge is to come");
+    rig.disk.set_log_full(true);
+    let sent = rig.start_append(2);
+    std::thread::sleep(Duration::from_millis(400));
+    let state = rig.node().metrics().running_state;
+    assert!(state.is_ok(), "the core stopped: {state:?}");
+    assert!(!sent.0.is_finished(), "acknowledged on a full volume");
+    assert!(rig.node().disk_stall.is_stalled(StallSource::LogAppend));
+    rig.disk.set_log_full(false);
+    rig.end_append(sent).unwrap();
+    assert_eq!(rig.node().log_store.last_purged_index().unwrap(), Some(6));
+    rig.wait_applied(rig.next - 1);
+    rig.check("with room again");
+}
+
+/// Dev re-review of a8056cc: the free space comes and goes while installs
+/// release purges and appends run. A second writer beside openraft's core
+/// stopped most nodes here.
+#[test]
+fn a_log_volume_that_fills_up_and_empties_does_not_stop_the_node() {
+    let mut rig = Rig::new(0, 3);
+    for round in 0..30 {
+        rig.flapping(|rig| {
+            let at = rig.next + rig.rand(3);
+            let install = rig.install(at);
+            assert!(rig.rt.block_on(install).unwrap(), "the install failed");
+            for _ in 0..4 {
+                rig.append(2);
+            }
+        });
         rig.wait_applied(rig.next - 1);
-        rig.check("with room again");
-        assert_eq!(rig.node().log_store.last_purged_index().unwrap(), Some(6));
+        rig.check(&format!("round {round}"));
     }
 }
 
@@ -576,10 +598,10 @@ fn stress(keep: u64, seed: u64, rounds: u64) {
                 "build"
             }
             53..=56 => {
-                let at = 1 + rig.rand(n);
-                rig.stall_a_released_purge(n + 1, at);
+                let at = rig.next + rig.rand(n);
+                rig.install_with_a_purge_to_come(at);
+                rig.disk.set_log_full(true);
                 let more = 1 + rig.rand(3);
-                std::thread::sleep(Duration::from_millis(rig.rand(120)));
                 let sent = rig.start_append(more);
                 std::thread::sleep(Duration::from_millis(rig.rand(120)));
                 match rig.rand(3) {
@@ -602,7 +624,17 @@ fn stress(keep: u64, seed: u64, rounds: u64) {
                 }
                 "full log volume"
             }
-            57..=64 => {
+            57..=58 => {
+                rig.flapping(|rig| {
+                    let at = rig.next + rig.rand(3);
+                    let install = rig.install(at);
+                    assert!(rig.rt.block_on(install).unwrap(), "the install failed");
+                    rig.append(n);
+                    rig.append(1);
+                });
+                "log volume that comes and goes"
+            }
+            59..=64 => {
                 // Only a leader of a later term sends the snapshot; with
                 // debug assertions, one at an entry of its own.
                 let (lost, tail) = (n.min(3), 1 + rig.rand(6));

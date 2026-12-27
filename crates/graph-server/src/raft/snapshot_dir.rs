@@ -534,8 +534,9 @@ pub enum InstallStep {
     Renamed,
     /// The snapshot is the current one.
     Promoted,
-    /// The log is purged up to the snapshot; openraft has not been answered.
-    Purged,
+    /// The log's purge up to the snapshot is released (openraft's next write
+    /// to the log runs it); openraft has not been answered.
+    Released,
 }
 
 impl InstallStep {
@@ -547,7 +548,7 @@ impl InstallStep {
         Self::Swapped,
         Self::Renamed,
         Self::Promoted,
-        Self::Purged,
+        Self::Released,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -559,7 +560,7 @@ impl InstallStep {
             Self::Swapped => "swapped",
             Self::Renamed => "renamed",
             Self::Promoted => "promoted",
-            Self::Purged => "purged",
+            Self::Released => "released",
         }
     }
 }
