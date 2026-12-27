@@ -55,6 +55,8 @@ pub(crate) struct Walk<'a> {
     braces: Braces,
     /// Heredocs whose bodies start at the next line.
     heredocs: Vec<Heredoc<'a>>,
+    /// Their line goes on after a `\`, so the bodies start further down.
+    continued: bool,
     /// Where each line's text is last found, for `<<` and for `<<-`; made when
     /// first asked for.
     lines: [Option<HashMap<&'a str, usize>>; 2],
@@ -80,6 +82,7 @@ impl<'a> Walk<'a> {
             blanks: Vec::new(),
             braces: Braces::default(),
             heredocs: Vec::new(),
+            continued: false,
             lines: [None, None],
             parens: Vec::new(),
             strings_off: false,
@@ -163,6 +166,10 @@ impl<'a> Walk<'a> {
                 _ => {}
             }
         }
+        if self.continued {
+            // No body follows; the tokenizer would take one after the `\`.
+            self.heredoc_bodies();
+        }
     }
 
     /// Masks the (ASCII) character at `p` with one that means nothing, of the
@@ -185,8 +192,9 @@ impl<'a> Walk<'a> {
     fn escape(&mut self, i: usize) -> usize {
         match self.b.get(i + 1) {
             // A line continuation stays as it is.
-            None | Some(b'\n') => i + 1,
-            Some(b'\r') if self.b.get(i + 2) == Some(&b'\n') => i + 1,
+            None => i + 1,
+            Some(b'\n') => self.continuation(i + 1),
+            Some(b'\r') if self.b.get(i + 2) == Some(&b'\n') => self.continuation(i + 2),
             Some(&c) => {
                 self.hide(i);
                 if c.is_ascii_punctuation() && c != b'_' {
@@ -209,6 +217,12 @@ impl<'a> Walk<'a> {
                 i + 1
             }
         }
+    }
+
+    /// The line break at `i` after a `\`.
+    fn continuation(&mut self, i: usize) -> usize {
+        self.continued |= !self.heredocs.is_empty();
+        i + 1
     }
 
     /// Whether a `{` at `i`, after `\$`, is one that its word does not close:
@@ -409,7 +423,8 @@ impl<'a> Walk<'a> {
         let docs = std::mem::take(&mut self.heredocs);
         // The tokenizer knows of all of a line's heredocs or of none, or it
         // would look for the bodies in the wrong place.
-        let hidden = docs.iter().any(|d| d.style == Style::Body);
+        let continued = std::mem::take(&mut self.continued);
+        let hidden = continued || docs.iter().any(|d| d.style == Style::Body);
         for doc in docs.iter().filter(|d| hidden && d.style != Style::Body) {
             self.hide(doc.at + 1);
             if doc.word.starts_with('\\') {
@@ -875,7 +890,11 @@ fn parameter_flags(b: &[u8], p: usize) -> usize {
     if b.get(p) != Some(&b'(') {
         return p;
     }
-    let end = b[p..].iter().position(|c| matches!(c, b')' | b'\n'));
+    // Flags are short, and a line can hold many `${(`.
+    let end = b[p..]
+        .iter()
+        .take(200)
+        .position(|c| matches!(c, b')' | b'\n'));
     match end {
         Some(n) if b[p + n] == b')' => p + n + 1,
         _ => p,

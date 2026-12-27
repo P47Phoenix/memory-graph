@@ -774,3 +774,324 @@ fn look_aheads_are_linear() {
         assert!(took.as_secs() < 5, "{unit:?}: {took:?}");
     }
 }
+
+/// `(name, text)` of each symbol.
+fn named(src: &str) -> Vec<(String, String)> {
+    syms(src).into_iter().map(|s| (s.0, s.3)).collect()
+}
+
+/// #473: with `body` in `a`, both functions are found and `a` ends at its own
+/// `}`, also when `a` is an argument's command substitution away.
+fn assert_hides_nothing(body: &str) {
+    let a = format!("a() {{\n  {body}\n}}");
+    let src = format!("{a}\nb() {{\n  echo b\n}}\n");
+    let got = named(&src);
+    let names: Vec<_> = got.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["a", "b"], "{src}");
+    assert_eq!(got[0].1, a, "{src}");
+}
+
+#[test]
+fn quotes_and_parameters_hide_nothing() {
+    for body in [
+        // The first `}` that is not quoted ends a `${...}`.
+        "echo ${x#*{\\\"name\\\":\\\"} ${x%{*}",
+        "echo ${x:-'}'} ${x:-\"}\"} ${x:-\\}} \"${x:-'}'}\"",
+        "echo ${x:-${y:-'}'}} ${x//\\'/\\{}",
+        "echo \"${x//\"'\"}\" \"${x%\"}\"}\" }",
+        "echo ${x:-{}} \"${x:-{}}\"",
+        "echo \"${x:?can't}\"\n echo \"${y:?won't}\"",
+        "echo \"${x:-a\nb}\" ${x:-\"}\"\n}",
+        "echo $# $$ ${#x} ${x#a} $'\\'}'",
+        // zsh's flags are no quotes, and it counts braces.
+        "echo ${(s:\":)x} ${(j:}:)x}",
+        "echo ${${x:#*{a}}:-b}",
+        // Strings hold commands with strings, comments and heredocs in them.
+        "echo \"$(echo \"}\" ')' \\) \"$(echo \")\")\")\"",
+        "echo \"$(echo # it's )\n)\" }",
+        "echo \"$(cat <<EOF\nit's } \" )\nEOF\n)\" }",
+        "echo \"$(cat <<-'E F'\n\tit's } \" )\n\tE F\n)\" }",
+        "echo \"$(case $x in a) echo \"}\";; (b) ;; esac)\" }",
+        "echo \"$(echo case \")\")\" }",
+        "echo \"$((1 << 2)) $(( (1) ))\" }",
+        "echo \"$(a() { echo ')'; }; a)\" }",
+        "echo \"`echo '\"'`\" }",
+        // ksh's and bash 5.3's commands without a subshell.
+        "echo \"${ echo \"}\"; }\" }",
+        "x=${ echo a; }; y=${\n echo b\n}",
+        "x=\"${| REPLY='}'; }\"",
+    ] {
+        assert_hides_nothing(body);
+    }
+    // `$#` starts no comment, `a#` neither.
+    assert_eq!(
+        functions("f() { echo $#; }; g() { echo a#; }\n"),
+        ["f", "g"]
+    );
+}
+
+#[test]
+fn heredocs_end_at_their_word() {
+    for (marker, end) in [
+        ("End-Of-Usage", "End-Of-Usage"),
+        ("!", "!"),
+        ("E.O.F", "E.O.F"),
+        ("1x", "1x"),
+        ("}", "}"),
+        ("\\E-F", "E-F"),
+        ("E\"O\"F", "EOF"),
+        ("'E'OF", "EOF"),
+        ("E\\ F", "E F"),
+        ("\"a \\\"b\"", "a \"b"),
+        ("''", ""),
+        ("\"\"", ""),
+        ("'}'", "}"),
+        ("\"E-F\"", "E-F"),
+    ] {
+        let text = "it's } \" ` $( ${ ) x() {\nEnd_Of_Usage\nE_F\n_x\n";
+        assert_hides_nothing(&format!("cat <<{marker}\n{text}{end}\n"));
+        assert_hides_nothing(&format!("cat << {marker} | tr a b\n{text}{end}\n"));
+        assert_hides_nothing(&format!("cat <<-{marker}\n{text}\t{end}\n"));
+        // Several on one line, of every style.
+        assert_hides_nothing(&format!(
+            "cat <<A <<{marker} <<'B C'\nit's }}\nA\n{text}{end}\n\" }}\nB C\n"
+        ));
+        // The line goes on: the bodies start after it.
+        assert_hides_nothing(&format!("cat <<{marker} | \\\n  tr a b\n{text}{end}\n"));
+        assert_hides_nothing(&format!("cat <<{marker}\r\n{text}{end}\r\n"));
+    }
+    // A body between a function's name and its body, and one in a `case`.
+    assert_eq!(
+        functions("cat <<E; f()\nit's {\nE\n{ :; }\ng() { :; }\n"),
+        ["f", "g"]
+    );
+    assert_hides_nothing("case $x in a) cat <<E;;\n}\nE\nesac");
+    // Without its end it is no heredoc, and a shift never is one.
+    assert_eq!(functions("a[1<<2-3]=3\nf() { :; }\n"), ["f"]);
+    assert_eq!(functions("cat <<A-B\nf() { :; }\n"), ["f"]);
+    assert_eq!(functions("((x << 2-3))\nf() { :; }\n"), ["f"]);
+    // The text of the marker and the body are kept.
+    let src = "cat <<A-B\nx }\nA-B\n";
+    let ex = ShellExtractor.extract(src);
+    let texts: Vec<_> = ex.tokens.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(texts, ["cat", "<<A-B", "x }\nA-B"]);
+}
+
+#[test]
+fn reserved_words_count_where_a_command_starts() {
+    for body in [
+        "echo { } case esac do done if then",
+        "echo }; echo {",
+        "echo a} {b {c,d} {}",
+        "for i in { } case; do echo $i; done",
+        "x=} y={ echo }",
+        "[[ $x == { || $x == } ]]",
+        "[[ $x =~ ^[{()]$ ]] && echo",
+        "arr=({ } case)",
+        "case } in {) echo } ;; }|{) ;; (case) ;; esac",
+        "case in in in) ;; esac",
+        "case $x in esac",
+        "case $x in a) ;;& b) ;& c) esac",
+        "case $x in a) (echo) ;; b) $(echo) ;; esac",
+        "echo x >} 2>&1 >&2 &>{ >|}",
+        "(( x < 2 )) && for ((i = 0; i < 3; i++)) { echo; }",
+        "if ! { true; }; then echo; fi",
+        "{ echo; } always { echo; }",
+        "select x in }; do echo; done",
+        "time { echo; }",
+        "until false; do { echo; }; done | { cat; }",
+        "echo function f; echo x function g",
+    ] {
+        assert_hides_nothing(body);
+    }
+}
+
+#[test]
+fn declarations_after_a_case_pattern() {
+    let src = "case $x in\n a) export A=1 ;;\n (b|c) readonly B=2;;\n d) f() { :; } ;;\n \
+               *) declare -x C=3\nesac\nexport D=4\n";
+    assert_eq!(
+        named(src),
+        [
+            ("A", "export A=1"),
+            ("B", "readonly B=2"),
+            ("f", "f() { :; }"),
+            ("C", "declare -x C=3"),
+            ("D", "export D=4")
+        ]
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+    );
+    // Also when the file is read the loose way (zsh's `{ echo }`).
+    let zsh = format!("z() {{ echo }}\n{src}");
+    assert_eq!(named(&zsh)[1..], named(src));
+    // The `)` of an array, a subshell or a function starts no command.
+    assert!(named("x=(a) export A=1\n").is_empty());
+    assert!(named("z() { echo }\nx=(a) export A=1\n").len() == 1);
+    // A pattern is no command.
+    assert!(named("case $x in export) ;; esac\n").is_empty());
+}
+
+#[test]
+fn values_and_names_of_exports() {
+    for (src, want) in [
+        ("export A=My\\ App B\n", vec!["export A=My\\ App", "B"]),
+        ("export A=a\\\tb\n", vec!["export A=a\\\tb"]),
+        ("export A={a,b} B\n", vec!["export A={a,b}", "B"]),
+        ("{ export A={a,b}; }\n", vec!["export A={a,b}"]),
+        (
+            "z() { echo }\n{ export A={a} }\n",
+            vec!["z() { echo }", "export A={a}"],
+        ),
+        (
+            "export A=\"$(echo \"a b\")\" B\n",
+            vec!["export A=\"$(echo \"a b\")\"", "B"],
+        ),
+        // Another word than `export`, `function`.
+        ("export=1 A=2\n", vec![]),
+        ("export\"\" A\n", vec![]),
+        ("export-x A\n", vec![]),
+        ("function-x() { :; }\n", vec!["function-x() { :; }"]),
+    ] {
+        let got: Vec<_> = syms(src).into_iter().map(|s| s.3).collect();
+        assert_eq!(got, want, "{src}");
+    }
+}
+
+#[test]
+fn function_names() {
+    for name in [
+        "a.b",
+        ".a",
+        "+a",
+        "a/b",
+        "a::b",
+        "_a-b",
+        "a@b",
+        "1st",
+        "\u{e9}t\u{e9}",
+        "a?",
+        "~a",
+    ] {
+        assert_eq!(functions(&format!("{name}() {{ :; }}\n")), [name]);
+        assert_eq!(functions(&format!("function {name} {{ :; }}\n")), [name]);
+    }
+    for src in [
+        "$a() { :; }\n",
+        "\"a\"() { :; }\n",
+        "! () { :; }\n",
+        "echo a () b\n",
+        // zsh's nameless functions.
+        "() { :; }\n",
+        "if a; then () { :; }; fi\n",
+        "if a; then\n  :\nfi\n() { :; }\n",
+        "echo\n() { :; }\n",
+    ] {
+        assert!(functions(src).is_empty(), "{src}");
+    }
+}
+
+/// zsh: one body with several names. The first has it, as in an `export`.
+#[test]
+fn zsh_functions_with_several_names() {
+    let own = |s: &[(&str, &str)]| -> Vec<(String, String)> {
+        s.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    };
+    for f in [
+        "function a b-c d { :; }",
+        "function a b-c d () { :; }",
+        "function a b-c d\n{ :; }",
+    ] {
+        assert_eq!(
+            named(&format!("{f}\n")),
+            own(&[("a", f), ("b-c", "b-c"), ("d", "d")])
+        );
+    }
+    assert!(named("function a b\necho\n").is_empty());
+    assert!(named("function a \"b\" { :; }\n").is_empty());
+    // ksh: the parameters of a function for arithmetic.
+    let f = "function .sh.math.add x y { .sh.value=x+y; }";
+    assert_eq!(named(f), own(&[(".sh.math.add", f)]));
+}
+
+/// What only zsh or ksh reads makes the whole file read the loose way, where
+/// every `}` that is a token of its own closes a `{`.
+#[test]
+fn zsh_and_ksh_code() {
+    for (src, want) in [
+        ("a() { echo a }\nb() { echo b }\n", &["a", "b"][..]),
+        ("a() {echo a}\nb() { :; }\n", &["a", "b"]),
+        (
+            "a() { case $x in (#i)b|(c|d)e) echo ;; esac }\nb() { : }\n",
+            &["a", "b"],
+        ),
+        ("a() { [[ $x = (#b)(*) ]]; }\nb() { :; }\n", &["a", "b"]),
+        (
+            "a() { (( #x + 1 )); echo $(( #x )); }\nb() { :; }\n",
+            &["a", "b"],
+        ),
+        (
+            "typeset -T T=(\n f() {\n :\n }\n function g {\n :\n }\n)\nh() { :; }\n",
+            &["f", "g", "h"],
+        ),
+        (
+            "typeset -T T=(\n function g {\n :\n }\n)\nh() { :; }\n",
+            &["g", "h"],
+        ),
+        ("a() {\n :\n}\n}\nb() { :; }\n", &["a", "b"]),
+        ("a() {\n (\n}\nb() { :; }\n", &["a", "b"]),
+    ] {
+        assert_eq!(functions(src), want, "{src}");
+    }
+    // `(#x` elsewhere is a comment.
+    assert_eq!(functions("(#it's\n:)\n(#)'\n:)\nb() { :; }\n"), ["b"]);
+}
+
+/// Text that is nothing, or cut off, costs only what it hides.
+#[test]
+fn unclosed_text_degrades() {
+    for src in [
+        "f() { :; }\necho \"${x\ng() { :; }\n",
+        "f() { :; }\necho ${x:-'a}\ng() { :; }\n",
+        "f() { :; }\necho ${\ng() { :; }\n",
+    ] {
+        assert_eq!(functions(src)[0], "f", "{src}");
+    }
+    assert_eq!(functions("echo ${x:-'a}\ng() { :; }\n"), ["g"]);
+    assert_eq!(functions("echo \"$(\" ; g() { :; }\n"), ["g"]);
+}
+
+/// The shapes of #442, #469 and #473, at a size where a scan per repeat
+/// takes minutes.
+#[test]
+fn hostile_shapes_are_linear() {
+    for unit in [
+        "\"${",
+        "${",
+        "\"$(",
+        "${(",
+        "\"${(",
+        "\"${x'",
+        "<<''",
+        "<<\"\"",
+        "cat <<'A'; ",
+        "<<A-B ",
+        "f() (",
+        "export A=$(",
+        "readonly A=(",
+        "\"$(case a in (a)",
+        "\"$(cat <<E\n",
+        "<<E \\\n",
+        "function a ",
+        "case a in (",
+        "$((#a",
+        "(#i",
+    ] {
+        let src = unit.repeat(1_000_000 / unit.len());
+        let t = std::time::Instant::now();
+        ShellExtractor.extract(&src);
+        let took = t.elapsed();
+        assert!(took.as_secs() < 10, "{unit:?}: {took:?}");
+    }
+}

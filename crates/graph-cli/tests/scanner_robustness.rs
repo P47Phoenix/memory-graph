@@ -242,6 +242,13 @@ fn flow_and_shell_escape_runs_are_linear() {
                 "\"$(\\\"",
                 "\nf() {)",
                 "<<'a' ",
+                "\"${",
+                "f() (",
+                "export A=$(",
+                "readonly A=(",
+                "<<''",
+                "<<\"\"",
+                "cat <<'A'; ",
             ][..],
         ),
     ] {
@@ -984,8 +991,7 @@ const NESTS: &[Nests] = &[
     nests("java", "java", &[("class A { ", "} "), ("interface A { ", "} "), ("enum A { B; ", "} "), ("class A { void m() { ", "} } ")], "class z {}"),
     // `slow`: quadratic in the extractor (#469).
     Nests { slow: &["CREATE FUNCTION f() AS $$ "], ..nests("sql", "sql", &[("CREATE PACKAGE p AS ", "END p; "), ("CREATE PACKAGE BODY p AS PROCEDURE q IS BEGIN ", "END; END p; "), ("CREATE PROCEDURE p AS BEGIN ", "END; "), ("CREATE FUNCTION f() AS $$ ", "$$; ")], "\nGO\nCREATE TABLE z (a int);") },
-    // `slow`: quadratic in the extractor (#469).
-    Nests { slow: &["export A=$("], ..nests("shell", "sh", &[("f() { ", "; }; "), ("function f { ", "; }; "), ("export A=$(", ") "), ("if x; then f() { ", "; }; fi; ")], "\nz() { :; }\n") },
+    nests("shell", "sh", &[("f() { ", "; }; "), ("function f { ", "; }; "), ("export A=$(", ") "), ("if x; then f() { ", "; }; fi; ")], "\nz() { :; }\n"),
     nests("r", "R", &[("f <- function(x) { ", "}; "), ("A <- setRefClass(\"A\", methods = list(f = function() { ", "})); "), ("setMethod(\"a\", \"b\", function(x) { ", "}); ")], "\nz <- function() 1\n"),
     layout("fsharp", "fs", &[("\nmodule A =", ""), ("\ntype A() =\n member x.M() =", ""), ("\nlet f x =", "")], "\nlet z = 1\n"),
     layout("haskell", "hs", &[("\nclass A a where", ""), ("\ninstance A a where", ""), ("\nf x = y where", "")], "\nz = 1\n"),
@@ -1365,7 +1371,7 @@ fn generated_flow_and_shell_files_pass_the_span_validation() {
     #[rustfmt::skip]
     let shell = [
         "\nf() {", "\nfunction g {", "\nfunction h-i::j() (", "\nexport A=1 ", "\nreadonly B=(", "\ndeclare -rx C=$(", "D=\\\"x ", "\\\"", "\\\"", "\\'", "\\`", "\\\\", "\\\n", "\\\r\n", "\\ ", "\\ #", "\\#", "\\$k", "\\${", "\\{", "\\}", "\\(", "\\)", "\\;", "\\|", "\\\u{e9}", "\\",
-        "\"", "\"", "'", "'", "`", "$'\\''", "$\"\\\"\"", "\"$(a \"\\\"\")\"", "\"$(", "${l}", "${m#\\}}", "${n:-\n", "$((1<<o))", "<<EOF\n", "<<\\EOF\n", "<<-'EOF'\n", "\nEOF\n", "\n\tEOF\n", "# p\\\"\n",
+        "\"", "\"", "'", "'", "`", "$'\\''", "$\"\\\"\"", "\"$(a \"\\\"\")\"", "\"$(", "${l}", "${m#\\}}", "${n:-\n", "${n#*{", "${n:-'}'}", "\"${n:-\"}\"}\"", "${(s:\":)n}", "${ ", "$((1<<o))", "<<EOF\n", "<<\\EOF\n", "<<-'EOF'\n", "\nEOF\n", "\n\tEOF\n", "<<E-F\n", "<<E\"-\"F\n", "<<''\n", "\nE-F\n", "\nfunction r s t {", "\n(a|b) export E=4", " a) ", "# p\\\"\n",
         "\ncase $q in ", "\n  \\)|{) ", ";;", " esac", "if x; then ", " fi", "{", "}", "\n}", "\n}", "(", ")", ";", "&&", " | ", "\n", "\n", " ", " ", "\u{e9}", "\u{a0}", "\u{feff}", "\r\n",
     ];
     for (ext, lang, pieces, after) in [

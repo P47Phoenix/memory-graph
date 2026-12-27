@@ -2,7 +2,8 @@
 //! token or symbol output changed, so indexed files must be re-extracted.
 //! `+kw1` (#143): reserved words are classed `keyword`. `+deep1` (#463):
 //! symbols nest to a limit (for Rust, #245: see its entry). JavaScript's
-//! `scan-2` reads Flow (#470), shell's `scan-3` backslash escapes (#471).
+//! `scan-2` reads Flow (#470), shell's `scan-3` backslash escapes (#471)
+//! and its `scan-4` quotes, heredocs and commands by the shell's rules (#473).
 //! JavaScript's `scan-3` and TypeScript's `scan-6` read nested template
 //! literals (#472) and fix overlapping symbols (#475, #476).
 
@@ -37,7 +38,7 @@ fn bumped_extractor_versions_are_pinned() {
         ("gdscript", "gdscript-scan-2+kw1+tok"),
         ("r", "r-scan-2+kw1+deep1+tok"),
         ("sql", "sql-scan-2+kw1+tok"),
-        ("shell", "shell-scan-3+kw1+deep1+tok"),
+        ("shell", "shell-scan-4+kw1+deep1+tok"),
         ("elixir", "elixir-scan-1+kw1+tok"),
         ("rpg", "rpg-scan-2+kw1+tok"),
         // #411: Terraform and HCL symbols.

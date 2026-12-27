@@ -236,6 +236,11 @@ impl Scanner<'_> {
         c < self.code.len() && self.tok(c).class == TokenClass::Identifier && self.text(c) == w
     }
 
+    /// Whether `w` is all of the word at `c`: `export`, not `export=1`.
+    fn is_whole_word(&self, c: usize, w: &str) -> bool {
+        self.is_word(c, w) && (!self.adjacent(c, c + 1) || self.is_meta(c + 1))
+    }
+
     fn adjacent(&self, a: usize, b: usize) -> bool {
         b < self.code.len()
             && (self.tok(a).span.end == self.tok(b).span.start || self.joined[b] == Join::Word)
@@ -279,10 +284,19 @@ impl Scanner<'_> {
             strict: true,
         };
         let mut g = Grammar::new(true);
+        // The heredocs whose bodies start at the next line.
+        let mut heredocs = 0usize;
         let mut c = 0;
         while c < n {
             if c > 0 && !self.same_line(c) {
                 g.line_break();
+                if heredocs > 0 && self.tok(c).class == TokenClass::Literal {
+                    // A body, which is no part of the code around it.
+                    heredocs -= 1;
+                    c += 1;
+                    continue;
+                }
+                heredocs = 0;
             }
             if g.in_array() && self.defines(c) {
                 return None;
@@ -322,7 +336,11 @@ impl Scanner<'_> {
                     Close::Pattern | Close::Group => {}
                     Close::Nothing => return None,
                 },
-                _ if text == "<" || text == ">" || text.starts_with("<<") => g.redirect(),
+                _ if text == "<" || text == ">" || text.starts_with("<<") => {
+                    // `<%`: a `<<` that `escape.rs` hid from the tokenizer.
+                    heredocs += usize::from(text.len() > 1 || text == "<" && after("%"));
+                    g.redirect();
+                }
                 _ => {
                     let starts = !glued
                         || self.is_meta(c - 1) && (!self.is_punct(c - 1, ")") || g.expects_word());
@@ -356,7 +374,7 @@ impl Scanner<'_> {
     /// Whether a line starts at `c` with `function name {`, as in ksh's
     /// compound variables.
     fn defines(&self, c: usize) -> bool {
-        self.is_word(c, "function")
+        self.is_whole_word(c, "function")
             && c > 0
             && !self.same_line(c)
             && self
@@ -494,7 +512,7 @@ impl Scanner<'_> {
 
     /// `name() body` or `function name... [()] body` at `c`.
     fn function(&mut self, c: usize) {
-        let keyword = self.is_word(c, "function");
+        let keyword = self.is_whole_word(c, "function");
         let mut k = c + usize::from(keyword);
         // zsh gives one body several names.
         let mut names = Vec::new();
@@ -518,11 +536,22 @@ impl Scanner<'_> {
         let name = &names[0].0;
         let parens = self.is_punct(k, "(") && self.is_punct(k + 1, ")");
         // zsh's nameless `() { ... }` can follow a word: `then () { ... }`.
-        if !keyword && (!parens || !self.same_line(k) || KEYWORDS.contains(&name.as_str())) {
+        if !keyword
+            && (!parens || !self.same_line(k) || name == "!" || KEYWORDS.contains(&name.as_str()))
+        {
             return;
         }
         if parens {
             k += 2;
+        }
+        // Nothing else is a string there: `cat <<E; f()`, the heredoc's body
+        // and then the function's.
+        while self.shape.strict
+            && !self.same_line(k)
+            && k < self.code.len()
+            && self.tok(k).class == TokenClass::Literal
+        {
+            k += 1;
         }
         // `{)` opens nothing (see `loose`).
         let group = self.is_punct(k, "{") && !self.is_punct(k + 1, ")");
@@ -550,7 +579,7 @@ impl Scanner<'_> {
     fn declares(&self, c: usize) -> bool {
         ["export", "readonly", "declare", "typeset"]
             .iter()
-            .any(|w| self.is_word(c, w))
+            .any(|w| self.is_whole_word(c, w))
     }
 
     /// `export` / `readonly` / `declare -r|-x` / `typeset -r|-x` at `c`.
