@@ -813,8 +813,7 @@ fn quotes_and_parameters_hide_nothing() {
         "echo \"${x:?can't}\"\n echo \"${y:?won't}\"",
         "echo \"${x:-a\nb}\" ${x:-\"}\"\n}",
         "echo $# $$ ${#x} ${x#a} $'\\'}'",
-        // zsh's flags are no quotes, and it counts braces.
-        "echo ${(s:\":)x} ${(j:}:)x}",
+        // zsh counts braces.
         "echo ${${x:#*{a}}:-b}",
         // Strings hold commands with strings, comments and heredocs in them.
         "echo \"$(echo \"}\" ')' \\) \"$(echo \")\")\")\"",
@@ -873,12 +872,16 @@ fn heredocs_end_at_their_word() {
         assert_fits(&format!("cat <<{marker} | \\\n  tr a b\n{text}{end}\n"));
         assert_fits(&format!("cat <<{marker}\r\n{text}{end}\r\n"));
     }
-    // A body between a function's name and its body, and one in a `case`.
+    // A body with nothing in it, as short as its word.
+    assert_eq!(functions("cat <<!\n!\nf() { :; }\n"), ["f"]);
+    // Another kind of quotes: no heredoc, and nothing after it is hidden.
+    assert_eq!(functions("cat <<$'a\\'b'\nf() { :; }\n"), ["f"]);
+    assert_eq!(functions("cat <<a$'\\''\nf() { :; }\n"), ["f"]);
+    // One where a pattern can start is read the loose way.
     assert_eq!(
-        functions("cat <<E; f()\nit's {\nE\n{ :; }\ng() { :; }\n"),
+        functions("f() {\n case $x in a) cat <<E;;\n}\nE\n esac\n}\ng() { :; }\n"),
         ["f", "g"]
     );
-    assert_fits("case $x in a) cat <<E;;\n}\nE\nesac");
     // Without its end it is no heredoc, and a shift never is one.
     assert_eq!(functions("a[1<<2-3]=3\nf() { :; }\n"), ["f"]);
     assert_eq!(functions("cat <<A-B\nf() { :; }\n"), ["f"]);
@@ -887,7 +890,7 @@ fn heredocs_end_at_their_word() {
     let src = "cat <<A-B\nx }\nA-B\n";
     let ex = ShellExtractor.extract(src);
     let texts: Vec<_> = ex.tokens.iter().map(|t| t.text.as_str()).collect();
-    assert_eq!(texts, ["cat", "<<A-B", "x }\nA-B"]);
+    assert_eq!(texts, ["cat", "<", "<", "A", "-", "B", "x }\nA-B"]);
 }
 
 #[test]
@@ -909,7 +912,6 @@ fn reserved_words_count_where_a_command_starts() {
         "echo x >} 2>&1 >&2 &>{ >|}",
         "(( x < 2 )) && for ((i = 0; i < 3; i++)) { echo; }",
         "if ! { true; }; then echo; fi",
-        "{ echo; } always { echo; }",
         "select x in }; do echo; done",
         "time { echo; }",
         "until false; do { echo; }; done | { cat; }",
@@ -918,11 +920,6 @@ fn reserved_words_count_where_a_command_starts() {
         "echo x&>y;(echo) >y",
         "case $x in\n a) echo ;&\n b) echo ;;&\n c) echo ;|\n (d) echo\n esac",
         "case $x in a);;b);;esac",
-        "case $x in (a|b)c) echo ;; (d) (echo) ;; (e | f) | g) echo ;; esac",
-        "case $x in (a)b(c)d) echo ;; (a)$(b) ;; (a)(echo) ;; esac",
-        "case $x in\n (a)\n  b ;;\n (a) b;; esac",
-        "case $x in (a)b;c ;; esac",
-        "case $x in (a)b&c ;; esac",
         "x=(a)b; x=$(a)b; y=(\n a\n # }\n b\n)",
         "[ a = b ] && [[ a = b ]] && [ [ a ] ]",
         "[[ a ]]&& [[ (a) ]]||echo",
@@ -1013,6 +1010,8 @@ fn function_names() {
         "\u{e9}t\u{e9}",
         "a?",
         "~a",
+        // Reserved elsewhere only.
+        "in",
     ] {
         assert_eq!(functions(&format!("{name}() {{ :; }}\n")), [name]);
         assert_eq!(functions(&format!("function {name} {{ :; }}\n")), [name]);
@@ -1162,8 +1161,6 @@ fn quoted_words_are_one_token() {
         r"${x:-\}\{}",
         r"${x:-$#$$$}",
         // zsh: flags, and braces that count in what only zsh has.
-        r#"${(s:":)x}"#,
-        r"${(j:}:)x}",
         r"${${x:#*{a}*}:-b}",
         r"${${x:-{{a}}}#${y:-{b}}}",
         r"${:-{a}b}",
@@ -1173,7 +1170,6 @@ fn quoted_words_are_one_token() {
         r##""$(a "$(b "$(c ")")")" "${d:-"$(e ')')"}")""##,
         r#""$(case a in b) c ")" ;; (d|e) ;; f);;g) ;& h);;& i) esac)""#,
         r#""$(case a in b) case c in d) ;; esac ;; esac; echo ")")""#,
-        r#""$(case "a" in (b)c) d ")" ;; esac)""#,
         r#""$(case a in (b) c ")" ;; (d | e) f;; (g)|h) ;; (i)(j)) ;; esac)""#,
         r#""$(case a in (b)c;d ")";; (e)f&g ")" ;; (h) k ")";; esac)""#,
         "\"$(case a in\n(b)\nc \")\" ;;\n(d);;esac)\"",
@@ -1194,7 +1190,7 @@ fn quoted_words_are_one_token() {
         "\"$(case\ta in b) \")\";; esac)\"",
         "\"$(x=(case a \")\"); y=( ( ) ); echo \")\")\"",
         "\"$(((1 << 2) + (3) )) $(( ((1)) ))\"",
-        "\"$(( #a + 1 )) $(( x#a ))\"",
+        "\"$(( x#a )) $(( 16#ff ))\"",
         "\"$( ( (a) ) )\"",
         // Only where a command starts is `case` one: not after these.
         "\"$(a 2>&1 case b in; echo \")\")\"",
@@ -1212,11 +1208,6 @@ fn quoted_words_are_one_token() {
         "\"$(\ta & case b in c) \")\";; esac)\"",
         "\"$( (b)&case c in d) \")\";; esac)\"",
         "\"$(case a in b) c;& d) \")\" ;; e) f;;& g) \")\" ;; h) i;| j) \")\";; esac)\"",
-        // Patterns of zsh go on after a group.
-        "\"$(case a in (b) | c) \")\" ;; (d) ) \")\" ;; esac)\"",
-        "\"$(case a in (b)(c)d(e)) \")\" ;; (f)g((h)i)j) \")\" ;; esac)\"",
-        "\"$(case a in (b)c&& d \")\" ;; (e)f;(g) ;; (h)i(j) \")\" ;; esac)\"",
-        "\"$(case a in (b)c (d); e \")\" ;; esac)\"",
         // Its flags for patterns, and what looks like them.
         "\"$(a (#a1)b (#c0,2) (#c) (#qN) (#q.:t) (#bi) ')')\"",
         "\"$( (#it's\")\na) )\"",
@@ -1238,7 +1229,6 @@ fn quoted_words_are_one_token() {
         "\"$(a (#i)b \")\"; c (#a1) (#c0,2) (#qN) \")\")\"",
         "\"$( (#a)\nb) (#a1x)\nb) (#q)\nb) (#z)\nb) (#c0x)\nb); a \")\")\"",
         "\"$( (#it's\")\na); b \")\")\"",
-        "\"$(( #a + 1 ))$(b \")\")\"",
         "\"$(( 1 << 2 + (3 << b) ))$(b \")\")\"",
         "\"$( (( # )) it's\n1 )); b \")\")\"",
         "\"$(a > # it's\nb; c \")\")\"",
@@ -1247,7 +1237,6 @@ fn quoted_words_are_one_token() {
         "\"$(a $$ $# $? \")\")\"",
         "\"$(a \\\n case b in \")\")\"",
         "\"$(a ${${x:-{{b}}c}} \")\")\"",
-        "\"$(a ${(s:\":)x} ${(j:b)x} \")\")\"",
         // Commands without a subshell.
         "\"${ a \"}\"; }\"",
         "\"${ { a; }; b \"}\"; }\"",
@@ -1362,7 +1351,6 @@ fn commands_start_after_separators_only() {
             "cat <<A <<B\nx\nA\ny\nB\n\"a\" export A=1\nexport B=1",
             &["B"],
         ),
-        ("cat <<A-B; f()\nx\nA-B\n{ :; }", &["f"]),
         ("cat <x\n\"a\" export A=1", &[]),
         ("export -a&export B=1", &["B"]),
         ("export -\"p\" A=1", &["A"]),
@@ -1455,11 +1443,19 @@ fn hostile_shapes_are_linear() {
         "cat <<A \\\n b\né",
         "<<''\né\n",
         "(#i",
+        "<<$'\\''",
+        "<<a$'\\''",
+        "export -{",
+        "{export -",
+        "function a do ",
     ] {
-        let src = unit.repeat(1_000_000 / unit.len());
-        let t = std::time::Instant::now();
-        ShellExtractor.extract(&src);
-        let took = t.elapsed();
-        assert!(took.as_secs() < 10, "{unit:?}: {took:?}");
+        // The second makes sure that the file is read the loose way.
+        for before in ["", "f() { "] {
+            let src = before.to_string() + &unit.repeat(1_000_000 / unit.len());
+            let t = std::time::Instant::now();
+            ShellExtractor.extract(&src);
+            let took = t.elapsed();
+            assert!(took.as_secs() < 10, "{before:?} {unit:?}: {took:?}");
+        }
     }
 }

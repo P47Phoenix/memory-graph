@@ -250,16 +250,22 @@ fn flow_and_shell_escape_runs_are_linear() {
                 "<<\"\"",
                 "cat <<'A'; ",
                 "=(export -",
+                "<<$'\\''",
+                "<<a$'\\''",
+                "export -{",
+                "{export -",
+                "function a do ",
             ][..],
         ),
     ] {
         let ex = extractors.iter().find(|e| e.language() == lang).unwrap();
         for shape in shapes {
-            // `@flow`: Flow is read only in files that show it.
+            // `@flow`: Flow is read only in files that show it. An open group
+            // has the shell scanner match brackets the loose way.
             let sign = if lang == "javascript" {
                 "// @flow\n"
             } else {
-                ""
+                "f() { "
             };
             let took = time_extract(ex.as_ref(), format!("{sign}{}(", shape.repeat(n)));
             assert!(took < Duration::from_secs(5), "{lang} {shape:?}: {took:?}");

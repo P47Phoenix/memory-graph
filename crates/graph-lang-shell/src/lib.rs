@@ -11,10 +11,10 @@
 //! through the end of its `{ ... }` or `( ... )` body; functions defined
 //! inside functions nest. Names may contain `-`, `:`, `.`, `@`, `+`, `/` and
 //! the like (`foo-bar::baz()`). Of zsh's `function a b { ... }` the first name
-//! has the whole definition as its span, each other one its own word. A variable's span runs from the keyword (the name
-//! for the second and later names of one command) through its value.
-//! Declarations are recognized where a command starts only, also after the
-//! `)` of a `case` pattern.
+//! has the whole definition as its span, each other one its own word. A
+//! variable's span runs from the keyword (the name for the second and later
+//! names of one command) through its value. Declarations are recognized where
+//! a command starts only, also after the `)` of a `case` pattern.
 //! A declaration nested in [`MAX_DEPTH`] (64) or more others is not a
 //! symbol; what follows the nest is found as usual.
 //!
@@ -26,16 +26,18 @@
 //! A file is read by the rules of POSIX shells and bash first (`grammar.rs`):
 //! reserved words, `{` and `}` count only where a command starts, so
 //! `echo case }` hides nothing. When anything does not fit, such as zsh's
-//! `f() { echo a }`, a function with a bare command as its body, ksh's
-//! `typeset -T t=( f() { ...; } )` or a brace too many, the whole file is read
-//! the loose way instead: every `{` and `}` that is a token of its own counts.
+//! `f() { echo a }` and `(a|b)c)` patterns, a function with a bare command as
+//! its body, ksh's `typeset -T t=( f() { ...; } )` or a brace too many, the
+//! whole file is read the loose way instead: every `{` and `}` that is a token
+//! of its own counts. So is one with a here-document after a `;;` on its line.
 //!
 //! Known limits: a function whose body is a bare compound command
 //! (`f() if ...; fi`) is not a symbol; `export -f` / `declare -f` and
 //! `declare` without `-r`/`-x` are ignored; plain `NAME=value` assignments and
 //! `local` are not symbols; nor are zsh's nameless `() { ... }`, its names
 //! made by an expansion (`function {a,b}_c() ...`), and what is declared
-//! inside a string or `` `...` ``. The body of a here-document is looked for
+//! inside a string or `` `...` ``. A definition is not found when the body of
+//! a here-document stands between its name and its `{`. The body of a here-document is looked for
 //! on the next line, also when that is inside a `$(` opened after the `<<`.
 use graph_core::scan::{mark_keywords, span_between};
 use graph_core::tokenizer::{tokenize_with, TokenizerOptions, TOKENIZER_VERSION};
@@ -293,82 +295,56 @@ impl Scanner<'_> {
             strict: true,
         };
         let mut g = Grammar::new(true);
-        // The heredocs whose bodies start at the next line.
-        let mut heredocs = 0usize;
         let mut c = 0;
         while c < n {
             if c > 0 && !self.same_line(c) {
                 g.line_break();
-                if heredocs > 0 && self.tok(c).class == TokenClass::Literal {
-                    // A body, which is no part of the code around it.
-                    heredocs -= 1;
-                    c += 1;
-                    continue;
-                }
-                heredocs = 0;
             }
             if g.in_array() && self.defines(c) {
                 return None;
             }
             let glued = c > 0 && self.adjacent(c - 1, c);
-            let before = |p: &str| glued && self.is_punct(c - 1, p);
-            let after = |p: &str| self.adjacent(c, c + 1) && self.is_punct(c + 1, p);
-            let mut end = c + 1;
-            let text = match self.tok(c).class {
-                TokenClass::Literal | TokenClass::Identifier => "",
-                _ => self.text(c),
+            g.in_word &= glued;
+            // The first character of a token that touches the one before it.
+            let touching = |k: usize| match self.adjacent(k - 1, k) {
+                true => self.text(k).as_bytes()[0],
+                false => 0,
             };
-            match text {
-                "{" if glued && self.text(c - 1).as_bytes() == [escape::COMMANDS] => {
-                    g.substitution(c);
-                }
-                ";" if after(";") || after("&") || after("|") => {
-                    g.case_separator();
-                    end = c + 2;
-                    if self.is_punct(c + 1, ";") && self.adjacent(c + 1, end) {
-                        end += usize::from(self.is_punct(end, "&"));
+            let before = match glued {
+                true => self.text(c - 1).bytes().next_back().unwrap_or(0),
+                false => 0,
+            };
+            let plain = matches!(
+                self.tok(c).class,
+                TokenClass::Operator | TokenClass::Punctuation
+            );
+            let mut end = c + 1;
+            match self.text(c).as_bytes()[0] {
+                b'{' if plain && before == escape::COMMANDS => g.substitution(c),
+                op if plain && b";&|()<>".contains(&op) => {
+                    let next = [touching(c + 1), touching(c + 2)];
+                    let empty = self.is_punct(c + 1, ")") && self.same_line(c + 1);
+                    let (len, closed) = g.operator(c, op, before, next, empty);
+                    end = c + len;
+                    match closed {
+                        Close::Paren(open) => shape.closers[open] = Some(c),
+                        Close::Outside => return None,
+                        Close::Nothing => {}
                     }
                 }
-                "&" if before("<") || before(">") || after(">") => {}
-                "|" if before(">") => {}
-                ";" | "&" | "|" => g.separator(),
-                "(" => {
-                    let touching = glued.then(|| self.text(c - 1).chars().next_back());
-                    let touching = touching.flatten();
-                    // `; (`: an operator is no part of a word.
-                    let touching = touching.filter(|&t| !";&|()".contains(t));
-                    let empty = self.is_punct(c + 1, ")") && self.same_line(c + 1);
-                    g.paren(c, touching, after("("), empty);
-                }
-                ")" => match g.close(|| self.pattern_goes_on(c + 1)) {
-                    Close::Paren(open) => shape.closers[open] = Some(c),
-                    Close::Pattern | Close::Group => {}
-                    Close::Nothing => return None,
-                },
-                _ if text == "<" || text == ">" || text.starts_with("<<") => {
-                    // `<%`: a `<<` that `escape.rs` hid from the tokenizer.
-                    heredocs += usize::from(text.len() > 1 || text == "<" && after("%"));
-                    g.redirect();
-                }
                 _ => {
-                    let starts = !glued
-                        || self.is_meta(c - 1) && (!self.is_punct(c - 1, ")") || g.expects_word());
-                    if starts {
-                        // `[[` and `]]` are two tokens.
-                        let two = match text {
-                            "[" if after("[") => Some("[["),
-                            "]" if after("]") => Some("]]"),
-                            _ => None,
-                        };
-                        let last = c + usize::from(two.is_some());
-                        let whole = !self.adjacent(last, last + 1) || self.is_meta(last + 1);
-                        let literal = self.tok(c).class == TokenClass::Literal;
-                        let bare = (whole && !literal).then(|| two.unwrap_or(self.text(c)));
-                        match g.word(c, bare) {
-                            Word::First => shape.starts[c] = true,
-                            Word::Closes(open) => shape.closers[open] = Some(c),
-                            Word::Other => {}
-                        }
+                    // `[[` and `]]` are two tokens.
+                    let two = ["[[", "]]"]
+                        .into_iter()
+                        .find(|w| self.is_punct(c, &w[1..]) && touching(c + 1) == w.as_bytes()[0]);
+                    let last = c + usize::from(two.is_some());
+                    let whole = !self.adjacent(last, last + 1) || self.is_meta(last + 1);
+                    let literal = self.tok(c).class == TokenClass::Literal;
+                    let bare = (whole && !literal).then(|| two.unwrap_or(self.text(c)));
+                    match g.word(c, bare) {
+                        Word::First => shape.starts[c] = true,
+                        Word::Closes(open) => shape.closers[open] = Some(c),
+                        Word::Other => {}
                     }
                 }
             }
@@ -389,31 +365,6 @@ impl Scanner<'_> {
             && self
                 .name(c + 1)
                 .is_some_and(|(_, last)| self.is_punct(last + 1, "{"))
-    }
-
-    /// Whether the pattern of a `case` that starts with `(...)`, before `c`,
-    /// goes on: zsh's `(a|b)c)`.
-    fn pattern_goes_on(&self, c: usize) -> bool {
-        if c >= self.code.len() || !self.same_line(c) {
-            return false;
-        }
-        if self.is_punct(c, ")") || self.is_punct(c, "|") && !self.is_punct(c + 1, "|") {
-            return true;
-        }
-        let mut open = 0usize;
-        let mut k = c;
-        while self.adjacent(k - 1, k) && !self.is_punct(k, ";") && !self.is_punct(k, "&") {
-            if self.is_punct(k, "(") {
-                open += 1;
-            } else if self.is_punct(k, ")") {
-                match open.checked_sub(1) {
-                    Some(n) => open = n,
-                    None => return true,
-                }
-            }
-            k += 1;
-        }
-        false
     }
 
     /// Reads what [`Self::strict`] does not: every `{` and `}` that is a token
@@ -446,7 +397,7 @@ impl Scanner<'_> {
                 (_, ")") => {
                     if let Some(open) = parens.pop() {
                         closers[open] = Some(k);
-                        if first == Some(open) && !self.pattern_goes_on(k + 1) {
+                        if first == Some(open) {
                             last = Some(k);
                         }
                     }
@@ -526,7 +477,9 @@ impl Scanner<'_> {
         // zsh gives one body several names.
         let mut names = Vec::new();
         while names.is_empty() || keyword {
-            if k > c && !self.same_line(k) {
+            // The next `function` reads the rest, as in `variables`.
+            let next = k > c + 1 && self.shape.starts.get(k) == Some(&true);
+            if k > c && !self.same_line(k) || next && self.is_whole_word(k, "function") {
                 break;
             }
             let Some((name, last)) = self.name(k) else {
@@ -546,21 +499,15 @@ impl Scanner<'_> {
         let parens = self.is_punct(k, "(") && self.is_punct(k + 1, ")");
         // zsh's nameless `() { ... }` can follow a word: `then () { ... }`.
         if !keyword
-            && (!parens || !self.same_line(k) || name == "!" || KEYWORDS.contains(&name.as_str()))
+            && (!parens
+                || !self.same_line(k)
+                || name == "!"
+                || name != "in" && KEYWORDS.contains(&name.as_str()))
         {
             return;
         }
         if parens {
             k += 2;
-        }
-        // Nothing else is a string there: `cat <<E; f()`, the heredoc's body
-        // and then the function's.
-        while self.shape.strict
-            && !self.same_line(k)
-            && k < self.code.len()
-            && self.tok(k).class == TokenClass::Literal
-        {
-            k += 1;
         }
         // `{)` opens nothing (see `loose`).
         let group = self.is_punct(k, "{") && !self.is_punct(k + 1, ")");
@@ -606,6 +553,7 @@ impl Scanner<'_> {
             while self.adjacent(e, e + 1)
                 && self.tok(e + 1).class != TokenClass::Literal
                 && !self.is_meta(e + 1)
+                && !(self.shape.starts[e + 1] && self.declares(e + 1))
             {
                 e += 1;
                 flags.push_str(self.text(e));

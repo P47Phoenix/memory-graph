@@ -23,7 +23,6 @@
 //! a test checks that the two agree.
 use crate::grammar::{Close, Grammar};
 use graph_core::TokenDecl;
-use std::collections::HashMap;
 
 /// Stands for the `$` of a `${ command; }` on more lines, for the scanner.
 pub(crate) const COMMANDS: u8 = 1;
@@ -54,12 +53,9 @@ pub(crate) struct Walk<'a> {
     blanks: Vec<usize>,
     braces: Braces,
     /// Heredocs whose bodies start at the next line.
-    heredocs: Vec<Heredoc<'a>>,
+    heredocs: Vec<Heredoc>,
     /// Their line goes on after a `\`, so the bodies start further down.
     continued: bool,
-    /// Where each line's text is last found, for `<<` and for `<<-`; made when
-    /// first asked for.
-    lines: [Option<HashMap<&'a str, usize>>; 2],
     /// Open parentheses: whether each is arithmetic, where `<<` shifts.
     parens: Vec<bool>,
     /// A string with a `$(...)` or `${...}` ran to the end of the input
@@ -67,8 +63,9 @@ pub(crate) struct Walk<'a> {
     strings_off: bool,
     /// The same for a `${...}` outside strings.
     parameters_off: bool,
-    /// The same for a heredoc's body that could not be made a string.
-    bodies_off: bool,
+    /// How many heredocs' bodies could not be made strings: not found, mostly.
+    /// After [`MISSES`] of them it looks for no more.
+    misses: usize,
     /// The strings, comments, `${...}` and heredoc bodies it saw.
     #[cfg(test)]
     pub(crate) seen: Vec<(usize, usize)>,
@@ -85,11 +82,10 @@ impl<'a> Walk<'a> {
             braces: Braces::default(),
             heredocs: Vec::new(),
             continued: false,
-            lines: [None, None],
             parens: Vec::new(),
             strings_off: false,
             parameters_off: false,
-            bodies_off: false,
+            misses: 0,
             #[cfg(test)]
             seen: Vec::new(),
         }
@@ -125,8 +121,10 @@ impl<'a> Walk<'a> {
                     self.i
                 }
                 b'#' if self.comment_at(i) => {
-                    let arithmetic = self.parens.last() == Some(&true);
-                    if glob_flags(self.b, i) || arithmetic && character_code(self.b, i) {
+                    // zsh's `$(( #name + 1 ))`: the code of a character.
+                    let code = self.parens.last() == Some(&true)
+                        && next.is_some_and(|c| !c.is_ascii_whitespace());
+                    if code || glob_flags(self.b, i) {
                         self.hide(i);
                         i + 1
                     } else {
@@ -202,10 +200,6 @@ impl<'a> Walk<'a> {
                 self.hide(i);
                 if c.is_ascii_punctuation() && c != b'_' {
                     self.hide(i + 1);
-                    if c == b'$' && self.lone_brace(i + 2) {
-                        self.hide(i + 2);
-                        return i + 3;
-                    }
                     return i + 2;
                 }
                 // Nothing to hide: a letter or a blank opens nothing.
@@ -226,16 +220,6 @@ impl<'a> Walk<'a> {
     fn continuation(&mut self, i: usize) -> usize {
         self.continued |= !self.heredocs.is_empty();
         i + 1
-    }
-
-    /// Whether a `{` at `i`, after `\$`, is one that its word does not close:
-    /// a character like any other, not the start of a group.
-    fn lone_brace(&self, i: usize) -> bool {
-        self.b.get(i) == Some(&b'{')
-            && self.b[i + 1..]
-                .iter()
-                .find(|&&c| c == b'}' || c.is_ascii_whitespace() || b"\\\"'`;&|()<>{".contains(&c))
-                != Some(&b'}')
     }
 
     /// Whether the `#` at `i` starts a comment: only at the start of a word.
@@ -373,52 +357,17 @@ impl<'a> Walk<'a> {
         if after.starts_with('<') {
             return None;
         }
-        let doc = Heredoc::at(self.src, i).filter(|d| {
-            // `let a[1<<2]=3` holds no heredoc.
-            d.style == Style::Plain || self.has_line(&d.delimiter, d.strip, i)
-        });
-        let Some(doc) = doc else {
-            self.hide(i + 1);
-            return Some(i + 2);
-        };
-        let end = doc.end;
-        match doc.style {
-            Style::Plain => {}
-            Style::Masked => {
-                self.mask_word(end - doc.delimiter.len(), &doc.delimiter);
-            }
-            Style::Body => {
-                self.heredocs.push(doc);
+        let doc = Heredoc::at(self.src, i);
+        let end = match &doc {
+            Some(doc) if doc.plain => doc.end,
+            _ => {
                 self.hide(i + 1);
                 // The word is read as any other.
-                return Some(i + 2);
+                i + 2
             }
-        }
-        self.heredocs.push(doc);
+        };
+        self.heredocs.extend(doc);
         Some(end)
-    }
-
-    /// Masks the word of a [`Style::Masked`] heredoc at `p`.
-    fn mask_word(&mut self, p: usize, word: &str) {
-        let bytes = word.bytes().enumerate();
-        self.masks
-            .extend(bytes.map(|(k, c)| (p + k, word_byte(k, c))));
-    }
-
-    /// Whether a line after `i` is `text`.
-    fn has_line(&mut self, text: &str, strip: bool, i: usize) -> bool {
-        let (src, len) = (self.src, self.b.len());
-        let lines = self.lines[usize::from(strip)].get_or_insert_with(|| {
-            let mut lines = HashMap::new();
-            let mut p = 0;
-            while p < len {
-                let end = eol(src.as_bytes(), p);
-                lines.insert(heredoc_line(&src[p..end], strip).1, p);
-                p = end + 1;
-            }
-            lines
-        });
-        lines.get(text).is_some_and(|&last| last > i)
     }
 
     /// Skips the bodies of the pending heredocs, which start at `self.i`.
@@ -427,53 +376,36 @@ impl<'a> Walk<'a> {
         // The tokenizer knows of all of a line's heredocs or of none, or it
         // would look for the bodies in the wrong place.
         let continued = std::mem::take(&mut self.continued);
-        let hidden = continued || docs.iter().any(|d| d.style == Style::Body);
-        for doc in docs.iter().filter(|d| hidden && d.style != Style::Body) {
+        let hidden = continued || docs.iter().any(|d| !d.plain);
+        for doc in docs.iter().filter(|d| hidden && d.plain) {
             self.hide(doc.at + 1);
-            if doc.word.starts_with('\\') {
-                self.hide(doc.end - doc.word.len());
+            if self.b[doc.word] == b'\\' {
+                self.hide(doc.word);
             }
         }
         for doc in &docs {
             let start = self.i;
-            if start >= self.b.len() || hidden && self.bodies_off {
+            if start >= self.b.len() || hidden && self.misses == MISSES {
                 break;
             }
-            // The word as the tokenizer reads it.
-            let word = doc.delimiter.bytes().enumerate();
-            let masked: String = word.map(|(k, c)| char::from(word_byte(k, c))).collect();
-            let mut p = start;
-            let mut end = self.b.len();
-            while p < self.b.len() {
-                let line_end = eol(self.b, p);
-                let (tabs, line) = heredoc_line(&self.src[p..line_end], doc.strip);
-                if line == doc.delimiter {
-                    end = p + tabs + line.len();
-                    if doc.style == Style::Masked {
-                        self.mask_word(p + tabs, line);
-                    }
-                    break;
-                }
-                if doc.style == Style::Masked && line == masked {
-                    self.hide(p + tabs);
-                }
-                p = line_end + 1;
-            }
+            let end = doc.body_end(self.src, start);
             if hidden {
-                let body = self.src[start..end].trim_start_matches(is_gap);
-                let from = end - body.len();
+                let to = end.unwrap_or(start);
+                let body = self.src[start..to].trim_start_matches(is_gap);
+                let from = to - body.len();
                 let body = body.trim_end_matches(is_gap);
                 let lines = body.contains('\n') || body.starts_with(|c: char| c.is_ascii());
                 if lines && body.ends_with(|c: char| c.is_ascii()) {
                     self.literal(from, from + body.len());
                     #[cfg(test)]
                     self.seen.push((from, from + body.len()));
-                } else if !body.is_empty() {
-                    // Read as code, as the tokenizer will.
-                    self.bodies_off = true;
-                    break;
+                } else if end.is_none() || !body.is_empty() {
+                    // Read as code: `a[1<<2]=3` holds no heredoc.
+                    self.misses += 1;
+                    continue;
                 }
             }
+            let end = end.unwrap_or(self.b.len());
             #[cfg(test)]
             if !hidden && !self.src[start..end].trim_matches(is_gap).is_empty() {
                 let body = self.src[start..end].trim_start_matches(is_gap);
@@ -501,7 +433,7 @@ impl<'a> Walk<'a> {
             if c == b'\\' {
                 if let Some(Nested::Code(code)) = open.last_mut() {
                     if b.get(p + 1) != Some(&b'\n') {
-                        code.word(None);
+                        code.grammar.word(0, None);
                     }
                 }
                 p += 2;
@@ -514,7 +446,7 @@ impl<'a> Walk<'a> {
             );
             if matches!(c, b'"' | b'\'' | b'`' | b'$') {
                 if let Some(Nested::Code(code)) = open.last_mut() {
-                    code.word(None);
+                    code.grammar.word(0, None);
                 }
             }
             match (c, next) {
@@ -534,7 +466,7 @@ impl<'a> Walk<'a> {
                     // What starts like this is zsh's only.
                     let zsh = matches!(b.get(p + 2), Some(b'(' | b'$' | b':'))
                         || matches!(open.last(), Some(Nested::Parameter { braces, .. }) if braces.is_some());
-                    p = parameter_flags(b, p + 2);
+                    p += 2;
                     open.push(Nested::Parameter {
                         quoted,
                         braces: (zsh && !quoted).then_some(0),
@@ -601,21 +533,17 @@ impl<'a> Walk<'a> {
                         open.push(Nested::Quote);
                         false
                     }
-                    b')' => {
-                        p += 1;
-                        if !code.close(b, p) {
-                            continue;
-                        }
-                        open.pop();
-                        continue;
-                    }
                     // Whatever touches it: `"${ a; }"`. ksh takes `${ a }` too.
-                    b'}' if code.braces && !code.in_word && code.grammar.depth() == 1 => {
+                    b'}' if code.braces && !code.grammar.in_word && code.grammar.depth() == 1 => {
                         open.pop();
                         false
                     }
                     _ => {
-                        p = code.step(self.src, p)?;
+                        let (end, closed) = code.step(self.src, p)?;
+                        p = end;
+                        if closed {
+                            open.pop();
+                        }
                         continue;
                     }
                 },
@@ -641,29 +569,23 @@ pub(crate) fn unmask(tokens: &mut [TokenDecl], src: &str) {
     }
 }
 
+/// How many failed searches for a heredoc's end are affordable.
+const MISSES: usize = 100;
+
 /// A `<<WORD` or `<<-WORD`.
-struct Heredoc<'a> {
+struct Heredoc {
     /// Where the `<<` is.
     at: usize,
-    /// The word, as written, and where it ends.
-    word: &'a str,
+    /// Where the word is, and where it ends.
+    word: usize,
     end: usize,
     /// The word without its quotes: the line that ends the body.
     delimiter: String,
     /// `<<-`: leading tabs do not count.
     strip: bool,
-    style: Style,
-}
-
-/// How the tokenizer gets to read a heredoc.
-#[derive(Clone, Copy, PartialEq)]
-enum Style {
-    /// As it is: `<<EOF`, `<<\EOF`, `<<'E O F'`.
-    Plain,
-    /// With `_` for the other characters of the word: `<<End-Of-Usage`.
-    Masked,
-    /// Not at all (`<<E"O"F`, `<<""`): the body is made a string.
-    Body,
+    /// The tokenizer reads it as it is: `<<EOF`, `<<\EOF`, `<<'E O F'`. If not
+    /// (`<<End-Of-Usage`, `<<E"O"F`, `<<""`), the body is made a string.
+    plain: bool,
 }
 
 /// Closers of the braces on one line.
@@ -696,118 +618,69 @@ enum Nested {
 /// The commands of a `$(...)`.
 struct Code {
     grammar: Grammar,
-    /// It is no `$((...))`.
-    commands: bool,
-    /// Within a word.
-    in_word: bool,
     /// This is a `${ ...; }`.
     braces: bool,
     /// The heredocs whose bodies start at the next line.
-    heredocs: Vec<(String, bool)>,
+    heredocs: Vec<Heredoc>,
 }
 
 impl Code {
     fn new(code: bool) -> Self {
         Self {
             grammar: Grammar::new(code),
-            commands: code,
-            in_word: false,
             braces: false,
             heredocs: Vec::new(),
         }
     }
 
-    /// Something that belongs to a word, or starts one.
-    fn word(&mut self, bare: Option<&str>) {
-        if !std::mem::replace(&mut self.in_word, true) {
-            self.grammar.word(0, bare);
-        }
-    }
-
-    /// The `)` before `p`; whether it ends the `$(...)`.
-    fn close(&mut self, b: &[u8], p: usize) -> bool {
-        let closed = self.grammar.close(|| pattern_goes_on(b, p));
-        self.in_word = !self.grammar.expects_word();
-        closed == Close::Nothing
-    }
-
-    /// Reads what is at `p`, which is no `$`, backslash, `)` or quote but `'`;
-    /// returns where it ends.
-    fn step(&mut self, src: &str, p: usize) -> Option<usize> {
+    /// Reads what is at `p`, which is no `$`, backslash or quote but `'`;
+    /// returns where it ends, and whether that ends the `$(...)`.
+    fn step(&mut self, src: &str, p: usize) -> Option<(usize, bool)> {
         let b = src.as_bytes();
-        let (c, next) = (b[p], b.get(p + 1).copied());
-        // It touches a `<` or `>`.
-        let redirected = matches!(b[p - 1], b'<' | b'>');
+        let (c, before) = (b[p], b[p - 1]);
+        let next = [1, 2].map(|k| b.get(p + k).copied().unwrap_or(0));
         let end = match c {
-            b' ' | b'\t' | b'\r' => p + 1,
+            b' ' | b'\t' | b'\r' => {
+                self.grammar.in_word = false;
+                p + 1
+            }
             b'\n' => {
                 self.grammar.line_break();
                 let mut end = p;
-                for (delimiter, strip) in std::mem::take(&mut self.heredocs) {
-                    loop {
-                        let from = end + 1;
-                        if from > b.len() {
-                            return None;
-                        }
-                        end = eol(b, from);
-                        if heredoc_line(&src[from..end], strip).1 == delimiter {
-                            break;
-                        }
-                    }
+                for doc in std::mem::take(&mut self.heredocs) {
+                    end = eol(b, doc.body_end(src, end + 1)?);
                 }
                 // The line break after the last body, if any, is read next.
-                if end == p {
-                    p + 1
-                } else {
-                    end
-                }
+                end.max(p + 1)
             }
-            b'#' if !self.in_word
-                && !redirected
-                && !glob_flags(b, p)
-                && (self.commands || !character_code(b, p)) =>
+            b'#' if !self.grammar.in_word
+                && !matches!(before, b'<' | b'>')
+                && !glob_flags(b, p) =>
             {
                 eol(b, p)
             }
             b'\'' => find(b, p + 1, b'\'')? + 1,
-            b'(' => {
-                let before = (self.in_word || redirected).then(|| char::from(b[p - 1]));
-                let gap = b[p + 1..].iter().find(|c| !matches!(c, b' ' | b'\t'));
-                self.grammar
-                    .paren(0, before, next == Some(b'('), gap == Some(&b')'));
-                p + 1
-            }
-            b'<' if next == Some(b'<') && self.grammar.in_code() => match Heredoc::at(src, p) {
-                Some(doc) => {
-                    self.heredocs.push((doc.delimiter, doc.strip));
-                    self.grammar.redirect();
-                    doc.end
-                }
-                None => p + if b[p..].starts_with(b"<<<") { 3 } else { 2 },
-            },
-            b'<' | b'>' => {
+            b'<' if before != b'<' && next[0] == b'<' && self.grammar.in_code() => {
                 self.grammar.redirect();
-                p + 1
+                let doc = Heredoc::at(src, p);
+                let end = doc.as_ref().map_or(p + 1, |d| d.end);
+                self.heredocs.extend(doc);
+                end
             }
-            b';' if matches!(next, Some(b';' | b'&' | b'|')) => {
-                self.grammar.case_separator();
-                p + 2 + usize::from(b[p + 1..].starts_with(b";&"))
-            }
-            b'&' if redirected || next == Some(b'>') => p + 1,
-            b'|' if b[p - 1] == b'>' => p + 1,
-            b';' | b'&' | b'|' => {
-                self.grammar.separator();
-                p + 1
+            _ if b";&|()<>".contains(&c) => {
+                let gap = b[p + 1..].iter().find(|c| !matches!(c, b' ' | b'\t'));
+                let empty = c == b'(' && gap == Some(&b')');
+                let (len, closed) = self.grammar.operator(0, c, before, next, empty);
+                return Some((p + len, closed == Close::Outside));
             }
             _ => {
-                if !self.in_word {
-                    self.word(bare_word(src, p));
+                if !self.grammar.in_word {
+                    self.grammar.word(0, bare_word(src, p));
                 }
-                return Some(p + 1);
+                p + 1
             }
         };
-        self.in_word = c == b'\'';
-        Some(end)
+        Some((end, false))
     }
 }
 
@@ -824,34 +697,6 @@ fn bare_word(src: &str, p: usize) -> Option<&str> {
 /// A blank, a line break or an operator character.
 fn ends_word(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\r' | b'\n') || b";&|()<>".contains(&c)
-}
-
-/// Whether the pattern of a `case` that starts with a `(...)` before `p` goes
-/// on, as zsh's `(a|b)c)` does.
-fn pattern_goes_on(b: &[u8], p: usize) -> bool {
-    let rest = &b[p..];
-    let blanks = rest
-        .iter()
-        .take_while(|c| matches!(c, b' ' | b'\t'))
-        .count();
-    match rest.get(blanks) {
-        Some(b')') => return true,
-        Some(b'|') => return rest.get(blanks + 1) != Some(&b'|'),
-        _ if blanks > 0 => return false,
-        _ => {}
-    }
-    let mut open = 0usize;
-    for &c in rest {
-        match c {
-            b'(' => open += 1,
-            b')' if open == 0 => return true,
-            b')' => open -= 1,
-            b';' | b'&' => return false,
-            c if c.is_ascii_whitespace() => return false,
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Whether the `#` at `i` starts zsh's flags for a pattern, such as `(#i)`,
@@ -875,40 +720,16 @@ fn glob_flags(b: &[u8], i: usize) -> bool {
         }
 }
 
-/// Whether the `#` at `i`, in arithmetic, is zsh's code of a character, as in
-/// `$(( #name + 1 ))`, not a comment in a `( (...) )`.
-fn character_code(b: &[u8], i: usize) -> bool {
-    let rest = &b[i + 1..b.len().min(i + 80)];
-    let line = rest.split(|&c| c == b'\n').next().unwrap_or(rest);
-    line.first().is_some_and(|c| !c.is_ascii_whitespace()) && line.windows(2).any(|w| w == b"))")
-}
-
 /// Whether the `${` at `i` holds commands, as in ksh and bash 5.3.
 fn holds_commands(b: &[u8], i: usize) -> bool {
     matches!(b.get(i + 2), Some(b' ' | b'\t' | b'\n' | b'|'))
 }
 
-/// Where the text of a `${` starts, from `p`: after zsh's flags, which are no
-/// quotes (`${(s:":)x}`).
-fn parameter_flags(b: &[u8], p: usize) -> usize {
-    if b.get(p) != Some(&b'(') {
-        return p;
-    }
-    // Flags are short, and a line can hold many `${(`.
-    let end = b[p..]
-        .iter()
-        .take(200)
-        .position(|c| matches!(c, b')' | b'\n'));
-    match end {
-        Some(n) if b[p + n] == b')' => p + n + 1,
-        _ => p,
-    }
-}
-
-impl<'a> Heredoc<'a> {
+impl Heredoc {
     /// The heredoc marker at `i`, if it is one: `None` for `<`, `<<<`, without
-    /// a word and when a quote in it does not close on its line.
-    fn at(src: &'a str, i: usize) -> Option<Self> {
+    /// a word, when a quote in it does not close on its line, and when it is
+    /// too long to be one: a line can hold many markers.
+    fn at(src: &str, i: usize) -> Option<Self> {
         let after = src[i..].strip_prefix("<<")?;
         if after.starts_with('<') {
             return None;
@@ -919,20 +740,21 @@ impl<'a> Heredoc<'a> {
         let mut delimiter = String::new();
         let mut quote = None;
         let mut p = start;
-        // Only as far as the word goes: a line can hold many markers.
         while let Some(c) = src[p..].chars().next() {
+            let next = src[p + c.len_utf8()..].chars().next();
             match quote {
                 None if c.is_ascii() && ends_word(c as u8) => break,
                 Some('\'') if c != '\'' && c != '\n' => delimiter.push(c),
-                _ if c == '\n' || c == '`' => return None,
+                _ if c == '\n' || c == '`' || p - start > 200 => return None,
+                // Another kind of quotes: `<<$'a'`.
+                None if c == '$' && next == Some('\'') => return None,
                 _ if c == '\\' => {
-                    let next = src[p + 1..].chars().next().filter(|c| *c != '\n')?;
+                    let next = next.filter(|c| *c != '\n')?;
                     if quote.is_some() && !"$`\"\\".contains(next) {
                         delimiter.push(c);
                     }
                     delimiter.push(next);
-                    p += 1 + next.len_utf8();
-                    continue;
+                    p += next.len_utf8();
                 }
                 None if c == '\'' || c == '"' => quote = Some(c),
                 Some(q) if c == q => quote = None,
@@ -947,48 +769,36 @@ impl<'a> Heredoc<'a> {
         let bare = word.strip_prefix('\\').unwrap_or(word);
         let quoted =
             word.starts_with(['\'', '"']) && word.get(1..word.len() - 1) == Some(&*delimiter);
-        let style = if quoted && !delimiter.is_empty() && !delimiter.contains(&word[..1])
-            || bare.bytes().enumerate().all(|(k, c)| word_byte(k, c) == c)
-        {
-            Style::Plain
-        } else if bare.is_ascii() && bare == delimiter {
-            Style::Masked
-        } else if delimiter.is_ascii() {
-            Style::Body
-        } else {
-            return None;
-        };
-        Some(Self {
+        let plain = quoted && !delimiter.is_empty() && !delimiter.contains(&word[..1])
+            || bare.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && bare.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+        (plain || delimiter.is_ascii()).then_some(Self {
             at: i,
-            word,
+            word: start,
             end: p,
             delimiter,
             strip,
-            style,
+            plain,
         })
     }
-}
 
-/// The byte `c`, at `k` in the word of a [`Style::Masked`] heredoc, as the
-/// tokenizer gets it.
-fn word_byte(k: usize, c: u8) -> u8 {
-    if c.is_ascii_alphabetic() || k > 0 && c.is_ascii_digit() {
-        c
-    } else {
-        b'_'
+    /// Where the line that ends its body ends, from `p`.
+    fn body_end(&self, src: &str, mut p: usize) -> Option<usize> {
+        while p <= src.len() {
+            let end = eol(src.as_bytes(), p);
+            let line = src[p..end].strip_suffix('\r').unwrap_or(&src[p..end]);
+            let text = if self.strip {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if text == self.delimiter {
+                return Some(p + line.len());
+            }
+            p = end + 1;
+        }
+        None
     }
-}
-
-/// How many tabs of `line` do not count, and what is left of it to compare
-/// with a heredoc's delimiter.
-fn heredoc_line(line: &str, strip: bool) -> (usize, &str) {
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let text = if strip {
-        line.trim_start_matches('\t')
-    } else {
-        line
-    };
-    (line.len() - text.len(), text)
 }
 
 fn is_gap(c: char) -> bool {

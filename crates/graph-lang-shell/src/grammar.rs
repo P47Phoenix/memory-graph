@@ -46,8 +46,6 @@ enum Open {
     Pattern {
         /// Nothing of it was read.
         first: bool,
-        /// It starts with `(`.
-        paren: bool,
     },
     /// The commands after a pattern.
     Body,
@@ -63,16 +61,13 @@ pub(crate) enum Word {
     Other,
 }
 
-/// What a `)` closes.
+/// What an operator closes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Close {
-    /// The `(` at this position.
+    /// The parenthesis opened at this position.
     Paren(usize),
-    /// A pattern of a `case`.
-    Pattern,
-    /// Only a part of a pattern, which goes on.
-    Group,
-    /// Nothing that is open.
+    /// Something around all that was read.
+    Outside,
     Nothing,
 }
 
@@ -82,6 +77,8 @@ pub(crate) struct Grammar {
     start: Start,
     /// Whether the outermost level holds commands.
     code: bool,
+    /// Within a word.
+    pub(crate) in_word: bool,
     /// Something did not fit: this is no POSIX or bash code (or zsh's own).
     pub(crate) bad: bool,
 }
@@ -93,6 +90,7 @@ impl Grammar {
             open: Vec::new(),
             start: if code { Start::Command } else { Start::No },
             code,
+            in_word: false,
             bad: false,
         }
     }
@@ -121,13 +119,8 @@ impl Grammar {
         matches!(self.open.last(), Some(Open::Array(_)))
     }
 
-    /// Whether a word can start right after the last `)`, as in `f(){`.
-    pub(crate) fn expects_word(&self) -> bool {
-        self.in_code() && matches!(self.start, Start::Command | Start::Reserved | Start::Body)
-    }
-
     /// `;`, `&` or `|`.
-    pub(crate) fn separator(&mut self) {
+    fn separator(&mut self) {
         if self.in_code() {
             // A function without a body.
             self.bad |= matches!(self.start, Start::Body | Start::Names);
@@ -137,6 +130,7 @@ impl Grammar {
 
     /// A line break.
     pub(crate) fn line_break(&mut self) {
+        self.in_word = false;
         if self.in_code() {
             self.start = match self.start {
                 Start::Body | Start::Names => Start::Body,
@@ -149,17 +143,13 @@ impl Grammar {
     pub(crate) fn substitution(&mut self, at: usize) {
         self.open.push(Open::Brace(at, Start::No));
         self.start = Start::Command;
+        self.in_word = false;
     }
 
     /// `;;`, `;&`, `;;&` or `;|`.
-    pub(crate) fn case_separator(&mut self) {
+    fn case_separator(&mut self) {
         match self.open.last_mut() {
-            Some(top @ Open::Body) => {
-                *top = Open::Pattern {
-                    first: true,
-                    paren: false,
-                }
-            }
+            Some(top @ Open::Body) => *top = Open::Pattern { first: true },
             _ => self.separator(),
         }
     }
@@ -167,11 +157,53 @@ impl Grammar {
     /// `<` or `>`, whose file is the next word.
     pub(crate) fn redirect(&mut self) {
         self.start = Start::No;
+        self.in_word = false;
     }
 
-    /// The start of a word at `at`; `bare` is all of it when it is plain
+    /// The operator character `c` at `at`; `before` and `next` are those that
+    /// touch it (0 for none), and `empty` tells that a `(` is that of `()`.
+    /// Returns how many characters the operator has, and what it closes.
+    pub(crate) fn operator(
+        &mut self,
+        at: usize,
+        c: u8,
+        before: u8,
+        next: [u8; 2],
+        empty: bool,
+    ) -> (usize, Close) {
+        self.in_word = false;
+        match (c, next) {
+            (b';', [b';', b'&']) => {
+                self.case_separator();
+                return (3, Close::Nothing);
+            }
+            (b';', [b';' | b'&' | b'|', _]) => {
+                self.case_separator();
+                return (2, Close::Nothing);
+            }
+            (b'(', _) => self.paren(at, before, next[0] == b'(', empty),
+            (b')', _) => {
+                let closed = self.close();
+                // `f(){` and `(a)then`, but `$(a)b`.
+                self.in_word = !(self.in_code()
+                    && matches!(self.start, Start::Command | Start::Reserved | Start::Body));
+                return (1, closed);
+            }
+            (b'<' | b'>', _) => self.redirect(),
+            // `2>&1`, `&>x`, `>|x`.
+            (b'&', _) if matches!(before, b'<' | b'>') || next[0] == b'>' => {}
+            (b'|', _) if before == b'>' => {}
+            _ => self.separator(),
+        }
+        (1, Close::Nothing)
+    }
+
+    /// A word at `at`, or more of one; `bare` is all of it when it is plain
     /// text, which a reserved word must be.
     pub(crate) fn word(&mut self, at: usize, bare: Option<&str>) -> Word {
+        if std::mem::replace(&mut self.in_word, true) {
+            return Word::Other;
+        }
         match self.open.last_mut() {
             Some(Open::Data(..) | Open::Array(_)) => return Word::Other,
             Some(Open::Test) => {
@@ -183,15 +215,12 @@ impl Grammar {
             }
             Some(top @ Open::Subject(_)) => {
                 *top = match bare {
-                    Some("in") if *top == Open::Subject(true) => Open::Pattern {
-                        first: true,
-                        paren: false,
-                    },
+                    Some("in") if *top == Open::Subject(true) => Open::Pattern { first: true },
                     _ => Open::Subject(true),
                 };
                 return Word::Other;
             }
-            Some(Open::Pattern { first, .. }) => {
+            Some(Open::Pattern { first }) => {
                 if std::mem::replace(first, false) && bare == Some("esac") {
                     self.open.pop();
                     self.start = Start::Reserved;
@@ -249,8 +278,6 @@ impl Grammar {
                 "fi" | "done" => Start::Reserved,
                 "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "time"
                 | "coproc" => Start::Command,
-                // zsh: `{ ... } always { ... }`.
-                "always" if start == Start::Reserved => Start::Command,
                 _ if start == Start::Command => Start::Named,
                 _ => Start::No,
             },
@@ -266,24 +293,24 @@ impl Grammar {
 
     /// A `(` at `at`, right after `before` if that touches it; `double` when
     /// another `(` touches it, `empty` when the next thing is its `)`.
-    pub(crate) fn paren(&mut self, at: usize, before: Option<char>, double: bool, empty: bool) {
-        let substitution = matches!(before, Some('$' | '<' | '>'));
+    fn paren(&mut self, at: usize, before: u8, double: bool, empty: bool) {
+        let substitution = matches!(before, b'$' | b'<' | b'>');
         // ksh: `typeset -T a=( f() { ...; } )`. No array holds a `()`.
-        self.bad |= empty && self.in_array() && !matches!(before, Some('$' | '<' | '>' | '='));
+        self.bad |= empty && self.in_array() && !substitution && before != b'=';
         let in_code = self.in_code();
         let opened = if substitution {
-            if double && before == Some('$') {
+            if double && before == b'$' {
                 Open::Data(at, Start::No)
             } else {
                 Open::Code(at, Start::No)
             }
         } else {
             match self.open.last_mut() {
-                Some(Open::Pattern { first, paren }) if *first => {
-                    (*first, *paren) = (false, true);
+                Some(Open::Pattern { first }) if *first => {
+                    *first = false;
                     return;
                 }
-                _ if before == Some('=') => Open::Array(at),
+                _ if before == b'=' => Open::Array(at),
                 _ if !in_code => Open::Data(at, Start::No),
                 // `f()`, `function f()`, and zsh's nameless `()`.
                 _ if empty => Open::Data(at, Start::Body),
@@ -307,39 +334,29 @@ impl Grammar {
         };
     }
 
-    /// A `)`. `goes_on` tells whether the pattern goes on after it, as in
-    /// zsh's `(a|b)c)`; it is asked only after a pattern that starts with `(`.
-    pub(crate) fn close(&mut self, goes_on: impl FnOnce() -> bool) -> Close {
+    /// A `)`.
+    fn close(&mut self) -> Close {
         loop {
-            match self.open.last_mut() {
+            match self.open.pop() {
                 None => {
                     self.bad = true;
-                    return Close::Nothing;
+                    return Close::Outside;
                 }
                 Some(Open::Code(at, after) | Open::Data(at, after)) => {
-                    let at = *at;
-                    self.start = *after;
-                    self.open.pop();
+                    self.start = after;
                     return Close::Paren(at);
                 }
                 Some(Open::Array(at)) => {
-                    let at = *at;
                     self.start = Start::No;
-                    self.open.pop();
                     return Close::Paren(at);
                 }
-                Some(Open::Pattern { first, paren }) => {
-                    if std::mem::replace(paren, false) && goes_on() {
-                        *first = false;
-                        return Close::Group;
-                    }
-                    *self.open.last_mut().expect("a pattern") = Open::Body;
+                Some(Open::Pattern { .. }) => {
+                    self.open.push(Open::Body);
                     self.start = Start::Command;
-                    return Close::Pattern;
+                    return Close::Nothing;
                 }
                 Some(Open::Brace(..) | Open::Test | Open::Subject(_) | Open::Body) => {
                     self.bad = true;
-                    self.open.pop();
                 }
             }
         }
