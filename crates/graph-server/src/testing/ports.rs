@@ -32,6 +32,21 @@ impl DeadAddr {
             _held: s,
         }
     }
+
+    /// Keep `addr`, which a server of this test just stopped listening on.
+    /// `None` if something else has it already.
+    pub fn hold(addr: SocketAddr) -> Option<Self> {
+        let s = tokio::net::TcpSocket::new_v4().ok()?;
+        // Off Windows, connections the server closed (`TIME_WAIT`) would
+        // make this bind fail. Only this one: with the option still on, the
+        // port could be bound again beside it.
+        #[cfg(not(windows))]
+        s.set_reuseaddr(true).ok()?;
+        s.bind(addr).ok()?;
+        #[cfg(not(windows))]
+        s.set_reuseaddr(false).ok()?;
+        Some(DeadAddr { addr, _held: s })
+    }
 }
 
 impl std::fmt::Display for DeadAddr {
@@ -119,6 +134,25 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused, "{e:?}");
         let e = std::net::TcpListener::bind(dead.addr).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e:?}");
+    }
+
+    /// Also right after the server closed a connection of its own accord.
+    #[test]
+    fn a_stopped_servers_address_can_be_held_and_used_again() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut client = tcp_connect(addr).unwrap();
+        drop(l.accept().unwrap());
+        assert_eq!(io::Read::read(&mut client, &mut [0]).unwrap(), 0);
+        drop((client, l));
+        let held = DeadAddr::hold(addr).expect("the port is free");
+        assert!(DeadAddr::hold(addr).is_none());
+        let e = tcp_connect(addr).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused, "{e:?}");
+        let e = std::net::TcpListener::bind(addr).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e:?}");
+        drop(held);
+        std::net::TcpListener::bind(addr).unwrap();
     }
 
     /// Through tonic's error, whose chain must reach the `io::Error`.

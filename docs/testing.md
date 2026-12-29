@@ -117,13 +117,19 @@ another test a moment later (#489). `graph_server::testing` has the helpers:
 - **`DeadAddr`** is a loopback address that refuses connects for as long as
   the value is held: its port is bound but never listened on. Do not bind a
   listener, close it and take its port for dead. For a peer that accepts and
-  never answers, hold a `TcpListener` and do not accept.
+  never answers, hold a `TcpListener` and do not accept. A stopped
+  `TestServer`, testbed node or `FakeCollector` holds its own address this way
+  until it starts again (`TestNode::release_addr` gives it up).
 - **`connect(url)`** (a tonic `Channel`), **`try_connect`** and
   **`tcp_connect`** try again, for about a second, when Windows answers a
   connect with error 10048: the local port it picked is still taken for that
   address by an older connection. They return every other failure (refused,
   timed out, TLS) at once. `RemoteStore::connect` needs no helper: it retries
   an unreachable server within its own budget.
+- **Error 10055 on a bind to port 0** means Windows has no free port left
+  (System log, source Tcpip, event 4231). A closed connection keeps its port
+  for a while, so running test binaries over and over, or several at once,
+  can use up the range. The tests do not retry it: run fewer at a time.
 
 ## Container image
 

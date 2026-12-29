@@ -51,10 +51,13 @@ pub struct TestNode {
     addr: SocketAddr,
     rt: Option<tokio::runtime::Runtime>,
     running: Option<Running>,
+    /// While stopped: its address, so that no other test is given the port.
+    held: Option<super::DeadAddr>,
 }
 
 impl TestNode {
     fn launch(&mut self) -> Result<(), StoreError> {
+        self.held = None;
         let rt = runtime(self.id);
         let r = rt.block_on(start(self.cfg.clone(), self.extractors.clone()));
         match r {
@@ -67,6 +70,9 @@ impl TestNode {
             }
             Err(e) => {
                 rt.shutdown_timeout(Duration::from_secs(5));
+                if self.cfg.listen.port() != 0 {
+                    self.held = super::DeadAddr::hold(self.cfg.listen);
+                }
                 Err(e)
             }
         }
@@ -147,7 +153,14 @@ impl TestNode {
                 eprintln!("node {} stop: {e}", self.id);
             }
             rt.shutdown_timeout(Duration::from_secs(5));
+            self.held = super::DeadAddr::hold(self.addr);
         }
+    }
+
+    /// Give up a stopped node's address, for a test that listens there
+    /// itself or starts another node there.
+    pub fn release_addr(&mut self) {
+        self.held = None;
     }
 
     /// An abrupt stop, but not a crash: no graceful shutdown (no drain, no
@@ -167,6 +180,7 @@ impl TestNode {
             if let Some(rt) = self.rt.take() {
                 rt.shutdown_timeout(Duration::from_secs(5));
             }
+            self.held = super::DeadAddr::hold(self.addr);
         }
     }
 
@@ -316,6 +330,7 @@ impl ClusterTestbed {
                 addr: "127.0.0.1:0".parse().unwrap(),
                 rt: None,
                 running: None,
+                held: None,
             };
             node.launch()
                 .unwrap_or_else(|e| panic!("node {i} starts: {e}"));
@@ -373,6 +388,7 @@ impl ClusterTestbed {
             addr: "127.0.0.1:0".parse().unwrap(),
             rt: None,
             running: None,
+            held: None,
         };
         node.launch()?;
         self.nodes.insert(id, node);

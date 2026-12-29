@@ -326,6 +326,7 @@ fn update_advertise_refuses_another_members_or_another_nodes_address() {
     let json_path = tb.data_dir(3).join("node.json");
     tb.node_mut(3).stop();
     // Node 3 listens at node 4's recorded address and asks for it.
+    tb.node_mut(4).release_addr();
     {
         let cfg = tb.node_mut(3).config_mut();
         cfg.listen = four.parse().unwrap();

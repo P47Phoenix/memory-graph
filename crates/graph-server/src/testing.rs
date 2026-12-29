@@ -123,6 +123,8 @@ pub struct TestServer {
     rt: tokio::runtime::Runtime,
     running: Option<Running>,
     addr: SocketAddr,
+    /// While stopped: its address, so that no other test is given the port.
+    held: Option<DeadAddr>,
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -188,6 +190,7 @@ impl TestServer {
             rt,
             running: Some(running),
             addr,
+            held: None,
         })
     }
 
@@ -212,6 +215,7 @@ impl TestServer {
             rt,
             running: Some(running),
             addr,
+            held: None,
         })
     }
 
@@ -244,6 +248,7 @@ impl TestServer {
             if let Err(e) = self.rt.block_on(r.wait()) {
                 eprintln!("test server stop: {e}");
             }
+            self.held = DeadAddr::hold(self.addr);
         }
     }
 
@@ -259,6 +264,7 @@ impl TestServer {
             drop(r);
             let old = std::mem::replace(&mut self.rt, runtime());
             old.shutdown_timeout(Duration::from_secs(5));
+            self.held = DeadAddr::hold(self.addr);
         }
     }
 
@@ -267,6 +273,7 @@ impl TestServer {
     /// port if the old one cannot be rebound in time.
     pub fn restart(&mut self) {
         self.stop();
+        self.held = None;
         let mut cfg = self.cfg.clone();
         cfg.listen = self.addr;
         let mut last = None;
