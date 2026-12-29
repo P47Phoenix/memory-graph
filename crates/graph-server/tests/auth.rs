@@ -50,11 +50,7 @@ fn raw(ep: &str, path: &str, md: &[(&str, String)]) -> Code {
     let path = path.to_string();
     let md: Vec<(String, String)> = md.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     rt().block_on(async move {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{ep}")).await;
         let mut g = tonic::client::Grpc::new(ch);
         g.ready().await.unwrap();
         let mut req = tonic::Request::new(());
@@ -288,11 +284,7 @@ fn hello_is_trimmed_for_an_unauthenticated_caller() {
         let ep = ts.endpoint();
         let token = token.map(str::to_string);
         rt().block_on(async move {
-            let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+            let ch = graph_server::testing::connect(format!("http://{ep}")).await;
             let mut req = tonic::Request::new(pb::HelloRequest {
                 protocol_version: graph_proto::PROTOCOL_VERSION,
                 client_version: "t".into(),
@@ -414,11 +406,7 @@ fn a_snapshot_handle_is_bound_to_the_token_that_opened_it() {
     let (own, other, anon, other_conn) = rt().block_on({
         let (a, b) = (f.write.clone(), f.write2.clone());
         async move {
-            let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+            let ch = graph_server::testing::connect(format!("http://{ep}")).await;
             let mut c = pb::store_client::StoreClient::new(ch.clone());
             let id = c
                 .open_snapshot(with(Some(&a), pb::OpenSnapshotRequest {}))
@@ -435,11 +423,7 @@ fn a_snapshot_handle_is_bound_to_the_token_that_opened_it() {
             let own = c.count_nodes(with(Some(&a), get(id))).await.map(|_| ());
             let other = c.count_nodes(with(Some(&b), get(id))).await.map(|_| ());
             let anon = c.count_nodes(with(None, get(id))).await.map(|_| ());
-            let ch2 = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+            let ch2 = graph_server::testing::connect(format!("http://{ep}")).await;
             let other_conn = pb::store_client::StoreClient::new(ch2)
                 .count_nodes(with(Some(&a), get(id)))
                 .await
@@ -1204,11 +1188,7 @@ fn a_refused_install_snapshot_writes_nothing() {
     let extractors_hash = {
         let (ep, secret) = (ep.clone(), f.secret.clone());
         rt().block_on(async move {
-            let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+            let ch = graph_server::testing::connect(format!("http://{ep}")).await;
             let mut c =
                 pb::admin_client::AdminClient::with_interceptor(ch, graph_proto::SendVersion);
             let r = c
@@ -1247,11 +1227,7 @@ fn a_refused_install_snapshot_writes_nothing() {
             .build()
             .unwrap();
         runtime.block_on(async move {
-            let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+            let ch = graph_server::testing::connect(format!("http://{ep}")).await;
             let mut g = tonic::client::Grpc::new(ch);
             g.ready().await.unwrap();
             let (tx, rx) = tokio::sync::mpsc::channel::<pb::InstallSnapshotRequest>(1);
@@ -1384,11 +1360,7 @@ fn an_in_flight_index_stream_survives_a_reload_that_removes_its_token() {
         .build()
         .unwrap();
     let call = runtime.spawn(async move {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{ep}")).await;
         let mut c = pb::write_client::WriteClient::with_interceptor(ch, graph_proto::SendVersion);
         let mut req = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx));
         req.metadata_mut()

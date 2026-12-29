@@ -493,10 +493,10 @@ mod tests {
             .build()
             .expect("client runtime");
         rt.block_on(async {
-            let channel = tonic::transport::Endpoint::from_shared(endpoint.to_string())
+            let ep = tonic::transport::Endpoint::from_shared(endpoint.to_string())
                 .expect("endpoint")
-                .timeout(timeout)
-                .connect()
+                .timeout(timeout);
+            let channel = crate::testing::try_connect(&ep)
                 .await
                 .map_err(|e| Status::unavailable(e.to_string()))?;
             TraceServiceClient::new(channel)

@@ -14,12 +14,14 @@ pub mod cluster;
 pub mod fake_collector;
 pub mod fake_s3;
 pub mod mcp_http;
+pub mod ports;
 pub mod stub_proxy;
 pub use cluster::{ClusterTestbed, TestNode, CLUSTER_WAIT, TEST_RAFT};
 pub use fake_collector::{
     CollectedLog, CollectedSpan, FakeCollector, Received as FakeReceived, Signal as FakeSignal,
 };
 pub use fake_s3::{FakeS3, Faults};
+pub use ports::{connect, tcp_connect, try_connect, DeadAddr};
 pub use stub_proxy::StubProxy;
 
 /// Keeps a second, empty `tracing` dispatcher registered while it lives.

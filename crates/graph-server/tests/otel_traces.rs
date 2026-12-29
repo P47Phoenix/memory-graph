@@ -105,11 +105,7 @@ fn an_incoming_traceparent_parents_the_rpc_span_with_rpc_attributes() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{}", srv.endpoint()))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{}", srv.endpoint())).await;
         let mut c = graph_proto::pb::store_client::StoreClient::new(ch);
         let mut req = tonic::Request::new(graph_proto::pb::HelloRequest {
             protocol_version: graph_proto::PROTOCOL_VERSION,

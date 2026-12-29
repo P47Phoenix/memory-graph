@@ -49,11 +49,7 @@ async fn write_client(
         graph_proto::SendVersion,
     >,
 > {
-    let ch = tonic::transport::Endpoint::from_shared(format!("http://{endpoint}"))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
+    let ch = graph_server::testing::connect(format!("http://{endpoint}")).await;
     pb::write_client::WriteClient::with_interceptor(ch, graph_proto::SendVersion)
 }
 
@@ -804,11 +800,7 @@ async fn admin_client(
         graph_proto::SendVersion,
     >,
 > {
-    let ch = tonic::transport::Endpoint::from_shared(format!("http://{endpoint}"))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
+    let ch = graph_server::testing::connect(format!("http://{endpoint}")).await;
     pb::admin_client::AdminClient::with_interceptor(ch, graph_proto::SendVersion)
 }
 
@@ -1954,12 +1946,7 @@ fn extractor_gaps_via_follower_are_the_leaders() {
         vec![]
     );
     let local = rt().block_on(async {
-        let ch =
-            tonic::transport::Endpoint::from_shared(format!("http://{}", tb.node(f).endpoint()))
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{}", tb.node(f).endpoint())).await;
         let mut s = pb::store_client::StoreClient::with_interceptor(ch, graph_proto::SendVersion);
         let mut req = tonic::Request::new(pb::ExtractorGapsRequest {
             org: Some("o".into()),

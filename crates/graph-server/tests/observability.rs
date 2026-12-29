@@ -308,11 +308,7 @@ fn a_ready_watch_on_an_idle_server_hears_serving_once() {
         .unwrap();
     let endpoint = server.endpoint();
     let mut stream = rt.block_on(async {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{endpoint}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{endpoint}")).await;
         let mut h = HealthClient::new(ch);
         let deadline = Instant::now() + CLUSTER_WAIT;
         // The name is registered by the readiness loop's first report.
@@ -354,7 +350,7 @@ fn a_ready_watch_on_an_idle_server_hears_serving_once() {
 
 fn scrape(addr: std::net::SocketAddr) -> std::io::Result<String> {
     use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    let mut s = graph_server::testing::tcp_connect(addr)?;
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
     s.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")?;
     let mut out = String::new();
@@ -374,7 +370,7 @@ fn idle_connections_do_not_block_a_metrics_scrape() {
     // Far more idle connections than the cap: they send nothing.
     let cap = graph_server::observe::MAX_CONNECTIONS;
     let idle: Vec<std::net::TcpStream> = (0..cap * 3)
-        .map(|_| std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap())
+        .map(|_| graph_server::testing::tcp_connect(addr).unwrap())
         .collect();
     // Those over the cap are closed at once (EOF), not parked.
     let mut closed = 0;

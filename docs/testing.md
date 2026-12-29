@@ -109,6 +109,22 @@ To run the skipped starts on a Windows machine anyway (and answer the
 prompt once per binary): `$env:MEMORY_GRAPH_TEST_WILDCARD_BIND='1'` before
 `cargo test`.
 
+## Ports in tests
+
+Test binaries run beside each other, so a port one test closed can belong to
+another test a moment later (#489). `graph_server::testing` has the helpers:
+
+- **`DeadAddr`** is a loopback address that refuses connects for as long as
+  the value is held: its port is bound but never listened on. Do not bind a
+  listener, close it and take its port for dead. For a peer that accepts and
+  never answers, hold a `TcpListener` and do not accept.
+- **`connect(url)`** (a tonic `Channel`), **`try_connect`** and
+  **`tcp_connect`** try again, for about a second, when Windows answers a
+  connect with error 10048: the local port it picked is still taken for that
+  address by an older connection. They return every other failure (refused,
+  timed out, TLS) at once. `RemoteStore::connect` needs no helper: it retries
+  an unreachable server within its own budget.
+
 ## Container image
 
 `.github/workflows/docker.yml` builds the `Dockerfile` (a static musl

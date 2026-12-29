@@ -837,14 +837,6 @@ mod tests {
         pid
     }
 
-    /// An address nothing listens on (bound, then released).
-    fn dead_addr() -> String {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let a = l.local_addr().unwrap().to_string();
-        drop(l);
-        a
-    }
-
     #[test]
     fn a_dead_holder_is_never_named_and_its_sidecar_goes_on_open() {
         let d = tempfile::tempdir().unwrap();
@@ -868,7 +860,8 @@ mod tests {
     fn a_live_pid_whose_address_does_not_answer_is_not_named() {
         let d = tempfile::tempdir().unwrap();
         let db = d.path().join("g.redb");
-        write_sidecar(&db, std::process::id(), &dead_addr());
+        let dead = graph_server::testing::DeadAddr::reserve();
+        write_sidecar(&db, std::process::id(), &dead.to_string());
         let msg = locked_error(&db, "already open").to_string();
         assert!(
             msg.contains("locked by another process") && !msg.contains("pid"),

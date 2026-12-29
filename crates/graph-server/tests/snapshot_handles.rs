@@ -21,11 +21,7 @@ fn dropping_the_channel_drops_its_snapshot_handles_promptly() {
         .unwrap();
     let endpoint = format!("http://{}", server.endpoint());
     rt.block_on(async {
-        let channel = tonic::transport::Endpoint::from_shared(endpoint)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let channel = graph_server::testing::connect(endpoint).await;
         let mut client = StoreClient::new(channel);
         for _ in 0..3 {
             client

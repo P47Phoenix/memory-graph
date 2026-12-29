@@ -476,12 +476,8 @@ fn target_selection_errors() {
 /// `cluster status --json` and `sysinfo --server` describe the node.
 #[test]
 fn health_cluster_and_sysinfo() {
-    // A port nothing listens on: bind, note, release.
-    let free = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().to_string()
-    };
-    let o = run(&["--server", &free, "health"]);
+    let dead = graph_server::testing::DeadAddr::reserve();
+    let o = run(&["--server", &dead.to_string(), "health"]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert_eq!(stdout(&o).trim(), "NOT_SERVING");
 
@@ -1313,10 +1309,7 @@ fn json_reads_carry_stale_possible_and_server_takes_a_list() {
         assert!(j.get("stale_possible").is_none(), "embedded {q:?}: {j}");
     }
     let server = Server::start(&d.path().join("s.redb"));
-    let dead = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().to_string()
-    };
+    let dead = graph_server::testing::DeadAddr::reserve();
     let list = format!("{dead}, {}", server.addr);
     ok(&[
         "--server",

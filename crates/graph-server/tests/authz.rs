@@ -523,11 +523,7 @@ fn a_malformed_index_stream_is_refused_before_any_write() {
     ] {
         let (ep, token) = (ep.clone(), token.clone());
         let r = rt.block_on(async move {
-            let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+            let ch = graph_server::testing::connect(format!("http://{ep}")).await;
             let mut c =
                 pb::write_client::WriteClient::with_interceptor(ch, graph_proto::SendVersion);
             let mut req = tonic::Request::new(tokio_stream::iter(msgs));
@@ -582,11 +578,7 @@ fn a_revoking_reload_stops_an_index_stream_at_the_next_file() {
         .build()
         .unwrap();
     let call = runtime.spawn(async move {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{ep}")).await;
         let mut c = pb::write_client::WriteClient::with_interceptor(ch, graph_proto::SendVersion);
         let mut req = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx));
         req.metadata_mut()
@@ -695,11 +687,7 @@ fn raw_call(ep: &str, path: &str, md: &[(&str, Vec<u8>)]) -> tonic::Code {
         .build()
         .unwrap();
     rt.block_on(async move {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{ep}")).await;
         let mut g = tonic::client::Grpc::new(ch);
         g.ready().await.unwrap();
         let mut h = tonic::codegen::http::HeaderMap::new();
@@ -1205,11 +1193,7 @@ fn a_nodes_own_call_presents_its_node_token() {
             .build()
             .unwrap();
         rt.block_on(async move {
-            let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+            let ch = graph_server::testing::connect(format!("http://{ep}")).await;
             let headers = NodeHeaders {
                 auth,
                 forwarded_by: Some(9),

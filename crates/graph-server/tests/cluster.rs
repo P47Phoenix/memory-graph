@@ -901,11 +901,7 @@ fn raft_rpcs_from_other_extractors_or_clusters_are_refused() {
     ] {
         let peer = PeerHeaders { cluster, hash };
         let (v, a) = rt.block_on(async {
-            let ch = tonic::transport::Endpoint::from_shared(endpoint.clone())
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+            let ch = graph_server::testing::connect(endpoint.clone()).await;
             let mut c = pb::raft_client::RaftClient::with_interceptor(ch, peer);
             (
                 c.vote(vote).await.unwrap_err(),
@@ -986,11 +982,7 @@ fn install_snapshot_refuses_other_extractors_hash() {
     };
     let send = |msgs: Vec<pb::InstallSnapshotRequest>| {
         rt.block_on(async {
-            let ch = tonic::transport::Endpoint::from_shared(endpoint.clone())
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+            let ch = graph_server::testing::connect(endpoint.clone()).await;
             let mut c = pb::raft_client::RaftClient::with_interceptor(ch, peer.clone());
             c.install_snapshot(tokio_stream::iter(msgs)).await
         })
@@ -1229,13 +1221,7 @@ fn connect_raft(
         .build()
         .unwrap();
     let endpoint = format!("http://{}", tb.node(id).endpoint());
-    let ch = rt.block_on(async {
-        tonic::transport::Endpoint::from_shared(endpoint)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap()
-    });
+    let ch = rt.block_on(async { graph_server::testing::connect(endpoint).await });
     (rt, ch)
 }
 
@@ -1436,11 +1422,7 @@ fn disk_guard_refuses_write_with_resource_exhausted() {
         .build()
         .unwrap();
     let code = rt.block_on(async {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{}", s.endpoint()))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{}", s.endpoint())).await;
         let mut w = graph_proto::pb::write_client::WriteClient::new(ch);
         w.vacuum(graph_proto::pb::VacuumRequest {})
             .await
@@ -4434,11 +4416,7 @@ fn a_run_killed_mid_stream_is_not_recorded() {
         .build()
         .unwrap();
     let call = rt.spawn(async move {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{ep}")).await;
         let mut c = graph_proto::pb::write_client::WriteClient::with_interceptor(
             ch,
             graph_proto::SendVersion,

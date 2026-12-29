@@ -203,7 +203,7 @@ fn an_early_answer_survives_a_client_that_reads_after_sending() {
         ("PUT /mcp HTTP/1.1\r\nHost: {addr}\r\n", 512 << 10, 405),
     ] {
         let head = head.replace("{addr}", &addr.to_string());
-        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        let mut s = graph_server::testing::tcp_connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         // No `Connection: close`: a pooling client's request. The answer
         // must say the connection ends, since the body stays unread.
@@ -234,7 +234,7 @@ fn an_early_answer_survives_a_client_that_reads_after_sending() {
 /// not come.
 fn early_413(addr: SocketAddr) -> Option<std::net::TcpStream> {
     use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let mut s = graph_server::testing::tcp_connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     let req = format!(
         "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n",
@@ -462,7 +462,7 @@ fn server_info_and_chunked_body_errors() {
 
     let raw = |body: &[u8]| {
         use std::io::{Read, Write};
-        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        let mut s = graph_server::testing::tcp_connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         let head = format!(
             "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
@@ -718,7 +718,7 @@ fn a_slow_header_sender_is_closed_after_the_header_timeout() {
     let mut m = loopback();
     m.header_timeout = Duration::from_millis(400);
     let (_srv, addr) = server(&d, m);
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let mut s = graph_server::testing::tcp_connect(addr).unwrap();
     s.write_all(b"POST /mcp HTTP/1.1\r\nHost: ").unwrap();
     let t0 = std::time::Instant::now();
     assert!(
@@ -742,12 +742,12 @@ fn connections_past_the_cap_are_closed_at_once() {
     let mut m = loopback();
     m.max_connections = 2;
     let (_srv, addr) = server(&d, m);
-    let mut a = std::net::TcpStream::connect(addr).unwrap();
-    let mut b = std::net::TcpStream::connect(addr).unwrap();
+    let mut a = graph_server::testing::tcp_connect(addr).unwrap();
+    let mut b = graph_server::testing::tcp_connect(addr).unwrap();
     // Both are being served (a keep-alive request each answers).
     assert!(keep_alive_initialize(&mut a, addr).starts_with("HTTP/1.1 200"));
     assert!(keep_alive_initialize(&mut b, addr).starts_with("HTTP/1.1 200"));
-    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    let mut c = graph_server::testing::tcp_connect(addr).unwrap();
     assert!(
         server_closes_within(&mut c, Duration::from_secs(5)),
         "a third connection is closed"
@@ -756,7 +756,7 @@ fn connections_past_the_cap_are_closed_at_once() {
     // The slot comes back once the server has seen the close.
     let t0 = std::time::Instant::now();
     loop {
-        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        let mut s = graph_server::testing::tcp_connect(addr).unwrap();
         use std::io::Write;
         let body = initialize().to_string();
         let ok = write!(
@@ -789,7 +789,7 @@ fn an_idle_keep_alive_connection_is_closed() {
     let mut m = loopback();
     m.idle_timeout = Some(Duration::from_millis(400));
     let (_srv, addr) = server(&d, m);
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let mut s = graph_server::testing::tcp_connect(addr).unwrap();
     assert!(keep_alive_initialize(&mut s, addr).starts_with("HTTP/1.1 200"));
     let t0 = std::time::Instant::now();
     assert!(
@@ -824,7 +824,7 @@ fn the_header_timeout_bounds_a_keep_alive_wait() {
     let mut m = loopback();
     m.header_timeout = Duration::from_millis(400);
     let (_srv, addr) = server(&d, m);
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let mut s = graph_server::testing::tcp_connect(addr).unwrap();
     assert!(keep_alive_initialize(&mut s, addr).starts_with("HTTP/1.1 200"));
     let t0 = std::time::Instant::now();
     assert!(
@@ -847,7 +847,7 @@ fn a_trickling_client_frees_its_slot_soon_after_the_header_timeout() {
     m.header_timeout = Duration::from_millis(400);
     m.max_connections = 1;
     let (_srv, addr) = server(&d, m);
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let mut s = graph_server::testing::tcp_connect(addr).unwrap();
     let r = closed_within(
         &mut s,
         b"X",
@@ -859,7 +859,7 @@ fn a_trickling_client_frees_its_slot_soon_after_the_header_timeout() {
     drop(s);
     let t0 = std::time::Instant::now();
     loop {
-        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        let mut c = graph_server::testing::tcp_connect(addr).unwrap();
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             keep_alive_initialize(&mut c, addr)
         }))
@@ -887,7 +887,7 @@ fn the_idle_timeout_spares_requests_in_flight() {
     assert!(r.get("result").is_some(), "{r}");
     // A body sent in pieces over a second, with gaps past the idle timeout.
     let body = initialize().to_string();
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let mut s = graph_server::testing::tcp_connect(addr).unwrap();
     write!(
         s,
         "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
