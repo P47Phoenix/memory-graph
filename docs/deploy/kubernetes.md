@@ -64,8 +64,10 @@ args:
   across restarts (it does: the pod name and namespace are stable).
 - **Restarts** find an initialized `/data` and resume: `--bootstrap` and `--join` on a data
   directory that belongs to the cluster are plain restarts.
-- **`podManagementPolicy: Parallel`**: after a full stop, no single pod can become ready alone (a
-  leader needs two of three voters), so the default ordered start-up would wait for pod 0 forever.
+- **`podManagementPolicy: Parallel`**: after a full stop, a pod that was not the leader cannot become ready
+  alone (a new leader needs two of three voters), so the default ordered start-up could wait for
+  pod 0 forever. (A pod that was the leader resumes as leader and may say it is ready without a
+  quorum; it still cannot commit a write, and its `local` reads say `stale_possible: true`.)
   In parallel, pods 1 and 2 may start before pod 0 answers; a first `--join` retries for
   `--join-timeout` (default 2m) and the container restarts if it runs out.
 
@@ -85,7 +87,8 @@ anyway except through `/memory-graph health`).
 - **Readiness** asks `memory-graph.ready`: `SERVING` only while a leader is known, a leader's
   `AppendEntries` (heartbeats included, sent to voters and learners alike) reached the pod within
   three maximum election timeouts (6 s by default), **and** the pod has applied to within
-  `--ready-max-lag` entries (default 1000) of the leader's commit index. A learner still catching
+  `--ready-max-lag` entries (default 1000) of the leader's commit index. A follower or
+  learner that does not know a commit index yet (just after it started), a learner still catching
   up, or a pod cut off from the leader (a learner never campaigns, so it keeps naming its last
   leader: the silence is what shows it is cut off), is taken out of `memory-graph-client`; an
   idle, caught-up learner stays ready. The same check from a shell: `memory-graph health --ready --server

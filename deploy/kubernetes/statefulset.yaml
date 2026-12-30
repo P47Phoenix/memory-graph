@@ -14,8 +14,8 @@
 #                                second cluster (docs/deploy/kubernetes.md).
 # On a restart every pod finds its data directory initialized, so both are
 # plain restarts. podManagementPolicy: Parallel, because after a full stop
-# no single pod can be ready alone (a leader needs a quorum), so ordered
-# start-up would wait for pod 0 forever.
+# a pod that was not the leader cannot be ready alone (a new leader needs a
+# quorum), so ordered start-up could wait for pod 0 forever.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:

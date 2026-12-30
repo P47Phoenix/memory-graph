@@ -42,7 +42,8 @@ To run the published image instead of building one:
 - **Health.** Every node's healthcheck is `memory-graph health --ready --server 127.0.0.1:7000`,
   the `memory-graph.ready` gRPC health service: `SERVING` only while a leader is known and the node
   heard from it within three election timeouts, and has applied to within `--ready-max-lag`
-  (default 1000) entries of the leader's commit index.
+  (default 1000) entries of the leader's commit index. A follower or learner that does not know
+  a commit index yet, just after it started, is not ready.
   node2 and node3 start once node1 is healthy (`depends_on: condition: service_healthy`), and
   `up --wait` returns once all three are. The image's own `HEALTHCHECK` (`health` without
   `--ready`: the process serves) stays for single-container use.
