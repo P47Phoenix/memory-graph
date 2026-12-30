@@ -1552,9 +1552,9 @@ impl RaftNode {
     /// How fresh a `LOCAL` read on this node is (ADR 0004 D8), a
     /// best-effort hint (see [`freshness_lease`]). The leader is fresh
     /// while a quorum acknowledged it within the lease (a sole voter always
-    /// is); a follower while it heard from a leader within the lease and
-    /// has applied the commit index that leader sent. No known leader:
-    /// stale possible.
+    /// is); a follower while it heard from a leader within the lease, knows
+    /// that leader's current commit index and has applied it. No known
+    /// leader: stale possible.
     pub fn read_meta(&self) -> graph_proto::ReadMeta {
         let m = self.metrics();
         let applied = m.last_applied.map_or(0, |l| l.index);
@@ -1570,12 +1570,13 @@ impl RaftNode {
             };
         }
         let last = self.obs.last_leader_contact();
-        let committed = last.and_then(|(_, c)| c);
-        let recent = last.is_some_and(|(at, _)| at.elapsed() < lease);
+        let committed = last.and_then(|l| l.commit);
+        let recent = last.is_some_and(|l| l.at.elapsed() < lease);
+        let current = last.is_some_and(|l| l.commit_current);
         graph_proto::ReadMeta {
             applied_index: applied,
             leader_committed_index: committed,
-            stale_possible: follower_stale(known, recent, applied, committed),
+            stale_possible: follower_stale(known, recent && current, applied, committed),
         }
     }
 
@@ -2419,11 +2420,12 @@ pub fn leader_within_lease(
     voters <= 1 || millis_since_quorum_ack.is_some_and(|ms| u128::from(ms) < lease.as_millis())
 }
 
-/// A follower's `stale_possible`: no known leader, no contact within the
-/// lease, or the applied index below the leader's commit index as last
-/// received.
+/// A follower's `stale_possible`: no known leader, no `recent` news of its
+/// commit index (no contact within the lease, or none that shows the current
+/// index, see [`crate::observe::LeaderContact`]), or the applied index below
+/// the commit index. A commit index that is not known is not "up to date".
 pub fn follower_stale(known: bool, recent: bool, applied: u64, leader_commit: Option<u64>) -> bool {
-    !known || !recent || leader_commit.is_some_and(|c| applied < c)
+    !known || !recent || leader_commit.is_none_or(|c| applied < c)
 }
 
 #[cfg(test)]
@@ -3022,7 +3024,7 @@ mod tests {
     fn follower_staleness_rules() {
         assert!(!follower_stale(true, true, 5, Some(5)));
         assert!(!follower_stale(true, true, 6, Some(5)));
-        assert!(!follower_stale(true, true, 5, None));
+        assert!(follower_stale(true, true, 5, None), "no commit index known");
         assert!(
             follower_stale(true, true, 4, Some(5)),
             "applied < leader_commit"

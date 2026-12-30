@@ -39,6 +39,12 @@ fn reader(endpoints: &[String], mode: ReadMode, budget: Duration) -> RemoteStore
     RemoteStore::connect(cfg).unwrap()
 }
 
+/// Which of `endpoints` the client is on now.
+fn position(endpoints: &[String], c: &RemoteStore) -> usize {
+    let at = c.endpoint();
+    endpoints.iter().position(|e| *e == at).unwrap()
+}
+
 fn files(c: &RemoteStore) -> Result<usize, StoreError> {
     c.count_nodes(NodeKind::File)
 }
@@ -394,7 +400,7 @@ fn follower_behind_the_leader_commit_is_stale() {
     wait_until("f to hear the leader's commit index", || {
         contact
             .last_leader_contact()
-            .is_some_and(|(_, c)| c.is_some_and(|c| c >= idx))
+            .is_some_and(|l| l.commit.is_some_and(|c| c >= idx))
     });
     let local = reader(
         &[tb.node(f).endpoint()],
@@ -403,7 +409,7 @@ fn follower_behind_the_leader_commit_is_stale() {
     );
     let n = files(&local).unwrap();
     let m = local.read_log().last().unwrap();
-    let (at, _) = contact.last_leader_contact().unwrap();
+    let at = contact.last_leader_contact().unwrap().at;
     release(&gate);
     assert_eq!(n, 1, "f has not applied the write");
     assert!(
@@ -422,6 +428,148 @@ fn follower_behind_the_leader_commit_is_stale() {
     wait_until("f to apply and read fresh", || {
         files(&local).unwrap() == 2 && !local.read_log().last().unwrap().stale_possible
     });
+}
+
+struct PeerHeaders {
+    cluster: String,
+    hash: String,
+}
+
+impl tonic::service::Interceptor for PeerHeaders {
+    fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+        let md = req.metadata_mut();
+        md.insert(
+            graph_proto::PROTOCOL_VERSION_HEADER,
+            graph_proto::PROTOCOL_VERSION.to_string().parse().unwrap(),
+        );
+        md.insert("mg-cluster-id", self.cluster.parse().unwrap());
+        md.insert("mg-extractors-hash", self.hash.parse().unwrap());
+        Ok(req)
+    }
+}
+
+/// A follower that hears from its leader but does not learn the leader's
+/// current commit index says `stale_possible`: after a silence (a restart,
+/// a partition) the first message may be a snapshot, or entries sent long
+/// ago. The test plays the leader, whose own messages are dropped.
+#[test]
+fn a_follower_that_does_not_know_the_commit_index_is_stale() {
+    use graph_proto::pb;
+    let _w = watchdog(
+        "a_follower_that_does_not_know_the_commit_index_is_stale",
+        TEST_LIMIT,
+    );
+    let mut tb = ClusterTestbed::new(3, exts());
+    tb.form();
+    let leader = tb.leader();
+    index_files(&tb.client(leader), "o", "r", &[small_file(0)]);
+    let n = tb.leader_last_log_index();
+    tb.wait_applied(n, CLUSTER_WAIT);
+    let f = others(&tb, &[leader])[0];
+    let node = tb.node(f).raft().unwrap().clone();
+    node.raft.runtime_config().elect(false);
+    tb.drop_append_entries_to(f);
+    let me = tb.client(f).admin_status().unwrap();
+    let last = node.metrics().last_applied.unwrap();
+    assert_eq!(last.index, n);
+    let at = |index: u64, term: u64| pb::RaftLogId {
+        term,
+        node_id: last.leader_id.node_id,
+        index,
+    };
+    let term = last.leader_id.term;
+    let vote = Some(pb::RaftVote {
+        term,
+        node_id: leader,
+        committed: true,
+    });
+    // A `Blank` entry after the last one, as the leader would send it.
+    let entry = graph_server::raft::wire::append_to_pb(&openraft::raft::AppendEntriesRequest {
+        vote: openraft::Vote::new_committed(term, leader),
+        prev_log_id: Some(last),
+        leader_commit: Some(last),
+        entries: vec![openraft::Entry {
+            log_id: openraft::LogId::new(last.leader_id, n + 1),
+            payload: openraft::EntryPayload::Blank,
+        }],
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let url = format!("http://{}", tb.node(f).endpoint());
+    let connect = || {
+        let peer = PeerHeaders {
+            cluster: me.cluster_id.clone(),
+            hash: me.extractors_hash.clone(),
+        };
+        let ch = rt.block_on(graph_server::testing::connect(url.clone()));
+        pb::raft_client::RaftClient::with_interceptor(ch, peer)
+    };
+    let mut raft = connect();
+    // What the follower says right after each message.
+    let mut append = |commit: Option<pb::RaftLogId>, entry: Option<Vec<u8>>| {
+        let req = pb::AppendEntriesRequest {
+            vote,
+            prev_log_id: Some(at(n, term)),
+            leader_commit: commit,
+            entries: entry.into_iter().collect(),
+        };
+        rt.block_on(raft.append_entries(req)).unwrap();
+        node.read_meta()
+    };
+    let commit = Some(at(n, term));
+    let entry = Some(entry.entries[0].clone());
+
+    // No contact for longer than the lease, then old entries: the leader may
+    // have committed more since it sent them.
+    std::thread::sleep(lease() * 2);
+    let m = append(commit, entry.clone());
+    assert_eq!((m.applied_index, m.leader_committed_index), (n, Some(n)));
+    assert!(m.stale_possible, "old entries: {m:?}");
+    // A heartbeat says what is committed now, and entries that follow it do
+    // not take that back: an up-to-date follower stays fresh during writes.
+    // (Until it holds: a slow machine may take the whole lease to look.)
+    wait_until("a fresh follower after a heartbeat", || {
+        !append(commit, None).stale_possible && !append(commit, entry.clone()).stale_possible
+    });
+    // A new leader does not know the commit index at first.
+    assert!(append(None, None).stale_possible, "no commit index");
+    assert!(
+        append(Some(at(n, term - 1)), None).stale_possible,
+        "a commit index of an older term"
+    );
+    wait_until("a fresh follower after a heartbeat", || {
+        !append(commit, None).stale_possible
+    });
+
+    // A snapshot (this one breaks off after its header): the node is behind,
+    // and what the snapshot holds is committed.
+    for (upto, known) in [(n, n), (n + 5, n + 5), (n, n + 5)] {
+        let header = pb::InstallSnapshotRequest {
+            msg: Some(pb::install_snapshot_request::Msg::Header(
+                pb::InstallSnapshotHeader {
+                    vote,
+                    last_log_id: Some(at(upto, term)),
+                    membership_json: serde_json::to_vec(
+                        &graph_server::raft::types::StoredMembership::default(),
+                    )
+                    .unwrap(),
+                    snapshot_id: "x".into(),
+                    store_format_version: graph_store::SCHEMA_VERSION,
+                    extractors_hash: me.extractors_hash.clone(),
+                    size: 3,
+                    sha256: "0".repeat(64),
+                },
+            )),
+        };
+        let mut raft = connect();
+        rt.block_on(raft.install_snapshot(tokio_stream::iter([header])))
+            .unwrap_err();
+        let m = node.read_meta();
+        assert_eq!(m.leader_committed_index, Some(known), "{m:?}");
+        assert!(m.stale_possible, "a snapshot up to {upto}: {m:?}");
+    }
 }
 
 /// Dev review 7 and a QA gap: a linearizable snapshot handle opened on a
@@ -507,18 +655,21 @@ fn snapshot_reads_stay_on_the_node_that_opened_the_handle() {
     let leader = tb.leader();
     index_files(&tb.client(leader), "o", "r", &[small_file(0)]);
     tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
-    let f = others(&tb, &[leader])[0];
-    let other = others(&tb, &[f])[0];
-    let eps = [tb.node(f).endpoint(), tb.node(other).endpoint()];
+    let followers = others(&tb, &[leader]);
+    let eps: Vec<String> = followers.iter().map(|i| tb.node(*i).endpoint()).collect();
     let c = reader(&eps, ReadMode::Linearizable, Duration::from_secs(20));
+    // A slow first connect may have moved the client to its second endpoint
+    // already: `f` is the node it is on.
+    let at = position(&eps, &c);
+    let (f, other) = (followers[at], &eps[1 - at]);
     let snap = graph_store::Store::snapshot(&c).unwrap();
     assert_eq!(snap.count_nodes(NodeKind::File).unwrap(), 1);
-    assert_eq!(c.endpoint(), eps[0]);
+    assert_eq!(c.endpoint(), eps[at], "the handle is on `f`");
     // `f` loses the majority: a linearizable read there is `NoLeader`, the
     // client rotates to `other`.
     tb.partition(&[f], &others(&tb, &[f]));
     assert_eq!(files(&c).unwrap(), 1);
-    assert_eq!(c.endpoint(), eps[1], "the client moved on");
+    assert_eq!(&c.endpoint(), other, "the client moved on");
     // The handle's reads still go to `f` (it exists only there).
     assert_eq!(
         snap.count_nodes(NodeKind::File).unwrap(),
@@ -539,15 +690,17 @@ fn client_moves_on_when_its_node_dies() {
     let leader = tb.leader();
     index_files(&tb.client(leader), "o", "r", &[small_file(0)]);
     tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
-    let f = others(&tb, &[leader])[0];
-    let mut eps = vec![tb.node(f).endpoint()];
-    eps.extend(others(&tb, &[f]).iter().map(|i| tb.node(*i).endpoint()));
+    let mut ids = others(&tb, &[leader]);
+    ids.push(leader);
+    let eps: Vec<String> = ids.iter().map(|i| tb.node(*i).endpoint()).collect();
     let c = reader(&eps, ReadMode::Local, Duration::from_secs(10));
     assert_eq!(files(&c).unwrap(), 1);
-    assert_eq!(c.endpoint(), eps[0]);
-    tb.node_mut(f).kill();
+    // A slow first connect may have moved the client on already: the node
+    // it is on dies.
+    let at = position(&eps, &c);
+    tb.node_mut(ids[at]).kill();
     assert_eq!(files(&c).unwrap(), 1);
-    assert_ne!(c.endpoint(), eps[0], "the read moved off the dead node");
+    assert_ne!(c.endpoint(), eps[at], "the read moved off the dead node");
 }
 
 /// Dev review 5 / QA 4: with several endpoints, a dead one first in the

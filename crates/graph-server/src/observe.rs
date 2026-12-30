@@ -147,6 +147,35 @@ impl Histogram {
     }
 }
 
+/// The last time a leader reached this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaderContact {
+    pub at: Instant,
+    /// The highest commit index a leader named so far, a lower bound of the
+    /// cluster's (`None`: none yet).
+    pub commit: Option<u64>,
+    /// Whether `commit` is what the leader has committed now, as far as this
+    /// node can tell. If not, having applied up to it does not make this
+    /// node up to date.
+    pub commit_current: bool,
+}
+
+/// What an `AppendEntries` says about the leader's commit index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitNews {
+    /// A heartbeat of a leader that has committed in its own term: its
+    /// commit index as of now.
+    Current,
+    /// A message with entries. Such a message may be delivered long after it
+    /// was made (the sender keeps a transfer running, see
+    /// `raft::network`), so it does not show that the commit index is
+    /// current. It does not show the opposite either.
+    WithEntries,
+    /// The leader has not committed an entry of its own term yet, so it does
+    /// not know the commit index itself (Raft's rule for a read index).
+    Unknown,
+}
+
 /// What a node measures itself (shared by the RPC layer, the state
 /// machine, the Raft service and the readiness task).
 #[derive(Default)]
@@ -161,12 +190,12 @@ pub struct Observability {
     leader_commit_changed: tokio::sync::Notify,
     /// The last leader contact: when a leader last reached this node (an
     /// accepted `AppendEntries`, heartbeats included, or `InstallSnapshot`)
-    /// and the `leader_commit` the last accepted `AppendEntries` carried.
+    /// and what it said about the commit index.
     /// The one record both readiness (D10: a follower or learner that has
     /// not heard from a leader for a while is partitioned and not ready)
     /// and a `LOCAL` read's `stale_possible` (D8, see
     /// [`crate::raft::node::RaftNode::read_meta`]) judge by.
-    last_contact: Mutex<Option<(Instant, Option<u64>)>>,
+    last_contact: Mutex<Option<LeaderContact>>,
     /// The highest `(term, leader id)` any `AppendEntries` or `Vote`
     /// carried, noted before Raft handles it: a node whose Raft core is
     /// held by a stalled log append (story 67) learns of a newer leader
@@ -264,12 +293,37 @@ impl Observability {
     /// This node accepted a leader's `AppendEntries` (heartbeats included)
     /// just now, carrying `leader_commit`: record the contact and note the
     /// commit index ([`note_leader_commit`](Self::note_leader_commit)).
-    pub fn note_leader_contact(&self, leader_commit: Option<u64>) {
-        *self
+    /// `lease`: how long a contact keeps a read fresh
+    /// ([`crate::raft::node::freshness_lease`]); after a longer silence only
+    /// a heartbeat makes the commit index current again.
+    pub fn note_leader_contact(
+        &self,
+        leader_commit: Option<u64>,
+        news: CommitNews,
+        lease: Duration,
+    ) {
+        self.contact(leader_commit, |last| match news {
+            CommitNews::Current => true,
+            CommitNews::WithEntries => {
+                last.is_some_and(|l| l.commit_current && l.at.elapsed() < lease)
+            }
+            CommitNews::Unknown => false,
+        });
+    }
+
+    fn contact(&self, commit: Option<u64>, current: impl FnOnce(Option<LeaderContact>) -> bool) {
+        let mut last = self
             .last_contact
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), leader_commit));
-        if let Some(c) = leader_commit {
+            .unwrap_or_else(PoisonError::into_inner);
+        *last = Some(LeaderContact {
+            at: Instant::now(),
+            // Messages may arrive out of order; a commit index never falls.
+            commit: commit.max(last.and_then(|l| l.commit)),
+            commit_current: current(*last),
+        });
+        drop(last);
+        if let Some(c) = commit {
             self.note_leader_commit(c);
         }
     }
@@ -294,20 +348,16 @@ impl Observability {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A leader's `InstallSnapshot` arrived just now (it carries no commit
-    /// index: the last one heard is kept).
-    pub fn note_heard_from_leader(&self) {
-        let mut last = self
-            .last_contact
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let commit = last.and_then(|(_, c)| c);
-        *last = Some((Instant::now(), commit));
+    /// A leader's `InstallSnapshot` arrived just now, of a snapshot up to
+    /// `snapshot` (`None`: not read yet, or an empty one). What a snapshot
+    /// holds is committed, but it may be old: this node is behind, and how
+    /// far the next heartbeat says.
+    pub fn note_leader_snapshot(&self, snapshot: Option<u64>) {
+        self.contact(snapshot, |_| false);
     }
 
-    /// When a leader last reached this node, and the commit index its last
-    /// accepted `AppendEntries` carried (`None`: never).
-    pub fn last_leader_contact(&self) -> Option<(Instant, Option<u64>)> {
+    /// The last time a leader reached this node (`None`: never).
+    pub fn last_leader_contact(&self) -> Option<LeaderContact> {
         *self
             .last_contact
             .lock()
@@ -316,7 +366,7 @@ impl Observability {
 
     /// Time since a leader last reached this node (`None`: never).
     pub fn since_heard_from_leader(&self) -> Option<Duration> {
-        self.last_leader_contact().map(|(t, _)| t.elapsed())
+        self.last_leader_contact().map(|l| l.at.elapsed())
     }
 
     /// Resolves the next time [`note_leader_commit`](Self::note_leader_commit)
@@ -1605,8 +1655,44 @@ mod tests {
     fn heard_from_leader_is_recorded() {
         let o = Observability::default();
         assert_eq!(o.since_heard_from_leader(), None);
-        o.note_heard_from_leader();
+        o.note_leader_snapshot(None);
         assert!(o.since_heard_from_leader().unwrap() < Duration::from_secs(60));
+    }
+
+    /// The commit index known from a leader never falls, and counts as
+    /// current only after a heartbeat.
+    #[test]
+    fn the_commit_index_is_current_only_after_a_heartbeat() {
+        use CommitNews::{Current, Unknown, WithEntries};
+        let o = Observability::default();
+        let hour = Duration::from_secs(3600);
+        let known = || {
+            let l = o.last_leader_contact().unwrap();
+            (l.commit, l.commit_current)
+        };
+        // The first message after a start is an old one with entries.
+        o.note_leader_contact(Some(5), WithEntries, hour);
+        assert_eq!(known(), (Some(5), false));
+        o.note_leader_contact(Some(7), Current, hour);
+        assert_eq!(known(), (Some(7), true));
+        // Entries between heartbeats do not change that, nor does an old
+        // message lower the index.
+        o.note_leader_contact(Some(6), WithEntries, hour);
+        assert_eq!(known(), (Some(7), true));
+        // After a silence they do.
+        o.note_leader_contact(Some(7), WithEntries, Duration::ZERO);
+        assert_eq!(known(), (Some(7), false));
+        // A new leader that has committed nothing yet.
+        o.note_leader_contact(Some(7), Current, hour);
+        o.note_leader_contact(None, Unknown, hour);
+        assert_eq!(known(), (Some(7), false));
+        // A snapshot: its index counts, and readiness sees it too.
+        o.note_leader_contact(Some(8), Current, hour);
+        o.note_leader_snapshot(None);
+        assert_eq!(known(), (Some(8), false));
+        o.note_leader_snapshot(Some(20));
+        assert_eq!(known(), (Some(20), false));
+        assert_eq!(o.leader_commit(), 20);
     }
 
     #[test]

@@ -99,36 +99,27 @@ pub fn index_files(s: &dyn Store, org: &str, repo: &str, files: &[(String, Vec<u
     }
 }
 
-/// Wait until node `c` (a client of it) has applied at least `index`.
-pub fn wait_node_applied(c: &RemoteStore, index: u64) {
-    let deadline = Instant::now() + CLUSTER_WAIT;
-    loop {
-        let st = c.admin_status().unwrap();
-        if st.applied_index >= index {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "node {} stuck at applied {} < {index}",
-            st.node_id,
-            st.applied_index
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 /// One replica as a `Store` for the differential harness: reads go to
 /// that node only (LOCAL), writes to the leader, and a write returns once
-/// the replica has applied everything the leader had.
+/// every running member has applied it. The harness may write through this
+/// replica and then compare it with another one, so its own node is not
+/// enough.
 pub struct Replica {
-    pub reads: RemoteStore,
-    pub writes: RemoteStore,
+    reads: RemoteStore,
+    writes: RemoteStore,
+    /// A linearizable client of each running member, by node id.
+    members: Vec<(u64, RemoteStore)>,
 }
 
 impl Replica {
+    /// A linearizable read on a node returns once the node has applied every
+    /// write acknowledged before it, whichever node leads now.
     fn synced<T>(&self, r: R<T>) -> R<T> {
-        let leader_applied = self.writes.admin_status()?.applied_index;
-        wait_node_applied(&self.reads, leader_applied);
+        for (id, c) in &self.members {
+            if let Err(e) = c.count_nodes(NodeKind::Org) {
+                panic!("node {id} did not catch up with a write: {e}");
+            }
+        }
         r
     }
 }
@@ -264,9 +255,25 @@ impl Store for Replica {
 }
 
 pub fn replica(tb: &ClusterTestbed, id: u64) -> Replica {
+    let leader = tb.leader();
+    let m = tb.node(leader).raft().unwrap().metrics();
+    let members = m
+        .membership_config
+        .nodes()
+        .map(|(n, _)| *n)
+        .filter(|n| tb.ids().contains(n) && tb.node(*n).is_running())
+        .map(|n| {
+            let mut cfg = tb.client_config(n);
+            cfg.read_mode = graph_client::ReadMode::Linearizable;
+            cfg.retry.budget = CLUSTER_WAIT;
+            let c = RemoteStore::connect(cfg).unwrap_or_else(|e| panic!("node {n}: {e}"));
+            (n, c)
+        })
+        .collect();
     Replica {
         reads: tb.client(id),
-        writes: tb.client(tb.leader()),
+        writes: tb.client(leader),
+        members,
     }
 }
 

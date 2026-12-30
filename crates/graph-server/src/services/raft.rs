@@ -39,6 +39,7 @@
 //! stays, because the install may still be running: it takes the file, or the
 //! next start removes it.
 use crate::disk::DiskGuard;
+use crate::observe::CommitNews;
 use crate::paths::{ClusterIdentity, CLUSTER_ID_HEADER, EXTRACTORS_HASH_HEADER};
 use crate::raft::snapshot_dir::{hex, InstallStep, SnapshotDir, TempFile};
 use crate::raft::types::{SnapshotFile, SnapshotMeta};
@@ -62,6 +63,9 @@ pub struct RaftService {
     /// Where leader contact and the leader's committed index are recorded:
     /// read staleness (D8) and readiness (D10) both judge by it.
     pub obs: Arc<crate::observe::Observability>,
+    /// How long a leader contact keeps a local read fresh
+    /// ([`crate::raft::node::freshness_lease`]).
+    pub lease: std::time::Duration,
 }
 
 /// The version checks of an `InstallSnapshot` header against this node.
@@ -155,6 +159,14 @@ impl pb::raft_server::Raft for RaftService {
             );
         }
         let leader_commit = rpc.leader_commit.map(|l| l.index);
+        let own_term = rpc
+            .leader_commit
+            .is_some_and(|l| l.leader_id.term == rpc.vote.leader_id().term);
+        let news = match (own_term, rpc.entries.is_empty()) {
+            (false, _) => CommitNews::Unknown,
+            (true, true) => CommitNews::Current,
+            (true, false) => CommitNews::WithEntries,
+        };
         let resp = self.raft.append_entries(rpc).await.map_err(raft_status)?;
         // Any answer but a higher vote means a live leader of this term
         // reached us (a conflict or partial success only means we lag,
@@ -163,7 +175,8 @@ impl pb::raft_server::Raft for RaftService {
         // commit index tells a node far behind (a learner catching up)
         // that it is neither.
         if !matches!(resp, openraft::raft::AppendEntriesResponse::HigherVote(_)) {
-            self.obs.note_leader_contact(leader_commit);
+            self.obs
+                .note_leader_contact(leader_commit, news, self.lease);
         }
         Ok(Response::new(wire::append_resp_to_pb(&resp)))
     }
@@ -215,7 +228,7 @@ impl RaftService {
         if core_stopped(&self.raft) {
             return Err(Status::unavailable("raft: the Raft core has stopped"));
         }
-        self.obs.note_heard_from_leader();
+        self.obs.note_leader_snapshot(None);
         let mut stream = req.into_inner();
         let header = match stream.next().await {
             Some(Ok(pb::InstallSnapshotRequest {
@@ -241,6 +254,8 @@ impl RaftService {
             last_membership: wire::membership_from_json(&header.membership_json).map_err(bad)?,
             snapshot_id: header.snapshot_id,
         };
+        self.obs
+            .note_leader_snapshot(meta.last_log_id.map(|l| l.index));
         // Removed on every way out of here, a dropped future included (the
         // sender went away, issue #453).
         let incoming = TempFile::new(self.snapshots.incoming_path());

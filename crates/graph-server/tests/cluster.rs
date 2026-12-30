@@ -165,6 +165,25 @@ fn three_nodes_replicate_and_answer_identically() {
     run_differential(embedded.as_ref(), &replica(&tb, 2));
 }
 
+/// The differential harness writes through one replica and compares it with
+/// the other: [`Replica`] waits for both, even if one applies slowly.
+#[test]
+fn the_differential_harness_waits_for_a_slow_follower() {
+    let mut tb = ClusterTestbed::new(3, exts());
+    tb.form();
+    let leader = tb.leader();
+    let slow = tb.ids().into_iter().find(|i| *i != leader).unwrap();
+    let hook: graph_store::MarkedCommitHook = std::sync::Arc::new(|_| {
+        std::thread::sleep(Duration::from_millis(60));
+        Ok(())
+    });
+    tb.node(slow)
+        .slot()
+        .unwrap()
+        .set_marked_commit_hook(Some(hook));
+    run_differential(&replica(&tb, slow), &replica(&tb, leader));
+}
+
 /// Issue #323: a delete sent to a follower is forwarded to the leader,
 /// replicated, and applied on every node; other orgs are untouched. A dry
 /// run on a follower is answered locally and changes nothing.

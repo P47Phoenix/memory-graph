@@ -571,6 +571,13 @@ impl ClusterTestbed {
     /// A client of node `id` only (short write deadline). Build it outside
     /// any runtime (the test thread).
     pub fn client(&self, id: NodeId) -> RemoteStore {
+        RemoteStore::connect(self.client_config(id))
+            .unwrap_or_else(|e| panic!("connect to node {id}: {e}"))
+    }
+
+    /// What [`client`](Self::client) connects with, for a test that needs
+    /// another read mode or budget.
+    pub fn client_config(&self, id: NodeId) -> ClientConfig {
         let endpoint = self.node(id).endpoint();
         let mut cfg = match &self.client_tls {
             Some(tls) => {
@@ -582,7 +589,7 @@ impl ClusterTestbed {
         };
         cfg.write_deadline = Duration::from_secs(15);
         cfg.credentials = self.credentials.clone();
-        RemoteStore::connect(cfg).unwrap_or_else(|e| panic!("connect to node {id}: {e}"))
+        cfg
     }
 
     /// The token [`client`](Self::client) (and [`form`](Self::form)) send

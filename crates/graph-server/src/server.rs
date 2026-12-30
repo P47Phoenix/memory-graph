@@ -1317,6 +1317,7 @@ pub async fn start(
                     .delay_append_entries_ms
                     .map(Duration::from_millis),
                 obs: Arc::clone(&obs),
+                lease: crate::raft::node::freshness_lease(&raft.settings),
             })
             .max_decoding_message_size(no_limit)
             .max_encoding_message_size(no_limit),
