@@ -544,11 +544,7 @@ fn server_normalizes_raw_backslash_paths() {
     let server = TestServer::start(&d.path().join("s.redb"), vec![]);
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{}", server.endpoint()))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{}", server.endpoint())).await;
         let mut w = pb::write_client::WriteClient::new(ch);
         w.index_file(pb::IndexFileRequest {
             org: "o".into(),
@@ -614,11 +610,7 @@ fn unknown_protocol_version_is_refused() {
     let server = TestServer::start(&d.path().join("s.redb"), vec![]);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let status = rt.block_on(async {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{}", server.endpoint()))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{}", server.endpoint())).await;
         let mut c = pb::store_client::StoreClient::new(ch);
         c.hello(pb::HelloRequest {
             protocol_version: PROTOCOL_VERSION + 1,
@@ -803,11 +795,7 @@ fn raw_index_rpc_honours_the_encoding_hint() {
         ..Default::default()
     };
     rt.block_on(async {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{}", server.endpoint()))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{}", server.endpoint())).await;
         let mut w = pb::write_client::WriteClient::new(ch);
         w.index_file(pb::IndexFileRequest {
             org: "o".into(),
@@ -1058,11 +1046,7 @@ fn an_old_style_client_still_connects() {
     assert_eq!(PROTOCOL_VERSION, 1);
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{}", server.endpoint()))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(format!("http://{}", server.endpoint())).await;
         let mut s = pb::store_client::StoreClient::new(ch.clone());
         let h = s
             .hello(pb::HelloRequest {

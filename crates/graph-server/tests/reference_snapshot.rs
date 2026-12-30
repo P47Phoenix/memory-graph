@@ -236,11 +236,7 @@ fn membership_changes_on_a_db_server_are_refused() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let addr = format!("http://{}", s.endpoint());
         rt.block_on(async {
-            let ch = tonic::transport::Endpoint::from_shared(addr)
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+            let ch = graph_server::testing::connect(addr).await;
             let mut a = graph_proto::pb::admin_client::AdminClient::new(ch);
             let st = a
                 .join(graph_proto::pb::JoinRequest {
@@ -680,11 +676,7 @@ fn raw_admin(
 ) -> graph_proto::pb::admin_client::AdminClient<tonic::transport::Channel> {
     let addr = format!("http://{}", s.endpoint());
     rt.block_on(async {
-        let ch = tonic::transport::Endpoint::from_shared(addr)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(addr).await;
         graph_proto::pb::admin_client::AdminClient::new(ch)
     })
 }

@@ -16,11 +16,7 @@ fn a_mismatched_version_header_is_refused_and_a_matching_one_passes() {
         .unwrap();
     let endpoint = format!("http://{}", server.endpoint());
     rt.block_on(async {
-        let ch = tonic::transport::Endpoint::from_shared(endpoint)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(endpoint).await;
         let mut client = StoreClient::new(ch);
         let call = |v: Option<&str>| {
             let mut req = tonic::Request::new(pb::SnapshotStatsRequest {});

@@ -715,10 +715,11 @@ fn a_node_killed_during_a_snapshot_install_starts_again() {
         // A learner's first start, repeated with the same command line.
         let id = 10 + k as u64;
         let id_s = id.to_string();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = port.local_addr().unwrap().to_string();
-        drop(port);
+        let port = graph_server::testing::DeadAddr::reserve();
+        let addr = port.to_string();
         let first = [&join[..], &["--node-id", &id_s]].concat();
+        // Only now: another process has to bind it.
+        drop(port);
         kill_in_install(&dir(id), &addr, step, &first);
         let learner = Node::start(id, &dir(id), &addr, &join);
         wait_applied(&learner, upto);

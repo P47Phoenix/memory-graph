@@ -455,16 +455,9 @@ fn a_stopped_collector_is_counted_and_export_resumes_after_restart() {
 #[test]
 fn a_collector_that_never_existed_delays_nothing() {
     let _w = watchdog("a_collector_that_never_existed_delays_nothing", TEST_LIMIT);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port(); // the listener closes here: nothing listens on `port`
+    let dead = graph_server::testing::DeadAddr::reserve();
     let t = Instant::now();
-    let guard = guard_at(
-        format!("http://127.0.0.1:{port}"),
-        Duration::from_millis(100),
-    );
+    let guard = guard_at(format!("http://{dead}"), Duration::from_millis(100));
     let otlp = guard.metrics().expect("metrics on");
     let dir = tempfile::tempdir().unwrap();
     let server = TestServer::start_with(&dir.path().join("none.redb"), exts(), |c| {

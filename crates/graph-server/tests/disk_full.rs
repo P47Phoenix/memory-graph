@@ -57,18 +57,7 @@ fn raw_vacuum_code(tb: &ClusterTestbed, id: u64) -> tonic::Code {
         .build()
         .unwrap();
     rt.block_on(async {
-        let ep = tonic::transport::Endpoint::from_shared(format!("http://{endpoint}")).unwrap();
-        // Windows can answer 10048 (AddrInUse) to a connect while other
-        // tests open many connections: the local port it picked is still
-        // taken for this address. Another try gets another port.
-        let deadline = Instant::now() + CLUSTER_WAIT;
-        let ch = loop {
-            match ep.connect().await {
-                Ok(ch) => break ch,
-                Err(e) => assert!(Instant::now() < deadline, "connect: {e:?}"),
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+        let ch = graph_server::testing::connect(format!("http://{endpoint}")).await;
         let mut w = graph_proto::pb::write_client::WriteClient::new(ch);
         match w.vacuum(graph_proto::pb::VacuumRequest {}).await {
             Ok(_) => tonic::Code::Ok,
@@ -821,11 +810,7 @@ fn a_snapshot_install_without_room_is_refused_and_writes_nothing() {
         .unwrap();
     let send = || {
         rt.block_on(async {
-            let ch = tonic::transport::Endpoint::from_shared(endpoint.clone())
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+            let ch = graph_server::testing::connect(endpoint.clone()).await;
             let mut r = pb::raft_client::RaftClient::with_interceptor(ch, peer.clone());
             r.install_snapshot(tokio_stream::iter(msgs())).await
         })
@@ -914,11 +899,7 @@ fn an_open_install_reserves_its_copies_until_the_stream_ends() {
     // The header, then a stream that never ends until the task is aborted.
     let call = rt.spawn(async move {
         use tokio_stream::StreamExt;
-        let ch = tonic::transport::Endpoint::from_shared(endpoint)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let ch = graph_server::testing::connect(endpoint).await;
         let mut r = pb::raft_client::RaftClient::with_interceptor(ch, peer);
         let msgs = tokio_stream::iter(vec![header]).chain(tokio_stream::pending());
         r.install_snapshot(msgs).await

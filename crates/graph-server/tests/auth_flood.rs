@@ -40,11 +40,7 @@ impl Write for Buf {
 type Chan = tonic::transport::Channel;
 
 async fn channel(ep: &str) -> Chan {
-    tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap()
+    graph_server::testing::connect(format!("http://{ep}")).await
 }
 
 /// One `Admin.Status` call with `token`; its status code.

@@ -38,12 +38,19 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// [`graph_server::testing::tcp_connect`], as a tokio stream.
+fn tokio_tcp(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+    let s = graph_server::testing::tcp_connect(addr).unwrap();
+    s.set_nonblocking(true).unwrap();
+    tokio::net::TcpStream::from_std(s).unwrap()
+}
+
 /// The leaf certificate a fresh TLS connection to `addr` is shown.
 fn served_leaf(addr: std::net::SocketAddr) -> Vec<u8> {
     runtime().block_on(async {
         let roots = ctls::roots_from_pem(&std::fs::read(cert("ca-p256")).unwrap()).unwrap();
         let cfg = ctls::client_config(roots, None).unwrap();
-        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tcp = tokio_tcp(addr);
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let s = tokio_rustls::TlsConnector::from(cfg)
             .connect(name, tcp)
@@ -210,7 +217,7 @@ fn a_slow_handshake_does_not_stall_accepts() {
     .unwrap();
     // More silent connections than the accept queue holds.
     let silent: Vec<std::net::TcpStream> = (0..100)
-        .map(|_| std::net::TcpStream::connect(ts.addr()).unwrap())
+        .map(|_| graph_server::testing::tcp_connect(ts.addr()).unwrap())
         .collect();
     let t0 = Instant::now();
     client(&ts, trusting("ca-p256"))
@@ -237,7 +244,7 @@ fn handshakes_are_capped_and_timed_out() {
     tls.max_handshakes = 4;
     let ts = tls_server(&d.path().join("g.redb"), tls).unwrap();
     let silent: Vec<std::net::TcpStream> = (0..12)
-        .map(|_| std::net::TcpStream::connect(ts.addr()).unwrap())
+        .map(|_| graph_server::testing::tcp_connect(ts.addr()).unwrap())
         .collect();
     let count = |r: &str| {
         let f = ts.running().unwrap().auth().tls_failure_counts();
@@ -274,7 +281,7 @@ fn mcp_is_served_over_https_with_the_same_certificate() {
         let roots = ctls::roots_from_pem(&std::fs::read(cert("ca-p256")).unwrap()).unwrap();
         let mut cfg = (*ctls::client_config(roots, None).unwrap()).clone();
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let tcp = tokio::net::TcpStream::connect(mcp).await.unwrap();
+        let tcp = tokio_tcp(mcp);
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let mut s = tokio_rustls::TlsConnector::from(Arc::new(cfg))
             .connect(name, tcp)
@@ -296,7 +303,7 @@ fn mcp_is_served_over_https_with_the_same_certificate() {
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(reply.contains("protocolVersion"), "{reply}");
     use std::io::{Read, Write};
-    let mut plain = std::net::TcpStream::connect(mcp).unwrap();
+    let mut plain = graph_server::testing::tcp_connect(mcp).unwrap();
     plain
         .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
@@ -333,7 +340,7 @@ fn a_full_mcp_handshake_cap_does_not_block_grpc() {
     };
     // Silent sockets: they hold the MCP cap (for the 60 s timeout).
     let silent: Vec<std::net::TcpStream> = (0..6)
-        .map(|_| std::net::TcpStream::connect(mcp).unwrap())
+        .map(|_| graph_server::testing::tcp_connect(mcp).unwrap())
         .collect();
     let deadline = Instant::now() + Duration::from_secs(20);
     while count("overload") < 4 && Instant::now() < deadline {

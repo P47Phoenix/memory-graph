@@ -558,12 +558,9 @@ fn a_dead_first_endpoint_is_skipped_fast() {
     let _w = watchdog("a_dead_first_endpoint_is_skipped_fast", TEST_LIMIT);
     let tb = ClusterTestbed::new(1, exts());
     let live = tb.node(tb.leader()).endpoint();
-    let dead = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().to_string()
-    };
-    let mut cfg = ClientConfig::new(dead.clone());
-    cfg.endpoints = vec![dead, live.clone()];
+    let dead = graph_server::testing::DeadAddr::reserve();
+    let mut cfg = ClientConfig::new(dead.to_string());
+    cfg.endpoints = vec![dead.to_string(), live.clone()];
     cfg.retry.budget = Duration::from_secs(30);
     let t0 = Instant::now();
     let c = RemoteStore::connect(cfg).unwrap();
