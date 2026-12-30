@@ -59,6 +59,11 @@ args:
   deployment: they are waiting to join pod 0), else at the timeout. If one reports a cluster, pod 0
   joins it instead (see [Pod 0 loses its volume](#pod-0-loses-its-volume)); if two report
   different clusters, it refuses to start. `--force-bootstrap` skips the question.
+  Use full names (`<pod>.<service>.<namespace>.svc.cluster.local`) in `--bootstrap-or-join` and
+  `--peers`: a short name is tried with each search domain of the pod, and the answer can then be
+  "no such name" from the wrong domain for a pod that runs. Pod 0 takes "no such name" as "that pod
+  is down". For the same reason keep `publishNotReadyAddresses: true` on the headless Service:
+  without it a pod that runs but is not ready has no DNS record.
 - **`--advertise`** uses the headless Service name, which Kubernetes expands from the env vars
   (`$(VAR)` in `args`). It is recorded in `node.json` and the membership, so it must stay the same
   across restarts (it does: the pod name and namespace are stable).
@@ -152,10 +157,12 @@ It refuses to start, with the recovery in the message, when:
 - a pod accepts the TCP connection but does not answer Status within
   `--bootstrap-probe-timeout`: it may be a live, overloaded member, so pod 0 neither bootstraps nor
   joins. Only pods that cannot be reached at all (no DNS record, connection refused, no TCP
-  connection within 2 s) count as down. Any other connect error (this machine has no free port or
-  file handle, no route to the pod, a DNS server that does not answer) says nothing about the pod
-  and is treated like a pod that does not answer. `--force-bootstrap` overrides this when every
-  other pod is known to be gone;
+  connection within 2 s) count as down. Any other error (this machine has no free port or file
+  handle, no route to the pod, a DNS server that does not answer, a refused `Status` call) is
+  treated like a pod that does not answer, and a connect timeout after it does not change that. The
+  message names the last reason. If it is about credentials or TLS, a pod is running there: correct
+  the cluster secret or the certificates. `--force-bootstrap` overrides the refusal; use it only
+  when every other pod is known to be gone;
 - a pod reports a cluster but none lists its members within `--bootstrap-probe-timeout`.
 
 If the join fails **after** the old member was removed (the leader changed, `--join-timeout`
@@ -172,6 +179,10 @@ cluster). Recover by deleting pod 0 and its claim again: while pod 0 is away, po
 (an unreachable peer is only a warning) and elect a leader (two of three voters are a quorum); the
 new pod 0 then finds their cluster and rejoins it as above. A longer `--bootstrap-probe-timeout`
 makes this case rarer.
+
+Dropped packets look the same: when a NetworkPolicy, a firewall or a pod network that is not ready
+yet drops everything pod 0 sends, every connect times out, which counts as down although pods 1 and
+2 run. Let the pods reach each other on port 7000 before pod 0 starts, and recover as above.
 
 ## Hardening
 

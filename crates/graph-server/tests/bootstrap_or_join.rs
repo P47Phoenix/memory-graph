@@ -282,6 +282,39 @@ fn a_sibling_that_cannot_be_asked_is_not_bootstrapped_over() {
     assert!(!dir.join("node.json").exists(), "bootstraps nothing");
 }
 
+/// A running cluster refuses this node's Status (no cluster secret, or the
+/// wrong one): the refusal names that, not "did not answer", and tells to
+/// correct it before anything else.
+#[test]
+fn a_wrong_cluster_secret_is_named_and_not_bootstrapped_over() {
+    let _w = watchdog(
+        "a_wrong_cluster_secret_is_named_and_not_bootstrapped_over",
+        TEST_LIMIT,
+    );
+    let f = graph_server::testing::auth::AuthFixture::new();
+    let other = graph_server::testing::auth::AuthFixture::new();
+    let mut tb = ClusterTestbed::with_config(1, exts(), |_, c| c.auth = f.config());
+    let ep1 = tb.node(1).endpoint();
+    for (id, auth) in [(2, Default::default()), (3, other.config())] {
+        let mut cfg = tb.node_config(
+            id,
+            InitMode::BootstrapOrJoin(spec(vec![ep1.clone()], Duration::from_secs(1))),
+        );
+        cfg.auth = auth;
+        let dir = cfg.data_dir.clone().unwrap();
+        let e = tb.add_node(id, cfg, exts()).unwrap_err().to_string();
+        assert!(e.contains("Status failed (Unauthenticated"), "{e}");
+        assert!(!e.contains("did not answer"), "{e}");
+        let (fix, force) = (
+            e.find("cluster secret or cert"),
+            e.find("--force-bootstrap"),
+        );
+        assert!(fix.is_some() && fix < force, "correct it first: {e}");
+        assert!(!e.contains(&f.secret) && !e.contains(&other.secret));
+        assert!(!dir.join("node.json").exists(), "bootstraps nothing");
+    }
+}
+
 /// A TCP proxy to `to` that closes its `drop_nth` connection (from 1).
 /// Its threads end with the test process.
 fn proxy_dropping(to: String, drop_nth: usize) -> String {
