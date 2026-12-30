@@ -372,17 +372,21 @@ enum Probe {
     /// Clearly nothing there: no such name, or the connection was refused.
     Unreachable,
     /// Nothing answered the TCP handshake within [`PROBE_ATTEMPT`]. An
-    /// address that only ever does this counts as unreachable; after an
-    /// [`Probe::Unknown`] it does not, since a hung process also stops
-    /// answering handshakes once its accept queue is full.
+    /// address that only ever does this counts as unreachable; after a
+    /// [`Probe::Unknown`] or [`Probe::Running`] it does not, since a hung
+    /// process also stops answering handshakes once its accept queue is full.
     TimedOut,
     /// The name lookup is still running and goes on in the next probe: no
     /// news, what earlier probes found stands.
     LookingUp,
-    /// It may be a live member, and why that is not known: a TCP connection
-    /// was made but `Status` failed or was not answered, or this machine
-    /// could not ask (out of ports or files, no route, ...).
+    /// Nothing is known about it, and why: this machine could not ask (out
+    /// of ports or files, no route, a failed name lookup, ...).
     Unknown(String),
+    /// It accepted a TCP connection but `Status` failed or was not answered
+    /// (how is in the text). So something runs there: a later refused
+    /// connection only says that it stopped, not that it is no member, and
+    /// it may be back in a moment. Only its answer ends this doubt.
+    Running(String),
 }
 
 /// What a failed TCP connect says about the other side.
@@ -483,9 +487,28 @@ impl Lookups {
     }
 }
 
+/// Whether a connect failed because this machine has no network of the
+/// address's family (no IPv6, say): the network is unreachable, or the
+/// system does not have the family at all.
+fn no_network(e: &std::io::Error) -> bool {
+    // EAFNOSUPPORT, for which std has no kind.
+    let no_family = if cfg!(windows) {
+        10047
+    } else if cfg!(target_vendor = "apple") {
+        47
+    } else {
+        97
+    };
+    e.kind() == std::io::ErrorKind::NetworkUnreachable || e.raw_os_error() == Some(no_family)
+}
+
 /// The plain TCP connection to a member at `addrs`: `None` once one of them
 /// accepts, else what the failures say (one unknown among them makes the
 /// whole unknown, else one timeout makes it a timeout).
+///
+/// A family this machine has no network for ([`no_network`] for each of its
+/// addresses) is left out when an address of the other family was refused:
+/// a name with an IPv4 and an IPv6 address, on a machine without IPv6.
 async fn probe_tcp<C>(
     addrs: Vec<std::net::SocketAddr>,
     connect: impl Fn(std::net::SocketAddr) -> C,
@@ -493,13 +516,29 @@ async fn probe_tcp<C>(
 where
     C: std::future::Future<Output = std::io::Result<()>>,
 {
-    let mut failed = Probe::Unreachable;
+    // Per address: its family, whether there is no network for it, and what
+    // its failure says.
+    let mut failures: Vec<(bool, bool, Probe)> = Vec::new();
     for a in addrs {
-        let this = match tokio::time::timeout(PROBE_ATTEMPT, connect(a)).await {
-            Ok(Ok(())) => return None,
-            Ok(Err(e)) => connect_failure(&e),
-            Err(_) => Probe::TimedOut,
-        };
+        failures.push(
+            match tokio::time::timeout(PROBE_ATTEMPT, connect(a)).await {
+                Ok(Ok(())) => return None,
+                Ok(Err(e)) => (a.is_ipv6(), no_network(&e), connect_failure(&e)),
+                Err(_) => (a.is_ipv6(), false, Probe::TimedOut),
+            },
+        );
+    }
+    for v6 in [false, true] {
+        let no_network = failures.iter().all(|(f, none, _)| *f != v6 || *none);
+        let other_refused = failures
+            .iter()
+            .any(|(f, _, p)| *f != v6 && matches!(p, Probe::Unreachable));
+        if no_network && other_refused {
+            failures.retain(|(f, _, _)| *f != v6);
+        }
+    }
+    let mut failed = Probe::Unreachable;
+    for (_, _, this) in failures {
         match this {
             Probe::Unknown(_) => failed = this,
             Probe::TimedOut if !matches!(failed, Probe::Unknown(_)) => failed = this,
@@ -510,8 +549,21 @@ where
 }
 
 /// A failed call to a member that accepted a TCP connection, for a message.
+/// One about credentials or TLS says what to do, since the message may go on
+/// to `--force-bootstrap`, which is not the way out then.
 fn call_failure(st: &tonic::Status) -> String {
-    format!("{:?}: {}", st.code(), st.message())
+    let what = format!("{:?}: {}", st.code(), st.message());
+    match WireError::from(st) {
+        WireError::Store(
+            StoreError::Unauthenticated(_)
+            | StoreError::PermissionDenied { .. }
+            | StoreError::Tls(_),
+        ) => format!(
+            "{what}; a member is running there: correct this node's cluster secret or \
+             certificates first"
+        ),
+        _ => what,
+    }
 }
 
 async fn probe(addr: &str, auth: &Arc<Auth>, lookups: &Lookups) -> Probe {
@@ -542,11 +594,11 @@ async fn probe(addr: &str, auth: &Arc<Auth>, lookups: &Lookups) -> Probe {
     .await;
     match asked {
         Ok(Ok(st)) => Probe::Answered(Box::new(st)),
-        Ok(Err(e)) => Probe::Unknown(format!(
+        Ok(Err(e)) => Probe::Running(format!(
             "it accepted a TCP connection but Status failed ({})",
             call_failure(&e)
         )),
-        Err(_) => Probe::Unknown(format!(
+        Err(_) => Probe::Running(format!(
             "it accepted a TCP connection but did not answer Status within {PROBE_ATTEMPT:?}"
         )),
     }
@@ -569,22 +621,17 @@ async fn list_members(via: &str, auth: &Arc<Auth>) -> Result<Vec<pb::Member>, St
     }
 }
 
-/// Part of a refusal that names [`Probe::Unknown`] reasons: an error about
-/// credentials must not end in `--force-bootstrap`.
-const CREDENTIALS_FIRST: &str =
-    "If the reason is about credentials or TLS, a member is running there: correct this node's \
-     cluster secret or certificates first";
-
 /// Ask `siblings` (`Admin.Status`, in rounds, until `timeout`) whether a
 /// cluster exists. Returns as soon as one reports a cluster id and lists
 /// its members, or once every sibling answered that it has none (a first
 /// deployment: they wait to join ordinal 0). At the deadline:
 ///
 /// * a sibling reported a cluster but none listed the members: refused;
-/// * a sibling was reached but did not answer, or the probe failed without
-///   saying whether it is there (an error of this machine), and no later
-///   probe was refused or found no such name: refused, since it may be a
-///   live member;
+/// * a sibling accepted a connection and never answered `Status`, whatever
+///   later probes found: refused, since it may be a live member;
+/// * the probe of a sibling failed without saying whether it is there (an
+///   error of this machine), and no later probe was refused or found no such
+///   name: refused, for the same reason;
 /// * otherwise (nothing but "no such name", refused connections and connect
 ///   timeouts from every sibling that did not answer)
 ///   [`Discovery::NoCluster`].
@@ -625,10 +672,12 @@ where
 {
     let deadline = Instant::now() + timeout;
     let mut empty: std::collections::BTreeSet<String> = Default::default();
-    // Siblings that may be live members, with the latest reason. Only a
-    // refused connection or "no such name" takes one out again (and an
-    // answer, below), not a timeout.
+    // Siblings that may be live members, with the latest reason, and those
+    // among them that accepted a connection. Only an answer (below) takes
+    // one of the latter out again; for the others a refused connection or
+    // "no such name" does too, but not a timeout.
     let mut suspect: std::collections::BTreeMap<String, String> = Default::default();
+    let mut running: std::collections::BTreeSet<String> = Default::default();
     // Siblings no probe has a result for yet (a slow name lookup).
     let mut unasked: std::collections::BTreeSet<String> = siblings.iter().cloned().collect();
     // The cluster id each sibling reported, in any round: from the first
@@ -658,10 +707,16 @@ where
                     }
                 }
                 Probe::Unreachable => {
-                    suspect.remove(&addr);
+                    if !running.contains(&addr) {
+                        suspect.remove(&addr);
+                    }
                 }
                 Probe::TimedOut | Probe::LookingUp => {}
                 Probe::Unknown(why) => {
+                    suspect.insert(addr, why);
+                }
+                Probe::Running(why) => {
+                    running.insert(addr.clone());
                     suspect.insert(addr, why);
                 }
             }
@@ -717,8 +772,8 @@ where
                 return Err(StoreError::Rejected(format!(
                     "--bootstrap-or-join: could not find out within {timeout:?} whether a \
                      cluster exists. {}. One of them may be a live member of an existing \
-                     cluster, so this node neither bootstraps nor joins. {CREDENTIALS_FIRST}. \
-                     Otherwise retry once they answer, or pass --force-bootstrap if every other \
+                     cluster, so this node neither bootstraps nor joins. \
+                     Retry once they answer, or pass --force-bootstrap if every other \
                      member is known to be gone",
                     why.join("; ")
                 )));
@@ -761,7 +816,8 @@ enum Incarnation {
 /// probe was unknown ([`Probe::TimedOut`]). A refused connection ends that
 /// doubt in [`discover`], but not here: here a wrong "nothing there" removes
 /// a member of a live cluster, while a needless doubt only refuses a start
-/// that can be tried again.
+/// that can be tried again. After [`Probe::Running`] only an answer counts,
+/// as in [`discover`].
 ///
 /// The usual case is a pod back under its own name, which resolves to
 /// nothing or to this process, whose port is not open yet: on Linux both
@@ -775,6 +831,7 @@ where
 {
     let deadline = Instant::now() + timeout;
     let mut suspect: Option<String> = None;
+    let mut running = false;
     let mut gone = 0;
     let mut probes = 0;
     loop {
@@ -782,12 +839,17 @@ where
         match probe().await {
             Probe::Answered(st) if !st.cluster_id.is_empty() => return Incarnation::Live(st),
             Probe::Answered(_) => return Incarnation::Lost,
-            Probe::Unreachable => gone += 1,
+            Probe::Unreachable if !running => gone += 1,
             Probe::TimedOut if suspect.is_none() => gone += 1,
-            Probe::TimedOut => gone = 0,
+            Probe::Unreachable | Probe::TimedOut => gone = 0,
             Probe::LookingUp => {}
             Probe::Unknown(why) => {
                 gone = 0;
+                suspect = Some(why);
+            }
+            Probe::Running(why) => {
+                gone = 0;
+                running = true;
                 suspect = Some(why);
             }
         }
@@ -870,8 +932,13 @@ pub async fn resolve_bootstrap_or_join(
          joining it instead of bootstrapping a new one"
     );
     if let Some(m) = members.iter().find(|m| m.node_id == me) {
+        let token = if auth.enabled() {
+            " --token-file <file>"
+        } else {
+            ""
+        };
         let recovery = format!(
-            "remove the old member (`memory-graph --server {via} cluster remove {me} --force`) \
+            "remove the old member (`memory-graph --server {via}{token} cluster remove {me} --force`) \
              and start this node again, or pass --force-bootstrap to create a new cluster (its \
              data would be separate from cluster {cluster_id})"
         );
@@ -915,9 +982,9 @@ pub async fn resolve_bootstrap_or_join(
                 return Err(StoreError::Rejected(format!(
                     "--bootstrap-or-join: cluster {cluster_id} lists node {me} at {}, and this \
                      node could not tell within {:?} whether that member is still running: \
-                     {why}. It may be live, so it is not removed. {CREDENTIALS_FIRST}. \
-                     Otherwise start this node again once that address answers or is closed, or, \
-                     if the old member is known to be gone, to recover: {recovery}",
+                     {why}. It may be live, so it is not removed. Start this node again \
+                     once that address answers or is closed, or, if the old member is known to \
+                     be gone, to recover: {recovery}",
                     m.addr, spec.probe_timeout
                 )))
             }
@@ -1097,7 +1164,7 @@ mod tests {
     }
 
     fn silent() -> Probe {
-        Probe::Unknown("silent".into())
+        Probe::Running("silent".into())
     }
 
     /// Alternating, for longer than [`SHORT`], and ending with `last`.
@@ -1370,6 +1437,85 @@ mod tests {
         assert!(matches!(p, Some(Probe::Unreachable)), "{p:?}");
     }
 
+    /// A machine without IPv6 and a name with both kinds of address.
+    #[tokio::test]
+    async fn a_family_without_a_network_is_left_out_after_a_refusal() {
+        use std::io::ErrorKind::{
+            AddrInUse, ConnectionRefused, HostUnreachable, NetworkUnreachable, TimedOut,
+        };
+        // (IPv6 address, how its connect fails; `None`: it accepts).
+        type Address = (bool, Option<std::io::ErrorKind>);
+        let ask = |addrs: Vec<Address>| async move {
+            let list = addrs.iter().enumerate().map(|(i, (v6, _))| {
+                let ip: std::net::IpAddr = if *v6 {
+                    std::net::Ipv6Addr::LOCALHOST.into()
+                } else {
+                    std::net::Ipv4Addr::LOCALHOST.into()
+                };
+                (ip, i as u16).into()
+            });
+            probe_tcp(list.collect(), |a| {
+                let r = addrs[usize::from(a.port())].1;
+                std::future::ready(r.map_or(Ok(()), |k| Err(k.into())))
+            })
+            .await
+        };
+        let none = (true, Some(NetworkUnreachable));
+        let refused = (false, Some(ConnectionRefused));
+        for order in [vec![none, refused], vec![refused, none, none]] {
+            let p = ask(order.clone()).await;
+            assert!(matches!(p, Some(Probe::Unreachable)), "{order:?}: {p:?}");
+        }
+        // The same the other way round.
+        let p = ask(vec![
+            (false, Some(NetworkUnreachable)),
+            (true, Some(ConnectionRefused)),
+        ])
+        .await;
+        assert!(matches!(p, Some(Probe::Unreachable)), "{p:?}");
+        // It never hides an address that accepted or timed out.
+        assert!(ask(vec![none, refused, (false, None)]).await.is_none());
+        let p = ask(vec![none, refused, (false, Some(TimedOut))]).await;
+        assert!(matches!(p, Some(Probe::TimedOut)), "{p:?}");
+        for unclear in [
+            // Nothing was refused.
+            vec![none],
+            vec![none, (false, Some(TimedOut))],
+            // The family has a network, or the error is another one.
+            vec![none, (true, Some(TimedOut)), refused],
+            vec![none, (true, Some(ConnectionRefused)), refused],
+            vec![(true, Some(HostUnreachable)), refused],
+            vec![(true, Some(AddrInUse)), refused],
+            // Refused in the same family: there is a network for it.
+            vec![(false, Some(NetworkUnreachable)), refused],
+        ] {
+            let p = ask(unclear.clone()).await;
+            assert!(matches!(p, Some(Probe::Unknown(_))), "{unclear:?}: {p:?}");
+        }
+        // What this system answers for a family it does not have.
+        #[cfg(windows)]
+        let code = 10047;
+        #[cfg(target_vendor = "apple")]
+        let code = 47;
+        #[cfg(not(any(windows, target_vendor = "apple")))]
+        let code = 97;
+        assert!(no_network(&std::io::Error::from_raw_os_error(code)));
+    }
+
+    #[test]
+    fn only_credential_errors_are_told_to_be_corrected() {
+        let hint = "correct this node's cluster secret or certificates";
+        for e in [
+            StoreError::Unauthenticated("no".into()),
+            StoreError::Tls("no".into()),
+        ] {
+            let m = call_failure(&graph_proto::store_error_to_status(&e));
+            assert!(m.contains(hint), "{m}");
+        }
+        let m = call_failure(&tonic::Status::unavailable("this node is starting"));
+        assert!(!m.contains(hint) && m.contains("is starting"), "{m}");
+    }
+
     #[tokio::test]
     async fn an_unknown_probe_never_leads_to_a_bootstrap() {
         for (what, script) in [
@@ -1377,6 +1523,11 @@ mod tests {
             ("silent, then unknown", vec![silent(), unknown()]),
             ("down, then unknown", vec![Probe::Unreachable, unknown()]),
             ("silent, then timeouts", vec![silent(), Probe::TimedOut]),
+            ("silent, then stopped", vec![silent(), Probe::Unreachable]),
+            (
+                "silent, a local fault, then stopped",
+                vec![silent(), unknown(), Probe::Unreachable],
+            ),
             (
                 "a dead host: timeouts and no route in turn",
                 alternating(unknown(), Probe::TimedOut),
@@ -1427,10 +1578,11 @@ mod tests {
     #[tokio::test]
     async fn a_sibling_that_is_down_does_not_block_the_bootstrap() {
         for script in [
-            vec![silent(), Probe::Unreachable],
             vec![unknown(), Probe::Unreachable],
-            vec![silent(), Probe::Unreachable, Probe::TimedOut],
+            vec![unknown(), Probe::Unreachable, Probe::TimedOut],
             vec![Probe::TimedOut],
+            // An answer ends every doubt.
+            vec![silent(), answered(""), Probe::Unreachable],
         ] {
             let r = run(vec![("a:1", script.clone())], vec![Ok(vec![])]).await;
             assert_eq!(r.unwrap(), Discovery::NoCluster, "{script:?}");
@@ -1504,6 +1656,8 @@ mod tests {
             vec![unknown()],
             vec![Probe::Unreachable, unknown()],
             vec![silent(), Probe::TimedOut],
+            vec![silent(), Probe::Unreachable],
+            vec![silent(), unknown(), Probe::Unreachable],
             vec![Probe::TimedOut, silent(), Probe::TimedOut],
             alternating(Probe::Unreachable, unknown()),
             alternating(unknown(), Probe::TimedOut),
@@ -1514,7 +1668,8 @@ mod tests {
         for script in [
             vec![Probe::Unreachable],
             vec![Probe::TimedOut],
-            vec![silent(), Probe::Unreachable],
+            vec![unknown(), Probe::Unreachable],
+            vec![silent(), answered("")],
             vec![answered("")],
         ] {
             let r = ask(script.clone()).await;

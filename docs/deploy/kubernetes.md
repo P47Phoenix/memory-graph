@@ -159,13 +159,17 @@ It refuses to start, with the recovery in the message, when:
   answers there;
 - a pod accepts the TCP connection but does not answer Status within
   `--bootstrap-probe-timeout`: it may be a live, overloaded member, so pod 0 neither bootstraps nor
-  joins. Only pods that cannot be reached at all (no DNS record, connection refused, no TCP
-  connection within 2 s) count as down. Any other error (this machine has no free port or file
-  handle, no route to the pod, a DNS server that does not answer, a refused `Status` call) is
-  treated like a pod that does not answer, and a connect timeout after it does not change that. The
-  message names the last reason. If it is about credentials or TLS, a pod is running there: correct
-  the cluster secret or the certificates. `--force-bootstrap` overrides the refusal; use it only
-  when every other pod is known to be gone;
+  joins. The same goes for a refused `Status` call. It stays so when the pod stops later in the same
+  start (it may be restarting); the next start asks afresh. Only pods that cannot be reached at all
+  (no DNS record, connection refused, no TCP connection within 2 s) count as down. Any other error
+  (this machine has no free port or file handle, no route to the pod, a DNS server that does not
+  answer) is treated like a pod that does not answer, and a connect timeout after it does not change
+  that. The message names the last reason. If it is about credentials or TLS, a pod is running
+  there: correct the cluster secret or the certificates. `--force-bootstrap` overrides the refusal;
+  use it only when every other pod is known to be gone;
+- another machine is off and on the same subnet: the error is then "host is unreachable" rather than
+  a timeout, which does not count as down. Outside Kubernetes the first node of a new cluster
+  therefore refuses its first start until the others answer, or until `--force-bootstrap` is used;
 - a pod reports a cluster but none lists its members within `--bootstrap-probe-timeout`.
 
 If the join fails **after** the old member was removed (the leader changed, `--join-timeout`
@@ -183,9 +187,11 @@ cluster). Recover by deleting pod 0 and its claim again: while pod 0 is away, po
 new pod 0 then finds their cluster and rejoins it as above. A longer `--bootstrap-probe-timeout`
 makes this case rarer.
 
-Dropped packets look the same: when a NetworkPolicy, a firewall or a pod network that is not ready
-yet drops everything pod 0 sends, every connect times out, which counts as down although pods 1 and
-2 run. Let the pods reach each other on port 7000 before pod 0 starts, and recover as above.
+A blocked network looks the same: when a NetworkPolicy, a firewall or a pod network that is not
+ready yet drops everything pod 0 sends, every connect times out, and when it rejects with a reset,
+every connect is refused. Both count as down although pods 1 and 2 run. Let the pods reach each
+other on port 7000 before pod 0 starts. A hung pod whose queue of waiting connections is already
+full looks the same too: connects time out on Linux and are refused on Windows. Recover as above.
 
 ## Hardening
 

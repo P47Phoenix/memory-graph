@@ -211,12 +211,42 @@ fn a_silent_sibling_is_refused_not_bootstrapped_over() {
     let dir = cfg.data_dir.clone().unwrap();
     let e = tb.add_node(2, cfg, exts()).unwrap_err().to_string();
     assert!(e.contains("did not answer Status"), "{e}");
+    assert!(!e.contains("cluster secret"), "nothing to correct: {e}");
     assert!(e.contains("--force-bootstrap"), "{e}");
     assert!(
         !dir.join("node.json").exists(),
         "a refused start bootstraps nothing"
     );
     drop(hung);
+}
+
+/// A sibling that accepted a connection and then stopped (a hung member
+/// that is being restarted) is refused too: refused connections at the end
+/// do not make it "nothing there".
+#[test]
+fn a_silent_sibling_that_stops_is_not_bootstrapped_over() {
+    let _w = watchdog(
+        "a_silent_sibling_that_stops_is_not_bootstrapped_over",
+        TEST_LIMIT,
+    );
+    let hung = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = hung.local_addr().unwrap();
+    let mut tb = ClusterTestbed::new(1, exts());
+    // Long enough for several refused connects (2 s each on Windows).
+    let cfg = tb.node_config(
+        2,
+        InitMode::BootstrapOrJoin(spec(vec![addr.to_string()], Duration::from_secs(8))),
+    );
+    let dir = cfg.data_dir.clone().unwrap();
+    let stops = std::thread::spawn(move || {
+        let first = hung.accept().unwrap();
+        drop((first, hung));
+        DeadAddr::hold(addr)
+    });
+    let e = tb.add_node(2, cfg, exts()).unwrap_err().to_string();
+    assert!(e.contains("accepted a TCP connection"), "{e}");
+    assert!(!dir.join("node.json").exists(), "bootstraps nothing");
+    drop(stops.join().unwrap());
 }
 
 /// A live node at the address the cluster records for pod 0's id is not a
