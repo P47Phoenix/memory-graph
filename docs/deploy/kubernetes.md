@@ -62,8 +62,11 @@ args:
   Use full names (`<pod>.<service>.<namespace>.svc.cluster.local`) in `--bootstrap-or-join` and
   `--peers`: a short name is tried with each search domain of the pod, and the answer can then be
   "no such name" from the wrong domain for a pod that runs. Pod 0 takes "no such name" as "that pod
-  is down". For the same reason keep `publishNotReadyAddresses: true` on the headless Service:
-  without it a pod that runs but is not ready has no DNS record.
+  is down". The other way round, one search domain whose DNS server fails (`SERVFAIL`) turns a
+  missing short name into a temporary failure. Pod 0 then refuses its first start, and with
+  `podManagementPolicy: OrderedReady` it stays refused, because pods 1 and 2 are never created.
+  Also keep `publishNotReadyAddresses: true` on the headless Service: without it a pod that runs
+  but is not ready has no DNS record, so pod 0 takes it for down.
 - **`--advertise`** uses the headless Service name, which Kubernetes expands from the env vars
   (`$(VAR)` in `args`). It is recorded in `node.json` and the membership, so it must stay the same
   across restarts (it does: the pod name and namespace are stable).
