@@ -19,12 +19,15 @@ pub const READ_MODE_HEADER: &str = "mg-read";
 pub struct ReadMeta {
     /// The Raft log index this node had applied when it answered.
     pub applied_index: u64,
-    /// The leader's committed index as this node last saw it (on the
-    /// leader: its own applied index; `None`: never heard from a leader).
+    /// The highest committed index this node heard from a leader, in a
+    /// message or as the last log index of a snapshot (on the leader: its
+    /// own applied index; `None`: no commit index known since it started).
     pub leader_committed_index: Option<u64>,
     /// The answer may miss acknowledged writes: no leader is known, the
-    /// leader has not been heard from within an election timeout, or the
-    /// applied index lags the leader's committed index as last seen.
+    /// leader has not been heard from within the freshness lease
+    /// (`election_timeout_min` minus two heartbeats), the applied index lags
+    /// the leader's committed index, or this node does not know what the
+    /// leader has committed now.
     pub stale_possible: bool,
 }
 

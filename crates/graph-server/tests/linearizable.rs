@@ -448,6 +448,175 @@ impl tonic::service::Interceptor for PeerHeaders {
     }
 }
 
+type Peer = graph_proto::pb::raft_client::RaftClient<
+    tonic::service::interceptor::InterceptedService<tonic::transport::Channel, PeerHeaders>,
+>;
+
+/// A Raft client of node `id`, with the headers of a member of its cluster.
+fn peer(rt: &tokio::runtime::Runtime, tb: &ClusterTestbed, id: u64) -> Peer {
+    let me = tb.client(id).admin_status().unwrap();
+    let headers = PeerHeaders {
+        cluster: me.cluster_id,
+        hash: me.extractors_hash,
+    };
+    let url = format!("http://{}", tb.node(id).endpoint());
+    let ch = rt.block_on(graph_server::testing::connect(url));
+    graph_proto::pb::raft_client::RaftClient::with_interceptor(ch, headers)
+}
+
+/// A `Blank` entry after `last`, as the leader would send it.
+fn blank_after(last: graph_server::raft::types::LogId, leader: u64) -> Vec<u8> {
+    let req = graph_server::raft::wire::append_to_pb(&openraft::raft::AppendEntriesRequest {
+        vote: openraft::Vote::new_committed(last.leader_id.term, leader),
+        prev_log_id: Some(last),
+        leader_commit: Some(last),
+        entries: vec![openraft::Entry {
+            log_id: openraft::LogId::new(last.leader_id, last.index + 1),
+            payload: openraft::EntryPayload::Blank,
+        }],
+    });
+    req.entries[0].clone()
+}
+
+/// The header of a snapshot up to `last`, with nothing after it.
+fn snapshot_header(
+    vote: Option<graph_proto::pb::RaftVote>,
+    last: graph_proto::pb::RaftLogId,
+    format: u64,
+    hash: &str,
+) -> graph_proto::pb::InstallSnapshotRequest {
+    use graph_proto::pb;
+    pb::InstallSnapshotRequest {
+        msg: Some(pb::install_snapshot_request::Msg::Header(
+            pb::InstallSnapshotHeader {
+                vote,
+                last_log_id: Some(last),
+                membership_json: serde_json::to_vec(
+                    &graph_server::raft::types::StoredMembership::default(),
+                )
+                .unwrap(),
+                snapshot_id: "x".into(),
+                store_format_version: format,
+                extractors_hash: hash.into(),
+                size: 3,
+                sha256: "0".repeat(64),
+            },
+        )),
+    }
+}
+
+/// A restarted follower knows no commit index, so it is neither ready nor
+/// fresh, whatever reaches it before the leader's heartbeat: a snapshot it
+/// refuses, an old leader, or a leader that has committed nothing yet. The
+/// follower never campaigns, and the leader's own messages are dropped.
+#[test]
+fn a_restarted_follower_is_not_ready_before_it_knows_the_commit_index() {
+    use graph_proto::pb;
+    let _w = watchdog(
+        "a_restarted_follower_is_not_ready_before_it_knows_the_commit_index",
+        TEST_LIMIT,
+    );
+    let f = 3;
+    let mut tb = ClusterTestbed::with_config(3, exts(), move |id, cfg| {
+        if id == f {
+            cfg.raft = Some(graph_server::raft::RaftSettings {
+                election_min_ms: 600_000,
+                election_max_ms: 900_000,
+                ..TEST_RAFT
+            });
+            cfg.testing.delay_append_entries_ms = Some(300);
+        }
+    });
+    tb.form();
+    let leader = tb.leader();
+    index_files(&tb.client(leader), "o", "r", &[small_file(0)]);
+    let n = tb.leader_last_log_index();
+    tb.wait_applied(n, CLUSTER_WAIT);
+    let last = tb.node(f).raft().unwrap().metrics().last_applied.unwrap();
+    let term = last.leader_id.term;
+    let at = |index: u64, term: u64| pb::RaftLogId {
+        term,
+        node_id: last.leader_id.node_id,
+        index,
+    };
+    let vote = |term: u64| {
+        Some(pb::RaftVote {
+            term,
+            node_id: leader,
+            committed: true,
+        })
+    };
+    let heartbeat = |term: u64, commit: Option<pb::RaftLogId>| pb::AppendEntriesRequest {
+        vote: vote(term),
+        prev_log_id: Some(at(n, last.leader_id.term)),
+        leader_commit: commit,
+        entries: vec![],
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // Readiness is looked at each second at the latest.
+    let stays_not_ready = |tb: &ClusterTestbed, why: &str| {
+        let c = tb.client(f);
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until {
+            assert!(!c.health(graph_server::READY_SERVICE).unwrap(), "{why}");
+            assert!(tb.node(f).raft().unwrap().read_meta().stale_possible);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    tb.drop_append_entries_to(f);
+
+    // A snapshot in a store format this node does not know.
+    tb.node_mut(f).stop();
+    tb.node_mut(f).restart();
+    let hash = tb.client(f).admin_status().unwrap().extractors_hash;
+    let header = snapshot_header(
+        vote(term),
+        at(n + 5000, term),
+        graph_store::SCHEMA_VERSION + 1,
+        &hash,
+    );
+    let mut raft = peer(&rt, &tb, f);
+    let st = rt
+        .block_on(raft.install_snapshot(tokio_stream::iter([header])))
+        .unwrap_err();
+    assert_eq!(st.code(), tonic::Code::FailedPrecondition, "{st:?}");
+    let obs = Arc::clone(&tb.node(f).raft().unwrap().obs);
+    assert_eq!(obs.leader_commit(), Some(n + 5000));
+    stays_not_ready(&tb, "a refused snapshot");
+
+    tb.node_mut(f).stop();
+    tb.node_mut(f).restart();
+    let mut raft = peer(&rt, &tb, f);
+    let obs = Arc::clone(&tb.node(f).raft().unwrap().obs);
+    // An older leader is no contact at all.
+    let old = heartbeat(term - 1, Some(at(n, term - 1)));
+    rt.block_on(raft.append_entries(old)).unwrap();
+    assert_eq!(obs.last_leader_contact(), None);
+    assert!(tb.node(f).raft().unwrap().read_meta().stale_possible);
+    rt.block_on(raft.append_entries(heartbeat(term, None)))
+        .unwrap();
+    assert!(obs.last_leader_contact().is_some());
+    stays_not_ready(&tb, "no commit index");
+    // The heartbeat that says it.
+    rt.block_on(raft.append_entries(heartbeat(term, Some(at(n, term)))))
+        .unwrap();
+    assert!(!tb.node(f).raft().unwrap().read_meta().stale_possible);
+    let c = tb.client(f);
+    wait_until("the follower to be ready", || {
+        c.health(graph_server::READY_SERVICE).unwrap()
+    });
+    // A slow append does not make a message newer: the contact is as old as
+    // the message (this node takes 300 ms for one with entries).
+    let mut slow = heartbeat(term, Some(at(n, term)));
+    slow.entries = vec![blank_after(last, leader)];
+    rt.block_on(raft.append_entries(slow)).unwrap();
+    let heard = obs.since_heard_from_leader().unwrap();
+    assert!(heard >= Duration::from_millis(300), "{heard:?}");
+}
+
 /// A follower that hears from its leader but does not learn the leader's
 /// current commit index says `stale_possible`: after a silence (a restart,
 /// a partition) the first message may be a snapshot, or entries sent long
@@ -483,30 +652,11 @@ fn a_follower_that_does_not_know_the_commit_index_is_stale() {
         node_id: leader,
         committed: true,
     });
-    // A `Blank` entry after the last one, as the leader would send it.
-    let entry = graph_server::raft::wire::append_to_pb(&openraft::raft::AppendEntriesRequest {
-        vote: openraft::Vote::new_committed(term, leader),
-        prev_log_id: Some(last),
-        leader_commit: Some(last),
-        entries: vec![openraft::Entry {
-            log_id: openraft::LogId::new(last.leader_id, n + 1),
-            payload: openraft::EntryPayload::Blank,
-        }],
-    });
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let url = format!("http://{}", tb.node(f).endpoint());
-    let connect = || {
-        let peer = PeerHeaders {
-            cluster: me.cluster_id.clone(),
-            hash: me.extractors_hash.clone(),
-        };
-        let ch = rt.block_on(graph_server::testing::connect(url.clone()));
-        pb::raft_client::RaftClient::with_interceptor(ch, peer)
-    };
-    let mut raft = connect();
+    let mut raft = peer(&rt, &tb, f);
     // What the follower says right after each message.
     let mut append = |commit: Option<pb::RaftLogId>, entry: Option<Vec<u8>>| {
         let req = pb::AppendEntriesRequest {
@@ -519,7 +669,7 @@ fn a_follower_that_does_not_know_the_commit_index_is_stale() {
         node.read_meta()
     };
     let commit = Some(at(n, term));
-    let entry = Some(entry.entries[0].clone());
+    let entry = Some(blank_after(last, leader));
 
     // No contact for longer than the lease, then old entries: the leader may
     // have committed more since it sent them.
@@ -546,24 +696,13 @@ fn a_follower_that_does_not_know_the_commit_index_is_stale() {
     // A snapshot (this one breaks off after its header): the node is behind,
     // and what the snapshot holds is committed.
     for (upto, known) in [(n, n), (n + 5, n + 5), (n, n + 5)] {
-        let header = pb::InstallSnapshotRequest {
-            msg: Some(pb::install_snapshot_request::Msg::Header(
-                pb::InstallSnapshotHeader {
-                    vote,
-                    last_log_id: Some(at(upto, term)),
-                    membership_json: serde_json::to_vec(
-                        &graph_server::raft::types::StoredMembership::default(),
-                    )
-                    .unwrap(),
-                    snapshot_id: "x".into(),
-                    store_format_version: graph_store::SCHEMA_VERSION,
-                    extractors_hash: me.extractors_hash.clone(),
-                    size: 3,
-                    sha256: "0".repeat(64),
-                },
-            )),
-        };
-        let mut raft = connect();
+        let header = snapshot_header(
+            vote,
+            at(upto, term),
+            graph_store::SCHEMA_VERSION,
+            &me.extractors_hash,
+        );
+        let mut raft = peer(&rt, &tb, f);
         rt.block_on(raft.install_snapshot(tokio_stream::iter([header])))
             .unwrap_err();
         let m = node.read_meta();

@@ -50,6 +50,7 @@ use openraft::{Raft, Snapshot};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio_stream::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -139,6 +140,9 @@ impl pb::raft_server::Raft for RaftService {
         &self,
         req: Request<pb::AppendEntriesRequest>,
     ) -> Result<Response<pb::AppendEntriesResponse>, Status> {
+        // Not after the append, which may take long: what the message says is
+        // as old as its arrival.
+        let received = Instant::now();
         self.check_headers(&req, true)?;
         let req = req.into_inner();
         if !req.entries.is_empty() {
@@ -159,9 +163,8 @@ impl pb::raft_server::Raft for RaftService {
             );
         }
         let leader_commit = rpc.leader_commit.map(|l| l.index);
-        let own_term = rpc
-            .leader_commit
-            .is_some_and(|l| l.leader_id.term == rpc.vote.leader_id().term);
+        let term = rpc.vote.leader_id().term;
+        let own_term = rpc.leader_commit.is_some_and(|l| l.leader_id.term == term);
         let news = match (own_term, rpc.entries.is_empty()) {
             (false, _) => CommitNews::Unknown,
             (true, true) => CommitNews::Current,
@@ -176,7 +179,7 @@ impl pb::raft_server::Raft for RaftService {
         // that it is neither.
         if !matches!(resp, openraft::raft::AppendEntriesResponse::HigherVote(_)) {
             self.obs
-                .note_leader_contact(leader_commit, news, self.lease);
+                .note_leader_contact(received, term, leader_commit, news, self.lease);
         }
         Ok(Response::new(wire::append_resp_to_pb(&resp)))
     }
@@ -228,7 +231,6 @@ impl RaftService {
         if core_stopped(&self.raft) {
             return Err(Status::unavailable("raft: the Raft core has stopped"));
         }
-        self.obs.note_leader_snapshot(None);
         let mut stream = req.into_inner();
         let header = match stream.next().await {
             Some(Ok(pb::InstallSnapshotRequest {
@@ -238,6 +240,12 @@ impl RaftService {
             Some(Err(e)) => return Err(e),
             None => return Err(bad("empty InstallSnapshot stream")),
         };
+        let vote = wire::vote_from_pb(header.vote).map_err(bad)?;
+        let last_log_id = header.last_log_id.map(wire::log_id_from_pb);
+        // Also if the snapshot is refused below: the leader reached this
+        // node, and this node is behind the snapshot, so not ready.
+        self.obs
+            .note_leader_snapshot(vote.leader_id().term, last_log_id.map(|l| l.index));
         check_snapshot_header(
             header.store_format_version,
             &header.extractors_hash,
@@ -248,14 +256,11 @@ impl RaftService {
         // --min-free-disk is (issue #355). Refused here, nothing is written.
         self.disk.check_install(header.size).map_err(disk_full)?;
         span.record("memory_graph.snapshot_bytes", header.size);
-        let vote = wire::vote_from_pb(header.vote).map_err(bad)?;
         let meta = SnapshotMeta {
-            last_log_id: header.last_log_id.map(wire::log_id_from_pb),
+            last_log_id,
             last_membership: wire::membership_from_json(&header.membership_json).map_err(bad)?,
             snapshot_id: header.snapshot_id,
         };
-        self.obs
-            .note_leader_snapshot(meta.last_log_id.map(|l| l.index));
         // Removed on every way out of here, a dropped future included (the
         // sender went away, issue #453).
         let incoming = TempFile::new(self.snapshots.incoming_path());

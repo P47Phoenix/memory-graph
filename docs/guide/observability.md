@@ -154,7 +154,7 @@ With an endpoint and `logs` among `--otlp-signals` (the default list), `serve`'s
 gRPC `grpc.health.v1`:
 
 - The default service (`""`) is `SERVING` once the store is open.
-- `memory-graph.ready` is `SERVING` only while a leader is known, a leader's `AppendEntries` (heartbeats included; learners get them too) reached this node within three maximum election timeouts, and it has applied to within `--ready-max-lag` entries (default 1000) of the leader's commit index. A learner still catching up, or one cut off from the leader, is not ready; an idle, caught-up one is.
+- `memory-graph.ready` is `SERVING` only while a leader is known, a leader's `AppendEntries` (heartbeats included; learners get them too) reached this node within three maximum election timeouts, and it has applied to within `--ready-max-lag` entries (default 1000) of the leader's commit index, as heartbeats or a snapshot named it (a snapshot counts even if this node refuses it). A follower that does not know a commit index yet, just after it started, is not ready. A learner still catching up, or one cut off from the leader, is not ready; an idle, caught-up one is.
 - Both go `NOT_SERVING` as soon as a shutdown starts.
 
 `memory-graph health [--ready] --server <addr>` exits 0 when serving, 1 otherwise. It is the probe for the shell-less image: the Docker `HEALTHCHECK` runs `health`, Compose and Kubernetes use `--ready`.

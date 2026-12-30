@@ -137,6 +137,20 @@ another test a moment later (#489). `graph_server::testing` has the helpers:
   for a while, so running test binaries over and over, or several at once,
   can use up the range. The tests do not retry it: run fewer at a time.
 
+## Followers that lag
+
+- **`replica(&tb, id)`** (`graph-server/tests/support`), the store that
+  `run_differential` compares, waits after each write until every running
+  member has applied it, so two replicas can be compared at once.
+  `the_differential_harness_waits_for_a_slow_follower` (`cluster.rs`) checks
+  that with a follower whose commits are slow.
+- **`linearizable.rs`** plays the leader itself, with the real leader's
+  messages dropped, to send a follower one message at a time:
+  `a_follower_that_does_not_know_the_commit_index_is_stale` checks
+  `stale_possible`, and
+  `a_restarted_follower_is_not_ready_before_it_knows_the_commit_index` the
+  health service `memory-graph.ready`.
+
 ## Container image
 
 `.github/workflows/docker.yml` builds the `Dockerfile` (a static musl

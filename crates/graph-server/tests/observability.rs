@@ -86,7 +86,7 @@ fn a_lagging_learner_is_not_ready_until_within_max_lag() {
     assert!(committed >= before + 5, "{committed} vs {before}");
     for id in [2, 3] {
         wait_until(&format!("node {id} to hear the new commit index"), || {
-            tb.node(id).raft().unwrap().obs.leader_commit() >= before + 3
+            tb.node(id).raft().unwrap().obs.leader_commit() >= Some(before + 3)
         });
         assert_eq!(
             tb.node(id).applied_index(),

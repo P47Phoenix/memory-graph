@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -151,6 +150,9 @@ impl Histogram {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaderContact {
     pub at: Instant,
+    /// The leader's term. What a leader of an older term says later is
+    /// ignored.
+    pub term: u64,
     /// The highest commit index a leader named so far, a lower bound of the
     /// cluster's (`None`: none yet).
     pub commit: Option<u64>,
@@ -183,10 +185,7 @@ pub struct Observability {
     /// `(rpc, outcome)` -> duration histogram (its count is `mg_rpc_total`).
     rpc: Mutex<BTreeMap<(String, String), Histogram>>,
     apply: Mutex<Histogram>,
-    /// The highest `leader_commit` any leader's `AppendEntries` (heartbeats
-    /// included) told this node: what readiness compares the applied index
-    /// with on a follower or learner.
-    leader_commit: AtomicU64,
+    /// Notified when the commit index in `last_contact` rises.
     leader_commit_changed: tokio::sync::Notify,
     /// The last leader contact: when a leader last reached this node (an
     /// accepted `AppendEntries`, heartbeats included, or `InstallSnapshot`)
@@ -279,52 +278,63 @@ impl Observability {
             .count()
     }
 
-    /// A leader said it has committed up to `index` (monotonic max).
-    pub fn note_leader_commit(&self, index: u64) {
-        if self.leader_commit.fetch_max(index, Ordering::SeqCst) < index {
-            self.leader_commit_changed.notify_waiters();
-        }
+    /// The highest commit index a leader named so far (`None`: none yet):
+    /// what readiness compares the applied index with on a follower or
+    /// learner.
+    pub fn leader_commit(&self) -> Option<u64> {
+        self.last_leader_contact().and_then(|l| l.commit)
     }
 
-    pub fn leader_commit(&self) -> u64 {
-        self.leader_commit.load(Ordering::SeqCst)
-    }
-
-    /// This node accepted a leader's `AppendEntries` (heartbeats included)
-    /// just now, carrying `leader_commit`: record the contact and note the
-    /// commit index ([`note_leader_commit`](Self::note_leader_commit)).
+    /// This node accepted an `AppendEntries` (heartbeats included) of the
+    /// leader of `term`, received at `at` and carrying `leader_commit`.
     /// `lease`: how long a contact keeps a read fresh
     /// ([`crate::raft::node::freshness_lease`]); after a longer silence only
     /// a heartbeat makes the commit index current again.
     pub fn note_leader_contact(
         &self,
+        at: Instant,
+        term: u64,
         leader_commit: Option<u64>,
         news: CommitNews,
         lease: Duration,
     ) {
-        self.contact(leader_commit, |last| match news {
+        self.contact(at, term, leader_commit, |last| match news {
             CommitNews::Current => true,
-            CommitNews::WithEntries => {
-                last.is_some_and(|l| l.commit_current && l.at.elapsed() < lease)
-            }
+            CommitNews::WithEntries => last.is_some_and(|l| {
+                l.commit_current && l.term == term && at.duration_since(l.at) < lease
+            }),
             CommitNews::Unknown => false,
         });
     }
 
-    fn contact(&self, commit: Option<u64>, current: impl FnOnce(Option<LeaderContact>) -> bool) {
+    fn contact(
+        &self,
+        at: Instant,
+        term: u64,
+        commit: Option<u64>,
+        current: impl FnOnce(Option<LeaderContact>) -> bool,
+    ) {
         let mut last = self
             .last_contact
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *last = Some(LeaderContact {
-            at: Instant::now(),
-            // Messages may arrive out of order; a commit index never falls.
-            commit: commit.max(last.and_then(|l| l.commit)),
-            commit_current: current(*last),
-        });
+        let known = last.and_then(|l| l.commit);
+        // Messages may be handled out of order: a commit index never falls,
+        // and of two messages the later one says whether it is current.
+        let commit = commit.max(known);
+        *last = match *last {
+            Some(l) if l.term > term => return,
+            Some(l) if l.term == term && l.at > at => Some(LeaderContact { commit, ..l }),
+            l => Some(LeaderContact {
+                at: l.map_or(at, |l| l.at.max(at)),
+                term,
+                commit,
+                commit_current: current(l),
+            }),
+        };
         drop(last);
-        if let Some(c) = commit {
-            self.note_leader_commit(c);
+        if commit > known {
+            self.leader_commit_changed.notify_waiters();
         }
     }
 
@@ -348,12 +358,12 @@ impl Observability {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A leader's `InstallSnapshot` arrived just now, of a snapshot up to
-    /// `snapshot` (`None`: not read yet, or an empty one). What a snapshot
+    /// The leader of `term` started to send a snapshot up to `snapshot`
+    /// just now (`None`: an empty one). What a snapshot
     /// holds is committed, but it may be old: this node is behind, and how
     /// far the next heartbeat says.
-    pub fn note_leader_snapshot(&self, snapshot: Option<u64>) {
-        self.contact(snapshot, |_| false);
+    pub fn note_leader_snapshot(&self, term: u64, snapshot: Option<u64>) {
+        self.contact(Instant::now(), term, snapshot, |_| false);
     }
 
     /// The last time a leader reached this node (`None`: never).
@@ -369,8 +379,7 @@ impl Observability {
         self.last_leader_contact().map(|l| l.at.elapsed())
     }
 
-    /// Resolves the next time [`note_leader_commit`](Self::note_leader_commit)
-    /// raises the value.
+    /// Resolves the next time [`leader_commit`](Self::leader_commit) rises.
     pub async fn leader_commit_changed(&self) {
         self.leader_commit_changed.notified().await
     }
@@ -391,8 +400,9 @@ pub struct Readiness {
     pub leader_known: bool,
     pub is_leader: bool,
     pub applied: u64,
-    /// The leader's committed index, as its `AppendEntries` said.
-    pub leader_commit: u64,
+    /// The leader's committed index, as its `AppendEntries` or snapshot
+    /// said (`None`: not known).
+    pub leader_commit: Option<u64>,
     /// Time since a leader last reached this node (`None`: never).
     pub since_heard: Option<Duration>,
 }
@@ -402,7 +412,8 @@ pub struct Readiness {
 /// it within `silence_limit` ([`leader_silence_limit`]; a partitioned node
 /// keeps its last known leader and would otherwise stay ready), and its
 /// applied index is within `max_lag` entries of the leader's committed
-/// index (a learner still catching up is not ready).
+/// index (a learner still catching up is not ready, nor is a node that does
+/// not know that index yet).
 pub fn is_ready(r: Readiness, max_lag: u64, silence_limit: Duration) -> bool {
     if !r.leader_known {
         return false;
@@ -411,7 +422,8 @@ pub fn is_ready(r: Readiness, max_lag: u64, silence_limit: Duration) -> bool {
         return true;
     }
     r.since_heard.is_some_and(|d| d <= silence_limit)
-        && r.leader_commit.saturating_sub(r.applied) <= max_lag
+        && r.leader_commit
+            .is_some_and(|c| c.saturating_sub(r.applied) <= max_lag)
 }
 
 // ---------------------------------------------------------------------------
@@ -1619,7 +1631,7 @@ mod tests {
             leader_known,
             is_leader,
             applied,
-            leader_commit,
+            leader_commit: Some(leader_commit),
             since_heard: heard.map(Duration::from_secs),
         };
         assert!(!is_ready(r(false, false, 10, 10, Some(0)), 1000, limit));
@@ -1648,6 +1660,15 @@ mod tests {
             !is_ready(r(true, false, 10, 10, None), 1000, limit),
             "never heard from a leader"
         );
+        let unknown = |is_leader| Readiness {
+            leader_commit: None,
+            ..r(true, is_leader, 0, 0, Some(0))
+        };
+        assert!(
+            !is_ready(unknown(false), 1000, limit),
+            "no commit index known"
+        );
+        assert!(is_ready(unknown(true), 1000, limit), "a one-node cluster");
         assert_eq!(leader_silence_limit(2000), Duration::from_secs(6));
     }
 
@@ -1655,7 +1676,7 @@ mod tests {
     fn heard_from_leader_is_recorded() {
         let o = Observability::default();
         assert_eq!(o.since_heard_from_leader(), None);
-        o.note_leader_snapshot(None);
+        o.note_leader_snapshot(1, None);
         assert!(o.since_heard_from_leader().unwrap() < Duration::from_secs(60));
     }
 
@@ -1670,29 +1691,61 @@ mod tests {
             let l = o.last_leader_contact().unwrap();
             (l.commit, l.commit_current)
         };
+        let note = |commit, news, lease| {
+            o.note_leader_contact(Instant::now(), 3, commit, news, lease);
+        };
+        assert_eq!(o.leader_commit(), None);
         // The first message after a start is an old one with entries.
-        o.note_leader_contact(Some(5), WithEntries, hour);
+        note(Some(5), WithEntries, hour);
         assert_eq!(known(), (Some(5), false));
-        o.note_leader_contact(Some(7), Current, hour);
+        note(Some(7), Current, hour);
         assert_eq!(known(), (Some(7), true));
         // Entries between heartbeats do not change that, nor does an old
         // message lower the index.
-        o.note_leader_contact(Some(6), WithEntries, hour);
+        note(Some(6), WithEntries, hour);
         assert_eq!(known(), (Some(7), true));
         // After a silence they do.
-        o.note_leader_contact(Some(7), WithEntries, Duration::ZERO);
+        note(Some(7), WithEntries, Duration::ZERO);
         assert_eq!(known(), (Some(7), false));
         // A new leader that has committed nothing yet.
-        o.note_leader_contact(Some(7), Current, hour);
-        o.note_leader_contact(None, Unknown, hour);
+        note(Some(7), Current, hour);
+        note(None, Unknown, hour);
         assert_eq!(known(), (Some(7), false));
         // A snapshot: its index counts, and readiness sees it too.
-        o.note_leader_contact(Some(8), Current, hour);
-        o.note_leader_snapshot(None);
+        note(Some(8), Current, hour);
+        o.note_leader_snapshot(3, None);
         assert_eq!(known(), (Some(8), false));
-        o.note_leader_snapshot(Some(20));
+        o.note_leader_snapshot(3, Some(20));
         assert_eq!(known(), (Some(20), false));
-        assert_eq!(o.leader_commit(), 20);
+        assert_eq!(o.leader_commit(), Some(20));
+    }
+
+    /// Messages handled late: one of an older term is ignored, one received
+    /// before the last contact only raises the commit index.
+    #[test]
+    fn a_late_message_does_not_make_the_commit_index_current() {
+        use CommitNews::{Current, Unknown, WithEntries};
+        let o = Observability::default();
+        let hour = Duration::from_secs(3600);
+        let t0 = Instant::now();
+        let t = |s| t0 + Duration::from_secs(s);
+        o.note_leader_contact(t(10), 4, Some(7), Unknown, hour);
+        let before = o.last_leader_contact().unwrap();
+        // The old leader's heartbeat.
+        o.note_leader_contact(t(20), 3, Some(9), Current, hour);
+        assert_eq!(o.last_leader_contact(), Some(before));
+        o.note_leader_contact(t(5), 4, Some(8), Current, hour);
+        let expect = LeaderContact {
+            commit: Some(8),
+            ..before
+        };
+        assert_eq!(o.last_leader_contact(), Some(expect));
+        o.note_leader_contact(t(11), 4, Some(8), Current, hour);
+        assert!(o.last_leader_contact().unwrap().commit_current);
+        // Entries of a new leader do not take over what the old one said.
+        o.note_leader_contact(t(12), 5, Some(8), WithEntries, hour);
+        let l = o.last_leader_contact().unwrap();
+        assert_eq!((l.at, l.term, l.commit_current), (t(12), 5, false));
     }
 
     #[test]
@@ -1709,13 +1762,5 @@ mod tests {
     #[test]
     fn label_values_are_escaped() {
         assert_eq!(label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
-    }
-
-    #[test]
-    fn leader_commit_is_a_monotonic_max() {
-        let o = Observability::default();
-        o.note_leader_commit(5);
-        o.note_leader_commit(3);
-        assert_eq!(o.leader_commit(), 5);
     }
 }
