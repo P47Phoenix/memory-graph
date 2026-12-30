@@ -904,6 +904,9 @@ pub async fn start(
             cfg.advertise.clone().unwrap_or_else(|| addr.to_string()),
         ),
     };
+    // Decided now, not when it is time to join: by then a message meant for a
+    // removed member with this node id may have set the cluster id.
+    let first_join = identity.get().is_none();
     let lock = LockFile::create_at(&paths.lock, &addr.to_string())
         .map_err(|e| io_err("LOCK sidecar", e))?;
     // The store is open, so it exists and this process owns it; and nothing
@@ -1446,7 +1449,7 @@ pub async fn start(
         );
         // ADR 0016 D4: the leader refuses a joiner of the other mode.
         req.tls = auth.tls().is_some();
-        if identity.get().is_none() {
+        if first_join {
             if let Err(e) = crate::join::join(spec, req.clone(), &identity, &auth).await {
                 shutdown.trigger();
                 let _ = task.await;

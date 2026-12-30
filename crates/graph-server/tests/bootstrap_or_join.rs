@@ -2,13 +2,15 @@
 //! StatefulSet that lost its volume rejoins the existing cluster (never a
 //! second one); on a first deployment it bootstraps as soon as every
 //! sibling answered that it has no cluster; siblings that disagree are
-//! refused; `--force-bootstrap` skips the question.
+//! refused; `--force-bootstrap` skips the question. A first join that did
+//! not finish is resumed.
 //!
 //! Deterministic: every wait is on a condition with a hard timeout; the
 //! siblings are in-process nodes this test started.
 mod support;
 
 use graph_server::paths::BootstrapOrJoin;
+use graph_server::raft::log_store::RedbLogStore;
 use graph_server::testing::{tcp_connect, ClusterTestbed, DeadAddr, CLUSTER_WAIT};
 use graph_server::{InitMode, JoinSpec};
 use std::time::{Duration, Instant};
@@ -247,6 +249,173 @@ fn a_silent_sibling_that_stops_is_not_bootstrapped_over() {
     assert!(e.contains("accepted a TCP connection"), "{e}");
     assert!(!dir.join("node.json").exists(), "bootstraps nothing");
     drop(stops.join().unwrap());
+}
+
+/// Node 1 of a formed 3-node cluster lost its volume, removed its old
+/// member and stopped before it joined: `node.json` is there without a
+/// cluster id. Node 1 is stopped.
+fn unfinished_join() -> (ClusterTestbed, String) {
+    let mut tb = ClusterTestbed::new(3, exts());
+    tb.form();
+    tb.write_via_leader(|c| index_files(c, "o", "r", &[small_file(0)]));
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    let cluster_id = tb.client(2).admin_status().unwrap().cluster_id;
+    let (ep1, ep2, ep3) = (
+        tb.node(1).endpoint(),
+        tb.node(2).endpoint(),
+        tb.node(3).endpoint(),
+    );
+    tb.node_mut(1).stop();
+    let dir = tb.node(1).data_dir();
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    let cfg = tb.node_mut(1).config_mut();
+    cfg.advertise = Some(ep1);
+    cfg.init = InitMode::BootstrapOrJoin(spec(vec![ep2, ep3], Duration::from_secs(20)));
+    cfg.testing.fail_after_node_json = true;
+    let e = tb.node_mut(1).try_restart().unwrap_err().to_string();
+    assert!(e.contains("failpoint"), "{e}");
+    tb.node_mut(1).config_mut().testing.fail_after_node_json = false;
+    let json = node_json(&tb);
+    assert_eq!((json.cluster_id, json.bootstrapped), (None, false));
+    let (voters, learners) = tb.membership(tb.wait_leader(CLUSTER_WAIT));
+    assert!(!voters.contains(&1) && !learners.contains(&1), "removed");
+    (tb, cluster_id)
+}
+
+fn node_json(tb: &ClusterTestbed) -> graph_server::NodeJson {
+    graph_server::NodeJson::read(&tb.node(1).data_dir().join("node.json"))
+        .unwrap()
+        .unwrap()
+}
+
+fn node_1_joins(mut tb: ClusterTestbed, cluster_id: String) {
+    tb.node_mut(1).restart();
+    assert_eq!(tb.client(1).admin_status().unwrap().cluster_id, cluster_id);
+    tb.wait_voters(&[1, 2, 3], CLUSTER_WAIT);
+    tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
+    assert_eq!(summary(&tb.client(1)), summary(&tb.client(2)));
+}
+
+/// The join failed, or the process died, after the old member was removed:
+/// the next start joins, it does not only listen.
+#[test]
+fn an_unfinished_join_is_resumed() {
+    let _w = watchdog("an_unfinished_join_is_resumed", TEST_LIMIT);
+    let (tb, cluster_id) = unfinished_join();
+    node_1_joins(tb, cluster_id);
+}
+
+/// A late vote request, meant for the removed member, reached node 1 before
+/// its join failed: the saved vote does not make it a member.
+#[test]
+fn an_unfinished_join_with_a_vote_is_resumed() {
+    let _w = watchdog("an_unfinished_join_with_a_vote_is_resumed", TEST_LIMIT);
+    let (tb, cluster_id) = unfinished_join();
+    let log = tb.node(1).data_dir().join("raft.redb");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        use openraft::storage::RaftLogStorage;
+        let mut log = RedbLogStore::open(&log).unwrap();
+        log.save_vote(&openraft::Vote::new(2, 3)).await.unwrap();
+    });
+    drop(rt);
+    assert!(RedbLogStore::probe(&log).unwrap().vote);
+    node_1_joins(tb, cluster_id);
+}
+
+/// Node 1 learned the cluster id and stopped before it was promoted, and
+/// the leader's own promotion task is gone (here: never asked for). The
+/// next start asks again.
+#[test]
+fn a_learner_that_restarts_is_still_promoted() {
+    let _w = watchdog("a_learner_that_restarts_is_still_promoted", TEST_LIMIT);
+    let (mut tb, cluster_id) = unfinished_join();
+    let init = tb.node_mut(1).config_mut().init.clone();
+    let ep2 = tb.node(2).endpoint();
+    tb.node_mut(1).config_mut().init = InitMode::Join(JoinSpec::new(ep2));
+    tb.node_mut(1).restart();
+    tb.node_mut(1).stop();
+    assert_eq!(node_json(&tb).cluster_id.as_ref(), Some(&cluster_id));
+    assert!(tb.membership(2).1.contains(&1), "{:?}", tb.membership(2));
+    tb.node_mut(1).config_mut().init = init;
+    node_1_joins(tb, cluster_id);
+}
+
+/// The leader added node 1 as a learner, but it stopped before it learned
+/// the cluster id.
+#[test]
+fn a_join_whose_answer_was_lost_is_resumed() {
+    let _w = watchdog("a_join_whose_answer_was_lost_is_resumed", TEST_LIMIT);
+    let (mut tb, cluster_id) = unfinished_join();
+    let dir = tb.node(1).data_dir().to_path_buf();
+    let aside = tempfile::tempdir().unwrap();
+    // The directory as the unfinished join left it; then the real join.
+    for f in std::fs::read_dir(&dir).unwrap().flatten() {
+        if f.path().is_file() {
+            std::fs::copy(f.path(), aside.path().join(f.file_name())).unwrap();
+        }
+    }
+    let init = tb.node_mut(1).config_mut().init.clone();
+    let ep2 = tb.node(2).endpoint();
+    tb.node_mut(1).config_mut().init = InitMode::Join(JoinSpec::new(ep2));
+    tb.node_mut(1).restart();
+    tb.node_mut(1).stop();
+    assert!(tb.membership(2).1.contains(&1), "{:?}", tb.membership(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in std::fs::read_dir(aside.path()).unwrap().flatten() {
+        std::fs::copy(f.path(), dir.join(f.file_name())).unwrap();
+    }
+    assert_eq!(node_json(&tb).cluster_id, None);
+    tb.node_mut(1).config_mut().init = init;
+    node_1_joins(tb, cluster_id);
+}
+
+/// An unfinished join means that there is a cluster: with nobody to join
+/// (or --force-bootstrap) the start is refused and says what to do. It
+/// neither bootstraps nor listens without ever joining.
+#[test]
+fn an_unfinished_join_never_bootstraps() {
+    let _w = watchdog("an_unfinished_join_never_bootstraps", TEST_LIMIT);
+    let (mut tb, cluster_id) = unfinished_join();
+    let before = node_json(&tb);
+    let init = tb.node_mut(1).config_mut().init.clone();
+    let dead = DeadAddr::reserve();
+    let none = spec(vec![dead.to_string()], Duration::from_secs(1));
+    let mut force = none.clone();
+    force.force_bootstrap = true;
+    for s in [none, force, spec(vec![], Duration::from_secs(1))] {
+        tb.node_mut(1).config_mut().init = InitMode::BootstrapOrJoin(s);
+        let e = tb.node_mut(1).try_restart().unwrap_err().to_string();
+        assert!(e.contains("did not finish joining"), "{e}");
+        assert_eq!(node_json(&tb), before);
+    }
+    tb.node_mut(1).config_mut().init = init;
+    node_1_joins(tb, cluster_id);
+}
+
+/// A member that has a Raft log is never taken for a new node, whatever
+/// its node.json says: it restarts, and is not removed.
+#[test]
+fn a_member_with_a_log_is_not_an_unfinished_join() {
+    let _w = watchdog("a_member_with_a_log_is_not_an_unfinished_join", TEST_LIMIT);
+    let mut tb = ClusterTestbed::new(3, exts());
+    tb.form();
+    let index = tb.leader_last_log_index();
+    tb.wait_applied(index, CLUSTER_WAIT);
+    let (ep2, ep3) = (tb.node(2).endpoint(), tb.node(3).endpoint());
+    tb.node_mut(1).stop();
+    let path = tb.node(1).data_dir().join("node.json");
+    let mut json = node_json(&tb);
+    json.cluster_id = None;
+    json.bootstrapped = false;
+    json.write(&path).unwrap();
+    tb.node_mut(1).config_mut().init =
+        InitMode::BootstrapOrJoin(spec(vec![ep2, ep3], Duration::from_secs(20)));
+    tb.node_mut(1).restart();
+    assert!(tb.membership(2).0.contains(&1), "still a voter");
+    tb.wait_voters(&[1, 2, 3], CLUSTER_WAIT);
 }
 
 /// A live node at the address the cluster records for pod 0's id is not a

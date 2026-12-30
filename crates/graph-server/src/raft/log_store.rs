@@ -117,7 +117,12 @@ pub struct LogProbe {
 impl LogProbe {
     /// No Raft state at all.
     pub fn is_blank(&self) -> bool {
-        !self.vote && self.entries == 0 && !self.purged
+        !self.vote && !self.had_entries()
+    }
+
+    /// The log has, or had (they were purged), entries.
+    pub fn had_entries(&self) -> bool {
+        self.entries > 0 || self.purged
     }
 }
 

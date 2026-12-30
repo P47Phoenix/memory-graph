@@ -529,7 +529,7 @@ enum Cmd {
         )]
         bootstrap_probe_timeout: std::time::Duration,
         /// With --bootstrap-or-join: ordinal 0 bootstraps an empty data directory without asking
-        /// the other members (a deliberate new cluster)
+        /// the other members (a deliberate new cluster); refused while a join is unfinished
         #[arg(long, requires = "bootstrap_or_join")]
         force_bootstrap: bool,
         /// With --join (or --bootstrap-or-join): become a voter once caught up (the leader

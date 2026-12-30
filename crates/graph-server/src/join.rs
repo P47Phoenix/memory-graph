@@ -871,8 +871,11 @@ where
 ///
 /// * an ordinal other than 0: [`InitMode::Join`](crate::InitMode::Join)
 ///   through the named peer (a restart when initialized);
-/// * ordinal 0 on an initialized data directory: a restart;
-/// * ordinal 0 on an uninitialized one: [`discover`] among the siblings.
+/// * ordinal 0 on an initialized data directory: a restart (as `Join` when
+///   it joined its cluster, so a learner is still promoted);
+/// * ordinal 0 on an uninitialized one, or one whose first join did not
+///   finish ([`unfinished_join`](crate::paths::unfinished_join); such a
+///   node never bootstraps): [`discover`] among the siblings.
 ///   No cluster: bootstrap. A cluster (pod 0 lost its volume): join it
 ///   through the sibling that answered. If the cluster still lists this
 ///   node id (it was a voter or a learner), that member is the lost
@@ -898,21 +901,52 @@ pub async fn resolve_bootstrap_or_join(
         return Ok(InitMode::Join(spec.join.clone()));
     }
     let paths = crate::NodePaths::for_data_dir(data_dir);
-    let initialized = match &paths.node_json {
-        Some(p) => crate::NodeJson::read(p)?.is_some(),
+    let found = match &paths.node_json {
+        Some(p) => crate::NodeJson::read(p)?,
+        None => None,
+    };
+    let unfinished = match &found {
+        Some(j) => crate::paths::unfinished_join(&paths, j)?,
         None => false,
     };
     let bootstrap = InitMode::Bootstrap { restore: None };
-    if initialized || spec.force_bootstrap || spec.siblings.is_empty() {
-        if spec.force_bootstrap && !initialized {
+    // There was a cluster to join, and a bootstrap would not happen on this
+    // directory anyway: the node would only listen.
+    let no_cluster = || {
+        if !unfinished {
+            return Ok(bootstrap.clone());
+        }
+        Err(StoreError::Rejected(format!(
+            "--bootstrap-or-join: this node did not finish joining a cluster (`{}` holds no \
+             data yet), and no other member reports one now. Start it again once they \
+             answer. If that cluster is gone for good, clear the data directory and start \
+             this node again to create a new one",
+            data_dir.display()
+        )))
+    };
+    if let Some(j) = found.filter(|_| !unfinished) {
+        // A node that joined restarts as the other ordinals do, so one that
+        // stopped while still a learner asks again to be promoted.
+        return Ok(match spec.siblings.first() {
+            Some(peer) if j.cluster_id.is_some() && !j.bootstrapped => {
+                InitMode::Join(crate::JoinSpec {
+                    peer: peer.clone(),
+                    ..spec.join.clone()
+                })
+            }
+            _ => bootstrap,
+        });
+    }
+    if spec.force_bootstrap || spec.siblings.is_empty() {
+        if spec.force_bootstrap {
             tracing::warn!("--force-bootstrap: not asking the other members for a cluster");
         }
-        return Ok(bootstrap);
+        return no_cluster();
     }
-    tracing::info!(siblings = ?spec.siblings, "--bootstrap-or-join: ordinal 0 on an empty data directory; asking the other members whether a cluster exists");
+    tracing::info!(siblings = ?spec.siblings, "--bootstrap-or-join: ordinal 0 without a cluster yet; asking the other members whether one exists");
     let (cluster_id, via, members) =
         match discover(&spec.siblings, spec.probe_timeout, auth).await? {
-            Discovery::NoCluster => return Ok(bootstrap),
+            Discovery::NoCluster => return no_cluster(),
             Discovery::Cluster {
                 cluster_id,
                 via,
