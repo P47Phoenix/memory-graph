@@ -685,7 +685,8 @@ enum Incarnation {
     Unclear(String),
 }
 
-/// Ask the recorded address until the answer is clear, for about `timeout`.
+/// Ask the recorded address until the answer is clear, for `timeout` (the
+/// probe running then is finished, and there are always two).
 /// "Lost" takes an answer without a cluster id, or two probes in a row that
 /// found nothing there; a connect timeout counts for that only while no
 /// probe was unknown ([`Probe::TimedOut`]).
@@ -703,7 +704,9 @@ where
     let deadline = Instant::now() + timeout;
     let mut suspect: Option<String> = None;
     let mut gone = 0;
+    let mut probes = 0;
     loop {
+        probes += 1;
         match probe().await {
             Probe::Answered(st) if !st.cluster_id.is_empty() => return Incarnation::Live(st),
             Probe::Answered(_) => return Incarnation::Lost,
@@ -718,8 +721,11 @@ where
         if gone == 2 {
             return Incarnation::Lost;
         }
-        if let (0, Some(why), true) = (gone, &suspect, Instant::now() >= deadline) {
-            return Incarnation::Unclear(why.clone());
+        // Whatever was found so far: past the deadline this always ends.
+        if probes >= 2 && Instant::now() >= deadline {
+            return Incarnation::Unclear(
+                suspect.unwrap_or_else(|| "its address was not clearly unreachable".into()),
+            );
         }
         tokio::time::sleep(PROBE_ROUND).await;
     }
@@ -1039,13 +1045,29 @@ mod tests {
             .map(|(s, p)| (s.to_string(), Script::new(p)))
             .collect();
         let members = Script::new(members);
-        discover_with(
+        ends(discover_with(
             &siblings,
             SHORT,
             |s| std::future::ready(probes[&s].next()),
             |_| std::future::ready(members.next()),
-        )
+        ))
         .await
+    }
+
+    /// [`lost_incarnation`] with these probes, for [`SHORT`].
+    async fn ask(script: Vec<Probe>) -> Incarnation {
+        let script = Script::new(script);
+        ends(lost_incarnation(SHORT, || {
+            std::future::ready(script.next())
+        }))
+        .await
+    }
+
+    /// A loop that runs past its deadline fails its test, not hangs it.
+    async fn ends<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(30), f)
+            .await
+            .expect("still asking long after the deadline")
     }
 
     #[test]
@@ -1187,8 +1209,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("a:1: the latest"), "{e}");
-        let script = Script::new(vec![silent(), last]);
-        let r = lost_incarnation(SHORT, || std::future::ready(script.next())).await;
+        let r = ask(vec![silent(), last]).await;
         assert!(
             matches!(&r, Incarnation::Unclear(w) if w == "the latest"),
             "{r:?}"
@@ -1197,7 +1218,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_probe_that_panics_is_not_unreachable() {
-        let r = discover_with(
+        let r = ends(discover_with(
             &["a:1".to_string()],
             SHORT,
             |s| async move {
@@ -1205,7 +1226,7 @@ mod tests {
                 Probe::Unreachable
             },
             |_| std::future::ready(Ok(vec![])),
-        )
+        ))
         .await;
         let e = r.unwrap_err().to_string();
         assert!(e.contains("the probe failed"), "{e}");
@@ -1238,7 +1259,7 @@ mod tests {
     async fn the_next_sibling_is_asked_for_the_members() {
         let siblings = ["a:1".to_string(), "b:1".to_string()];
         let t = Instant::now();
-        let r = discover_with(
+        let r = ends(discover_with(
             &siblings,
             Duration::from_secs(60),
             |_| std::future::ready(answered("c")),
@@ -1249,7 +1270,7 @@ mod tests {
                     Err("no".into())
                 })
             },
-        )
+        ))
         .await;
         assert!(matches!(r, Ok(Discovery::Cluster { via, .. }) if via == "b:1"));
         assert!(t.elapsed() < Duration::from_secs(30), "in the first round");
@@ -1283,10 +1304,6 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_clearly_unreachable_incarnation_is_lost() {
-        let ask = |script: Vec<Probe>| async move {
-            let script = Script::new(script);
-            lost_incarnation(SHORT, || std::future::ready(script.next())).await
-        };
         for first in [silent(), unknown(), Probe::Unreachable, Probe::TimedOut] {
             let r = ask(vec![first.clone(), answered("c")]).await;
             assert!(matches!(r, Incarnation::Live(_)), "{first:?}: {r:?}");
@@ -1310,6 +1327,34 @@ mod tests {
         ] {
             let r = ask(script.clone()).await;
             assert!(matches!(r, Incarnation::Lost), "{script:?}: {r:?}");
+        }
+    }
+
+    /// The loop ends at the deadline when every probe answers at once, and
+    /// after two probes with a deadline that has already passed, also when
+    /// one of them found the address down.
+    #[tokio::test]
+    async fn asking_ends_at_the_deadline() {
+        let t = Instant::now();
+        let mut script = alternating(Probe::Unreachable, unknown());
+        script.push(Probe::Unreachable);
+        script.push(unknown());
+        assert!(matches!(ask(script).await, Incarnation::Unclear(_)));
+        assert!(t.elapsed() >= SHORT, "ended early: {:?}", t.elapsed());
+        for script in [
+            vec![unknown()],
+            vec![Probe::Unreachable, unknown()],
+            vec![unknown(), Probe::Unreachable, unknown()],
+        ] {
+            let left = Script::new(script.clone());
+            let asked = std::cell::Cell::new(0);
+            let r = ends(lost_incarnation(Duration::ZERO, || {
+                asked.set(asked.get() + 1);
+                std::future::ready(left.next())
+            }))
+            .await;
+            assert!(matches!(r, Incarnation::Unclear(_)), "{script:?}: {r:?}");
+            assert_eq!(asked.get(), 2, "{script:?}");
         }
     }
 

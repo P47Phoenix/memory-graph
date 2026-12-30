@@ -9,7 +9,7 @@
 mod support;
 
 use graph_server::paths::BootstrapOrJoin;
-use graph_server::testing::{ClusterTestbed, DeadAddr, CLUSTER_WAIT};
+use graph_server::testing::{tcp_connect, ClusterTestbed, DeadAddr, CLUSTER_WAIT};
 use graph_server::{InitMode, JoinSpec};
 use std::time::{Duration, Instant};
 use support::*;
@@ -316,7 +316,7 @@ fn a_wrong_cluster_secret_is_named_and_not_bootstrapped_over() {
 
 /// A TCP proxy to `to` that closes its `drop_nth` connection (from 1).
 /// Its threads end with the test process.
-fn proxy_dropping(to: String, drop_nth: usize) -> String {
+fn proxy_dropping(to: std::net::SocketAddr, drop_nth: usize) -> String {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
@@ -324,7 +324,7 @@ fn proxy_dropping(to: String, drop_nth: usize) -> String {
             let (Ok(c), true) = (c, i + 1 != drop_nth) else {
                 continue;
             };
-            let Ok(s) = std::net::TcpStream::connect(&to) else {
+            let Ok(s) = tcp_connect(to) else {
                 continue;
             };
             let (c2, s2) = (c.try_clone().unwrap(), s.try_clone().unwrap());
@@ -346,7 +346,7 @@ fn listing_the_members_is_retried() {
     let _w = watchdog("listing_the_members_is_retried", TEST_LIMIT);
     let mut tb = ClusterTestbed::new(1, exts());
     let cluster_id = tb.client(1).admin_status().unwrap().cluster_id;
-    let via = proxy_dropping(tb.node(1).endpoint(), 3);
+    let via = proxy_dropping(tb.node(1).addr(), 3);
     let cfg = tb.node_config(
         2,
         InitMode::BootstrapOrJoin(spec(vec![via], Duration::from_secs(20))),
@@ -378,6 +378,7 @@ fn a_silent_member_at_the_recorded_address_is_not_removed() {
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     // Bound and listening (the OS completes the handshake), never accepted.
+    tb.node_mut(1).release_addrs();
     let hung = std::net::TcpListener::bind(addr1).unwrap();
     {
         let cfg = tb.node_mut(1).config_mut();
