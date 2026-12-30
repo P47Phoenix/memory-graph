@@ -356,28 +356,98 @@ const PROBE_ATTEMPT: Duration = Duration::from_secs(2);
 /// Pause between probe rounds.
 const PROBE_ROUND: Duration = Duration::from_millis(200);
 
-/// What one sibling probe found.
-#[derive(Debug)]
+/// What one probe of a member's address found.
+#[derive(Debug, Clone)]
 enum Probe {
     /// It answered `Status`.
     Answered(Box<pb::StatusResponse>),
-    /// No TCP connection could be made within [`PROBE_ATTEMPT`]: its name
-    /// did not resolve, the connection was refused, or nothing answered
-    /// the handshake (nothing runs there).
+    /// Clearly nothing there: its name did not resolve, the connection was
+    /// refused, or nothing answered the TCP handshake within
+    /// [`PROBE_ATTEMPT`].
     Unreachable,
     /// A TCP connection was made but `Status` was not answered within
     /// [`PROBE_ATTEMPT`]: something runs there and may be a live member.
     Silent,
+    /// The probe failed in a way that says nothing about the other side
+    /// (this machine is out of ports or files, has no route, ...): it may
+    /// be a live member, as for [`Probe::Silent`].
+    Unknown(String),
+}
+
+/// What a failed TCP connect says about the other side: only a refused
+/// connection or a connect timeout means that nothing is there.
+fn connect_failure(e: &std::io::Error) -> Probe {
+    match e.kind() {
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut => Probe::Unreachable,
+        _ => Probe::Unknown(e.to_string()),
+    }
+}
+
+/// What a failed name lookup says: only the resolver's answer that the name
+/// has no address means that nothing is there. A resolver that cannot be
+/// asked ("temporary failure"), or too many open files here, does not.
+///
+/// std gives the resolver's code on Windows (`WSAHOST_NOT_FOUND`,
+/// `WSANO_DATA`) but only its text elsewhere (glibc, musl, macOS); a text
+/// not listed here is unknown, the safe side.
+fn lookup_failure(e: &std::io::Error) -> Probe {
+    let text = e.to_string();
+    let no_such_name = if cfg!(windows) {
+        matches!(e.raw_os_error(), Some(11001 | 11004))
+    } else {
+        e.raw_os_error().is_none()
+            && [
+                "Name or service not known",
+                "No address associated with",
+                "Name does not resolve",
+                "Name has no usable address",
+                "nodename nor servname provided",
+            ]
+            .iter()
+            .any(|t| text.contains(t))
+    };
+    if no_such_name {
+        Probe::Unreachable
+    } else {
+        Probe::Unknown(format!("name lookup: {text}"))
+    }
+}
+
+/// The plain TCP connection to `host_port`: `None` once one of its
+/// addresses accepts, else what the failures say (one unknown among them
+/// makes the whole unknown).
+async fn probe_tcp(host_port: &str) -> Option<Probe> {
+    let looked_up = tokio::time::timeout(PROBE_ATTEMPT, tokio::net::lookup_host(host_port)).await;
+    let addrs: Vec<_> = match looked_up {
+        Ok(Ok(addrs)) => addrs.collect(),
+        Ok(Err(e)) => return Some(lookup_failure(&e)),
+        Err(_) => {
+            return Some(Probe::Unknown(format!(
+                "the name lookup did not finish within {PROBE_ATTEMPT:?}"
+            )))
+        }
+    };
+    let mut failed = Probe::Unreachable;
+    for a in addrs {
+        match tokio::time::timeout(PROBE_ATTEMPT, tokio::net::TcpStream::connect(a)).await {
+            Ok(Ok(_)) => return None,
+            Ok(Err(e)) => {
+                if let p @ Probe::Unknown(_) = connect_failure(&e) {
+                    failed = p;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    Some(failed)
 }
 
 async fn probe(addr: &str, auth: &Arc<Auth>) -> Probe {
     // First the plain TCP connection, which separates "nothing there" from
     // "there but silent" (a process that accepts and never answers).
     let host_port = addr.split_once("://").map_or(addr, |(_, rest)| rest);
-    let host_port = host_port.trim_end_matches('/');
-    match tokio::time::timeout(PROBE_ATTEMPT, tokio::net::TcpStream::connect(host_port)).await {
-        Ok(Ok(tcp)) => drop(tcp),
-        Ok(Err(_)) | Err(_) => return Probe::Unreachable,
+    if let Some(failed) = probe_tcp(host_port.trim_end_matches('/')).await {
+        return failed;
     }
     let asked = tokio::time::timeout(PROBE_ATTEMPT, async {
         admin(addr, PROBE_ATTEMPT, auth)
@@ -393,108 +463,163 @@ async fn probe(addr: &str, auth: &Arc<Auth>) -> Probe {
     }
 }
 
-async fn probe_status(addr: &str, auth: &Arc<Auth>) -> Option<pb::StatusResponse> {
-    match probe(addr, auth).await {
-        Probe::Answered(st) => Some(*st),
-        Probe::Unreachable | Probe::Silent => None,
+/// `Admin.Members` of `via`, one attempt.
+async fn list_members(via: &str, auth: &Arc<Auth>) -> Result<Vec<pb::Member>, String> {
+    let asked = tokio::time::timeout(PROBE_ATTEMPT, async {
+        admin(via, PROBE_ATTEMPT, auth)
+            .await?
+            .members(pb::MembersRequest {})
+            .await
+            .map(tonic::Response::into_inner)
+    })
+    .await;
+    match asked {
+        Ok(Ok(r)) => Ok(r.members),
+        Ok(Err(e)) => Err(e.message().to_string()),
+        Err(_) => Err(format!("no answer within {PROBE_ATTEMPT:?}")),
     }
 }
 
 /// Ask `siblings` (`Admin.Status`, in rounds, until `timeout`) whether a
-/// cluster exists. Returns as soon as one reports a cluster id, or once
-/// every sibling answered that it has none (a first deployment: they wait
-/// to join ordinal 0). At the deadline, with none reporting a cluster: a
-/// sibling that was reached but did not answer (a timeout, not a name that
-/// does not resolve or a refused connection) fails the start, since it may
-/// be a live member; otherwise (every silent sibling unreachable)
-/// [`Discovery::NoCluster`]. Siblings reporting two different cluster ids
-/// are refused.
+/// cluster exists. Returns as soon as one reports a cluster id and lists
+/// its members, or once every sibling answered that it has none (a first
+/// deployment: they wait to join ordinal 0). At the deadline:
+///
+/// * a sibling reported a cluster but none listed the members: refused;
+/// * a sibling was reached but did not answer, or the probe failed without
+///   saying whether it is there (an error of this machine), and no later
+///   probe found it clearly unreachable: refused, since it may be a live
+///   member;
+/// * otherwise (every sibling that did not answer is clearly unreachable:
+///   no such name, connection refused, connect timeout)
+///   [`Discovery::NoCluster`].
+///
+/// Siblings reporting two different cluster ids are refused.
 pub async fn discover(
     siblings: &[String],
     timeout: Duration,
     auth: &Arc<Auth>,
 ) -> Result<Discovery, StoreError> {
+    let (a, b) = (Arc::clone(auth), Arc::clone(auth));
+    discover_with(
+        siblings,
+        timeout,
+        move |addr: String| {
+            let auth = Arc::clone(&a);
+            async move { probe(&addr, &auth).await }
+        },
+        move |via: String| {
+            let auth = Arc::clone(&b);
+            async move { list_members(&via, &auth).await }
+        },
+    )
+    .await
+}
+
+/// [`discover`] with these probes (scripted in the tests).
+async fn discover_with<P, M>(
+    siblings: &[String],
+    timeout: Duration,
+    probe: impl Fn(String) -> P,
+    list_members: impl Fn(String) -> M,
+) -> Result<Discovery, StoreError>
+where
+    P: std::future::Future<Output = Probe> + Send + 'static,
+    M: std::future::Future<Output = Result<Vec<pb::Member>, String>>,
+{
     let deadline = Instant::now() + timeout;
     let mut empty: std::collections::BTreeSet<String> = Default::default();
-    // Siblings that, in the latest round, were reached but did not answer.
-    let mut silent: std::collections::BTreeSet<String> = Default::default();
+    // Siblings that may be live members: reached but silent (`None`), or a
+    // probe that failed for an unknown reason (`Some`). Only an answer or a
+    // clearly unreachable address takes one out again.
+    let mut suspect: std::collections::BTreeMap<String, Option<String>> = Default::default();
+    // The cluster id each sibling reported, in any round: from the first
+    // one on, this node never bootstraps.
+    let mut clusters: std::collections::BTreeMap<String, String> = Default::default();
     loop {
-        let round = futures_join_all(siblings.iter().cloned().map(|s| {
-            let auth = Arc::clone(auth);
-            async move {
-                let st = probe(&s, &auth).await;
-                (s, st)
-            }
-        }))
-        .await;
-        let mut found: Vec<(String, String)> = Vec::new();
-        for (addr, st) in round {
-            silent.remove(&addr);
-            match st {
-                Probe::Answered(st) if !st.cluster_id.is_empty() => {
-                    found.push((addr, st.cluster_id))
+        let round: Vec<_> = siblings
+            .iter()
+            .map(|s| (s.clone(), tokio::spawn(probe(s.clone()))))
+            .collect();
+        let mut found: Vec<String> = Vec::new();
+        for (addr, task) in round {
+            let result = task
+                .await
+                .unwrap_or_else(|e| Probe::Unknown(format!("the probe failed: {e}")));
+            match result {
+                Probe::Answered(st) => {
+                    suspect.remove(&addr);
+                    if st.cluster_id.is_empty() {
+                        empty.insert(addr);
+                    } else {
+                        clusters.insert(addr.clone(), st.cluster_id);
+                        found.push(addr);
+                    }
                 }
-                Probe::Answered(_) => {
-                    empty.insert(addr);
+                Probe::Unreachable => {
+                    suspect.remove(&addr);
                 }
                 Probe::Silent => {
-                    silent.insert(addr);
+                    suspect.insert(addr, None);
                 }
-                Probe::Unreachable => {}
+                Probe::Unknown(why) => {
+                    suspect.entry(addr).or_insert(Some(why));
+                }
             }
         }
-        if let Some((via, cluster_id)) = found.first().cloned() {
-            if let Some((other, id2)) = found.iter().find(|(_, c)| *c != cluster_id) {
+        if let Some((via, cluster_id)) = clusters.first_key_value() {
+            if let Some((other, id2)) = clusters.iter().find(|(_, c)| *c != cluster_id) {
                 return Err(StoreError::Rejected(format!(
                     "--bootstrap-or-join: the other members disagree: {via} is in cluster \
                      {cluster_id} but {other} is in cluster {id2}; refusing to bootstrap or \
                      join until that is resolved"
                 )));
             }
-            let members = tokio::time::timeout(PROBE_ATTEMPT, async {
-                admin(&via, PROBE_ATTEMPT, auth)
-                    .await?
-                    .members(pb::MembersRequest {})
-                    .await
-                    .map(tonic::Response::into_inner)
-            })
-            .await
-            .map_err(|_| tonic::Status::deadline_exceeded("Members"))
-            .and_then(|r| r)
-            .map_err(|e| {
-                StoreError::Rejected(format!(
-                    "--bootstrap-or-join: {via} is in cluster {cluster_id} but did not list its \
-                     members: {}",
-                    e.message()
-                ))
-            })?
-            .members;
-            return Ok(Discovery::Cluster {
-                cluster_id,
-                via,
-                members,
-            });
-        }
-        if siblings.iter().all(|s| empty.contains(s)) {
-            return Ok(Discovery::NoCluster);
-        }
-        if Instant::now() >= deadline {
-            // A sibling that is there but does not answer may be a live
-            // member of a cluster (overloaded, partitioned): bootstrapping
-            // next to it would create a second, empty cluster that reports
-            // ready. Refuse; `--force-bootstrap` is the escape hatch.
-            let hung: Vec<&str> = silent
-                .iter()
-                .map(String::as_str)
-                .filter(|s| !empty.contains(*s))
-                .collect();
-            if !hung.is_empty() {
+            let mut last = format!("{via} no longer answers");
+            for via in found {
+                match list_members(via.clone()).await {
+                    Ok(members) => {
+                        return Ok(Discovery::Cluster {
+                            cluster_id: cluster_id.clone(),
+                            via,
+                            members,
+                        })
+                    }
+                    Err(e) => last = format!("{via}: {e}"),
+                }
+            }
+            if Instant::now() >= deadline {
+                let known: Vec<&String> = clusters.keys().collect();
                 return Err(StoreError::Rejected(format!(
-                    "--bootstrap-or-join: {hung:?} accepted a TCP connection but did not \
-                     answer Status within {timeout:?}; one of them may be a live member of an \
-                     existing cluster, so this node neither bootstraps nor joins. Retry once \
-                     they answer, or pass --force-bootstrap if every other member is known to \
-                     be gone"
+                    "--bootstrap-or-join: {known:?} reported cluster {cluster_id}, but no member \
+                     listed the cluster's members within {timeout:?}; last error: {last}. This \
+                     node neither bootstraps nor joins; start it again once they answer"
+                )));
+            }
+            tracing::debug!(error = %last, "--bootstrap-or-join: listing the members; retrying");
+        } else if siblings.iter().all(|s| empty.contains(s)) {
+            return Ok(Discovery::NoCluster);
+        } else if Instant::now() >= deadline {
+            // A sibling that is there but does not answer may be a live
+            // member of a cluster (overloaded, partitioned), and so may one
+            // this node could not ask: bootstrapping next to it would
+            // create a second, empty cluster that reports ready. Refuse;
+            // `--force-bootstrap` is the escape hatch.
+            suspect.retain(|s, _| !empty.contains(s));
+            if !suspect.is_empty() {
+                let why: Vec<String> = suspect
+                    .iter()
+                    .map(|(s, why)| match why {
+                        None => format!("{s} accepted a TCP connection but did not answer Status"),
+                        Some(e) => format!("{s} could not be asked ({e})"),
+                    })
+                    .collect();
+                return Err(StoreError::Rejected(format!(
+                    "--bootstrap-or-join: within {timeout:?}, {}; one of them may be a live \
+                     member of an existing cluster, so this node neither bootstraps nor joins. \
+                     Retry once they answer, or pass --force-bootstrap if every other member is \
+                     known to be gone",
+                    why.join("; ")
                 )));
             }
             let down: Vec<&str> = siblings
@@ -505,9 +630,9 @@ pub async fn discover(
             tracing::warn!(
                 ?down,
                 ?timeout,
-                "--bootstrap-or-join: these members could not be reached (no such name, or \
-                 connection refused); none that answered is in a cluster, so this node \
-                 bootstraps one"
+                "--bootstrap-or-join: these members could not be reached (no such name, \
+                 connection refused or connect timeout); none that answered is in a cluster, so \
+                 this node bootstraps one"
             );
             return Ok(Discovery::NoCluster);
         }
@@ -516,20 +641,52 @@ pub async fn discover(
     }
 }
 
-async fn futures_join_all<F: std::future::Future + Send + 'static>(
-    futs: impl Iterator<Item = F>,
-) -> Vec<F::Output>
+/// What is at the address the cluster records for this node's lost
+/// incarnation ([`lost_incarnation`]).
+#[derive(Debug)]
+enum Incarnation {
+    /// Nothing that is in a cluster: it is lost and may be removed.
+    Lost,
+    /// A live node of a cluster.
+    Live(Box<pb::StatusResponse>),
+    /// Not known within the timeout, with the last reason.
+    Unclear(String),
+}
+
+/// Ask the recorded address until the answer is clear, for at most
+/// `timeout`. "Lost" takes an answer without a cluster id, or two probes
+/// in a row that found the address clearly unreachable. The usual case (a
+/// pod back under its own name, which resolves to nothing or to this
+/// process, whose port is not open yet) fails at once both times, so it
+/// only waits [`PROBE_ROUND`].
+async fn lost_incarnation<P>(timeout: Duration, probe: impl Fn() -> P) -> Incarnation
 where
-    F::Output: Send + 'static,
+    P: std::future::Future<Output = Probe>,
 {
-    let handles: Vec<_> = futs.map(tokio::spawn).collect();
-    let mut out = Vec::with_capacity(handles.len());
-    for h in handles {
-        if let Ok(v) = h.await {
-            out.push(v);
+    let deadline = Instant::now() + timeout;
+    let mut unreachable = 0;
+    loop {
+        let unclear = match probe().await {
+            Probe::Answered(st) if !st.cluster_id.is_empty() => return Incarnation::Live(st),
+            Probe::Answered(_) => return Incarnation::Lost,
+            Probe::Unreachable => {
+                unreachable += 1;
+                if unreachable == 2 {
+                    return Incarnation::Lost;
+                }
+                None
+            }
+            Probe::Silent => Some("it accepts a TCP connection but does not answer Status".into()),
+            Probe::Unknown(e) => Some(format!("it could not be asked: {e}")),
+        };
+        if let Some(why) = unclear {
+            unreachable = 0;
+            if Instant::now() >= deadline {
+                return Incarnation::Unclear(why);
+            }
         }
+        tokio::time::sleep(PROBE_ROUND).await;
     }
-    out
 }
 
 /// Resolve [`InitMode::BootstrapOrJoin`](crate::InitMode::BootstrapOrJoin)
@@ -544,9 +701,11 @@ where
 ///   node id (it was a voter or a learner), that member is the lost
 ///   incarnation: it is removed first (a voter that lost its log must not
 ///   vote again under its id), provided it is recorded at this node's
-///   advertised address and nothing that is in a cluster answers there (a
-///   live duplicate is refused, never removed); the node then joins as a learner and, with
-///   `--auto-promote`, becomes a voter once caught up.
+///   advertised address and clearly nothing that is in a cluster runs
+///   there (a live duplicate, or an address that stays silent or cannot be
+///   asked for the probe timeout, is refused, never removed); the node then
+///   joins as a learner and, with `--auto-promote`, becomes a voter once
+///   caught up.
 ///
 /// `node_id` and `advertise` are this node's (`--node-id` /
 /// `--node-id-from-hostname`, `--advertise`).
@@ -622,16 +781,28 @@ pub async fn resolve_bootstrap_or_join(
         // Same address: is anything alive there? This node does not serve
         // yet, so an answer carrying a cluster id is a live incarnation (a
         // duplicate pod, a stale process), never the lost one: removing it
-        // would remove a healthy member.
-        if let Some(st) = probe_status(&m.addr, auth).await {
-            if !st.cluster_id.is_empty() {
+        // would remove a healthy member. So would removing one that is only
+        // slow, or that this node could not ask.
+        match lost_incarnation(spec.probe_timeout, || probe(&m.addr, auth)).await {
+            Incarnation::Lost => {}
+            Incarnation::Live(st) => {
                 return Err(StoreError::Rejected(format!(
                     "--bootstrap-or-join: cluster {cluster_id} lists node {me} at {}, and a live \
                      node {} of cluster {} answers there; that is not a lost incarnation, so it \
                      is not removed. Stop the other process (or give this one another node id \
                      or address), or to recover: {recovery}",
                     m.addr, st.node_id, st.cluster_id
-                )));
+                )))
+            }
+            Incarnation::Unclear(why) => {
+                return Err(StoreError::Rejected(format!(
+                    "--bootstrap-or-join: cluster {cluster_id} lists node {me} at {}, and this \
+                     node could not tell within {:?} whether that member is still running: \
+                     {why}. It may be live, so it is not removed. Start this node again once \
+                     that address answers or is closed, or, if the old member is known to be \
+                     gone, to recover: {recovery}",
+                    m.addr, spec.probe_timeout
+                )))
             }
         }
         if m.role == "voter" && !spec.join.auto_promote {
@@ -774,7 +945,214 @@ pub fn next_target(peer: &str, current: &str, hint: String, names_me: bool) -> S
 
 #[cfg(test)]
 mod tests {
-    use super::next_target;
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// Results handed out in order; the last one repeats.
+    struct Script<T>(Mutex<Vec<T>>);
+
+    impl<T: Clone> Script<T> {
+        fn new(mut results: Vec<T>) -> Self {
+            results.reverse();
+            Self(Mutex::new(results))
+        }
+
+        fn next(&self) -> T {
+            let mut left = self.0.lock().unwrap();
+            if left.len() > 1 {
+                left.pop().unwrap()
+            } else {
+                left[0].clone()
+            }
+        }
+    }
+
+    fn answered(cluster_id: &str) -> Probe {
+        Probe::Answered(Box::new(pb::StatusResponse {
+            cluster_id: cluster_id.into(),
+            ..Default::default()
+        }))
+    }
+
+    fn unknown() -> Probe {
+        connect_failure(&std::io::ErrorKind::AddrInUse.into())
+    }
+
+    /// Long enough for several rounds of scripted probes.
+    const SHORT: Duration = Duration::from_secs(1);
+
+    type Listed = Result<Vec<pb::Member>, String>;
+
+    async fn run(
+        probes: Vec<(&str, Vec<Probe>)>,
+        members: Vec<Listed>,
+    ) -> Result<Discovery, StoreError> {
+        let siblings: Vec<String> = probes.iter().map(|(s, _)| s.to_string()).collect();
+        let probes: HashMap<String, Script<Probe>> = probes
+            .into_iter()
+            .map(|(s, p)| (s.to_string(), Script::new(p)))
+            .collect();
+        let members = Script::new(members);
+        discover_with(
+            &siblings,
+            SHORT,
+            |s| std::future::ready(probes[&s].next()),
+            |_| std::future::ready(members.next()),
+        )
+        .await
+    }
+
+    #[test]
+    fn only_a_refused_or_timed_out_connect_is_unreachable() {
+        use std::io::{Error, ErrorKind};
+        for k in [ErrorKind::ConnectionRefused, ErrorKind::TimedOut] {
+            assert!(matches!(connect_failure(&k.into()), Probe::Unreachable));
+        }
+        // WSAEADDRINUSE, WSAENOBUFS, WSAEMFILE; EADDRNOTAVAIL (no free
+        // ports), EMFILE, ENFILE.
+        #[cfg(windows)]
+        let local = [10048, 10055, 10024];
+        #[cfg(not(windows))]
+        let local = [99, 24, 23];
+        for code in local {
+            let e = Error::from_raw_os_error(code);
+            assert!(matches!(connect_failure(&e), Probe::Unknown(_)), "{e}");
+        }
+        for k in [ErrorKind::HostUnreachable, ErrorKind::NetworkUnreachable] {
+            assert!(matches!(connect_failure(&k.into()), Probe::Unknown(_)));
+        }
+    }
+
+    /// The errors std really returns for each resolver (seen on Windows,
+    /// musl and glibc; macOS from its `gai_strerror`).
+    #[test]
+    fn only_a_name_without_an_address_is_unreachable() {
+        use std::io::Error;
+        #[cfg(windows)]
+        let (none, local) = (
+            [11001, 11004].map(Error::from_raw_os_error),
+            // WSATRY_AGAIN, WSANO_RECOVERY, WSAEMFILE.
+            [11002, 11003, 10024].map(Error::from_raw_os_error),
+        );
+        #[cfg(not(windows))]
+        let (none, local) = {
+            let gai = |t: &str| Error::other(format!("failed to lookup address information: {t}"));
+            (
+                [
+                    gai("Name or service not known"),
+                    gai("No address associated with hostname"),
+                    gai("Name does not resolve"),
+                    gai("Name has no usable address"),
+                    gai("nodename nor servname provided, or not known"),
+                ],
+                [
+                    gai("Temporary failure in name resolution"),
+                    gai("Try again"),
+                    Error::from_raw_os_error(24),
+                ],
+            )
+        };
+        for e in none {
+            assert!(matches!(lookup_failure(&e), Probe::Unreachable), "{e}");
+        }
+        for e in local {
+            assert!(matches!(lookup_failure(&e), Probe::Unknown(_)), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_probe_never_leads_to_a_bootstrap() {
+        let down = || vec![Probe::Unreachable];
+        for (what, script) in [
+            ("unknown all the time", vec![unknown()]),
+            ("silent, then unknown", vec![Probe::Silent, unknown()]),
+            ("down, then unknown", vec![Probe::Unreachable, unknown()]),
+        ] {
+            let e = run(vec![("a:1", script), ("b:1", down())], vec![Ok(vec![])])
+                .await
+                .expect_err(what)
+                .to_string();
+            assert!(e.contains("neither bootstraps nor joins"), "{what}: {e}");
+            assert!(e.contains("a:1") && !e.contains("b:1"), "{what}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sibling_found_down_later_no_longer_blocks_the_bootstrap() {
+        for first in [Probe::Silent, unknown()] {
+            let r = run(
+                vec![("a:1", vec![first, Probe::Unreachable])],
+                vec![Ok(vec![])],
+            )
+            .await;
+            assert_eq!(r.unwrap(), Discovery::NoCluster);
+        }
+    }
+
+    #[tokio::test]
+    async fn listing_the_members_is_retried() {
+        let r = run(
+            vec![("a:1", vec![answered("c")])],
+            vec![Err("local error".into()), Ok(vec![])],
+        )
+        .await;
+        assert!(matches!(r, Ok(Discovery::Cluster { via, .. }) if via == "a:1"));
+    }
+
+    /// Once a cluster was reported, nothing later leads to a bootstrap or
+    /// hides that two siblings disagree.
+    #[tokio::test]
+    async fn a_reported_cluster_is_not_forgotten() {
+        let failing = || vec![Err("local error".to_string())];
+        let e = run(
+            vec![("a:1", vec![answered("c"), Probe::Unreachable])],
+            failing(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("reported cluster c"), "{e}");
+        let e = run(
+            vec![
+                ("a:1", vec![answered("c"), Probe::Unreachable]),
+                ("b:1", vec![Probe::Silent, answered("d")]),
+            ],
+            failing(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("disagree"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn only_a_clearly_unreachable_incarnation_is_lost() {
+        let ask = |script: Vec<Probe>| async move {
+            let script = Script::new(script);
+            lost_incarnation(SHORT, || std::future::ready(script.next())).await
+        };
+        for first in [Probe::Silent, unknown(), Probe::Unreachable] {
+            let r = ask(vec![first.clone(), answered("c")]).await;
+            assert!(matches!(r, Incarnation::Live(_)), "{first:?}: {r:?}");
+        }
+        for script in [
+            vec![Probe::Silent],
+            vec![unknown()],
+            vec![Probe::Unreachable, unknown()],
+        ] {
+            let r = ask(script.clone()).await;
+            assert!(matches!(r, Incarnation::Unclear(_)), "{script:?}: {r:?}");
+        }
+        for script in [
+            vec![Probe::Unreachable],
+            vec![Probe::Silent, Probe::Unreachable],
+            vec![answered("")],
+        ] {
+            let r = ask(script.clone()).await;
+            assert!(matches!(r, Incarnation::Lost), "{script:?}: {r:?}");
+        }
+    }
 
     /// Issue #301: a hint is followed once; an unreachable hint (the lost
     /// node's own address) or `NoLeader` there goes back to the peer.

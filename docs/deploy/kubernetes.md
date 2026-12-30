@@ -145,11 +145,18 @@ It refuses to start, with the recovery in the message, when:
 - pods 1 and 2 report two different clusters;
 - something answers at the address the cluster records for node 1 and says it is in a cluster (a
   live duplicate, not the lost incarnation): it is never removed;
+- that address accepts connections but does not answer, or pod 0 cannot tell whether anything is
+  there (see the next point), for `--bootstrap-probe-timeout`: it may be a live, slow member, so it
+  is not removed either. The usual case does not wait: the address is pod 0's own, so nothing
+  answers there;
 - a pod accepts the TCP connection but does not answer Status within
   `--bootstrap-probe-timeout`: it may be a live, overloaded member, so pod 0 neither bootstraps nor
   joins. Only pods that cannot be reached at all (no DNS record, connection refused, no TCP
-  connection within 2 s) count as down. `--force-bootstrap` overrides this when every other pod
-  is known to be gone.
+  connection within 2 s) count as down. Any other connect error (this machine has no free port or
+  file handle, no route to the pod, a DNS server that does not answer) says nothing about the pod
+  and is treated like a pod that does not answer. `--force-bootstrap` overrides this when every
+  other pod is known to be gone;
+- a pod reports a cluster but none lists its members within `--bootstrap-probe-timeout`.
 
 If the join fails **after** the old member was removed (the leader changed, `--join-timeout`
 passed), the pod exits and Kubernetes restarts it; the next start finds node 1 no longer listed and

@@ -252,6 +252,122 @@ fn a_live_duplicate_at_the_recorded_address_is_not_removed() {
     );
 }
 
+/// A connect error that is not "refused" (here: no TCP connection can be
+/// made to the broadcast address, which fails locally and sends nothing)
+/// says nothing about the sibling: pod 0 refuses rather than bootstrap.
+#[test]
+fn a_sibling_that_cannot_be_asked_is_not_bootstrapped_over() {
+    let _w = watchdog(
+        "a_sibling_that_cannot_be_asked_is_not_bootstrapped_over",
+        TEST_LIMIT,
+    );
+    let addr = "255.255.255.255:9".to_string();
+    let e = std::net::TcpStream::connect(&addr).unwrap_err();
+    assert!(
+        !matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+        ),
+        "the test needs another error: {e}"
+    );
+    let mut tb = ClusterTestbed::new(1, exts());
+    let cfg = tb.node_config(
+        2,
+        InitMode::BootstrapOrJoin(spec(vec![addr], Duration::from_secs(1))),
+    );
+    let dir = cfg.data_dir.clone().unwrap();
+    let e = tb.add_node(2, cfg, exts()).unwrap_err().to_string();
+    assert!(e.contains("could not be asked"), "{e}");
+    assert!(e.contains("--force-bootstrap"), "{e}");
+    assert!(!dir.join("node.json").exists(), "bootstraps nothing");
+}
+
+/// A TCP proxy to `to` that closes its `drop_nth` connection (from 1).
+/// Its threads end with the test process.
+fn proxy_dropping(to: String, drop_nth: usize) -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for (i, c) in l.incoming().enumerate() {
+            let (Ok(c), true) = (c, i + 1 != drop_nth) else {
+                continue;
+            };
+            let Ok(s) = std::net::TcpStream::connect(&to) else {
+                continue;
+            };
+            let (c2, s2) = (c.try_clone().unwrap(), s.try_clone().unwrap());
+            for (mut from, mut into) in [(c, s), (s2, c2)] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut into);
+                    let _ = into.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        }
+    });
+    addr
+}
+
+/// The connection for `Members` (the third to the sibling: the TCP probe,
+/// `Status`, `Members`) is lost once: asked again, not a failed start.
+#[test]
+fn listing_the_members_is_retried() {
+    let _w = watchdog("listing_the_members_is_retried", TEST_LIMIT);
+    let mut tb = ClusterTestbed::new(1, exts());
+    let cluster_id = tb.client(1).admin_status().unwrap().cluster_id;
+    let via = proxy_dropping(tb.node(1).endpoint(), 3);
+    let cfg = tb.node_config(
+        2,
+        InitMode::BootstrapOrJoin(spec(vec![via], Duration::from_secs(20))),
+    );
+    tb.add_node(2, cfg, exts()).unwrap();
+    assert_eq!(tb.client(2).admin_status().unwrap().cluster_id, cluster_id);
+}
+
+/// Something at the recorded address accepts connections but does not
+/// answer: it may be a live, slow member, so it is not removed. Once the
+/// address is closed, the same start rejoins.
+#[test]
+fn a_silent_member_at_the_recorded_address_is_not_removed() {
+    let _w = watchdog(
+        "a_silent_member_at_the_recorded_address_is_not_removed",
+        TEST_LIMIT,
+    );
+    let mut tb = ClusterTestbed::new(3, exts());
+    tb.form();
+    let (ep1, ep2, ep3) = (
+        tb.node(1).endpoint(),
+        tb.node(2).endpoint(),
+        tb.node(3).endpoint(),
+    );
+    let cluster_id = tb.client(2).admin_status().unwrap().cluster_id;
+    let addr1 = tb.node(1).addr();
+    tb.node_mut(1).stop();
+    let dir = tb.node(1).data_dir().to_path_buf();
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    // Bound and listening (the OS completes the handshake), never accepted.
+    let hung = std::net::TcpListener::bind(addr1).unwrap();
+    {
+        let cfg = tb.node_mut(1).config_mut();
+        cfg.init = InitMode::BootstrapOrJoin(spec(vec![ep2, ep3], Duration::from_secs(3)));
+        cfg.advertise = Some(ep1);
+    }
+    let r = tb.node_mut(1).try_restart();
+    assert!(
+        tb.membership(2).0.contains(&1),
+        "node 1 is still a voter: {:?}",
+        tb.membership(2)
+    );
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("it is not removed"), "{e}");
+    assert!(e.contains("cluster remove 1"), "recovery steps: {e}");
+
+    drop(hung);
+    tb.node_mut(1).restart();
+    assert_eq!(tb.client(1).admin_status().unwrap().cluster_id, cluster_id);
+    tb.wait_voters(&[1, 2, 3], CLUSTER_WAIT);
+}
+
 #[test]
 fn other_ordinals_join_and_initialized_ordinal_0_restarts() {
     let _w = watchdog(

@@ -133,7 +133,8 @@ pub struct BootstrapOrJoin {
     /// (ordinal 0 on an uninitialized data directory only).
     pub siblings: Vec<String>,
     /// How long ordinal 0 asks before it bootstraps (it stops early once
-    /// every sibling answered that it has no cluster yet).
+    /// every sibling answered that it has no cluster yet), and how long it
+    /// asks the address of its old member before it refuses to remove it.
     pub probe_timeout: std::time::Duration,
     /// `--force-bootstrap`: ordinal 0 bootstraps without asking.
     pub force_bootstrap: bool,

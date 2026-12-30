@@ -518,7 +518,8 @@ enum Cmd {
         )]
         replicas: u64,
         /// With --bootstrap-or-join: how long ordinal 0 asks the other members before it
-        /// bootstraps (it stops early once all of them answered they have no cluster)
+        /// bootstraps (it stops early once all of them answered they have no cluster), and how
+        /// long it asks whether its old member still runs before it refuses to replace it
         #[arg(
             long,
             requires = "bootstrap_or_join",
