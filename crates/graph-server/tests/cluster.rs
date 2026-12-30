@@ -1221,7 +1221,7 @@ fn connect_raft(
         .build()
         .unwrap();
     let endpoint = format!("http://{}", tb.node(id).endpoint());
-    let ch = rt.block_on(async { graph_server::testing::connect(endpoint).await });
+    let ch = rt.block_on(graph_server::testing::connect(endpoint));
     (rt, ch)
 }
 

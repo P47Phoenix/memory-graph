@@ -51,13 +51,15 @@ pub struct TestNode {
     addr: SocketAddr,
     rt: Option<tokio::runtime::Runtime>,
     running: Option<Running>,
-    /// While stopped: its address, so that no other test is given the port.
-    held: Option<super::DeadAddr>,
+    /// The addresses it listened on, or will, and does not now: held so that
+    /// no other test is given the port.
+    held: Vec<super::DeadAddr>,
 }
 
 impl TestNode {
     fn launch(&mut self) -> Result<(), StoreError> {
-        self.held = None;
+        let listen = self.cfg.listen;
+        self.held.retain(|h| h.addr != listen);
         let rt = runtime(self.id);
         let r = rt.block_on(start(self.cfg.clone(), self.extractors.clone()));
         match r {
@@ -70,8 +72,8 @@ impl TestNode {
             }
             Err(e) => {
                 rt.shutdown_timeout(Duration::from_secs(5));
-                if self.cfg.listen.port() != 0 {
-                    self.held = super::DeadAddr::hold(self.cfg.listen);
+                if listen.port() != 0 {
+                    self.held.extend(super::DeadAddr::hold(listen));
                 }
                 Err(e)
             }
@@ -153,14 +155,21 @@ impl TestNode {
                 eprintln!("node {} stop: {e}", self.id);
             }
             rt.shutdown_timeout(Duration::from_secs(5));
-            self.held = super::DeadAddr::hold(self.addr);
+            self.held.extend(super::DeadAddr::hold(self.addr));
         }
     }
 
-    /// Give up a stopped node's address, for a test that listens there
-    /// itself or starts another node there.
-    pub fn release_addr(&mut self) {
-        self.held = None;
+    /// Listen at `addr` from the next start on. It stays reserved until
+    /// then.
+    pub fn listen_at(&mut self, addr: super::DeadAddr) {
+        self.cfg.listen = addr.addr;
+        self.held.push(addr);
+    }
+
+    /// Give up the addresses held for a stopped node, for a test that
+    /// listens there itself or starts another node there.
+    pub fn release_addrs(&mut self) {
+        self.held.clear();
     }
 
     /// An abrupt stop, but not a crash: no graceful shutdown (no drain, no
@@ -180,7 +189,7 @@ impl TestNode {
             if let Some(rt) = self.rt.take() {
                 rt.shutdown_timeout(Duration::from_secs(5));
             }
-            self.held = super::DeadAddr::hold(self.addr);
+            self.held.extend(super::DeadAddr::hold(self.addr));
         }
     }
 
@@ -330,7 +339,7 @@ impl ClusterTestbed {
                 addr: "127.0.0.1:0".parse().unwrap(),
                 rt: None,
                 running: None,
-                held: None,
+                held: Vec::new(),
             };
             node.launch()
                 .unwrap_or_else(|e| panic!("node {i} starts: {e}"));
@@ -388,7 +397,7 @@ impl ClusterTestbed {
             addr: "127.0.0.1:0".parse().unwrap(),
             rt: None,
             running: None,
-            held: None,
+            held: Vec::new(),
         };
         node.launch()?;
         self.nodes.insert(id, node);

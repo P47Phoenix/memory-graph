@@ -16,7 +16,7 @@ use tonic::transport::{Channel, Endpoint, Error};
 /// whole test.
 #[must_use = "the address is only reserved while this is held"]
 pub struct DeadAddr {
-    addr: SocketAddr,
+    pub(super) addr: SocketAddr,
     _held: tokio::net::TcpSocket,
 }
 
@@ -34,18 +34,25 @@ impl DeadAddr {
     }
 
     /// Keep `addr`, which a server of this test just stopped listening on.
-    /// `None` if something else has it already.
+    /// `None`, with a note on stderr, if that fails (something else has it
+    /// already).
     pub fn hold(addr: SocketAddr) -> Option<Self> {
-        let s = tokio::net::TcpSocket::new_v4().ok()?;
+        Self::try_hold(addr)
+            .inspect_err(|e| eprintln!("note: the stopped server's {addr} is not held: {e}"))
+            .ok()
+    }
+
+    fn try_hold(addr: SocketAddr) -> io::Result<Self> {
+        let s = tokio::net::TcpSocket::new_v4()?;
         // Off Windows, connections the server closed (`TIME_WAIT`) would
         // make this bind fail. Only this one: with the option still on, the
         // port could be bound again beside it.
         #[cfg(not(windows))]
-        s.set_reuseaddr(true).ok()?;
-        s.bind(addr).ok()?;
+        s.set_reuseaddr(true)?;
+        s.bind(addr)?;
         #[cfg(not(windows))]
-        s.set_reuseaddr(false).ok()?;
-        Some(DeadAddr { addr, _held: s })
+        s.set_reuseaddr(false)?;
+        Ok(DeadAddr { addr, _held: s })
     }
 }
 
@@ -105,13 +112,22 @@ pub async fn connect(url: impl Into<String>) -> Channel {
 
 /// A plain TCP connection to `addr`, with [`try_connect`]'s retry rule.
 pub fn tcp_connect(addr: SocketAddr) -> io::Result<TcpStream> {
+    tcp_retry(|| TcpStream::connect(addr))
+}
+
+/// [`tcp_connect`], with a limit on each try.
+pub fn tcp_connect_timeout(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    tcp_retry(|| TcpStream::connect_timeout(&addr, timeout))
+}
+
+fn tcp_retry(attempt: impl Fn() -> io::Result<TcpStream>) -> io::Result<TcpStream> {
     for _ in 0..BUSY_PORT_RETRIES {
-        match TcpStream::connect(addr) {
+        match attempt() {
             Err(e) if local_port_busy(&e) => std::thread::sleep(BUSY_PORT_PAUSE),
             r => return r,
         }
     }
-    TcpStream::connect(addr)
+    attempt()
 }
 
 #[cfg(test)]
@@ -153,6 +169,60 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e:?}");
         drop(held);
         std::net::TcpListener::bind(addr).unwrap();
+    }
+
+    fn assert_held(addr: SocketAddr) {
+        match std::net::TcpListener::bind(addr) {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e:?}"),
+            Ok(_) => panic!("{addr} is free for another test to take"),
+        }
+    }
+
+    #[test]
+    fn a_stopped_test_server_holds_its_port() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = crate::testing::TestServer::start(&d.path().join("g.redb"), vec![]);
+        let addr = s.addr();
+        s.stop();
+        assert_held(addr);
+        s.restart();
+        assert_eq!(s.addr(), addr);
+        s.kill();
+        assert_held(addr);
+    }
+
+    #[test]
+    fn a_stopped_testbed_node_holds_its_port() {
+        let mut tb = crate::testing::ClusterTestbed::new(1, vec![]);
+        let node = tb.node_mut(1);
+        let old = node.addr();
+        node.stop();
+        assert_held(old);
+        node.restart();
+        assert_eq!(node.addr(), old);
+        node.kill();
+        assert_held(old);
+        // Moved: a start that is refused gives up neither address.
+        let new = DeadAddr::reserve();
+        let to = new.addr;
+        node.listen_at(new);
+        assert_held(to);
+        node.config_mut().advertise = Some(to.to_string());
+        node.try_restart().unwrap_err();
+        assert_held(to);
+        assert_held(old);
+        node.release_addrs();
+        std::net::TcpListener::bind(old).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_collector_holds_its_port() {
+        let mut c = crate::testing::FakeCollector::start();
+        let addr = c.endpoint().replace("http://", "").parse().unwrap();
+        c.stop();
+        assert_held(addr);
+        c.restart();
+        tcp_connect(addr).unwrap();
     }
 
     /// Through tonic's error, whose chain must reach the `io::Error`.

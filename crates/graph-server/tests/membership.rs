@@ -749,7 +749,7 @@ fn remove_lost_self_with_auth_on_removes_a_dead_leader() {
     // The successor process holds the lost node's port without answering
     // yet (as `serve` does while it rejoins): a call there connects, then
     // hangs. A hint naming the lost node must never be followed.
-    tb.node_mut(lost).release_addr();
+    tb.node_mut(lost).release_addrs();
     let _held = std::net::TcpListener::bind(lost_addr).unwrap();
     // Issue #320: an attempt that hangs is capped by the overall deadline,
     // even one shorter than the per-attempt timeout (30 s): sent only to

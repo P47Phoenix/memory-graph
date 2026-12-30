@@ -21,7 +21,7 @@ pub use fake_collector::{
     CollectedLog, CollectedSpan, FakeCollector, Received as FakeReceived, Signal as FakeSignal,
 };
 pub use fake_s3::{FakeS3, Faults};
-pub use ports::{connect, tcp_connect, try_connect, DeadAddr};
+pub use ports::{connect, tcp_connect, tcp_connect_timeout, try_connect, DeadAddr};
 pub use stub_proxy::StubProxy;
 
 /// Keeps a second, empty `tracing` dispatcher registered while it lives.

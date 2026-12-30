@@ -4,7 +4,7 @@
 //! the new address; without the flag a different `--advertise` is refused
 //! as before. Every wait has a hard timeout ([`CLUSTER_WAIT`]).
 use graph_core::Extractor;
-use graph_server::testing::{ClusterTestbed, TestServer, CLUSTER_WAIT};
+use graph_server::testing::{ClusterTestbed, DeadAddr, TestServer, CLUSTER_WAIT};
 use graph_server::{InitMode, NodeJson, ServeConfig};
 use graph_store::{Store, StoreRead};
 use std::time::{Duration, Instant};
@@ -13,11 +13,13 @@ fn rust_only() -> Vec<Box<dyn Extractor>> {
     vec![Box::new(graph_lang_rust::RustExtractor)]
 }
 
-/// A loopback port nobody listens on right now (the node binds it next;
-/// a restart retries while it is briefly taken).
-fn free_addr() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
+/// Have the stopped node 3 listen at a new address from its next start on.
+/// The port is reserved until then.
+fn move_node_3(tb: &mut ClusterTestbed) -> String {
+    let new = DeadAddr::reserve();
+    let addr = new.to_string();
+    tb.node_mut(3).listen_at(new);
+    addr
 }
 
 /// Node `id`'s address in the membership node `on` sees.
@@ -61,14 +63,13 @@ fn a_member_moves_to_a_new_address_with_update_advertise() {
     assert_eq!(NodeJson::read(&json_path).unwrap().unwrap().advertise, old);
 
     tb.node_mut(3).stop();
-    let new = free_addr();
+    let new = move_node_3(&mut tb);
     assert_ne!(new, old);
 
     // Without the flag: a different --advertise is refused, before
     // anything is written, and says what to use instead.
     {
         let cfg = tb.node_mut(3).config_mut();
-        cfg.listen = new.parse().unwrap();
         cfg.advertise = Some(new.clone());
     }
     let e = tb.node_mut(3).try_restart().unwrap_err().to_string();
@@ -152,10 +153,9 @@ fn a_crash_between_commit_and_node_json_rewrite_is_refused_then_finished() {
     let old = tb.node(3).endpoint();
     let json_path = tb.data_dir(3).join("node.json");
     tb.node_mut(3).stop();
-    let new = free_addr();
+    let new = move_node_3(&mut tb);
     {
         let cfg = tb.node_mut(3).config_mut();
-        cfg.listen = new.parse().unwrap();
         cfg.update_advertise = Some(new.clone());
         cfg.update_advertise_timeout = CLUSTER_WAIT;
         cfg.testing.fail_before_advertise_rewrite = true;
@@ -221,10 +221,9 @@ fn a_restart_right_after_a_move_is_never_refused() {
     let json_path = tb.data_dir(3).join("node.json");
     for round in 0..3 {
         tb.node_mut(3).stop();
-        let new = free_addr();
+        let new = move_node_3(&mut tb);
         {
             let cfg = tb.node_mut(3).config_mut();
-            cfg.listen = new.parse().unwrap();
             cfg.update_advertise = Some(new.clone());
             cfg.update_advertise_timeout = CLUSTER_WAIT;
             // A slow link to this node: the leader commits without it.
@@ -265,10 +264,9 @@ fn a_lagging_membership_view_is_caught_up_not_refused() {
     let old = tb.node(3).endpoint();
     let json_path = tb.data_dir(3).join("node.json");
     tb.node_mut(3).stop();
-    let new = free_addr();
+    let new = move_node_3(&mut tb);
     {
         let cfg = tb.node_mut(3).config_mut();
-        cfg.listen = new.parse().unwrap();
         cfg.update_advertise = Some(new.clone());
         cfg.update_advertise_timeout = CLUSTER_WAIT;
         // The old behaviour (no wait for the own log) plus a slow link:
@@ -326,7 +324,7 @@ fn update_advertise_refuses_another_members_or_another_nodes_address() {
     let json_path = tb.data_dir(3).join("node.json");
     tb.node_mut(3).stop();
     // Node 3 listens at node 4's recorded address and asks for it.
-    tb.node_mut(4).release_addr();
+    tb.node_mut(4).release_addrs();
     {
         let cfg = tb.node_mut(3).config_mut();
         cfg.listen = four.parse().unwrap();
@@ -342,11 +340,8 @@ fn update_advertise_refuses_another_members_or_another_nodes_address() {
     let mut other_cfg = ServeConfig::new(d.path().join("g.redb"), "127.0.0.1:0".parse().unwrap());
     other_cfg.node_id = Some(2);
     let other = TestServer::try_start_config(other_cfg, rust_only()).unwrap();
-    {
-        let cfg = tb.node_mut(3).config_mut();
-        cfg.listen = free_addr().parse().unwrap();
-        cfg.update_advertise = Some(other.endpoint());
-    }
+    move_node_3(&mut tb);
+    tb.node_mut(3).config_mut().update_advertise = Some(other.endpoint());
     let e = tb.node_mut(3).try_restart().unwrap_err().to_string();
     assert!(e.contains("is node 2, not node 3"), "{e}");
     assert_eq!(NodeJson::read(&json_path).unwrap().unwrap().advertise, old);
