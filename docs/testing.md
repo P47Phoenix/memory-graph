@@ -127,8 +127,11 @@ another test a moment later (#489). `graph_server::testing` has the helpers:
   **`tcp_connect`** (or `tcp_connect_timeout`) try again, for about a second,
   when Windows answers a connect with error 10048: the local port it picked is
   still taken for that address by an older connection. They return every other
-  failure (refused, timed out, TLS) at once. `RemoteStore::connect` needs no
-  helper: it retries an unreachable server within its own budget.
+  failure (refused, timed out, TLS) at once. `RemoteStore::connect` with
+  one endpoint needs no helper: it retries within its own budget. With several
+  endpoints, its first pass gives each one 250 ms and a single try, so a busy
+  port or a slow connect moves the client to the next one: a test must not
+  count on it being on the first.
 - **Error 10055 on a bind to port 0** means Windows has no free port left
   (System log, source Tcpip, event 4231). A closed connection keeps its port
   for a while, so running test binaries over and over, or several at once,

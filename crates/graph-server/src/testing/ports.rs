@@ -88,6 +88,10 @@ where
     F: Future<Output = Result<T, E>>,
 {
     for _ in 0..BUSY_PORT_RETRIES {
+        #[cfg(test)]
+        if tests::pretend_busy() {
+            continue;
+        }
         match attempt().await {
             Err(e) if local_port_busy(&e) => tokio::time::sleep(BUSY_PORT_PAUSE).await,
             r => return r,
@@ -122,6 +126,10 @@ pub fn tcp_connect_timeout(addr: SocketAddr, timeout: Duration) -> io::Result<Tc
 
 fn tcp_retry(attempt: impl Fn() -> io::Result<TcpStream>) -> io::Result<TcpStream> {
     for _ in 0..BUSY_PORT_RETRIES {
+        #[cfg(test)]
+        if tests::pretend_busy() {
+            continue;
+        }
         match attempt() {
             Err(e) if local_port_busy(&e) => std::thread::sleep(BUSY_PORT_PAUSE),
             r => return r,
@@ -134,6 +142,37 @@ fn tcp_retry(attempt: impl Fn() -> io::Result<TcpStream>) -> io::Result<TcpStrea
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    thread_local! {
+        /// How many tries on this thread still find their local port busy.
+        static BUSY: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(super) fn pretend_busy() -> bool {
+        let left = BUSY.get();
+        BUSY.set(left.saturating_sub(1));
+        left > 0
+    }
+
+    /// Every way to connect goes through the retry.
+    #[test]
+    fn each_connect_tries_again_while_the_local_port_is_busy() {
+        let d = tempfile::tempdir().unwrap();
+        let s = crate::testing::TestServer::start(&d.path().join("g.redb"), vec![]);
+        let url = format!("http://{}", s.endpoint());
+        let check = |what: &str, connect: &dyn Fn()| {
+            BUSY.set(3);
+            connect();
+            assert_eq!(BUSY.get(), 0, "{what} connects only once");
+        };
+        let ep = Endpoint::from_shared(url.clone()).unwrap();
+        check("try_connect", &|| drop(run(try_connect(&ep)).unwrap()));
+        check("connect", &|| drop(run(connect(url.as_str()))));
+        check("tcp_connect", &|| drop(tcp_connect(s.addr()).unwrap()));
+        check("tcp_connect_timeout", &|| {
+            drop(tcp_connect_timeout(s.addr(), Duration::from_secs(10)).unwrap())
+        });
+    }
 
     fn run<T>(f: impl Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
