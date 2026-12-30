@@ -297,6 +297,8 @@ pub struct FakeCollector {
     addr: SocketAddr,
     shared: Arc<Shared>,
     serving: Option<Serving>,
+    /// While stopped: its address, so that no other test is given the port.
+    held: Option<super::DeadAddr>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -323,6 +325,7 @@ impl FakeCollector {
             addr,
             shared,
             serving: Some(serving),
+            held: None,
             runtime: Some(runtime),
         }
     }
@@ -369,11 +372,13 @@ impl FakeCollector {
         };
         let _ = serving.stop.send(());
         let _ = runtime.block_on(serving.task);
+        self.held = super::DeadAddr::hold(self.addr);
     }
 
     /// Serve again on the same port after [`stop`](Self::stop).
     pub fn restart(&mut self) {
         self.stop();
+        self.held = None;
         let runtime = self.runtime.as_ref().expect("collector runtime");
         let until = Instant::now() + Duration::from_secs(10);
         let listener = loop {
@@ -493,10 +498,10 @@ mod tests {
             .build()
             .expect("client runtime");
         rt.block_on(async {
-            let channel = tonic::transport::Endpoint::from_shared(endpoint.to_string())
+            let ep = tonic::transport::Endpoint::from_shared(endpoint.to_string())
                 .expect("endpoint")
-                .timeout(timeout)
-                .connect()
+                .timeout(timeout);
+            let channel = crate::testing::try_connect(&ep)
                 .await
                 .map_err(|e| Status::unavailable(e.to_string()))?;
             TraceServiceClient::new(channel)

@@ -118,7 +118,7 @@ impl Drop for Serve {
 
 /// One HTTP/1.1 GET; `(status code, body)`.
 fn http_get(addr: &str, path: &str) -> (u16, String) {
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let mut s = graph_server::testing::tcp_connect(addr.parse().unwrap()).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
     let mut buf = String::new();

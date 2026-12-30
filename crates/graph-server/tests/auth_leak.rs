@@ -62,11 +62,7 @@ fn raw(ep: &str, path: &str, auth: Option<String>) -> tonic::Status {
         .build()
         .unwrap()
         .block_on(async move {
-            let ch = tonic::transport::Endpoint::from_shared(format!("http://{ep}"))
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
+            let ch = graph_server::testing::connect(format!("http://{ep}")).await;
             let mut g = tonic::client::Grpc::new(ch);
             g.ready().await.unwrap();
             let mut req = tonic::Request::new(());

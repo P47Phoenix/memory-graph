@@ -109,6 +109,34 @@ To run the skipped starts on a Windows machine anyway (and answer the
 prompt once per binary): `$env:MEMORY_GRAPH_TEST_WILDCARD_BIND='1'` before
 `cargo test`.
 
+## Ports in tests
+
+Test binaries run beside each other, so a port one test closed can belong to
+another test a moment later (#489). `graph_server::testing` has the helpers:
+
+- **`DeadAddr`** is a loopback address that refuses connects for as long as
+  the value is held: its port is bound but never listened on. Do not bind a
+  listener, close it and take its port for dead. For a peer that accepts and
+  never answers, hold a `TcpListener` and do not accept. On Windows a
+  refused loopback connect takes about 2 s, here as on any closed port, so
+  leave room for that in a time limit. A stopped `TestServer`, testbed node or
+  `FakeCollector` holds its own address this way until it starts again
+  (`TestNode::release_addrs` gives it up, `TestNode::listen_at` moves the node
+  to a reserved address).
+- **`connect(url)`** (a tonic `Channel`), **`try_connect`** and
+  **`tcp_connect`** (or `tcp_connect_timeout`) try again, for about a second,
+  when Windows answers a connect with error 10048: the local port it picked is
+  still taken for that address by an older connection. They return every other
+  failure (refused, timed out, TLS) at once. `RemoteStore::connect` with
+  one endpoint needs no helper: it retries within its own budget. With several
+  endpoints, its first pass gives each one 250 ms and a single try, so a busy
+  port or a slow connect moves the client to the next one: a test must not
+  count on it being on the first.
+- **Error 10055 on a bind to port 0** means Windows has no free port left
+  (System log, source Tcpip, event 4231). A closed connection keeps its port
+  for a while, so running test binaries over and over, or several at once,
+  can use up the range. The tests do not retry it: run fewer at a time.
+
 ## Container image
 
 `.github/workflows/docker.yml` builds the `Dockerfile` (a static musl

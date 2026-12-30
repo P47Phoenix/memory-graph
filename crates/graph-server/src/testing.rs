@@ -14,12 +14,14 @@ pub mod cluster;
 pub mod fake_collector;
 pub mod fake_s3;
 pub mod mcp_http;
+pub mod ports;
 pub mod stub_proxy;
 pub use cluster::{ClusterTestbed, TestNode, CLUSTER_WAIT, TEST_RAFT};
 pub use fake_collector::{
     CollectedLog, CollectedSpan, FakeCollector, Received as FakeReceived, Signal as FakeSignal,
 };
 pub use fake_s3::{FakeS3, Faults};
+pub use ports::{connect, tcp_connect, tcp_connect_timeout, try_connect, DeadAddr};
 pub use stub_proxy::StubProxy;
 
 /// Keeps a second, empty `tracing` dispatcher registered while it lives.
@@ -121,6 +123,8 @@ pub struct TestServer {
     rt: tokio::runtime::Runtime,
     running: Option<Running>,
     addr: SocketAddr,
+    /// While stopped: its address, so that no other test is given the port.
+    held: Option<DeadAddr>,
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -186,6 +190,7 @@ impl TestServer {
             rt,
             running: Some(running),
             addr,
+            held: None,
         })
     }
 
@@ -210,6 +215,7 @@ impl TestServer {
             rt,
             running: Some(running),
             addr,
+            held: None,
         })
     }
 
@@ -242,6 +248,7 @@ impl TestServer {
             if let Err(e) = self.rt.block_on(r.wait()) {
                 eprintln!("test server stop: {e}");
             }
+            self.held = DeadAddr::hold(self.addr);
         }
     }
 
@@ -257,6 +264,7 @@ impl TestServer {
             drop(r);
             let old = std::mem::replace(&mut self.rt, runtime());
             old.shutdown_timeout(Duration::from_secs(5));
+            self.held = DeadAddr::hold(self.addr);
         }
     }
 
@@ -265,6 +273,7 @@ impl TestServer {
     /// port if the old one cannot be rebound in time.
     pub fn restart(&mut self) {
         self.stop();
+        self.held = None;
         let mut cfg = self.cfg.clone();
         cfg.listen = self.addr;
         let mut last = None;

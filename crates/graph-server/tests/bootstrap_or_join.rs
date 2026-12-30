@@ -9,7 +9,7 @@
 mod support;
 
 use graph_server::paths::BootstrapOrJoin;
-use graph_server::testing::{ClusterTestbed, CLUSTER_WAIT};
+use graph_server::testing::{ClusterTestbed, DeadAddr, CLUSTER_WAIT};
 use graph_server::{InitMode, JoinSpec};
 use std::time::{Duration, Instant};
 use support::*;
@@ -177,15 +177,14 @@ fn unreachable_siblings_are_asked_until_the_probe_timeout() {
         "unreachable_siblings_are_asked_until_the_probe_timeout",
         TEST_LIMIT,
     );
-    // A port nothing listens on: a listener this test bound and closed.
-    let dead = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().to_string()
-    };
+    let dead = DeadAddr::reserve();
     let mut tb = ClusterTestbed::new(1, exts());
     let probe = Duration::from_secs(2);
     let t = Instant::now();
-    let cfg = tb.node_config(2, InitMode::BootstrapOrJoin(spec(vec![dead], probe)));
+    let cfg = tb.node_config(
+        2,
+        InitMode::BootstrapOrJoin(spec(vec![dead.to_string()], probe)),
+    );
     tb.add_node(2, cfg, exts()).unwrap();
     assert!(t.elapsed() >= probe, "asked for {:?}", t.elapsed());
     let a = tb.client(1).admin_status().unwrap().cluster_id;

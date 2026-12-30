@@ -4,7 +4,7 @@
 //! the MCP session (initialize, `Mcp-Session-Id`, ids).
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 /// One HTTP answer.
@@ -41,7 +41,7 @@ pub fn http(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> std::io::Result<HttpReply> {
-    let mut s = TcpStream::connect(addr)?;
+    let mut s = super::tcp_connect(addr)?;
     s.set_read_timeout(Some(Duration::from_secs(120)))?;
     let mut head = format!("{method} {path} HTTP/1.1\r\n");
     let host = headers

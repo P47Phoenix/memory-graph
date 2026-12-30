@@ -141,11 +141,7 @@ fn records_carry_mapped_severity_allowed_fields_and_the_spans_ids() {
             .build()
             .unwrap()
             .block_on(async move {
-                let ch = tonic::transport::Endpoint::from_shared(ep)
-                    .unwrap()
-                    .connect()
-                    .await
-                    .unwrap();
+                let ch = graph_server::testing::connect(ep).await;
                 graph_proto::pb::store_client::StoreClient::new(ch)
                     .count_nodes(graph_proto::pb::CountNodesRequest::default())
                     .await

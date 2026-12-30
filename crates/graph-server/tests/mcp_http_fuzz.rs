@@ -17,7 +17,7 @@ use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr};
 use std::time::Duration;
 
 fn rust() -> Vec<Box<dyn Extractor>> {
@@ -44,7 +44,7 @@ fn server(d: &tempfile::TempDir) -> (TestServer, SocketAddr) {
 /// answer); without it the request must be complete, since `Connection:
 /// close` ends it.
 fn exchange(addr: SocketAddr, raw: &[u8], half_close: bool) -> Result<Vec<u8>, String> {
-    let mut s = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+    let mut s = graph_server::testing::tcp_connect(addr).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     // The server may answer and close before reading everything.
     let _ = s.write_all(raw);
