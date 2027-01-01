@@ -54,6 +54,9 @@ behind the leader.
 A file-level copy of `graph.redb` from a stopped node also works, but a running node's files are
 not a consistent backup.
 
+Only read a stopped node's `graph.redb` with `--db`. What is written to it that way (`index`,
+`delete`) is not in the Raft log: the other nodes never get it, and nothing reports that they differ.
+
 ### Automatic backups to a directory (`--backup-url`)
 
 ```sh
@@ -309,6 +312,17 @@ memory-graph serve --data-dir ./n3 --node-id 3 --join n1:7000 --auto-promote --l
 be a store of the current format. Nodes of the old cluster refuse the new one (`WrongCluster`),
 so wipe their directories before they join it.
 
+The data of the backup is not in the new log, so before the first node joins, the restored node
+builds a snapshot, which every node that joins is sent. That needs room for one more copy of the
+store; without it the join is refused (`disk full ...`) and no member is added. On a large store
+the build takes longer than a joining node waits (`--join-timeout`, default 2 minutes): it goes on
+regardless, so start the joining node again with the same command, or run `cluster snapshot` on
+the restored node first. A joining node of a version from before this change does not wait: it stops
+at the first `still building the snapshot` and has to be started again once the snapshot is there.
+
+**A cluster restored with a version that did not do this may have members without the data of the
+backup.** Nothing reports it. [Check each node](#members-without-the-data-of-a-restore).
+
 From a `--backup-url` directory, name the backup or `latest` (the highest committed index):
 
 ```sh
@@ -319,8 +333,8 @@ memory-graph serve --data-dir ./n1 --bootstrap --node-id 1 \
 The `.meta` is read first: the store format must match this binary, and so must the extractors
 hash (`--restore-allow-extractor-mismatch` accepts other extractors: the store stays valid and
 affected files re-extract on their next index; the format check has no override). The free disk
-must cover `--min-free-disk` plus the backup (checked even when `--min-free-disk` is 0, and
-for a plain `--restore <file>` too). The data is downloaded to `graph.redb.restore.tmp`
+must cover `--min-free-disk` plus the backup; this is always checked, for a plain
+`--restore <file>` too. The data is downloaded to `graph.redb.restore.tmp`
 and its size and SHA-256 are checked against the `.meta` before it becomes the store; any
 mismatch is refused and the temporary file removed. A refused restore leaves the data directory without a store (the directory itself may remain), and the same command can be retried. With `latest`, a pair that fails verification is skipped for the next-highest committed one. A missing `--backup-url` directory is created on the first upload. A plain `--restore <file>` with a `.meta` next
 to it (a copy of a backup pair) is verified the same way; without one it restores with a warning.
@@ -330,6 +344,70 @@ In Compose: `down -v`, then start node1 once by hand with `--restore` on its vol
 --bootstrap --node-id 1 --restore /backup.redb ...`, stop it once it prints `listening on`), then
 `up -d --wait`. In Kubernetes: scale to 0, delete the claims, restore into pod 0's new claim with
 a one-off pod running the same command, then scale back to 3.
+
+With a large backup, make the snapshot for the other nodes in that same one-off run: once it
+prints `listening on`, run `cluster snapshot` against it, and stop it when that has answered. The
+snapshot stays in the data directory and is used after the restart, so the other nodes do not wait
+for a build when they join. The one-off container must be reachable for that:
+`docker compose run` publishes no port without `--service-ports`; `kubectl port-forward` does it
+for a pod.
+
+### Members without the data of a restore
+
+Before this was fixed, nodes that joined a restored node replayed only its new log: they
+became voters without the data of the backup, and the data was gone from the cluster's answers when
+the restored node stopped leading. The restored node can lose it too: when it was away for long
+enough, the leader sends it a snapshot, which replaces its store. So save its data first, before
+you restart or upgrade anything. Upgrading does not repair such members, and a repair before the
+upgrade has no effect. Ask each node itself
+(`--read local` is the default) while nothing is being written:
+
+```sh
+for n in n1:7000 n2:7000 n3:7000; do memory-graph --server $n describe --json > ${n%%:*}.json; done
+```
+
+The `applied_index` in `cluster status --json` must be the same on all of them, and the repos and
+their file counts too. Compare only those, not the whole files: `stale_possible` differs between the
+leader and the others. Ask learners and standbys as well: they get their data the same way, and a
+standby without it becomes a voter without it. If a node has less, then **first** save what the
+node with the most data has, and keep the backup you restored from:
+
+```sh
+memory-graph --server n1:7000 cluster snapshot --out full.redb     # the node asked is the one copied
+memory-graph --db full.redb describe                               # everything is there?
+```
+
+Then upgrade every node, and ask node 1 again (`describe`): it must still have all the data, because
+another node can have led during the upgrade and sent it a snapshot. If it does not, go on below
+with "If no node has all the data", from `full.redb`.
+
+Every node that joins gets what the leader has. So run
+`memory-graph --server n1:7000 cluster leader` **right before each step 1 and each step 3**; if it
+does not name node 1, run `memory-graph --server n1:7000 cluster transfer-leader 1` first.
+
+1. Remove one node without the data: `memory-graph --server n1:7000 cluster remove 3 --force`.
+2. Stop it and **clear its data directory**. This is not optional: a node that keeps its directory
+   goes on from the log it has and never gets the data. Its log may suggest `cluster add-learner`
+   after the removal; do not do that, for the same reason.
+3. Start it with `--join n1:7000 --auto-promote` (a standby: with `--standby`).
+4. Compare its `describe` with that of node 1, then do the same with the next one.
+
+**Learners and standbys need the `cluster remove` too**, before they start again with a cleared
+directory: as long as the leader remembers what they had acknowledged, it takes them for nodes that
+have the data and sends them only its log, and they can become members without the data although the
+join succeeds. Then `cluster status` looks normal, and only the comparison of `describe` shows it.
+
+A learner that an older version added and that never received anything, for example because its
+start failed, does not need that: once all nodes are upgraded, start it with the same `--join` again.
+It takes nothing from the leader until the leader has the snapshot for it. Do not add it with
+`cluster add-learner` instead of `--join`: then the log can reach it first. The leader's `cluster
+status` shows `nothing matched yet` for such a learner (`matched_index` is null in `--json`), but
+also for any node that is down since the leader last started. If that one had all the data before,
+just start it; if it had replayed the log without the data, remove and clear it as above.
+
+If no node has all the data, restore the backup (or `full.redb`) into an empty directory as a new
+cluster, let the other nodes join that one with cleared directories, and index again what was
+written since.
 
 ## Moving a node
 

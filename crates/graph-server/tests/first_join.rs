@@ -542,6 +542,73 @@ fn a_join_that_was_not_committed_is_not_accepted() {
     write(&tb, 1);
 }
 
+/// The same when `cluster add-learner` and the join come at once: the join
+/// can find the entry of the other request, which is not committed either.
+#[test]
+fn a_join_during_an_uncommitted_add_is_not_accepted() {
+    let _w = watchdog(
+        "a_join_during_an_uncommitted_add_is_not_accepted",
+        TEST_LIMIT,
+    );
+    let tb = formed();
+    let old = tb.leader();
+    let others: Vec<u64> = (1..4).filter(|i| *i != old).collect();
+    tb.partition(&[old], &others);
+    let way = Way::to(tb.node(old).addr());
+    let (addr, joiner) = joins_in_a_thread(&tb, 4, &way, false, NO_LEADER * 2);
+    wait_until("node 4 to answer", || {
+        std::net::TcpStream::connect(&addr).is_ok()
+    });
+    let hash = tb.client(old).admin_status().unwrap().extractors_hash;
+    let to = format!("http://{}", tb.node(old).endpoint());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // Each ends after another time. The one that got in first then lets the
+    // next one go on.
+    let accepted = rt.block_on(async {
+        let c = graph_proto::pb::admin_client::AdminClient::with_interceptor(
+            connect(to).await,
+            graph_proto::SendVersion,
+        );
+        let adds: Vec<_> = (1..=2)
+            .map(|s| {
+                let req = graph_proto::pb::AddLearnerRequest {
+                    node_id: 4,
+                    addr: addr.clone(),
+                    blocking: false,
+                };
+                let mut c = c.clone();
+                let limit = Duration::from_secs(s);
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(limit, c.add_learner(req)).await;
+                })
+            })
+            .collect();
+        let joins: Vec<_> = (3..=6)
+            .map(|s| {
+                let req = graph_server::join::join_request(4, &addr, &hash, false);
+                let mut c = c.clone();
+                let limit = Duration::from_secs(s);
+                tokio::spawn(async move {
+                    let r = tokio::time::timeout(limit, c.join(req)).await;
+                    matches!(r, Ok(Ok(_)))
+                })
+            })
+            .collect();
+        for a in adds {
+            a.await.unwrap();
+        }
+        let mut accepted = 0;
+        for j in joins {
+            accepted += usize::from(j.await.unwrap());
+        }
+        accepted
+    });
+    assert!(tb.membership(old).1.contains(&4), "nothing was added");
+    assert_eq!(accepted, 0, "accepted without a commit");
+    assert!(joiner.join().unwrap().is_err());
+    took_nothing(&tb, 4);
+}
+
 /// The same with a leader that is not cut off: its followers answer, but have
 /// not stored the entry yet.
 #[test]
