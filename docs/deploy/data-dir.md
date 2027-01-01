@@ -347,7 +347,9 @@ a one-off pod running the same command, then scale back to 3.
 With a large backup, make the snapshot for the other nodes in that same one-off run: once it
 prints `listening on`, run `cluster snapshot` against it, and stop it when that has answered. The
 snapshot stays in the data directory and is used after the restart, so the other nodes do not wait
-for a build when they join.
+for a build when they join. The one-off container must be reachable for that:
+`docker compose run` publishes no port without `--service-ports`; `kubectl port-forward` does it
+for a pod.
 
 ### Members without the data of a restore
 

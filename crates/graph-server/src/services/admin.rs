@@ -257,6 +257,10 @@ fn check_moved_member_cluster(
     Ok(())
 }
 
+/// In the refusal while a member cannot be added yet because of it; with the
+/// transient flag, a joiner asks again (`join::classify`).
+pub const NEW_MEMBER_SNAPSHOT: &str = "the snapshot that a new member needs";
+
 /// Before `id` is added: refuse for now while the snapshot it needs is not
 /// there ([`RaftNode::ready_for_joiner`]). Joiners and the CLI ask again by
 /// themselves; the refusal is typed, so a forward passes it on as it is.
@@ -265,11 +269,11 @@ fn check_moved_member_cluster(
 async fn ready_for_joiner(ctx: &Ctx, id: NodeId) -> Result<(), Status> {
     let why = match ctx.raft.ready_for_joiner(id).await.map_err(status)? {
         JoinerReady::Yes => return Ok(()),
-        JoinerReady::Building => "is still building the snapshot that a new member needs",
-        JoinerReady::Purging => {
-            "has the snapshot that a new member needs, but cannot purge the start of its Raft log \
-             while another member is being sent it"
-        }
+        JoinerReady::Building => format!("is still building {NEW_MEMBER_SNAPSHOT}"),
+        JoinerReady::Purging => format!(
+            "has {NEW_MEMBER_SNAPSHOT}, but cannot purge the start of its Raft log while another \
+             member is being sent it"
+        ),
     };
     Err(graph_proto::error::transient_rejection(format!(
         "node {} {why} (see `cluster status`); try again",
@@ -814,7 +818,9 @@ async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResp
     }
     ready_for_joiner(ctx, id).await?;
     // Read again: the wait can be long.
-    if !joins_as_learner(ctx, &r)? {
+    if joins_as_learner(ctx, &r)? {
+        // Already a learner at this address: nothing to add.
+    } else {
         log_index = ctx
             .raft
             .add_learner(id, &addr, false)

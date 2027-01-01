@@ -149,9 +149,13 @@ pub(crate) fn classify(current: &str, st: &tonic::Status) -> Next {
     {
         return Next::Retry(current.to_string());
     }
-    // Refused for now only (a typed flag): the leader is building the
-    // snapshot this node needs. Every other refusal is final.
-    if graph_proto::error::is_transient_rejection(st) {
+    // Refused for now only: the leader is building the snapshot this node
+    // needs. Every other refusal is the caller's to judge.
+    if graph_proto::error::is_transient_rejection(st)
+        && st
+            .message()
+            .contains(crate::services::admin::NEW_MEMBER_SNAPSHOT)
+    {
         return Next::Retry(current.to_string());
     }
     match WireError::from(st) {
@@ -1147,19 +1151,16 @@ pub async fn remove_lost_self(
                     return Ok(());
                 }
                 match classify(&target, &st) {
-                    // The quorum check refuses transiently while the other
-                    // members still settle (a typed flag, issue #225): ask
-                    // the same leader again.
-                    Next::Retry(_) if graph_proto::error::is_transient_rejection(&st) => {
-                        st.message().to_string()
-                    }
                     Next::Fail(e) => {
-                        // The same refusal from a leader one release older
-                        // (no flag yet) in a mixed-version cluster: drop
-                        // this after one release.
-                        if !st
-                            .message()
-                            .contains(crate::services::admin::QUORUM_REFUSAL)
+                        // The quorum check refuses transiently while the
+                        // other members still settle (a typed flag, issue
+                        // #225); retry that too. The text match covers a
+                        // leader one release older (no flag yet) in a
+                        // mixed-version cluster: drop it after one release.
+                        if !graph_proto::error::is_transient_rejection(&st)
+                            && !st
+                                .message()
+                                .contains(crate::services::admin::QUORUM_REFUSAL)
                         {
                             return Err(e.to_string());
                         }
@@ -1328,16 +1329,21 @@ mod tests {
         }
     }
 
-    /// A refusal for now only is asked again, any other one is final, though
-    /// both have the same code and text.
+    /// Only the refusal while the snapshot is built is asked again: not the
+    /// same text without the flag, nor another refusal with it.
     #[test]
-    fn only_a_transient_refusal_is_asked_again() {
-        let msg = "node 1 is still building the snapshot; try again";
-        let now = graph_proto::error::transient_rejection(msg.into());
+    fn only_the_wait_for_the_snapshot_is_asked_again() {
+        use crate::services::admin::{NEW_MEMBER_SNAPSHOT, QUORUM_REFUSAL};
+        use graph_proto::error::transient_rejection;
+        let msg = format!("node 1 is still building {NEW_MEMBER_SNAPSHOT}; try again");
+        let now = transient_rejection(msg.clone());
         assert!(matches!(classify("a:1", &now), Next::Retry(to) if to == "a:1"));
-        let never = crate::services::status(StoreError::Rejected(msg.into()));
+        let never = crate::services::status(StoreError::Rejected(msg));
         assert_eq!(now.code(), never.code());
-        assert!(matches!(classify("a:1", &never), Next::Fail(_)));
+        let other = transient_rejection(format!("removing node 2 {QUORUM_REFUSAL}"));
+        for st in [never, other] {
+            assert!(matches!(classify("a:1", &st), Next::Fail(_)), "{st:?}");
+        }
     }
 
     /// The errors std really returns for each resolver (seen on Windows,
