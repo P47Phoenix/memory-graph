@@ -388,8 +388,12 @@ and each step 3**; if it does not name node 1, run `cluster transfer-leader 1` f
 3. Start it with `--join n1:7000 --auto-promote` (a standby: with `--standby`).
 4. Compare its `describe` with that of node 1, then do the same with the next one.
 
-Do the same with a learner that is still in the membership. To start it again, or to add it again
-with `cluster add-learner`, does not repair it once it has received any of the log.
+Do the same with a learner that an older version added and that never received anything, for
+example because its start failed. The leader's `cluster status` shows `nothing matched yet` for it
+(`matched_index` is null in `--json`). Remove it **before** you start it again: with the same
+`--join`, or with `cluster add-learner`, it can still become a member without the data, and then
+`cluster status` looks normal and only the comparison of `describe` shows it. A node that is down
+since the leader last started looks the same there; if it had all the data before, just start it.
 
 If no node has all the data, restore the backup (or `full.redb`) into an empty directory as a new
 cluster, let the other nodes join that one with cleared directories, and index again what was

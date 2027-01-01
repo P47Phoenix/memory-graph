@@ -1307,9 +1307,12 @@ impl RaftNode {
     /// entry is enough for that; `log_keep_entries` stay for a member that
     /// only lags.
     ///
-    /// A learner that is in the membership already and has not acknowledged
-    /// anything is no different. One that has is past helping: it goes on
-    /// from the log.
+    /// For a learner that is in the membership already and has not
+    /// acknowledged anything (an older version added it) this is no
+    /// guarantee. The leader sends it the log as soon as it runs, and once it
+    /// has any of that before the snapshot is built and the purge done, it
+    /// goes on from the log. Such a node is to be removed, cleared and joined
+    /// again.
     pub async fn ready_for_joiner(&self, id: NodeId) -> Result<JoinerReady, StoreError> {
         let m = self.metrics();
         let matched = m

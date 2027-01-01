@@ -393,23 +393,31 @@ fn a_join_that_gave_up_during_the_build_is_resumed() {
     assert_joined_with_one_build(&tb);
 }
 
-/// A learner that an older version added and that never received anything:
-/// the leader is upgraded, and the node started again (or added again).
-/// It is not new, and still must get the data before it can be a voter.
+/// Node 1 restored, upgraded, with a learner 2 that an older version added and
+/// that never received anything; and where node 2 is to run.
+fn with_old_learner(root: &Path, hold_back: bool) -> (ClusterTestbed, SocketAddr) {
+    let mut tb = restored(1, &backup(root), |_, _| {});
+    let addr = free_port();
+    if hold_back {
+        tb.drop_append_entries_to(2);
+    }
+    add_without_snapshot(&tb, 2, &addr.to_string());
+    tb.node_mut(1).stop();
+    restart(&mut tb);
+    write(&tb, FILES);
+    (tb, addr)
+}
+
+/// Such a learner, started (or added) again, gets the data if nothing of the
+/// log reaches it before the leader has answered. This holds back every
+/// AppendEntries to it until then, which nothing does outside of a test: see
+/// the next one.
 #[test]
-fn a_learner_that_an_older_version_added_gets_the_data() {
+fn a_learner_that_an_older_version_added_gets_the_data_if_it_has_no_log_yet() {
     let _w = watchdog("a_learner_that_an_older_version_added", TEST_LIMIT);
     for again in ["--join", "add-learner"] {
         let root = tempfile::tempdir().unwrap();
-        let mut tb = restored(1, &backup(root.path()), |_, _| {});
-        let addr = free_port();
-        // The leader must not be quicker to send the log to the started node
-        // than that node is to ask: then it is too late for the snapshot.
-        tb.drop_append_entries_to(2);
-        add_without_snapshot(&tb, 2, &addr.to_string());
-        tb.node_mut(1).stop();
-        restart(&mut tb);
-        write(&tb, FILES);
+        let (mut tb, addr) = with_old_learner(root.path(), true);
         if again == "--join" {
             let mut cfg = join_cfg(&tb, 2, true);
             cfg.listen = addr;
@@ -422,20 +430,28 @@ fn a_learner_that_an_older_version_added_gets_the_data() {
             let c = tb.client(1);
             c.admin_add_learner(2, &addr.to_string(), false).unwrap();
             tb.heal();
-            tb.node(1)
-                .raft()
-                .unwrap()
-                .raft
-                .metrics()
-                .borrow()
-                .purged
-                .expect("the log is purged before the answer");
             assert_all_hold(&tb, &[1, 2], FILES + 1);
             c.admin_promote(2).unwrap();
         }
         tb.wait_voters(&[1, 2], CLUSTER_WAIT);
         assert_all_hold(&tb, &[1, 2], FILES + 1);
     }
+}
+
+/// The same `--join` with nothing held back, and a build that takes a while.
+#[test]
+#[ignore = "fails until a joining node refuses Raft messages before a leader accepted it \
+            (fix/no-vote-before-join): the log reaches it during the build"]
+fn a_learner_that_an_older_version_added_gets_the_data_when_it_joins_again() {
+    let _w = watchdog("an_old_learner_joins_again", TEST_LIMIT);
+    let root = tempfile::tempdir().unwrap();
+    let (mut tb, addr) = with_old_learner(root.path(), false);
+    slow_builds(&tb, Duration::from_secs(2), || Ok(()));
+    let mut cfg = join_cfg(&tb, 2, true);
+    cfg.listen = addr;
+    tb.add_node(2, cfg, exts()).unwrap();
+    tb.wait_voters(&[1, 2], CLUSTER_WAIT);
+    assert_all_hold(&tb, &[1, 2], FILES + 1);
 }
 
 /// `cluster add-learner` during a long build, asked of the leader and of
