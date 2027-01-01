@@ -62,6 +62,34 @@ pub(crate) fn installing_in(m: &RaftMetrics<NodeId, BasicNode>) -> Option<u64> {
     installing_to(m.purged.map(|l| l.index), m.last_applied.map(|l| l.index))
 }
 
+/// How long one request to add a member waits for the snapshot that member
+/// needs ([`RaftNode::ready_for_joiner`]). The build goes on, and the next
+/// request finds it. About half of a client's default write deadline (10 s),
+/// so that `cluster add-learner` asks again and then says why it gave up.
+pub const JOINER_SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
+
+/// A request to add a member that comes this soon after the last one is the
+/// same one asked again: it is told when the build it waited for has failed.
+const JOINER_ASKS_AGAIN: Duration = Duration::from_secs(30);
+
+/// Whether a member can be added now ([`RaftNode::ready_for_joiner`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinerReady {
+    Yes,
+    /// The snapshot it needs is still being built; ask again.
+    Building,
+    /// The snapshot is there, the start of the log not purged yet: openraft
+    /// waits until no member is being sent those entries. Ask again.
+    Purging,
+}
+
+/// The snapshot build that requests to add a member wait for.
+struct JoinerWait {
+    /// The failed builds before it.
+    failed: u64,
+    asked: tokio::time::Instant,
+}
+
 /// How long a blocking `AddLearner` waits for the learner to catch up.
 pub const ADD_LEARNER_CATCH_UP: Duration = Duration::from_secs(60);
 
@@ -341,6 +369,14 @@ pub struct RaftNode {
     pub node_id: NodeId,
     pub addr: String,
     pub snapshots: Arc<SnapshotDir>,
+    /// The store this node applies to.
+    slot: Arc<StoreSlot>,
+    /// One [`ready_for_joiner`](Self::ready_for_joiner) at a time: nodes that
+    /// join together share one snapshot.
+    joiner_snapshot: Arc<tokio::sync::Mutex<Option<JoinerWait>>>,
+    /// One [`add_learner`](Self::add_learner) at a time, so that it reads the
+    /// membership the one before it left.
+    adding: Arc<tokio::sync::Mutex<()>>,
     pub disk: DiskGuard,
     /// Per-peer network outcomes (the last error, shown in `Status`).
     pub net_stats: NetStats,
@@ -793,6 +829,9 @@ impl RaftNode {
             node_id: p.node_id,
             addr: p.advertise,
             snapshots: p.snapshots,
+            slot: p.slot,
+            joiner_snapshot: Arc::default(),
+            adding: Arc::default(),
             disk: p.disk,
             net_stats,
             faults: p.faults,
@@ -1251,16 +1290,175 @@ impl RaftNode {
         }
     }
 
+    /// Before `id` is added: make sure that an empty member is sent a
+    /// snapshot of this node's store. Waits for at most
+    /// [`JOINER_SNAPSHOT_WAIT`]. Call it before the membership is read, which
+    /// can change during the wait.
+    ///
+    /// A log that was never purged starts at index 0, and openraft sends an
+    /// empty member that log and never a snapshot. But the store can hold
+    /// data that no log entry has: a restored node (`--restore`) starts a new
+    /// log beside a full store. Its members would become voters without that
+    /// data, and nobody would notice. Nothing on disk tells such a store from
+    /// one that got everything from its log (a node that an older version
+    /// restored has no mark), so this asks for a snapshot in both cases. The
+    /// purge point is durable and is never undone: whatever happens next,
+    /// this node does not replay its log to an empty member again. The first
+    /// entry is enough for that; `log_keep_entries` stay for a member that
+    /// only lags.
+    ///
+    /// For a learner that is in the membership already and has not
+    /// acknowledged anything (an older version added it) this is no
+    /// guarantee. The leader sends it the log as soon as it runs, and once it
+    /// has any of that before the snapshot is built and the purge done, it
+    /// goes on from the log. Such a node is to be removed, cleared and joined
+    /// again. So is a learner that was cleared: openraft does not allow a
+    /// follower to lose what it acknowledged.
+    pub async fn ready_for_joiner(&self, id: NodeId) -> Result<JoinerReady, StoreError> {
+        let m = self.metrics();
+        let matched = m
+            .replication
+            .as_ref()
+            .and_then(|r| r.get(&id))
+            .is_some_and(|l| l.is_some());
+        if m.purged.is_some() || matched {
+            return Ok(JoinerReady::Yes);
+        }
+        let slot = Arc::clone(&self.slot);
+        let empty = tokio::task::spawn_blocking(move || {
+            use graph_store::StoreRead;
+            slot.with_store(|s| s.count_nodes(graph_core::NodeKind::Org))
+                .map(|orgs| orgs == 0)
+        })
+        .await
+        .map_err(fatal)??;
+        // Whatever is written from here on is in the log.
+        if empty {
+            return Ok(JoinerReady::Yes);
+        }
+        match tokio::time::timeout(JOINER_SNAPSHOT_WAIT, self.purge_first_entry()).await {
+            Ok(r) => r.map(|()| JoinerReady::Yes),
+            Err(_) if self.metrics().snapshot.is_some() => Ok(JoinerReady::Purging),
+            Err(_) => Ok(JoinerReady::Building),
+        }
+    }
+
+    /// [`ready_for_joiner`](Self::ready_for_joiner) without its time limit:
+    /// purge at least the first log entry, below the current snapshot, or one
+    /// built now when there is none.
+    async fn purge_first_entry(&self) -> Result<(), StoreError> {
+        let mut wait = self.joiner_snapshot.lock().await;
+        if self.metrics().purged.is_some() {
+            return Ok(());
+        }
+        let failed = match &*wait {
+            Some(w) if w.asked.elapsed() < JOINER_ASKS_AGAIN => w.failed,
+            _ => self.snapshots.build_state().failed,
+        };
+        // Stays when the time limit ends this call: the next one goes on
+        // waiting for the same build.
+        *wait = Some(JoinerWait {
+            failed,
+            asked: tokio::time::Instant::now(),
+        });
+        let r = self.snapshot_and_purge(failed).await;
+        *wait = None;
+        r
+    }
+
+    /// `failed`: the builds that had failed before the one waited for.
+    async fn snapshot_and_purge(&self, failed: u64) -> Result<(), StoreError> {
+        let not_added = |e| match e {
+            StoreError::Storage(msg) => StoreError::Storage(format!(
+                "{msg}; a new member needs a snapshot of this node's store, and no member was \
+                 added"
+            )),
+            e => e,
+        };
+        let published = || async {
+            self.raft
+                .wait(None)
+                .metrics(|m| m.snapshot.is_some(), "a snapshot for a new member")
+                .await
+                .map_err(fatal)
+        };
+        // A build that runs already (the policy's, or one an earlier request
+        // started) is waited for: a second copy would not fit on a disk that
+        // the first is filling.
+        while self.metrics().snapshot.is_none() && self.snapshots.build_state().running() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if self.metrics().snapshot.is_none() && self.snapshots.current().is_some() {
+            // Built, and openraft publishes it a moment later.
+            let _ = tokio::time::timeout(JOINER_SNAPSHOT_WAIT / 2, published()).await;
+        }
+        if self.metrics().snapshot.is_none() {
+            let now = self.snapshots.build_state();
+            if now.failed > failed {
+                let e = build_failed_error(&self.disk, self.snapshots.mode(), &now);
+                return Err(not_added(e));
+            }
+            tracing::info!(
+                "building a snapshot for the node that joins: the store may hold data that the \
+                 Raft log does not"
+            );
+            let limit = JOINER_SNAPSHOT_WAIT * 2;
+            self.snapshot_now(limit).await.map_err(not_added)?;
+        }
+        let snapshot = self.metrics().snapshot.map_or(0, |s| s.index);
+        let upto = snapshot.saturating_sub(self.settings.log_keep_entries);
+        self.raft.trigger().purge_log(upto).await.map_err(fatal)?;
+        self.raft
+            .wait(None)
+            .metrics(|m| m.purged.is_some(), "the first log entry purged")
+            .await
+            .map_err(fatal)?;
+        tracing::info!(
+            snapshot,
+            upto,
+            "purged the start of the Raft log: a node that joins gets a snapshot"
+        );
+        Ok(())
+    }
+
+    /// The log index of the membership if `id` is in it at `addr` (a retried
+    /// add whose first attempt committed); refused if it is at another one.
+    fn added_already(&self, id: NodeId, addr: &str) -> Result<Option<u64>, StoreError> {
+        let m = self.metrics();
+        let Some(n) = m.membership_config.membership().get_node(&id) else {
+            return Ok(None);
+        };
+        if n.addr != addr {
+            return Err(StoreError::Rejected(format!(
+                "node {id} is already a member at {}, not {addr}",
+                n.addr
+            )));
+        }
+        tracing::info!(node = id, "add-learner: already a member at this address");
+        Ok(Some(m.membership_config.log_id().map_or(0, |l| l.index)))
+    }
+
     /// Add `id` at `addr` as a learner (a membership log entry); with
-    /// `blocking`, wait until it has caught up. Returns the entry's index.
+    /// `blocking`, wait until it has caught up. Returns the entry's index;
+    /// for a member at `addr` already, the membership's. The caller asks
+    /// [`ready_for_joiner`](Self::ready_for_joiner) first.
     pub async fn add_learner(
         &self,
         id: NodeId,
         addr: &str,
         blocking: bool,
     ) -> Result<u64, StoreError> {
+        if let Some(index) = self.added_already(id, addr)? {
+            return Ok(index);
+        }
         self.membership_change_allowed()?;
         self.adding_allowed()?;
+        let adding = self.adding.lock().await;
+        // By the one that had the lock: openraft would keep that address and
+        // answer success.
+        if let Some(index) = self.added_already(id, addr)? {
+            return Ok(index);
+        }
         let hold = (self.proposal()?, self.tick_hold());
         // openraft's own `blocking` waits only its default half second and
         // then answers success whatever the learner's state, so the wait
@@ -1273,6 +1471,7 @@ impl RaftNode {
             raft.add_learner(id, node, false).await
         }))
         .await?;
+        drop(adding);
         let index = r.log_id().index;
         if blocking && id != self.node_id {
             self.raft

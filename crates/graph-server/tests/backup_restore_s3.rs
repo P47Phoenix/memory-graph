@@ -11,7 +11,7 @@ use support::*;
 use graph_client::{ClientConfig, RemoteStore};
 use graph_server::backup::{BackupConfig, BackupOn, S3Options};
 use graph_server::testing::{ClusterTestbed, FakeS3, TestServer, CLUSTER_WAIT};
-use graph_server::{InitMode, ServeConfig};
+use graph_server::{InitMode, JoinSpec, ServeConfig};
 use graph_store::conformance::run_differential;
 use graph_store::{Store, StoreError, StoreRead};
 use std::path::{Path, PathBuf};
@@ -127,6 +127,46 @@ fn files(s: &TestServer) -> usize {
         .unwrap()
         .count_nodes(graph_core::NodeKind::File)
         .unwrap()
+}
+
+/// Members that join a node restored from the bucket get its data: the new
+/// log does not have it, so they need a snapshot.
+#[test]
+fn members_that_join_a_node_restored_from_s3_get_its_data() {
+    let _w = watchdog("members_that_join_a_node_restored_from_s3", TEST_LIMIT);
+    let root = tempfile::tempdir().unwrap();
+    let f = FakeS3::start();
+    let mut tb = ClusterTestbed::with_backup(1, exts(), s3_cfg(&f, BackupOn::Leader));
+    for i in 0..3 {
+        write_and_snapshot(&tb, 1, i);
+    }
+    tb.wait_backups_idle(CLUSTER_WAIT);
+    let cluster = tb.client(1).admin_status().unwrap().cluster_id;
+    let source = summary(&tb.client(1));
+
+    let restored = restore(
+        &f,
+        root.path(),
+        &root.path().join("restored"),
+        &url(&cluster, "latest"),
+        false,
+    )
+    .unwrap();
+    let mut spec = JoinSpec::new(restored.endpoint());
+    spec.auto_promote = true;
+    spec.timeout = Duration::from_secs(20);
+    // The ids 2 and 3: node 1 of the testbed is the source.
+    for id in [2, 3] {
+        let cfg = tb.node_config(id, InitMode::Join(spec.clone()));
+        tb.add_node(id, cfg, exts()).unwrap();
+    }
+    let r = RemoteStore::connect(ClientConfig::new(restored.endpoint())).unwrap();
+    let applied = r.admin_status().unwrap().applied_index;
+    for id in [2, 3] {
+        let c = tb.client(id);
+        wait_node_applied(&c, applied);
+        assert_eq!(summary(&c), source, "node {id}");
+    }
 }
 
 /// `--restore s3://.../snap-T-I.redb` and `.../latest` equal the source.

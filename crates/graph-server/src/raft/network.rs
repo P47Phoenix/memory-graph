@@ -449,6 +449,19 @@ impl GrpcNetwork {
         })
     }
 
+    /// Wait until the start of the log is purged. A transfer of it that is
+    /// still on its way then (the other node was down) must not arrive: an
+    /// empty node would go on from it instead of getting the snapshot
+    /// ([`RaftNode::ready_for_joiner`](super::RaftNode::ready_for_joiner)).
+    async fn start_purged(&self) {
+        if let Some(m) = self.metrics.get() {
+            if m.clone().wait_for(|m| m.purged.is_some()).await.is_ok() {
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+
     /// Send this node's cluster secret on every Raft RPC (ADR 0012 D3).
     pub fn with_auth(mut self, auth: Arc<crate::auth::Auth>) -> Self {
         self.auth = auth;
@@ -745,8 +758,23 @@ impl GrpcConnection {
             let mut c = self.client()?;
             let net = self.net.clone();
             let target = self.target;
+            // By the first entry, not by a missing previous id: openraft also
+            // sends the entries after the purged ones without one, to a node
+            // that lost its log. That node must get them: it then stops and
+            // says what it lost (`tests/rolled_back.rs`).
+            let from_the_start = key.first.as_ref().is_some_and(|f| f.index == 0);
             let task = tokio::spawn(async move {
-                match tokio::time::timeout(APPEND_TRANSFER_TIMEOUT, c.append_entries(req)).await {
+                let sent = async {
+                    let call = c.append_entries(req);
+                    tokio::select! {
+                        biased;
+                        () = net.start_purged(), if from_the_start => {
+                            Ok(Err(tonic::Status::aborted("the start of the log was purged")))
+                        }
+                        r = tokio::time::timeout(APPEND_TRANSFER_TIMEOUT, call) => r,
+                    }
+                };
+                match sent.await {
                     Ok(Ok(r)) => Ok(r.into_inner()),
                     Ok(Err(st)) => {
                         if is_transport(st.code()) {
@@ -828,9 +856,11 @@ impl RaftNetwork<TypeConfig> for GrpcConnection {
                     "a learner lost Raft log entries it had acknowledged: its data directory was \
                      cleared, or put back to an older copy. A learner has no vote and no write \
                      counts on it, so nothing is at risk and the leader catches it up. If it was \
-                     cleared on purpose there is nothing to do, unless the learner stops because \
-                     entries are lost: then remove it from the cluster, clear its data directory \
-                     and join it again"
+                     cleared on purpose there is nothing to do, with two exceptions. If the \
+                     learner stops because entries are lost, or if this cluster was restored from \
+                     a backup (--restore) and the leader's log was never purged (the learner then \
+                     lacks the restored data), remove it from the cluster, clear its data \
+                     directory and join it again"
                 );
             } else {
                 tracing::error!(
@@ -1528,6 +1558,45 @@ mod tests {
         drop(c);
         wait_finished(&second).await;
         assert_eq!(stats.inflight_aborted(), 2, "the drop aborted it");
+        peer.abort();
+    }
+
+    /// A transfer of the log from its start, still on its way when the start
+    /// is purged, ends: it would keep an empty node from the snapshot. Any
+    /// other transfer goes on, also one without a previous log id that starts
+    /// after the purged entries (to a node that lost its log).
+    #[tokio::test]
+    async fn a_transfer_from_the_start_ends_with_the_purge() {
+        let (addr, peer) = silent_peer().await;
+        let (tx, rx) = watch::channel(RaftMetrics::new_initial(1));
+        let without_prev = |r| AppendEntriesRequest {
+            prev_log_id: None,
+            ..r
+        };
+        let mut conns = [
+            without_prev(req(2, 0, 0, 3)),
+            req(2, 4, 5, 8),
+            without_prev(req(2, 4, 5, 8)),
+        ]
+        .map(|r| {
+            let c = connection(&addr, &NetStats::default());
+            c.net.metrics_slot().set(rx.clone()).unwrap();
+            (c, r)
+        });
+        for (c, r) in &mut conns {
+            start(c, r.clone()).await;
+        }
+        tx.send_modify(|m| m.purged = Some(lid(1, 0)));
+        // How each ended: a silent peer is given up on after a while.
+        for ((c, _), stopped) in conns.iter_mut().zip([true, false, false]) {
+            let (_, task) = c.inflight.take().expect("under way");
+            let e = task.await.unwrap().unwrap_err();
+            assert_eq!(
+                e.contains("the start of the log was purged"),
+                stopped,
+                "{e}"
+            );
+        }
         peer.abort();
     }
 

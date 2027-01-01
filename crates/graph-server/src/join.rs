@@ -149,6 +149,15 @@ pub(crate) fn classify(current: &str, st: &tonic::Status) -> Next {
     {
         return Next::Retry(current.to_string());
     }
+    // Refused for now only: the leader is building the snapshot this node
+    // needs. Every other refusal is the caller's to judge.
+    if graph_proto::error::is_transient_rejection(st)
+        && st
+            .message()
+            .contains(crate::services::admin::NEW_MEMBER_SNAPSHOT)
+    {
+        return Next::Retry(current.to_string());
+    }
     match WireError::from(st) {
         WireError::NotLeader {
             leader_addr: Some(addr),
@@ -192,9 +201,10 @@ pub async fn join(
     let deadline = Instant::now() + spec.timeout;
     let mut target = spec.peer.clone();
     let mut delay = Duration::from_millis(100);
-    let mut last: String;
+    let mut last = String::new();
     loop {
-        let attempt = tokio::time::timeout(ATTEMPT_TIMEOUT, async {
+        let limit = ATTEMPT_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+        let attempt = tokio::time::timeout(limit, async {
             admin(&target, Duration::from_secs(5), auth)
                 .await?
                 .join(req.clone())
@@ -235,7 +245,9 @@ pub async fn join(
                     }
                 }
             },
-            Err(_) => last = format!("no answer within {ATTEMPT_TIMEOUT:?}"),
+            // Cut short by the deadline, it says less than the one before.
+            Err(_) if limit < ATTEMPT_TIMEOUT && !last.is_empty() => {}
+            Err(_) => last = format!("no answer within {limit:.0?}"),
         }
         if Instant::now() + delay > deadline {
             return Err(StoreError::Rejected(format!(
@@ -1317,6 +1329,23 @@ mod tests {
         }
         for k in [ErrorKind::HostUnreachable, ErrorKind::NetworkUnreachable] {
             assert!(matches!(connect_failure(&k.into()), Probe::Unknown(_)));
+        }
+    }
+
+    /// Only the refusal while the snapshot is built is asked again: not the
+    /// same text without the flag, nor another refusal with it.
+    #[test]
+    fn only_the_wait_for_the_snapshot_is_asked_again() {
+        use crate::services::admin::{NEW_MEMBER_SNAPSHOT, QUORUM_REFUSAL};
+        use graph_proto::error::transient_rejection;
+        let msg = format!("node 1 is still building {NEW_MEMBER_SNAPSHOT}; try again");
+        let now = transient_rejection(msg.clone());
+        assert!(matches!(classify("a:1", &now), Next::Retry(to) if to == "a:1"));
+        let never = crate::services::status(StoreError::Rejected(msg));
+        assert_eq!(now.code(), never.code());
+        let other = transient_rejection(format!("removing node 2 {QUORUM_REFUSAL}"));
+        for st in [never, other] {
+            assert!(matches!(classify("a:1", &st), Next::Fail(_)), "{st:?}");
         }
     }
 
