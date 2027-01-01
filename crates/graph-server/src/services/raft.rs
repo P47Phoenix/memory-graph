@@ -183,9 +183,10 @@ impl pb::raft_server::Raft for RaftService {
         req: Request<pb::VoteRequest>,
     ) -> Result<Response<pb::VoteResponse>, Status> {
         self.check_headers(&req, false)?;
-        // Asked without a cluster id: this node lost its data directory (see
-        // `is_joining`), or it was promoted before the leader's first append
-        // reached it. That one may vote a moment later, when it has the id.
+        // Only a voter is asked, and a node becomes one only once it has the
+        // cluster id (`promote_guarded`). So this node lost its data
+        // directory (see `is_joining`), or an older leader promoted it
+        // before its first append arrived; that one votes once it has the id.
         if self.identity.get().is_none() {
             return Err(Status::unavailable(
                 "this node has no cluster id yet; it does not vote",

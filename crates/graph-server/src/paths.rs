@@ -1047,9 +1047,6 @@ mod tests {
         check_log_and_store(dir, blank, false, 0).unwrap();
     }
 
-    /// Dev review 7: an uninitialized node adopts a cluster id only from
-    /// an RPC that makes it a member (not a Vote); once it has one, the
-    /// header is required and must match.
     /// The gate opens only once the id is saved: a node that stopped in
     /// between would start again without one.
     #[test]
@@ -1072,6 +1069,9 @@ mod tests {
         assert_eq!(saved.cluster_id.as_deref(), Some("c"));
     }
 
+    /// Dev review 7: an uninitialized node adopts a cluster id only from
+    /// an RPC that makes it a member (not a Vote); once it has one, the
+    /// header is required and must match.
     #[test]
     fn cluster_ids_are_adopted_only_from_a_leader_and_then_required() {
         let d = tempfile::tempdir().unwrap();

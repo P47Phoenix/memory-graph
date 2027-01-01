@@ -217,7 +217,12 @@ fn a_write_without_node_3(tb: &mut ClusterTestbed) {
 
 /// Nodes 1 and 3 run: the write node 3 missed is there, and a new one works.
 fn nothing_is_lost(tb: &ClusterTestbed) {
-    tb.wait_leader(CLUSTER_WAIT);
+    // Not the old leader: that would send the client on to the leader it
+    // knew last, which may be down.
+    wait_until("a leader that a quorum follows", || {
+        let m = tb.node(tb.leader()).raft().unwrap().metrics();
+        m.millis_since_quorum_ack.is_some_and(|ms| ms < 1000)
+    });
     write(tb, 2);
     for id in [1, 3] {
         wait_until("all three files", || files(tb, id) == 3);
@@ -244,8 +249,9 @@ fn an_emptied_voter_that_joins_does_not_vote() {
     took_nothing(&tb, 2);
 }
 
-/// The same node, whose join failed, started again without `--join`: it
-/// would vote, so it is refused.
+/// The same node, whose join failed, started again without `--join`: it is
+/// refused. As a node that waits for `cluster add-learner`, which only the
+/// library can start, it runs but does not vote.
 #[test]
 fn a_node_without_a_cluster_id_does_not_vote() {
     let _w = watchdog("a_node_without_a_cluster_id_does_not_vote", TEST_LIMIT);
@@ -255,6 +261,11 @@ fn a_node_without_a_cluster_id_does_not_vote() {
     let dead = DeadAddr::reserve();
     join_fails(&mut tb, 2, dead.to_string());
     let started = starts_without_join(&mut tb, 2);
+    took_nothing(&tb, 2);
+    if !started {
+        tb.node_mut(2).config_mut().init = InitMode::Uninitialized;
+        tb.node_mut(2).restart();
+    }
     tb.node_mut(3).restart();
     let until = Instant::now() + NO_LEADER;
     let mut leads = false;
@@ -266,7 +277,6 @@ fn a_node_without_a_cluster_id_does_not_vote() {
     nothing_is_lost(&tb);
     assert!(!leads, "node 3 got node 2's vote");
     assert!(!started, "node 2 started");
-    took_nothing(&tb, 2);
 }
 
 /// Node 3 still leads in an old term, cut off from the others. They
@@ -530,6 +540,42 @@ fn a_join_that_was_not_committed_is_not_accepted() {
     took_nothing(&tb, 4);
     tb.heal();
     write(&tb, 1);
+}
+
+/// The same with a leader that is not cut off: its followers answer, but have
+/// not stored the entry yet.
+#[test]
+fn a_join_that_is_not_committed_yet_is_not_accepted() {
+    let _w = watchdog(
+        "a_join_that_is_not_committed_yet_is_not_accepted",
+        TEST_LIMIT,
+    );
+    let mut tb = ClusterTestbed::with_config(3, exts(), |_, c| {
+        c.testing.delay_append_entries_ms = Some(2000);
+    });
+    tb.form();
+    let leader = tb.leader();
+    let way = Way::to(tb.node(leader).addr());
+    let (addr, joiner) = joins_in_a_thread(&tb, 4, &way, false, CLUSTER_WAIT);
+    let committed = || {
+        let m = tb.node(leader).raft().unwrap().metrics();
+        *m.membership_config.log_id() <= m.last_applied
+    };
+    let ask = || ask_to_join(&tb, leader, 4, &addr, false, CLUSTER_WAIT);
+    std::thread::scope(|s| {
+        s.spawn(|| wait_until("the join to be accepted", || ask().is_ok()));
+        wait_until("the leader to list node 4", || {
+            tb.membership(leader).1.contains(&4)
+        });
+        let answer = ask();
+        // On a very slow machine it is committed by now.
+        assert!(
+            answer.is_err() || committed(),
+            "accepted before it was committed"
+        );
+    });
+    way.open();
+    drop(joiner.join().unwrap().expect("joined"));
 }
 
 /// Stopped after the join was accepted and before any entry arrived: it has
