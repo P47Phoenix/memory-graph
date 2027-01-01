@@ -478,8 +478,20 @@ fn an_emptied_learner_is_not_promoted_before_it_joined() {
         tb.node_mut(1).stop();
         tb.node_mut(1).restart();
         tb.wait_leader(CLUSTER_WAIT);
-        tb.client(1).admin_promote(2).unwrap();
+    } else {
+        // The log no longer holds what it lost: it stops, and is replaced.
+        // Until its process has ended it reports entries it did not write.
+        tb.node(2).wait_fatal(CLUSTER_WAIT);
+        let e = promote(&tb, 2).unwrap_err();
+        assert!(writes_to(&tb, 1, 3), "no more writes after: {e}");
+        assert!(e.message().contains("has stopped"), "{e}");
+        assert!(graph_proto::error::is_transient_rejection(&e), "{e:?}");
+        tb.client(1).admin_remove(2, false).unwrap();
+        tb.node_mut(2).stop();
+        empty(&tb, 2);
+        tb.node_mut(2).restart();
     }
+    tb.client(1).admin_promote(2).unwrap();
     tb.wait_voters(&[1, 2], CLUSTER_WAIT);
     write(&tb, 3);
     wait_until("node 2 to have everything", || files(&tb, 2) == 4);
@@ -562,49 +574,36 @@ fn a_join_during_an_uncommitted_add_is_not_accepted() {
     let hash = tb.client(old).admin_status().unwrap().extractors_hash;
     let to = format!("http://{}", tb.node(old).endpoint());
     let rt = tokio::runtime::Runtime::new().unwrap();
-    // Each ends after another time. The one that got in first then lets the
-    // next one go on.
     let accepted = rt.block_on(async {
-        let c = graph_proto::pb::admin_client::AdminClient::with_interceptor(
+        let mut c = graph_proto::pb::admin_client::AdminClient::with_interceptor(
             connect(to).await,
             graph_proto::SendVersion,
         );
-        let adds: Vec<_> = (1..=2)
-            .map(|s| {
-                let req = graph_proto::pb::AddLearnerRequest {
-                    node_id: 4,
-                    addr: addr.clone(),
-                    blocking: false,
-                };
-                let mut c = c.clone();
-                let limit = Duration::from_secs(s);
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(limit, c.add_learner(req)).await;
-                })
-            })
-            .collect();
-        let joins: Vec<_> = (3..=6)
-            .map(|s| {
-                let req = graph_server::join::join_request(4, &addr, &hash, false);
-                let mut c = c.clone();
-                let limit = Duration::from_secs(s);
-                tokio::spawn(async move {
-                    let r = tokio::time::timeout(limit, c.join(req)).await;
-                    matches!(r, Ok(Ok(_)))
-                })
-            })
-            .collect();
-        for a in adds {
-            a.await.unwrap();
-        }
-        let mut accepted = 0;
-        for j in joins {
-            accepted += usize::from(j.await.unwrap());
-        }
-        accepted
+        // Both have seen that node 4 is no member, and wait to add it: the
+        // add-learner first.
+        let hold = tb.node(old).raft().unwrap().hold_adding().await;
+        let req = graph_proto::pb::AddLearnerRequest {
+            node_id: 4,
+            addr: addr.clone(),
+            blocking: false,
+        };
+        let mut a = c.clone();
+        let add = tokio::spawn(async move { a.add_learner(req).await });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let req = graph_server::join::join_request(4, &addr, &hash, false);
+        let join = tokio::spawn(async move { c.join(req).await });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(hold);
+        wait_until("the old leader to list node 4", || {
+            tb.membership(old).1.contains(&4)
+        });
+        // Its caller gives up, so the join goes on.
+        add.abort();
+        let r = tokio::time::timeout(NO_LEADER * 2, join).await;
+        r.expect("an answer").unwrap().is_ok()
     });
     assert!(tb.membership(old).1.contains(&4), "nothing was added");
-    assert_eq!(accepted, 0, "accepted without a commit");
+    assert!(!accepted, "accepted without a commit");
     assert!(joiner.join().unwrap().is_err());
     took_nothing(&tb, 4);
 }

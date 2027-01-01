@@ -352,6 +352,15 @@ async fn promote_guarded(ctx: &Ctx, id: NodeId) -> Result<u64, Status> {
              takes no entries until then. Promote it once it runs"
         )));
     }
+    // Its server still answers for a moment after its Raft node stopped. The
+    // log index it reports then may be that of entries it failed to write.
+    if st.role == role(ServerState::Shutdown) {
+        return Err(graph_proto::error::transient_rejection(format!(
+            "the Raft node of node {id} at {addr} has stopped, so it takes no entries. Its log \
+             says why: start it again, or remove it (`cluster remove {id}`), clear its data \
+             directory and join it again"
+        )));
+    }
     // Emptied since it acknowledged entries: it has to get them again first
     // (if the log no longer holds them, it stops, and must be replaced).
     let acked = m.replication.as_ref().and_then(|r| r.get(&id)?.as_ref());

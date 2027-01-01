@@ -1440,6 +1440,14 @@ impl RaftNode {
         Ok(Some(m.membership_config.log_id().map_or(0, |l| l.index)))
     }
 
+    /// Hold every [`add_learner`](Self::add_learner) where it waits for the
+    /// one before it, until the guard is dropped: tests make requests meet
+    /// there.
+    #[doc(hidden)]
+    pub async fn hold_adding(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.adding).lock_owned().await
+    }
+
     /// Add `id` at `addr` as a learner (a membership log entry); with
     /// `blocking`, wait until it has caught up. Returns the entry's index;
     /// for a member at `addr` already, the membership's. The caller asks
