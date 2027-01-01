@@ -1383,10 +1383,10 @@ impl RaftNode {
         // the first is filling.
         while self.metrics().snapshot.is_none() && self.snapshots.build_state().running() {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if !self.snapshots.build_state().running() {
-                // openraft publishes it a moment later.
-                let _ = tokio::time::timeout(EXPLICIT_REBUILD_GRACE, published()).await;
-            }
+        }
+        if self.metrics().snapshot.is_none() && self.snapshots.current().is_some() {
+            // Built, and openraft publishes it a moment later.
+            let _ = tokio::time::timeout(JOINER_SNAPSHOT_WAIT / 2, published()).await;
         }
         if self.metrics().snapshot.is_none() {
             let now = self.snapshots.build_state();
