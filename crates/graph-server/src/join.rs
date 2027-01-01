@@ -1429,7 +1429,11 @@ mod tests {
         for script in [vec![None], vec![Some(Duration::ZERO), None]] {
             let (found, old) = look_up(script.clone()).await;
             let e = found.expect_err("not a bootstrap").to_string();
-            assert!(e.contains("a:1: its name lookup did not finish"), "{e}");
+            // By its own limit, before the deadline.
+            assert!(
+                e.contains("a:1: its name lookup did not finish within 300ms"),
+                "{e}"
+            );
             assert!(
                 matches!(old, Incarnation::Unclear(_)),
                 "{script:?}: {old:?}"
@@ -1476,6 +1480,16 @@ mod tests {
         let t = Instant::now();
         let down = then(vec![Probe::Unreachable, Probe::LookingUp]);
         let r = run_with(limit, down, vec![]).await;
+        assert_eq!(r.unwrap(), Discovery::NoCluster);
+        assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+        // Nor is it while another sibling is still waited for.
+        let t = Instant::now();
+        let slow = |rounds: usize| {
+            let mut script = vec![Probe::LookingUp; rounds];
+            script.extend([Probe::Unreachable, Probe::LookingUp]);
+            script
+        };
+        let r = run_with(limit, vec![("a:1", slow(8)), ("b:1", slow(12))], vec![]).await;
         assert_eq!(r.unwrap(), Discovery::NoCluster);
         assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
         // It does not finish within the limit: unknown.
