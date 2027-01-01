@@ -904,9 +904,10 @@ pub async fn start(
             cfg.advertise.clone().unwrap_or_else(|| addr.to_string()),
         ),
     };
-    // Decided now, not when it is time to join: by then a message meant for a
-    // removed member with this node id may have set the cluster id.
-    let first_join = identity.get().is_none();
+    let first_join = matches!(cfg.init, InitMode::Join(_)) && identity.get().is_none();
+    if first_join {
+        identity.begin_join();
+    }
     let lock = LockFile::create_at(&paths.lock, &addr.to_string())
         .map_err(|e| io_err("LOCK sidecar", e))?;
     // The store is open, so it exists and this process owns it; and nothing

@@ -8,6 +8,8 @@
 //!   store format, the node id taken) fails the start at once. The answer
 //!   carries the cluster id, adopted and written to `node.json`; the leader
 //!   has added this node as a learner and catches it up by log or snapshot.
+//!   Until then this node refuses every Raft message: it may be a voter
+//!   that lost its data directory ([`ClusterIdentity::is_joining`]).
 //! * Restart (a cluster id in `node.json`): before anything is opened, the
 //!   peer is asked for its cluster id ([`check_peer_cluster`]); another
 //!   cluster is refused with `WrongCluster`, an unreachable peer only
@@ -261,11 +263,8 @@ fn adopt(identity: &ClusterIdentity, cluster_id: &str) -> Result<(), StoreError>
                 found: mine,
             });
         }
-        return Ok(());
     }
-    identity
-        .check_or_adopt(Some(cluster_id), true)
-        .map_err(StoreError::Storage)
+    identity.joined(cluster_id).map_err(StoreError::Storage)
 }
 
 /// `--auto-promote`: while this node is a learner, send `Join` again every

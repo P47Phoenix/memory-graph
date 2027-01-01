@@ -177,7 +177,8 @@ impl JoinSpec {
 pub struct NodeJson {
     pub node_id: u64,
     /// Random 128-bit hex minted by `--bootstrap`; `None` for an
-    /// uninitialized member until a leader contacts it.
+    /// uninitialized member until a leader contacts it, and for a joining
+    /// one until a leader has accepted it.
     pub cluster_id: Option<String>,
     /// `host:port` peers and clients use to reach this node.
     pub advertise: String,
@@ -282,13 +283,16 @@ impl NodeJson {
 }
 
 /// The cluster id a running node knows, shared by the services and the
-/// Raft network: fixed for `--db` mode and a bootstrapped node, learned
-/// from the first leader for an uninitialized member (and then written to
-/// its `node.json`). Every Raft RPC carries the sender's id in the
-/// `mg-cluster-id` header; a node refuses an RPC from another cluster.
+/// Raft network: fixed for `--db` mode and a bootstrapped node, taken from
+/// the answer to `Join` for a joining one ([`Self::joined`]), and learned
+/// from the first leader for an [`InitMode::Uninitialized`] member (and
+/// then written to `node.json`). Every Raft RPC carries the sender's id in
+/// the `mg-cluster-id` header; a node refuses an RPC from another cluster.
 pub struct ClusterIdentity {
     id: std::sync::RwLock<Option<String>>,
     node_json: Option<(PathBuf, std::sync::Mutex<NodeJson>)>,
+    /// The first join is not accepted yet ([`Self::is_joining`]).
+    joining: std::sync::atomic::AtomicBool,
 }
 
 /// The Raft RPC header naming the sender's cluster.
@@ -305,6 +309,7 @@ impl ClusterIdentity {
         Self {
             id: std::sync::RwLock::new(Some(id.to_string())),
             node_json: None,
+            joining: false.into(),
         }
     }
 
@@ -313,7 +318,33 @@ impl ClusterIdentity {
         Self {
             id: std::sync::RwLock::new(json.cluster_id.clone()),
             node_json: Some((path.to_path_buf(), std::sync::Mutex::new(json))),
+            joining: false.into(),
         }
+    }
+
+    /// This start is a first join: no Raft messages until a leader has
+    /// accepted it ([`Self::joined`]).
+    pub fn begin_join(&self) {
+        self.joining
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the first join is not accepted yet. A Raft message that
+    /// arrives now was sent to an older member with this node's id, one
+    /// that lost its data directory. This node knows nothing of what that
+    /// member acknowledged, so its vote or acknowledgement could make a
+    /// leader of a node that lacks a committed write.
+    pub fn is_joining(&self) -> bool {
+        self.joining.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A leader of `cluster_id` accepted the join: keep the id, then take
+    /// Raft messages.
+    pub fn joined(&self, cluster_id: &str) -> Result<(), String> {
+        self.check_or_adopt(Some(cluster_id), true)?;
+        self.joining
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn get(&self) -> Option<String> {
