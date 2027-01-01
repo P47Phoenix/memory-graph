@@ -403,9 +403,8 @@ fn a_learner_that_an_older_version_added_gets_the_data() {
         let root = tempfile::tempdir().unwrap();
         let mut tb = restored(1, &backup(root.path()), |_, _| {});
         let addr = free_port();
-        // Hold the log back until the leader has answered. Without this the
-        // leader can send it to the started node before the request arrives,
-        // and then the gate is too late.
+        // The leader must not be quicker to send the log to the started node
+        // than that node is to ask: then it is too late for the snapshot.
         tb.drop_append_entries_to(2);
         add_without_snapshot(&tb, 2, &addr.to_string());
         tb.node_mut(1).stop();

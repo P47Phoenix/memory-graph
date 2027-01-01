@@ -388,8 +388,8 @@ and each step 3**; if it does not name node 1, run `cluster transfer-leader 1` f
 3. Start it with `--join n1:7000 --auto-promote` (a standby: with `--standby`).
 4. Compare its `describe` with that of node 1, then do the same with the next one.
 
-A learner that is still in the membership is not repaired by starting it again either, once it has
-replayed the log. Only one that never received anything gets the snapshot.
+Do the same with a learner that is still in the membership. To start it again, or to add it again
+with `cluster add-learner`, does not repair it once it has received any of the log.
 
 If no node has all the data, restore the backup (or `full.redb`) into an empty directory as a new
 cluster, let the other nodes join that one with cleared directories, and index again what was
