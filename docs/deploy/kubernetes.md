@@ -164,20 +164,31 @@ It refuses to start, with the recovery in the message, when:
   (no DNS record, connection refused, no TCP connection within 2 s) count as down. Any other error
   (this machine has no free port or file handle, no route to the pod, a DNS server that does not
   answer) is treated like a pod that does not answer, and a connect timeout after it does not change
-  that. The message names the last reason. If it is about credentials or TLS, a pod is running
-  there: correct the cluster secret or the certificates. `--force-bootstrap` overrides the refusal;
-  use it only when every other pod is known to be gone;
-- another machine is off and on the same subnet: the error is then "host is unreachable" rather than
-  a timeout, which does not count as down. Outside Kubernetes the first node of a new cluster
+  that. A name lookup still running at the timeout is waited for, up to 15 s from its start; a
+  longer one counts as no answer. The message names the last reason. If it is about credentials or
+  TLS, a pod is running there: correct the cluster secret or the certificates. `--force-bootstrap`
+  overrides the refusal; use it only when every other pod is known to be gone;
+- Outside Kubernetes: another machine is off and on the same subnet. The error is then "host is
+  unreachable" rather than a timeout, which does not count as down. The first node of a new cluster
   therefore refuses its first start until the others answer, or until `--force-bootstrap` is used;
 - a pod reports a cluster but none lists its members within `--bootstrap-probe-timeout`.
 
 If the join fails **after** the old member was removed (the leader changed, `--join-timeout`
-passed), the pod exits and Kubernetes restarts it; the next start finds node 1 no longer listed and
-simply joins, so it recovers on its own. Until pod 0 is promoted again the cluster runs with two
-voters (no failure tolerated): with `--auto-promote` that is until it catches up; **without**
-`--auto-promote` it stays that way until you run `cluster promote 1` (the log warns when a voter is
-removed without it).
+passed), the pod exits and Kubernetes restarts it; the next start asks pods 1 and 2 again and joins,
+so it recovers on its own. Until a join has finished, pod 0 never creates a cluster, also not with
+`--force-bootstrap`: if the other pods are gone for good, clear its data directory first.
+One rare case is left: a Raft message sent to the old member can still reach pod 0 while it is
+joining. If that join then fails, the next start takes pod 0 for a member and does not join. When
+`cluster members` does not list node 1 and pod 0 keeps running, clear pod 0's data directory and
+restart it. With `--auto-promote` its log warns about this after a minute.
+
+Once pod 0 has rejoined, every restart of it first asks pod 1 for its cluster id, as pods 1 and 2 ask
+pod 0. It listens up to 5 s later when that pod or the DNS is down, and refuses to start
+(`WrongCluster`, exit 6) when that pod is in another cluster.
+
+Until pod 0 is promoted again the cluster runs with two voters (no failure tolerated): with
+`--auto-promote` that is until it catches up, also when pod 0 restarts in between; **without** it, it
+stays that way until you run `cluster promote 1` (the log warns when a voter is removed without it).
 
 One case it cannot tell apart: **every** pod down and pod 0's volume lost. If pods 1 and 2 do not
 answer within `--bootstrap-probe-timeout` because they cannot be reached at all, pod 0 bootstraps a new, empty cluster, and pods 1 and 2

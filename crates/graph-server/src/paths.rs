@@ -676,24 +676,37 @@ pub fn move_aside(paths: &NodePaths) -> Result<PathBuf, StoreError> {
 /// promised a cluster is lost by treating the directory as new, and the
 /// explicit flag is the operator saying this is a first start.
 pub fn failed_first_start(paths: &NodePaths) -> bool {
-    use graph_store::StoreRead;
-    let log_blank = matches!(
+    matches!(
         crate::raft::log_store::RedbLogStore::probe(&paths.log),
         Ok(p) if p.is_blank()
-    );
-    if !log_blank {
-        return false;
-    }
+    ) && store_is_blank(paths).unwrap_or(false)
+}
+
+/// Whether the store is missing, or has no Raft marker and no data.
+fn store_is_blank(paths: &NodePaths) -> Result<bool, StoreError> {
+    use graph_store::StoreRead;
     if !paths.store.exists() {
-        return true;
+        return Ok(true);
     }
-    match graph_store::V2Store::open(&paths.store) {
-        Ok(s) => {
-            matches!(s.raft_marker(), Ok(None))
-                && matches!(s.count_nodes(graph_core::NodeKind::Org), Ok(0))
-        }
-        Err(_) => false,
-    }
+    let s = graph_store::V2Store::open(&paths.store)?;
+    Ok(s.raft_marker()?.is_none() && s.count_nodes(graph_core::NodeKind::Org)? == 0)
+}
+
+/// Whether the first join of the node of `json` did not finish: no leader
+/// accepted it (it has no cluster id), it did not create a cluster, its log
+/// never had an entry, and its store is blank. A member always has the id
+/// (it is written before anything a leader sends is stored); one whose
+/// `node.json` was damaged still has its log. A vote alone does not make a
+/// member, and it is not forgotten: the files stay as they are when the
+/// join is resumed.
+///
+/// Files that cannot be read (in use, damaged) are an error, not an
+/// answer: a wrong one would leave the node listening without a cluster.
+pub fn unfinished_join(paths: &NodePaths, json: &NodeJson) -> Result<bool, StoreError> {
+    Ok(json.cluster_id.is_none()
+        && !json.bootstrapped
+        && !crate::raft::log_store::RedbLogStore::probe(&paths.log)?.had_entries()
+        && store_is_blank(paths)?)
 }
 
 /// What to do with a node whose data directory cannot be used as it is. Never
@@ -1078,6 +1091,45 @@ mod tests {
         let w: std::net::SocketAddr = "0.0.0.0:7".parse().unwrap();
         assert!(default_advertise(w).ends_with(":7"));
         assert!(!default_advertise(w).starts_with("0.0.0.0"));
+    }
+
+    #[test]
+    fn only_a_node_without_id_log_and_data_is_an_unfinished_join() {
+        use crate::raft::log_store::RedbLogStore;
+        let dir = tempfile::tempdir().unwrap();
+        let p = NodePaths::for_data_dir(dir.path());
+        let mut j = json(1);
+        j.cluster_id = None;
+        j.bootstrapped = false;
+        assert!(unfinished_join(&p, &j).unwrap(), "nothing but node.json");
+        let mut created = j.clone();
+        created.bootstrapped = true;
+        assert!(!unfinished_join(&p, &created).unwrap());
+        let mut joined = j.clone();
+        joined.cluster_id = Some("c".into());
+        assert!(!unfinished_join(&p, &joined).unwrap());
+        // In use by another process, or damaged: not known.
+        let held = graph_store::V2Store::open(&p.store).unwrap();
+        let e = unfinished_join(&p, &j).unwrap_err();
+        assert!(matches!(e, StoreError::Locked(_)), "{e}");
+        drop(held);
+        assert!(unfinished_join(&p, &j).unwrap(), "a blank store");
+        // A vote alone is not a membership; a log that had entries is.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            use openraft::storage::RaftLogStorage;
+            let mut log = RedbLogStore::open(&p.log).unwrap();
+            log.save_vote(&openraft::Vote::new(2, 3)).await.unwrap();
+            drop(log);
+            assert!(unfinished_join(&p, &j).unwrap(), "a vote alone");
+            let mut log = RedbLogStore::open(&p.log).unwrap();
+            let id = openraft::LogId::new(openraft::LeaderId::new(1, 1), 5);
+            log.purge(id).await.unwrap();
+        });
+        drop(rt);
+        assert!(!unfinished_join(&p, &j).unwrap(), "a log that was purged");
+        std::fs::write(&p.log, b"not a log").unwrap();
+        assert!(unfinished_join(&p, &j).is_err());
     }
 
     #[test]
