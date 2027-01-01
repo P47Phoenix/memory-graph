@@ -164,11 +164,12 @@ It refuses to start, with the recovery in the message, when:
   (no DNS record, connection refused, no TCP connection within 2 s) count as down. Any other error
   (this machine has no free port or file handle, no route to the pod, a DNS server that does not
   answer) is treated like a pod that does not answer, and a connect timeout after it does not change
-  that. The message names the last reason. If it is about credentials or TLS, a pod is running
-  there: correct the cluster secret or the certificates. `--force-bootstrap` overrides the refusal;
-  use it only when every other pod is known to be gone;
-- another machine is off and on the same subnet: the error is then "host is unreachable" rather than
-  a timeout, which does not count as down. Outside Kubernetes the first node of a new cluster
+  that. A name lookup still running at the timeout is waited for, up to 15 s from its start; a
+  longer one counts as no answer. The message names the last reason. If it is about credentials or
+  TLS, a pod is running there: correct the cluster secret or the certificates. `--force-bootstrap`
+  overrides the refusal; use it only when every other pod is known to be gone;
+- Outside Kubernetes: another machine is off and on the same subnet. The error is then "host is
+  unreachable" rather than a timeout, which does not count as down. The first node of a new cluster
   therefore refuses its first start until the others answer, or until `--force-bootstrap` is used;
 - a pod reports a cluster but none lists its members within `--bootstrap-probe-timeout`.
 

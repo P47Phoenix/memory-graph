@@ -508,7 +508,9 @@ fn no_network(e: &std::io::Error) -> bool {
 ///
 /// A family this machine has no network for ([`no_network`] for each of its
 /// addresses) is left out when an address of the other family was refused:
-/// a name with an IPv4 and an IPv6 address, on a machine without IPv6.
+/// a name with an IPv4 and an IPv6 address, on a machine without IPv6. So a
+/// member that listens only on IPv6 counts as down while this machine has
+/// lost its IPv6 network and the IPv4 address is refused.
 async fn probe_tcp<C>(
     addrs: Vec<std::net::SocketAddr>,
     connect: impl Fn(std::net::SocketAddr) -> C,
@@ -626,6 +628,9 @@ async fn list_members(via: &str, auth: &Arc<Auth>) -> Result<Vec<pb::Member>, St
 /// its members, or once every sibling answered that it has none (a first
 /// deployment: they wait to join ordinal 0). At the deadline:
 ///
+/// * the name lookup of a sibling is still running: it is waited for, up to
+///   [`LOOKUP_LIMIT`], and decides; what was found before it started is too
+///   old to bootstrap on;
 /// * a sibling reported a cluster but none listed the members: refused;
 /// * a sibling accepted a connection and never answered `Status`, whatever
 ///   later probes found: refused, since it may be a live member;
@@ -647,6 +652,7 @@ pub async fn discover(
     discover_with(
         siblings,
         timeout,
+        LOOKUP_LIMIT,
         move |addr: String| {
             let (auth, lookups) = (Arc::clone(&a), Arc::clone(&lookups));
             async move { probe(&addr, &auth, &lookups).await }
@@ -659,10 +665,12 @@ pub async fn discover(
     .await
 }
 
-/// [`discover`] with these probes (scripted in the tests).
+/// [`discover`] with these probes (scripted in the tests), waiting at most
+/// `lookup_limit` longer for a name lookup.
 async fn discover_with<P, M>(
     siblings: &[String],
     timeout: Duration,
+    lookup_limit: Duration,
     probe: impl Fn(String) -> P,
     list_members: impl Fn(String) -> M,
 ) -> Result<Discovery, StoreError>
@@ -678,8 +686,11 @@ where
     // "no such name" does too, but not a timeout.
     let mut suspect: std::collections::BTreeMap<String, String> = Default::default();
     let mut running: std::collections::BTreeSet<String> = Default::default();
-    // Siblings no probe has a result for yet (a slow name lookup).
-    let mut unasked: std::collections::BTreeSet<String> = siblings.iter().cloned().collect();
+    // Siblings whose name lookup is running. Once past the deadline
+    // (`waiting`) only those that were running then: a later one of a
+    // sibling that gave its result must not prolong the wait.
+    let mut looking: std::collections::BTreeSet<String> = Default::default();
+    let mut waiting = false;
     // The cluster id each sibling reported, in any round: from the first
     // one on, this node never bootstraps.
     let mut clusters: std::collections::BTreeMap<String, String> = Default::default();
@@ -694,9 +705,12 @@ where
                 .await
                 .unwrap_or_else(|e| Probe::Unknown(format!("the probe failed: {e}")));
             if matches!(result, Probe::LookingUp) {
+                if !waiting {
+                    looking.insert(addr);
+                }
                 continue;
             }
-            unasked.remove(&addr);
+            looking.remove(&addr);
             match result {
                 Probe::Answered(st) => {
                     if st.cluster_id.is_empty() {
@@ -753,17 +767,25 @@ where
             tracing::debug!(error = %last, "--bootstrap-or-join: listing the members; retrying");
         } else if siblings.iter().all(|s| empty.contains(s)) {
             return Ok(Discovery::NoCluster);
+        } else if Instant::now() >= deadline
+            && Instant::now() < deadline + lookup_limit
+            && looking
+                .iter()
+                .any(|s| !empty.contains(s) && !running.contains(s))
+        {
+            waiting = true;
         } else if Instant::now() >= deadline {
             // A sibling that is there but does not answer may be a live
             // member of a cluster (overloaded, partitioned), and so may one
             // this node could not ask: bootstrapping next to it would
             // create a second, empty cluster that reports ready. Refuse;
             // `--force-bootstrap` is the escape hatch.
+            for s in looking {
+                suspect
+                    .entry(s)
+                    .or_insert_with(|| "its name lookup did not finish in time".into());
+            }
             suspect.retain(|s, _| !empty.contains(s));
-            suspect.extend(unasked.iter().map(|s| {
-                let why = format!("its name lookup did not finish within {timeout:?}");
-                (s.clone(), why)
-            }));
             if !suspect.is_empty() {
                 let why: Vec<String> = suspect
                     .iter()
@@ -792,8 +814,13 @@ where
             );
             return Ok(Discovery::NoCluster);
         }
-        tokio::time::sleep(PROBE_ROUND.min(deadline.saturating_duration_since(Instant::now())))
-            .await;
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(if left.is_zero() {
+            PROBE_ROUND
+        } else {
+            PROBE_ROUND.min(left)
+        })
+        .await;
     }
 }
 
@@ -1215,6 +1242,15 @@ mod tests {
         probes: Vec<(&str, Vec<Probe>)>,
         members: Vec<Listed>,
     ) -> Result<Discovery, StoreError> {
+        run_with(Duration::from_millis(300), probes, members).await
+    }
+
+    /// [`run`], waiting `lookup_limit` for a lookup after the deadline.
+    async fn run_with(
+        lookup_limit: Duration,
+        probes: Vec<(&str, Vec<Probe>)>,
+        members: Vec<Listed>,
+    ) -> Result<Discovery, StoreError> {
         let siblings: Vec<String> = probes.iter().map(|(s, _)| s.to_string()).collect();
         let probes: HashMap<String, Script<Probe>> = probes
             .into_iter()
@@ -1224,6 +1260,7 @@ mod tests {
         ends(discover_with(
             &siblings,
             SHORT,
+            lookup_limit,
             |s| std::future::ready(probes[&s].next()),
             |_| std::future::ready(members.next()),
         ))
@@ -1343,6 +1380,7 @@ mod tests {
         let found = ends(discover_with(
             &siblings,
             SHORT,
+            Duration::from_millis(300),
             |s| {
                 let (lookups, left) = (Arc::clone(&lookups), Arc::clone(&left));
                 async move {
@@ -1398,6 +1436,72 @@ mod tests {
         assert_eq!(r.unwrap(), Discovery::NoCluster, "a slow name, then down");
     }
 
+    /// "No such name", then a lookup that runs past the deadline: its result
+    /// decides, not the old one.
+    #[tokio::test]
+    async fn a_lookup_running_at_the_deadline_decides() {
+        let limit = Duration::from_secs(10);
+        // Rounds of 200 ms: still looking well after the deadline.
+        let then = |last: Vec<Probe>| {
+            let looking = std::iter::repeat_n(Probe::LookingUp, 10);
+            let mut script = vec![Probe::Unreachable];
+            script.extend(looking);
+            script.extend(last);
+            vec![("a:1", script), ("b:1", vec![Probe::Unreachable])]
+        };
+        // It finds the sibling, which is asked.
+        let r = run_with(limit, then(vec![answered("c")]), vec![Ok(vec![])]).await;
+        assert!(
+            matches!(&r, Ok(Discovery::Cluster { via, .. }) if via == "a:1"),
+            "{r:?}"
+        );
+        let r = run_with(limit, then(vec![silent()]), vec![]).await;
+        assert!(r.unwrap_err().to_string().contains("a:1: silent"));
+        // No such name again: down. Its next slow lookup is not waited for.
+        let t = Instant::now();
+        let down = then(vec![Probe::Unreachable, Probe::LookingUp]);
+        let r = run_with(limit, down, vec![]).await;
+        assert_eq!(r.unwrap(), Discovery::NoCluster);
+        assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+        // It does not finish within the limit: unknown.
+        let r = run(then(vec![Probe::LookingUp]), vec![]).await;
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("a:1: its name lookup did not finish"), "{e}");
+        assert!(!e.contains("b:1"), "{e}");
+        // One that said it has no cluster is not waited for.
+        let t = Instant::now();
+        let script = vec![answered(""), Probe::LookingUp];
+        let down = vec![Probe::Unreachable];
+        let r = run_with(limit, vec![("a:1", script), ("b:1", down)], vec![]).await;
+        assert_eq!(r.unwrap(), Discovery::NoCluster);
+        assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    }
+
+    /// The same with real lookups: the second one starts before the deadline
+    /// and ends after it.
+    #[tokio::test]
+    async fn a_slow_missing_name_is_down_after_its_last_lookup() {
+        let lookups = Lookups::new(Duration::from_millis(20), Duration::from_secs(10));
+        let (slow, t) = (Duration::from_millis(700), Instant::now());
+        let r = ends(discover_with(
+            &["a:1".to_string()],
+            SHORT,
+            Duration::from_secs(10),
+            |s| {
+                let lookups = Arc::clone(&lookups);
+                async move {
+                    let r = lookups.resolve(&s, || missing_after(Some(slow))).await;
+                    r.expect_err("no address")
+                }
+            },
+            |_| std::future::ready(Ok(vec![])),
+        ))
+        .await;
+        assert_eq!(r.unwrap(), Discovery::NoCluster);
+        assert!(t.elapsed() >= slow * 2, "waited: {:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    }
+
     /// Each sibling has its own lookup: a hanging one does not hold up the
     /// answer of another, whatever their order.
     #[tokio::test]
@@ -1407,6 +1511,7 @@ mod tests {
         let r = ends(discover_with(
             &["a:1".to_string(), "b:1".to_string()],
             Duration::from_secs(60),
+            LOOKUP_LIMIT,
             |s| {
                 let lookups = Arc::clone(&lookups);
                 async move {
@@ -1598,6 +1703,7 @@ mod tests {
         let r = ends(discover_with(
             &["a:1".to_string()],
             SHORT,
+            LOOKUP_LIMIT,
             |s| async move {
                 assert!(s.is_empty(), "a probe that panics");
                 Probe::Unreachable
@@ -1640,6 +1746,7 @@ mod tests {
         let r = ends(discover_with(
             &siblings,
             Duration::from_secs(60),
+            LOOKUP_LIMIT,
             |_| std::future::ready(answered("c")),
             |via| {
                 std::future::ready(if via == "b:1" {
