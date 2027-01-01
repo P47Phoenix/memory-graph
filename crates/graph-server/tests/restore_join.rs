@@ -7,7 +7,7 @@ use support::*;
 use graph_client::{ClientConfig, ReadMode, RemoteStore};
 use graph_core::NodeKind;
 use graph_server::raft::node::JOINER_SNAPSHOT_WAIT;
-use graph_server::testing::{ClusterTestbed, CLUSTER_WAIT, TEST_RAFT};
+use graph_server::testing::{ClusterTestbed, DeadAddr, CLUSTER_WAIT, TEST_RAFT};
 use graph_server::{InitMode, JoinSpec, RaftSettings, ServeConfig};
 use graph_store::{open_store, Store, StoreRead};
 use std::path::{Path, PathBuf};
@@ -293,6 +293,29 @@ fn two_joins_at_once_share_one_snapshot() {
     );
 }
 
+/// Node 1 restored, its snapshot builds taking longer than one request to
+/// join waits; and how long that is.
+fn slow_to_build(root: &Path) -> (ClusterTestbed, Duration) {
+    let tb = restored(1, &backup(root), |_, _| {});
+    let long = JOINER_SNAPSHOT_WAIT + Duration::from_secs(2);
+    tb.node(1)
+        .raft()
+        .unwrap()
+        .snapshots
+        .set_build_hook(Some(Arc::new(move |_| {
+            std::thread::sleep(long);
+            Ok(())
+        })));
+    (tb, long)
+}
+
+fn assert_joined_with_one_build(tb: &ClusterTestbed) {
+    let snapshots = &tb.node(1).raft().unwrap().snapshots;
+    assert_eq!(snapshots.build_state().started, 1);
+    tb.wait_voters(&[1, 2], CLUSTER_WAIT);
+    assert_all_hold(tb, &[1, 2], FILES);
+}
+
 /// A store so large that the snapshot takes longer than one request to join
 /// waits: the joining node asks again and finds it, and no second build is
 /// started beside the first.
@@ -300,13 +323,7 @@ fn two_joins_at_once_share_one_snapshot() {
 fn a_join_outlasts_a_long_snapshot_build() {
     let _w = watchdog("a_join_outlasts_a_long_snapshot_build", TEST_LIMIT);
     let root = tempfile::tempdir().unwrap();
-    let mut tb = restored(1, &backup(root.path()), |_, _| {});
-    let long = JOINER_SNAPSHOT_WAIT + Duration::from_secs(2);
-    let snapshots = Arc::clone(&tb.node(1).raft().unwrap().snapshots);
-    snapshots.set_build_hook(Some(Arc::new(move |_| {
-        std::thread::sleep(long);
-        Ok(())
-    })));
+    let (mut tb, long) = slow_to_build(root.path());
     let mut cfg = join_cfg(&tb, 2, true);
     if let InitMode::Join(spec) = &mut cfg.init {
         spec.timeout = long * 3;
@@ -314,7 +331,28 @@ fn a_join_outlasts_a_long_snapshot_build() {
     let started = Instant::now();
     tb.add_node(2, cfg, exts()).unwrap();
     assert!(started.elapsed() >= long);
-    assert_eq!(snapshots.build_state().started, 1);
-    tb.wait_voters(&[1, 2], CLUSTER_WAIT);
-    assert_all_hold(&tb, &[1, 2], FILES);
+    assert_joined_with_one_build(&tb);
+}
+
+/// The joining node gives up before the snapshot is there
+/// (`--join-timeout`); started again with the same command, it joins.
+#[test]
+fn a_join_that_gave_up_during_the_build_is_resumed() {
+    let _w = watchdog("a_join_that_gave_up_during_the_build", TEST_LIMIT);
+    let root = tempfile::tempdir().unwrap();
+    let (mut tb, _) = slow_to_build(root.path());
+    let mut cfg = join_cfg(&tb, 2, true);
+    let InitMode::Join(spec) = &mut cfg.init else {
+        unreachable!()
+    };
+    spec.timeout = Duration::from_secs(1);
+    let port = DeadAddr::reserve();
+    cfg.listen = port.to_string().parse().unwrap();
+    drop(port);
+    let e = tb.add_node(2, cfg.clone(), exts()).unwrap_err().to_string();
+    assert!(e.contains("still building the snapshot"), "{e}");
+    assert_eq!(tb.membership(1).0.len(), 1);
+    assert!(tb.membership(1).1.is_empty());
+    tb.add_node(2, cfg, exts()).unwrap();
+    assert_joined_with_one_build(&tb);
 }
