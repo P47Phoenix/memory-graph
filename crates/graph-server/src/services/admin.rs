@@ -257,6 +257,18 @@ fn check_moved_member_cluster(
     Ok(())
 }
 
+/// Before an add: `UNAVAILABLE` while the snapshot the new member needs is
+/// being built ([`RaftNode::ready_for_joiner`]); joiners and the CLI ask
+/// again by themselves.
+///
+/// [`RaftNode::ready_for_joiner`]: crate::raft::RaftNode::ready_for_joiner
+async fn ready_for_joiner(ctx: &Ctx) -> Result<(), Status> {
+    if ctx.raft.ready_for_joiner().await.map_err(status)? {
+        return Ok(());
+    }
+    Err(Status::unavailable(ctx.raft.joiner_snapshot_running()))
+}
+
 fn check_extractors(ctx: &Ctx, id: NodeId, addr: &str, theirs: &str) -> Result<(), Status> {
     if theirs != ctx.info.extractors_hash {
         return Err(Status::failed_precondition(format!(
@@ -790,6 +802,7 @@ async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResp
         }
         None => {
             probe_node(ctx, id, &addr).await?;
+            ready_for_joiner(ctx).await?;
             log_index = ctx
                 .raft
                 .add_learner(id, &addr, false)
@@ -1209,6 +1222,7 @@ impl pb::admin_server::Admin for AdminService {
             }));
         }
         probe_node(&self.ctx, r.node_id, &r.addr).await?;
+        ready_for_joiner(&self.ctx).await?;
         let log_index = self
             .ctx
             .raft

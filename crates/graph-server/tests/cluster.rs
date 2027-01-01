@@ -4739,8 +4739,8 @@ fn assert_core_runs(tb: &ClusterTestbed) {
 /// and through a follower, fails alone with the same refusal as in an
 /// embedded store; every node applies the entry, stores the same files and
 /// answers alike. A follower that crashed with the entry in its log but not
-/// applied replays it cleanly, so does every node after a kill and restart,
-/// and a learner that joins afterwards catches up through the log.
+/// applied replays it cleanly, and so does every node after a kill and
+/// restart.
 #[test]
 fn an_extractor_panic_fails_its_file_on_every_replica_and_replays_cleanly() {
     let mut tb = ClusterTestbed::new(3, graph_store::conformance::panicking_extractors());
@@ -4810,27 +4810,33 @@ fn an_extractor_panic_fails_its_file_on_every_replica_and_replays_cleanly() {
         );
         run_differential(oracle.as_ref(), &replica(&tb, id));
     }
+}
 
-    // A learner joining now replays the whole log, the panicking entries
-    // included (nothing was snapshotted and purged).
-    let leader = tb.leader();
-    let m = tb.node(leader).raft().unwrap().metrics();
+/// Issue #443, the log path: a learner that was away while the panicking
+/// file's entry was written gets it from the log, not from a snapshot.
+#[test]
+fn a_learner_replays_an_extractor_panic_from_the_log() {
+    let mut tb = ClusterTestbed::new(2, graph_store::conformance::panicking_extractors());
+    let d = tempfile::tempdir().unwrap();
+    let oracle = panic_oracle(d.path());
+    tb.client(1)
+        .admin_add_learner(2, &tb.node(2).endpoint(), true)
+        .unwrap();
+    tb.node_mut(2).stop();
+    index_panic_batch(&tb.client(1), "r");
+    index_panic_batch(oracle.as_ref(), "r");
+    let m = tb.node(1).raft().unwrap().metrics();
     assert!(m.purged.is_none(), "the log is whole: {:?}", m.purged);
-    let cfg = tb.node_config(4, InitMode::Uninitialized);
-    tb.add_node(4, cfg, graph_store::conformance::panicking_extractors())
-        .unwrap();
-    tb.client(leader)
-        .admin_add_learner(4, &tb.node(4).endpoint(), true)
-        .unwrap();
+    tb.node_mut(2).restart();
     tb.wait_applied(tb.leader_last_log_index(), CLUSTER_WAIT);
     assert_eq!(
-        tb.node(4).raft().unwrap().snapshots_installed(),
+        tb.node(2).raft().unwrap().snapshots_installed(),
         0,
         "log path"
     );
     assert_core_runs(&tb);
-    assert_eq!(summary(&tb.client(4)), summary(oracle.as_ref()));
-    run_differential(oracle.as_ref(), &replica(&tb, 4));
+    assert_eq!(summary(&tb.client(2)), summary(oracle.as_ref()));
+    run_differential(oracle.as_ref(), &replica(&tb, 2));
 }
 
 /// Issue #443, the snapshot path: after a panicking file's entry was

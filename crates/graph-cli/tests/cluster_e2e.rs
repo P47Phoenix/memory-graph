@@ -880,6 +880,71 @@ fn run_bounded(args: &[&str]) -> Output {
     }
 }
 
+/// The documented restore (docs/deploy/data-dir.md): `cluster snapshot
+/// --out`, `serve --bootstrap --restore`, two nodes `--join`. Every node
+/// answers as the source did, and so does the cluster without the node that
+/// was restored.
+#[test]
+fn nodes_that_join_a_restored_one_have_its_data() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = |n: &str| d.path().join(n);
+    let src = dir("src");
+    std::fs::create_dir_all(&src).unwrap();
+    for i in 0..5 {
+        std::fs::write(src.join(format!("f{i}.rs")), format!("fn old_{i}() {{}}\n")).unwrap();
+    }
+    let index = |n: &Node, repo: &str| {
+        let mut a = n.server().to_vec();
+        a.extend(["index", "--org", "o", "--repo", repo, "--no-progress"]);
+        a.push(src.to_str().unwrap());
+        ok(&a);
+    };
+    let describe = |n: &Node, read: &str| {
+        let mut a = n.server().to_vec();
+        a.extend(["--read", read, "describe", "--json"]);
+        normalize(&ok(&a))
+    };
+    let first = Node::start(1, &dir("source"), "127.0.0.1:0", &["--bootstrap"]);
+    index(&first, "old");
+    let backup = dir("backup.redb");
+    let backup = backup.to_str().unwrap();
+    let mut snapshot = first.server().to_vec();
+    snapshot.extend(["cluster", "snapshot", "--out", backup]);
+    ok(&snapshot);
+    let source = describe(&first, "local");
+    drop(first);
+
+    let flags = ["--bootstrap", "--restore", backup];
+    let mut n1 = Node::start(1, &dir("n1"), "127.0.0.1:0", &flags);
+    assert_eq!(describe(&n1, "local"), source);
+    let addr = n1.addr.clone();
+    let join = ["--join", addr.as_str(), "--auto-promote"];
+    let n2 = Node::start(2, &dir("n2"), "127.0.0.1:0", &join);
+    index(&n1, "new");
+    let n3 = Node::start(3, &dir("n3"), "127.0.0.1:0", &join);
+    for n in [&n1, &n2, &n3] {
+        wait_for(&format!("node {} to list three voters", n.id), || {
+            (voters(n) == [1, 2, 3]).then_some(())
+        });
+    }
+    let want = describe(&n1, "local");
+    assert!(
+        want.contains("\"old\"") && want.contains("\"new\""),
+        "{want}"
+    );
+    for n in [&n2, &n3] {
+        wait_applied(n, committed(&n1));
+        assert_eq!(describe(n, "local"), want, "node {}", n.id);
+    }
+    n1.kill();
+    wait_for("a new leader", || {
+        n2.leader().filter(|l| *l != 1).map(|_| ())
+    });
+    for n in [&n2, &n3] {
+        assert_eq!(describe(n, "linearizable"), want, "node {}", n.id);
+    }
+}
+
 /// Stage C through the CLI (epic story 22): nodes 2 and 3 `--join
 /// --auto-promote` and become voters; `cluster members` from any node;
 /// an index sent to a follower is forwarded and readable on the third

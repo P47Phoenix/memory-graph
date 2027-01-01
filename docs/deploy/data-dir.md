@@ -309,6 +309,16 @@ memory-graph serve --data-dir ./n3 --node-id 3 --join n1:7000 --auto-promote --l
 be a store of the current format. Nodes of the old cluster refuse the new one (`WrongCluster`),
 so wipe their directories before they join it.
 
+The data of the backup is not in the new log, so before the first node joins, the restored node
+builds a snapshot, which every node that joins is sent. That needs room for one more copy of the
+store; without it the join is refused (`disk full ...`) and no member is added. On a large store
+the build takes longer than a joining node waits (`--join-timeout`, default 2 minutes): it goes on
+regardless, so start the joining node again with the same command, or run `cluster snapshot` on
+the restored node first.
+
+**A cluster restored with a version that did not do this may have members without the data of the
+backup.** Nothing reports it. [Check each node](#members-without-the-data-of-a-restore).
+
 From a `--backup-url` directory, name the backup or `latest` (the highest committed index):
 
 ```sh
@@ -330,6 +340,38 @@ In Compose: `down -v`, then start node1 once by hand with `--restore` on its vol
 --bootstrap --node-id 1 --restore /backup.redb ...`, stop it once it prints `listening on`), then
 `up -d --wait`. In Kubernetes: scale to 0, delete the claims, restore into pod 0's new claim with
 a one-off pod running the same command, then scale back to 3.
+
+### Members without the data of a restore
+
+Before this was fixed, nodes that joined a restored node replayed only its new log: they
+became voters without the data of the backup, and the data was gone from the cluster's answers when
+the restored node stopped leading. Upgrading does not repair such members. Ask each node itself
+(`--read local` is the default) while nothing is being written:
+
+```sh
+for n in n1:7000 n2:7000 n3:7000; do memory-graph --server $n describe --json > ${n%%:*}.json; done
+```
+
+The `applied_index` in `cluster status --json` must be the same on all of them, and the repos and
+their file counts too. If a node has less, then **first** save what the node with the most data has,
+and keep the backup you restored from:
+
+```sh
+memory-graph --server n1:7000 cluster snapshot --out full.redb     # the node asked is the one copied
+memory-graph --db full.redb describe                               # everything is there?
+```
+
+Then, with every node upgraded:
+
+1. Make the node with the data the leader: `cluster transfer-leader 1`. Do this before anything
+   else: every node that joins gets what the leader has.
+2. Remove one node without the data: `cluster remove 3 --force`.
+3. Stop it, clear its data directory, and start it with `--join n1:7000 --auto-promote`.
+4. Compare its `describe` with that of node 1 again, then do the same with the next one. Before the
+   second one, check that node 1 still leads.
+
+If no node has all the data, restore the backup into an empty directory as a new cluster, let the
+other nodes join that one with cleared directories, and index again what was written since.
 
 ## Moving a node
 
