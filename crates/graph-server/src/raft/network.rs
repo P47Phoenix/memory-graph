@@ -758,7 +758,11 @@ impl GrpcConnection {
             let mut c = self.client()?;
             let net = self.net.clone();
             let target = self.target;
-            let from_the_start = req.prev_log_id.is_none();
+            // By the first entry, not by a missing previous id: openraft also
+            // sends the entries after the purged ones without one, to a node
+            // that lost its log. That node must get them: it then stops and
+            // says what it lost (`tests/rolled_back.rs`).
+            let from_the_start = key.first.as_ref().is_some_and(|f| f.index == 0);
             let task = tokio::spawn(async move {
                 let sent = async {
                     let call = c.append_entries(req);
@@ -1559,14 +1563,22 @@ mod tests {
 
     /// A transfer of the log from its start, still on its way when the start
     /// is purged, ends: it would keep an empty node from the snapshot. Any
-    /// other transfer goes on.
+    /// other transfer goes on, also one without a previous log id that starts
+    /// after the purged entries (to a node that lost its log).
     #[tokio::test]
     async fn a_transfer_from_the_start_ends_with_the_purge() {
         let (addr, peer) = silent_peer().await;
         let (tx, rx) = watch::channel(RaftMetrics::new_initial(1));
-        let mut from_start = req(2, 0, 0, 3);
-        from_start.prev_log_id = None;
-        let mut conns = [from_start, req(2, 4, 5, 8)].map(|r| {
+        let without_prev = |r| AppendEntriesRequest {
+            prev_log_id: None,
+            ..r
+        };
+        let mut conns = [
+            without_prev(req(2, 0, 0, 3)),
+            req(2, 4, 5, 8),
+            without_prev(req(2, 4, 5, 8)),
+        ]
+        .map(|r| {
             let c = connection(&addr, &NetStats::default());
             c.net.metrics_slot().set(rx.clone()).unwrap();
             (c, r)
@@ -1576,7 +1588,7 @@ mod tests {
         }
         tx.send_modify(|m| m.purged = Some(lid(1, 0)));
         // How each ended: a silent peer is given up on after a while.
-        for ((c, _), stopped) in conns.iter_mut().zip([true, false]) {
+        for ((c, _), stopped) in conns.iter_mut().zip([true, false, false]) {
             let (_, task) = c.inflight.take().expect("under way");
             let e = task.await.unwrap().unwrap_err();
             assert_eq!(
