@@ -696,8 +696,9 @@ fn store_is_blank(paths: &NodePaths) -> Result<bool, StoreError> {
 /// accepted it (it has no cluster id), it did not create a cluster, its log
 /// never had an entry, and its store is blank. A member always has the id
 /// (it is written before anything a leader sends is stored); one whose
-/// `node.json` was damaged still has its log. A vote alone does not make a member, and it is not
-/// forgotten: the files stay as they are when the join is resumed.
+/// `node.json` was damaged still has its log. A vote alone does not make a
+/// member, and it is not forgotten: the files stay as they are when the
+/// join is resumed.
 ///
 /// Files that cannot be read (in use, damaged) are an error, not an
 /// answer: a wrong one would leave the node listening without a cluster.

@@ -34,6 +34,9 @@ use tonic::Code;
 
 /// How often a learner that asked for `--auto-promote` asks again.
 pub const REJOIN_INTERVAL: Duration = Duration::from_secs(2);
+/// How long [`spawn_rejoin`] waits for this node to be in its own
+/// membership before it warns.
+const NOT_A_MEMBER_WARNING: Duration = Duration::from_secs(60);
 
 /// One `Join` attempt (the leader probes this node and commits a
 /// membership entry) may take this long.
@@ -280,6 +283,8 @@ pub fn spawn_rejoin(
     // was removed) instead of adding it back.
     req.rejoin = true;
     tokio::spawn(async move {
+        let started = Instant::now();
+        let mut warned = false;
         loop {
             tokio::select! {
                 _ = shutdown.wait() => return,
@@ -294,6 +299,16 @@ pub fn spawn_rejoin(
             if mem.get_node(&me).is_none() {
                 // Not a member (yet): the leader's first AppendEntries
                 // has not arrived.
+                if !warned && started.elapsed() >= NOT_A_MEMBER_WARNING {
+                    warned = true;
+                    tracing::warn!(
+                        node_id = me,
+                        "this node has a cluster id but is still not a member of the cluster \
+                         as far as it knows: no leader sends it anything. If `cluster members` \
+                         on another node does not list it, clear its data directory and join it \
+                         again"
+                    );
+                }
                 continue;
             }
             let target = raft.leader().addr.unwrap_or_else(|| peer.clone());

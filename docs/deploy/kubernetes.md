@@ -180,7 +180,12 @@ so it recovers on its own. Until a join has finished, pod 0 never creates a clus
 One rare case is left: a Raft message sent to the old member can still reach pod 0 while it is
 joining. If that join then fails, the next start takes pod 0 for a member and does not join. When
 `cluster members` does not list node 1 and pod 0 keeps running, clear pod 0's data directory and
-restart it.
+restart it. With `--auto-promote` its log warns about this after a minute.
+
+Once pod 0 has rejoined, every restart of it first asks pod 1 for its cluster id, as pods 1 and 2 ask
+pod 0. It listens up to 5 s later when that pod or the DNS is down, and refuses to start
+(`WrongCluster`, exit 6) when that pod is in another cluster.
+
 Until pod 0 is promoted again the cluster runs with two voters (no failure tolerated): with
 `--auto-promote` that is until it catches up, also when pod 0 restarts in between; **without** it, it
 stays that way until you run `cluster promote 1` (the log warns when a voter is removed without it).
