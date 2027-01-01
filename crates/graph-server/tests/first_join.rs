@@ -319,7 +319,7 @@ fn three_pods_started_at_once_form_one_cluster() {
         .collect();
     let pods: Vec<TestServer> = pods.into_iter().map(|p| p.join().unwrap()).collect();
     for pod in &pods {
-        let c = RemoteStore::connect(ClientConfig::new(&pod.endpoint())).unwrap();
+        let c = RemoteStore::connect(ClientConfig::new(pod.endpoint())).unwrap();
         wait_until("three voters", || {
             let m = member_list(&c);
             m.len() == 3 && m.iter().all(|(_, _, role)| role == "voter")
