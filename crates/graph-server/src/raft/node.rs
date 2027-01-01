@@ -1312,7 +1312,8 @@ impl RaftNode {
     /// guarantee. The leader sends it the log as soon as it runs, and once it
     /// has any of that before the snapshot is built and the purge done, it
     /// goes on from the log. Such a node is to be removed, cleared and joined
-    /// again.
+    /// again. So is a learner that was cleared: openraft does not allow a
+    /// follower to lose what it acknowledged.
     pub async fn ready_for_joiner(&self, id: NodeId) -> Result<JoinerReady, StoreError> {
         let m = self.metrics();
         let matched = m

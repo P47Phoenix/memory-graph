@@ -201,9 +201,10 @@ pub async fn join(
     let deadline = Instant::now() + spec.timeout;
     let mut target = spec.peer.clone();
     let mut delay = Duration::from_millis(100);
-    let mut last: String;
+    let mut last = String::new();
     loop {
-        let attempt = tokio::time::timeout(ATTEMPT_TIMEOUT, async {
+        let limit = ATTEMPT_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+        let attempt = tokio::time::timeout(limit, async {
             admin(&target, Duration::from_secs(5), auth)
                 .await?
                 .join(req.clone())
@@ -244,7 +245,9 @@ pub async fn join(
                     }
                 }
             },
-            Err(_) => last = format!("no answer within {ATTEMPT_TIMEOUT:?}"),
+            // Cut short by the deadline, it says less than the one before.
+            Err(_) if limit < ATTEMPT_TIMEOUT && !last.is_empty() => {}
+            Err(_) => last = format!("no answer within {limit:.0?}"),
         }
         if Instant::now() + delay > deadline {
             return Err(StoreError::Rejected(format!(

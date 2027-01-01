@@ -385,10 +385,15 @@ fn a_join_that_gave_up_during_the_build_is_resumed() {
     };
     spec.timeout = Duration::from_secs(1);
     cfg.listen = free_port();
+    let started = Instant::now();
     let e = tb.add_node(2, cfg.clone(), exts()).unwrap_err().to_string();
-    assert!(e.contains("still building the snapshot"), "{e}");
+    assert!(e.contains("no answer within"), "{e}");
+    assert!(started.elapsed() < JOINER_SNAPSHOT_WAIT, "not within 1 s");
     assert_eq!(tb.membership(1).0.len(), 1);
     assert!(tb.membership(1).1.is_empty());
+    if let InitMode::Join(spec) = &mut cfg.init {
+        spec.timeout = JOINER_SNAPSHOT_WAIT * 6;
+    }
     tb.add_node(2, cfg, exts()).unwrap();
     assert_joined_with_one_build(&tb);
 }

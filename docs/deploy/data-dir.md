@@ -332,7 +332,7 @@ memory-graph serve --data-dir ./n1 --bootstrap --node-id 1 \
 The `.meta` is read first: the store format must match this binary, and so must the extractors
 hash (`--restore-allow-extractor-mismatch` accepts other extractors: the store stays valid and
 affected files re-extract on their next index; the format check has no override). The free disk
-must cover `--min-free-disk` plus the backup (checked even when `--min-free-disk` is 0, and
+must cover `--min-free-disk` plus the backup (checked
 for a plain `--restore <file>` too). The data is downloaded to `graph.redb.restore.tmp`
 and its size and SHA-256 are checked against the `.meta` before it becomes the store; any
 mismatch is refused and the temporary file removed. A refused restore leaves the data directory without a store (the directory itself may remain), and the same command can be retried. With `latest`, a pair that fails verification is skipped for the next-highest committed one. A missing `--backup-url` directory is created on the first upload. A plain `--restore <file>` with a `.meta` next
@@ -357,7 +357,8 @@ Before this was fixed, nodes that joined a restored node replayed only its new l
 became voters without the data of the backup, and the data was gone from the cluster's answers when
 the restored node stopped leading. The restored node can lose it too: when it was away for long
 enough, the leader sends it a snapshot, which replaces its store. So save its data first, before
-you restart or upgrade anything. Upgrading does not repair such members. Ask each node itself
+you restart or upgrade anything. Upgrading does not repair such members, and a repair before the
+upgrade has no effect. Ask each node itself
 (`--read local` is the default) while nothing is being written:
 
 ```sh
@@ -365,7 +366,8 @@ for n in n1:7000 n2:7000 n3:7000; do memory-graph --server $n describe --json > 
 ```
 
 The `applied_index` in `cluster status --json` must be the same on all of them, and the repos and
-their file counts too. Ask learners and standbys as well: they get their data the same way, and a
+their file counts too. Compare only those, not the whole files: `stale_possible` differs between the
+leader and the others. Ask learners and standbys as well: they get their data the same way, and a
 standby without it becomes a voter without it. If a node has less, then **first** save what the
 node with the most data has, and keep the backup you restored from:
 
@@ -378,22 +380,27 @@ Then upgrade every node, and ask node 1 again (`describe`): it must still have a
 another node can have led during the upgrade and sent it a snapshot. If it does not, go on below
 with "If no node has all the data", from `full.redb`.
 
-Every node that joins gets what the leader has. So run `cluster leader` **right before each step 1
-and each step 3**; if it does not name node 1, run `cluster transfer-leader 1` first.
+Every node that joins gets what the leader has. So run
+`memory-graph --server n1:7000 cluster leader` **right before each step 1 and each step 3**; if it
+does not name node 1, run `memory-graph --server n1:7000 cluster transfer-leader 1` first.
 
-1. Remove one node without the data: `cluster remove 3 --force`.
+1. Remove one node without the data: `memory-graph --server n1:7000 cluster remove 3 --force`.
 2. Stop it and **clear its data directory**. This is not optional: a node that keeps its directory
    goes on from the log it has and never gets the data. Its log may suggest `cluster add-learner`
    after the removal; do not do that, for the same reason.
 3. Start it with `--join n1:7000 --auto-promote` (a standby: with `--standby`).
 4. Compare its `describe` with that of node 1, then do the same with the next one.
 
-Do the same with a learner that an older version added and that never received anything, for
+**Learners and standbys need the `cluster remove` too**, before they start again with a cleared
+directory: as long as the membership lists them, the leader sends them its log at once, and they can
+become members without the data although the join succeeds. Then `cluster status` looks normal, and
+only the comparison of `describe` shows it.
+
+The same goes for a learner that an older version added and that never received anything, for
 example because its start failed. The leader's `cluster status` shows `nothing matched yet` for it
-(`matched_index` is null in `--json`). Remove it **before** you start it again: with the same
-`--join`, or with `cluster add-learner`, it can still become a member without the data, and then
-`cluster status` looks normal and only the comparison of `describe` shows it. A node that is down
-since the leader last started looks the same there; if it had all the data before, just start it.
+(`matched_index` is null in `--json`). Remove it, clear it and join it again; do not just start it or
+use `cluster add-learner`. A node that is down since the leader last started looks the same there;
+if it had all the data before, just start it.
 
 If no node has all the data, restore the backup (or `full.redb`) into an empty directory as a new
 cluster, let the other nodes join that one with cleared directories, and index again what was
