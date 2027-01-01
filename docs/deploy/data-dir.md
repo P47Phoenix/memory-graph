@@ -54,6 +54,9 @@ behind the leader.
 A file-level copy of `graph.redb` from a stopped node also works, but a running node's files are
 not a consistent backup.
 
+Only read a stopped node's `graph.redb` with `--db`. What is written to it that way (`index`,
+`delete`) is not in the Raft log: the other nodes never get it, and nothing reports that they differ.
+
 ### Automatic backups to a directory (`--backup-url`)
 
 ```sh
@@ -345,7 +348,9 @@ a one-off pod running the same command, then scale back to 3.
 
 Before this was fixed, nodes that joined a restored node replayed only its new log: they
 became voters without the data of the backup, and the data was gone from the cluster's answers when
-the restored node stopped leading. Upgrading does not repair such members. Ask each node itself
+the restored node stopped leading. The restored node can lose it too: when it was away for long
+enough, the leader sends it a snapshot, which replaces its store. So save its data first, before
+you restart or upgrade anything. Upgrading does not repair such members. Ask each node itself
 (`--read local` is the default) while nothing is being written:
 
 ```sh
