@@ -341,6 +341,9 @@ impl ClusterIdentity {
     /// A leader of `cluster_id` accepted the join: keep the id, then take
     /// Raft messages.
     pub fn joined(&self, cluster_id: &str) -> Result<(), String> {
+        if cluster_id.is_empty() {
+            return Err("the leader accepted the join but named no cluster id".into());
+        }
         self.check_or_adopt(Some(cluster_id), true)?;
         self.joining
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -580,6 +583,20 @@ pub fn plan(
                 found.node_id
             )));
         }
+        // It would take the cluster id of whoever sends it something, also
+        // of a deposed leader, and acknowledge: see
+        // `ClusterIdentity::is_joining`. (`Uninitialized`, which only the
+        // library has, is a node that waits for `cluster add-learner`.)
+        if matches!(init, InitMode::Restart | InitMode::Bootstrap { .. })
+            && unfinished_join(paths, &found)?
+        {
+            return Err(StoreError::Rejected(format!(
+                "`{}`: this node never finished joining: no leader has accepted it, and it may \
+                 be a member that lost its data directory. Start it with --join, as before; to \
+                 use the directory for anything else, clear it first",
+                dir.display()
+            )));
+        }
         // Bootstrap and Uninitialized are idempotent on an initialized
         // directory (Compose/Kubernetes restart with the same command
         // line): a restart from persisted state.
@@ -748,6 +765,21 @@ pub const REPLACE_MEMBER: &str = "If the cluster has other nodes, remove this on
      (`cluster remove`), clear its data directory and join it again (`serve --join`); never \
      put back an older copy of the directory or of a file in it. If this is the only node, \
      restore a backup into an empty data directory (`serve --bootstrap --restore`)";
+
+/// A node with a cluster id whose store is missing ([`check_log_and_store`]
+/// found no Raft state either). The store is created before the id is ever
+/// saved, so it was lost, and the log and the vote with it.
+pub fn check_store_not_lost(dir: &Path, json: &NodeJson) -> Result<(), StoreError> {
+    if json.cluster_id.is_none() {
+        return Ok(());
+    }
+    Err(StoreError::Rejected(format!(
+        "`{}`: the store (graph.redb) is missing and so is the Raft log's state, but node.json \
+         says that this node is in a cluster: what it had stored and voted was lost. Refusing to \
+         start. {REPLACE_MEMBER}",
+        dir.display()
+    )))
+}
 
 /// The start-up consistency check of an initialized data directory (one
 /// with a `node.json`) between its Raft log and its store (ADR 0004 D6).
@@ -1018,6 +1050,28 @@ mod tests {
     /// Dev review 7: an uninitialized node adopts a cluster id only from
     /// an RPC that makes it a member (not a Vote); once it has one, the
     /// header is required and must match.
+    /// The gate opens only once the id is saved: a node that stopped in
+    /// between would start again without one.
+    #[test]
+    fn a_join_is_accepted_only_with_an_id_that_was_saved() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("gone");
+        let path = dir.join("node.json");
+        let mut j = json(3);
+        j.cluster_id = None;
+        let id = ClusterIdentity::for_node(&path, j);
+        id.begin_join();
+        assert!(id.joined("c").is_err(), "node.json cannot be written");
+        assert!(id.is_joining() && id.get().is_none());
+        std::fs::create_dir(&dir).unwrap();
+        assert!(id.joined("").is_err(), "no id");
+        assert!(id.is_joining() && id.get().is_none());
+        id.joined("c").unwrap();
+        assert!(!id.is_joining());
+        let saved = NodeJson::read(&path).unwrap().unwrap();
+        assert_eq!(saved.cluster_id.as_deref(), Some("c"));
+    }
+
     #[test]
     fn cluster_ids_are_adopted_only_from_a_leader_and_then_required() {
         let d = tempfile::tempdir().unwrap();

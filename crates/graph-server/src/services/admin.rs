@@ -319,7 +319,27 @@ async fn promote_guarded(ctx: &Ctx, id: NodeId) -> Result<u64, Status> {
     let addr = node.addr.clone();
     // The promotion gate (ADR 0004 D9): asked now, not remembered from the
     // join, so a learner restarted with other extractors is caught.
-    probe_node(ctx, id, &addr).await?;
+    let st = probe_node(ctx, id, &addr).await?;
+    // From the promotion on, its acknowledgement may be needed for every
+    // commit, also the promotion's own. So not before it can give one.
+    if st.cluster_id.is_empty() {
+        return Err(graph_proto::error::transient_rejection(format!(
+            "node {id} at {addr} is still joining: it does not know yet that it was accepted, and \
+             takes no entries until then. Promote it once it runs"
+        )));
+    }
+    // Emptied since it acknowledged entries: it has to get them again first
+    // (if the log no longer holds them, it stops, and must be replaced).
+    let acked = m.replication.as_ref().and_then(|r| r.get(&id)?.as_ref());
+    if let Some(acked) = acked.filter(|a| a.index > st.last_log_index) {
+        return Err(graph_proto::error::transient_rejection(format!(
+            "node {id} at {addr} has acknowledged the Raft log up to index {} but holds it only \
+             up to {}: its data directory was cleared or replaced. Promote it once it has caught \
+             up; if it does not, remove it (`cluster remove {id}`), clear its data directory and \
+             join it again",
+            acked.index, st.last_log_index
+        )));
+    }
     // An add of one voter (not "these are the voters"), so concurrent
     // promotes do not undo each other.
     ctx.raft.promote(id).await.map_err(status)
@@ -733,6 +753,38 @@ pub(crate) fn tls_mismatch(leader_tls: bool, joiner_tls: bool) -> Option<StoreEr
     }
 }
 
+/// How long [`confirm_learner`] may take: well under the joiner's limit for
+/// one attempt.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// That node `id` is a learner at `addr` in the cluster's committed
+/// membership, not only in this node's: a quorum says that this node leads,
+/// and what it lists is applied. A deposed leader that is cut off still lists
+/// as a learner a node that has become a voter since, and a node whose
+/// addition it could not commit. `NoLeader` otherwise: the joiner asks again.
+async fn confirm_learner(ctx: &Ctx, id: NodeId, addr: &str) -> Result<(), Status> {
+    let why = match tokio::time::timeout(CONFIRM_TIMEOUT, ctx.raft.ensure_linearizable()).await {
+        Ok(Ok(_)) => {
+            let m = ctx.raft.metrics();
+            let mem = m.membership_config.membership();
+            if *m.membership_config.log_id() <= m.last_applied
+                && mem.get_node(&id).is_some_and(|n| n.addr == addr)
+                && mem.voter_ids().all(|v| v != id)
+            {
+                return Ok(());
+            }
+            "the membership is changing".to_string()
+        }
+        Ok(Err(e @ StoreError::NotLeader { .. })) => return Err(status(e)),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => format!("no answer from a quorum within {CONFIRM_TIMEOUT:?}"),
+    };
+    tracing::info!(id, %addr, why, "a join of a listed learner is not confirmed; it asks again");
+    Err(status(StoreError::NoLeader {
+        retry_after_ms: crate::raft::node::NO_LEADER_RETRY_MS,
+    }))
+}
+
 /// `Join` on the leader.
 async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResponse, Status> {
     ensure_multi_node(ctx)?;
@@ -779,8 +831,10 @@ async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResp
             )))
         }
         // Already a learner at this address: a restarted joiner asking
-        // again. Nothing to add.
-        Some(_) => {}
+        // again. Nothing to add. But a first join opens the joiner to Raft
+        // messages, so its acceptance must be a commit, as for an added one.
+        Some(_) if r.rejoin => {}
+        Some(_) => confirm_learner(ctx, id, &addr).await?,
         None if r.rejoin => {
             return Err(rejected(format!(
                 "node {id} is not a member of this cluster (it was removed); it is not added \

@@ -59,6 +59,15 @@ If it happened anyway, replace the node in the same way. How it shows:
 - For a learner (`--standby`) the leader logs a warning instead, `a learner lost Raft log entries it had acknowledged`: it has no vote and no write counts on it, so nothing is at risk. You see it when a learner's data directory was cleared and the learner joined again without `cluster remove`, and need to do nothing, unless the learner stops with `refused to write entries` as above. To avoid that, run `cluster remove <id>` before you clear it.
 - Nothing shows if another node has become the leader, or the membership has changed, since the node acknowledged the entries: the new leader has nothing to compare with and just catches the node up.
 
+### Most voters lost their data
+
+If two of three voters lost their data directories, no majority is left that remembers what was committed. The cluster has no leader, so `cluster remove` cannot work, and an emptied voter started with `--join` is not let in (it takes no part until a leader accepts it) and gives up after `--join-timeout`. Starting it again does not help. In this order:
+
+1. Bring back one of the voters with its directory intact, if there is one (a pod whose volume was only detached, say). With a majority of intact voters the cluster elects a leader; then replace the emptied ones as above.
+2. Otherwise start a **new** cluster from a backup, or from a snapshot taken from the node that is left: `serve --bootstrap --restore <file>` in an empty data directory. That gives a cluster of one node. It may lack the last acknowledged writes: index again what is missing.
+
+A directory in which a join did not finish can only be started with `--join` (or `--bootstrap-or-join`). Without it, or with `--bootstrap`, the start is refused: the node may be a voter that lost its directory, and would vote and acknowledge writes again. A directory in which only `node.json` is left is refused for the same reason.
+
 ### Quorum loss
 
 A leader that has heard from no quorum for `--quorum-loss-timeout` (ms, default max(election timeout max, 2 × heartbeat)) answers its pending writes `NoLeader`, so on a minority partition a client's write fails with exit code 4 instead of hanging. That takes at most about its write deadline plus 1.5x the window (the window, then a health probe of the silent voters of up to half of it); with a 1 s write deadline and the 2 s default window, expect up to 4 s. Slow but healthy writes are not affected. `NoLeader` does not mean the write was not applied; retries are idempotent.

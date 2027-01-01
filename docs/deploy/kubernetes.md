@@ -179,7 +179,9 @@ so it recovers on its own. Until a join has finished, pod 0 never creates a clus
 `--force-bootstrap`: if the other pods are gone for good, clear its data directory first.
 While a pod is joining for the first time it takes no part in the cluster: it neither votes nor
 stores entries until the leader has accepted it, because it may be a voter that lost its volume. The
-leader's log can show `raft RPC failed ... this node is joining` for it meanwhile.
+leader's log can show `raft RPC failed ... this node is joining` for it meanwhile. If two of three
+pods lost their volumes, no leader is left to accept them, and neither a restart nor `cluster
+remove` helps: see [Most voters lost their data](../guide/cluster.md#most-voters-lost-their-data).
 
 Once pod 0 has rejoined, every restart of it first asks pod 1 for its cluster id, as pods 1 and 2 ask
 pod 0. It listens up to 5 s later when that pod or the DNS is down, and refuses to start
