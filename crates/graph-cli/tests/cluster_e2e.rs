@@ -2620,3 +2620,66 @@ fn tree_size(p: &Path) -> (u64, u64) {
         (a.0 + f.metadata().map_or(0, |m| m.len()), a.1 + 1)
     })
 }
+
+/// A voter that lost its data directory and is started with `--join` does
+/// not vote before a leader accepted it: its vote would make node 3 the
+/// leader, which lacks a write that nodes 1 and 2 acknowledged.
+#[test]
+fn an_emptied_voter_that_joins_costs_no_acknowledged_write() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = |i: u64| d.path().join(format!("n{i}"));
+    let mut n1 = Node::start(1, &dir(1), "127.0.0.1:0", &["--bootstrap"]);
+    wait_for("node 1 to elect itself", || {
+        (n1.leader() == Some(1)).then_some(())
+    });
+    let n1_addr = n1.addr.clone();
+    let join = ["--join", n1_addr.as_str(), "--auto-promote"];
+    let mut n2 = Node::start(2, &dir(2), "127.0.0.1:0", &join);
+    let mut n3 = Node::start(3, &dir(3), "127.0.0.1:0", &join);
+    for n in [&n1, &n2, &n3] {
+        wait_for("three voters", || (voters(n) == [1, 2, 3]).then_some(()));
+    }
+    let write = |n: &Node, repo: &str| {
+        let src = d.path().join(repo);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.rs"), format!("pub fn in_{repo}() {{}}\n")).unwrap();
+        ok(&[
+            "--server",
+            &n.addr,
+            "index",
+            "--org",
+            "o",
+            "--repo",
+            repo,
+            "--no-progress",
+            src.to_str().unwrap(),
+        ]);
+    };
+    write(&n1, "before");
+    wait_applied(&n3, committed(&n1));
+    n3.shutdown();
+    write(&n1, "acknowledged");
+    n2.kill();
+    n1.kill();
+    std::fs::remove_dir_all(&n2.dir).unwrap();
+    n3.restart(&[]);
+    let n2_dir = n2.dir.to_str().unwrap().to_string();
+    let mut args = vec!["serve", "--data-dir", &n2_dir, "--node-id", "2"];
+    args.extend(["--listen", &n2.addr, "--join", &n3.addr]);
+    args.extend(["--join-timeout", "6s", "--min-free-disk", "1"]);
+    args.extend(RAFT_TIMING);
+    let o = run_bounded(&args);
+    assert!(!o.status.success());
+    let refused = text(&o.stderr);
+    n1.restart(&[]);
+    wait_for("a leader", || n1.leader().filter(|l| [1, 3].contains(l)));
+    write(&n1, "after");
+    wait_applied(&n3, committed(&n1));
+    for n in [&n1, &n3] {
+        let repos = ok(&["--server", &n.addr, "describe", "--read", "local"]);
+        for want in ["before", "acknowledged", "after"] {
+            assert!(repos.contains(want), "node {}: {want}: {repos}", n.id);
+        }
+    }
+    assert!(refused.contains("could not join"), "{refused}");
+}

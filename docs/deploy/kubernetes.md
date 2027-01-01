@@ -177,10 +177,11 @@ If the join fails **after** the old member was removed (the leader changed, `--j
 passed), the pod exits and Kubernetes restarts it; the next start asks pods 1 and 2 again and joins,
 so it recovers on its own. Until a join has finished, pod 0 never creates a cluster, also not with
 `--force-bootstrap`: if the other pods are gone for good, clear its data directory first.
-One rare case is left: a Raft message sent to the old member can still reach pod 0 while it is
-joining. If that join then fails, the next start takes pod 0 for a member and does not join. When
-`cluster members` does not list node 1 and pod 0 keeps running, clear pod 0's data directory and
-restart it. With `--auto-promote` its log warns about this after a minute.
+While a pod is joining for the first time it takes no part in the cluster: it neither votes nor
+stores entries until the leader has accepted it, because it may be a voter that lost its volume. The
+leader's log can show `raft RPC failed ... this node is joining` for it meanwhile. If two of three
+pods lost their volumes, no leader is left to accept them, and neither a restart nor `cluster
+remove` helps: see [Most voters lost their data](../guide/cluster.md#most-voters-lost-their-data).
 
 Once pod 0 has rejoined, every restart of it first asks pod 1 for its cluster id, as pods 1 and 2 ask
 pod 0. It listens up to 5 s later when that pod or the DNS is down, and refuses to start

@@ -762,13 +762,10 @@ pub async fn start(
     // A lost store is refused before opening one would create it (and
     // make the next start look consistent).
     if let (Some(probe), Some(p)) = (log_probe, &plan) {
-        if p.existing.is_some() && !store_existed {
-            paths::check_log_and_store(
-                paths.data_dir.as_deref().unwrap_or(Path::new("")),
-                probe,
-                false,
-                0,
-            )?;
+        if let (Some(json), false) = (&p.existing, store_existed) {
+            let dir = paths.data_dir.as_deref().unwrap_or(Path::new(""));
+            paths::check_log_and_store(dir, probe, false, 0)?;
+            paths::check_store_not_lost(dir, json)?;
         }
     }
     // redb's exclusive lock is the ownership check (`Locked` for a second
@@ -904,9 +901,10 @@ pub async fn start(
             cfg.advertise.clone().unwrap_or_else(|| addr.to_string()),
         ),
     };
-    // Decided now, not when it is time to join: by then a message meant for a
-    // removed member with this node id may have set the cluster id.
-    let first_join = identity.get().is_none();
+    let first_join = matches!(cfg.init, InitMode::Join(_)) && identity.get().is_none();
+    if first_join {
+        identity.begin_join();
+    }
     let lock = LockFile::create_at(&paths.lock, &addr.to_string())
         .map_err(|e| io_err("LOCK sidecar", e))?;
     // The store is open, so it exists and this process owns it; and nothing

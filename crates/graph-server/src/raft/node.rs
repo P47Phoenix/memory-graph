@@ -1307,13 +1307,15 @@ impl RaftNode {
     /// entry is enough for that; `log_keep_entries` stay for a member that
     /// only lags.
     ///
-    /// For a learner that is in the membership already and has not
-    /// acknowledged anything (an older version added it) this is no
-    /// guarantee. The leader sends it the log as soon as it runs, and once it
-    /// has any of that before the snapshot is built and the purge done, it
-    /// goes on from the log. Such a node is to be removed, cleared and joined
-    /// again. So is a learner that was cleared: openraft does not allow a
-    /// follower to lose what it acknowledged.
+    /// A learner that an older version added and that never received anything
+    /// gets the snapshot too when it joins (`--join`): it takes nothing from
+    /// the leader until its join is accepted, which is after this. Without
+    /// `--join` (`cluster add-learner`) this is no guarantee: the leader sends
+    /// it the log as soon as it runs, and once it has any of that before the
+    /// purge is done, it goes on from the log. Such a node is to be removed,
+    /// cleared and joined again. So is a learner that has replayed the log
+    /// already, and one that was cleared: openraft does not allow a follower
+    /// to lose what it acknowledged.
     pub async fn ready_for_joiner(&self, id: NodeId) -> Result<JoinerReady, StoreError> {
         let m = self.metrics();
         let matched = m
@@ -1436,6 +1438,14 @@ impl RaftNode {
         }
         tracing::info!(node = id, "add-learner: already a member at this address");
         Ok(Some(m.membership_config.log_id().map_or(0, |l| l.index)))
+    }
+
+    /// Hold every [`add_learner`](Self::add_learner) where it waits for the
+    /// one before it, until the guard is dropped: tests make requests meet
+    /// there.
+    #[doc(hidden)]
+    pub async fn hold_adding(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.adding).lock_owned().await
     }
 
     /// Add `id` at `addr` as a learner (a membership log entry); with

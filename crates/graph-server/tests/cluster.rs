@@ -1563,7 +1563,13 @@ fn restart_refuses_missing_raft_log() {
         !dir.join("graph.redb").exists(),
         "a refused start creates no store"
     );
-    std::fs::copy(backup.join("graph.redb"), dir.join("graph.redb")).unwrap();
+    // Only node.json is left: nothing tells whether the node had voted.
+    std::fs::remove_file(dir.join("raft.redb")).unwrap();
+    refused("store (graph.redb) is missing");
+    assert!(!dir.join("graph.redb").exists() && !dir.join("raft.redb").exists());
+    for f in ["raft.redb", "graph.redb"] {
+        std::fs::copy(backup.join(f), dir.join(f)).unwrap();
+    }
     let s = start(InitMode::Restart).unwrap();
     assert_eq!(
         connect(s.endpoint()).count_nodes(NodeKind::File).unwrap(),

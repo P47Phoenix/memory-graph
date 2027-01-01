@@ -343,7 +343,36 @@ async fn promote_guarded(ctx: &Ctx, id: NodeId) -> Result<u64, Status> {
     let addr = node.addr.clone();
     // The promotion gate (ADR 0004 D9): asked now, not remembered from the
     // join, so a learner restarted with other extractors is caught.
-    probe_node(ctx, id, &addr).await?;
+    let st = probe_node(ctx, id, &addr).await?;
+    // From the promotion on, its acknowledgement may be needed for every
+    // commit, also the promotion's own. So not before it can give one.
+    if st.cluster_id.is_empty() {
+        return Err(graph_proto::error::transient_rejection(format!(
+            "node {id} at {addr} is still joining: it does not know yet that it was accepted, and \
+             takes no entries until then. Promote it once it runs"
+        )));
+    }
+    // Its server still answers for a moment after its Raft node stopped. The
+    // log index it reports then may be that of entries it failed to write.
+    if st.role == role(ServerState::Shutdown) {
+        return Err(graph_proto::error::transient_rejection(format!(
+            "the Raft node of node {id} at {addr} has stopped, so it takes no entries. Its log \
+             says why: start it again, or remove it (`cluster remove {id}`), clear its data \
+             directory and join it again"
+        )));
+    }
+    // Emptied since it acknowledged entries: it has to get them again first
+    // (if the log no longer holds them, it stops, and must be replaced).
+    let acked = m.replication.as_ref().and_then(|r| r.get(&id)?.as_ref());
+    if let Some(acked) = acked.filter(|a| a.index > st.last_log_index) {
+        return Err(graph_proto::error::transient_rejection(format!(
+            "node {id} at {addr} has acknowledged the Raft log up to index {} but holds it only \
+             up to {}: its data directory was cleared or replaced. Promote it once it has caught \
+             up; if it does not, remove it (`cluster remove {id}`), clear its data directory and \
+             join it again",
+            acked.index, st.last_log_index
+        )));
+    }
     // An add of one voter (not "these are the voters"), so concurrent
     // promotes do not undo each other.
     ctx.raft.promote(id).await.map_err(status)
@@ -757,6 +786,46 @@ pub(crate) fn tls_mismatch(leader_tls: bool, joiner_tls: bool) -> Option<StoreEr
     }
 }
 
+/// How long [`confirm_learner`] may take: well under the joiner's limit for
+/// one attempt.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether the membership in effect is applied and lists node `id` as a
+/// learner at `addr`.
+fn applied_learner(
+    m: &openraft::RaftMetrics<NodeId, openraft::BasicNode>,
+    id: NodeId,
+    addr: &str,
+) -> bool {
+    let mem = m.membership_config.membership();
+    *m.membership_config.log_id() <= m.last_applied
+        && mem.get_node(&id).is_some_and(|n| n.addr == addr)
+        && mem.voter_ids().all(|v| v != id)
+}
+
+/// That node `id` is a learner at `addr` in the cluster's committed
+/// membership, not only in this node's: a quorum says that this node leads,
+/// and what it lists is applied. A deposed leader that is cut off still lists
+/// as a learner a node that has become a voter since, and a node whose
+/// addition it could not commit. `NoLeader` otherwise: the joiner asks again.
+async fn confirm_learner(ctx: &Ctx, id: NodeId, addr: &str) -> Result<(), Status> {
+    let why = match tokio::time::timeout(CONFIRM_TIMEOUT, ctx.raft.ensure_linearizable()).await {
+        Ok(Ok(_)) => {
+            if applied_learner(&ctx.raft.metrics(), id, addr) {
+                return Ok(());
+            }
+            "the membership is changing".to_string()
+        }
+        Ok(Err(e @ StoreError::NotLeader { .. })) => return Err(status(e)),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => format!("no answer from a quorum within {CONFIRM_TIMEOUT:?}"),
+    };
+    tracing::info!(id, %addr, why, "a join is not confirmed; the joiner asks again");
+    Err(status(StoreError::NoLeader {
+        retry_after_ms: crate::raft::node::NO_LEADER_RETRY_MS,
+    }))
+}
+
 /// Whether the node of `r` is a learner at its address already (a restarted
 /// joiner that asks again); `false`: it is to be added. Refused when it can
 /// be neither.
@@ -831,6 +900,13 @@ async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResp
             .await
             .map_err(status)?;
         tracing::info!(id, %addr, log_index, "added a joining node as a learner");
+    }
+    // A first join opens the joiner to Raft messages, so its acceptance must
+    // be a commit. Not so yet if the node was listed already, nor if another
+    // request added it at the same time: `add_learner` answers for that one's
+    // entry too.
+    if !r.rejoin {
+        confirm_learner(ctx, id, &addr).await?;
     }
     if r.auto_promote {
         spawn_auto_promote(Arc::clone(ctx), id);
@@ -1628,6 +1704,31 @@ impl pb::admin_server::Admin for AdminService {
 #[cfg(test)]
 mod tests {
     use super::check_moved_member_cluster;
+
+    /// A node that was promoted, moved or removed while its join waited for
+    /// the quorum is not accepted, nor is one whose entry is not applied.
+    #[test]
+    fn only_an_applied_learner_is_accepted() {
+        use openraft::{BasicNode, CommittedLeaderId, LogId, Membership, StoredMembership};
+        use std::collections::{BTreeMap, BTreeSet};
+        let at = |index| Some(LogId::new(CommittedLeaderId::new(1, 1), index));
+        let accepted = |voters: &[u64], log: u64, applied: u64, id: u64, addr: &str| {
+            let nodes = BTreeMap::from([(1, BasicNode::new("h:1")), (2, BasicNode::new("h:2"))]);
+            let voters = BTreeSet::from_iter(voters.iter().copied());
+            let mut m = openraft::RaftMetrics::new_initial(1);
+            m.last_applied = at(applied);
+            m.membership_config = std::sync::Arc::new(StoredMembership::new(
+                at(log),
+                Membership::new(vec![voters], nodes),
+            ));
+            super::applied_learner(&m, id, addr)
+        };
+        assert!(accepted(&[1], 5, 5, 2, "h:2"));
+        assert!(!accepted(&[1, 2], 5, 5, 2, "h:2"), "a voter");
+        assert!(!accepted(&[1], 5, 4, 2, "h:2"), "not applied");
+        assert!(!accepted(&[1], 5, 5, 2, "h:3"), "another address");
+        assert!(!accepted(&[1], 5, 5, 3, "h:3"), "not a member");
+    }
 
     /// ADR 0016 D6: a joiner whose TLS mode differs from the cluster's is
     /// refused with a typed, terminal `Tls` error naming the fix.

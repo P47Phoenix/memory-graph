@@ -416,8 +416,8 @@ fn with_old_learner(root: &Path, hold_back: bool) -> (ClusterTestbed, SocketAddr
 
 /// Such a learner, started (or added) again, gets the data if nothing of the
 /// log reaches it before the leader has answered. This holds back every
-/// AppendEntries to it until then, which nothing does outside of a test: see
-/// the next one.
+/// AppendEntries to it until then. With `--join` the node does so itself (see
+/// the next test); with `cluster add-learner` nothing does outside of a test.
 #[test]
 fn a_learner_that_an_older_version_added_gets_the_data_if_it_has_no_log_yet() {
     let _w = watchdog("a_learner_that_an_older_version_added", TEST_LIMIT);
@@ -444,10 +444,9 @@ fn a_learner_that_an_older_version_added_gets_the_data_if_it_has_no_log_yet() {
     }
 }
 
-/// The same `--join` with nothing held back, and a build that takes a while.
+/// The same `--join` with nothing held back, and a build that takes a while:
+/// the node refuses the log until the leader has accepted it.
 #[test]
-#[ignore = "fails until a joining node refuses Raft messages before a leader accepted it \
-            (fix/no-vote-before-join): the log reaches it during the build"]
 fn a_learner_that_an_older_version_added_gets_the_data_when_it_joins_again() {
     let _w = watchdog("an_old_learner_joins_again", TEST_LIMIT);
     let root = tempfile::tempdir().unwrap();

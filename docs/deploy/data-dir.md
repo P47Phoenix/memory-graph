@@ -393,15 +393,17 @@ does not name node 1, run `memory-graph --server n1:7000 cluster transfer-leader
 4. Compare its `describe` with that of node 1, then do the same with the next one.
 
 **Learners and standbys need the `cluster remove` too**, before they start again with a cleared
-directory: as long as the membership lists them, the leader sends them its log at once, and they can
-become members without the data although the join succeeds. Then `cluster status` looks normal, and
-only the comparison of `describe` shows it.
+directory: as long as the leader remembers what they had acknowledged, it takes them for nodes that
+have the data and sends them only its log, and they can become members without the data although the
+join succeeds. Then `cluster status` looks normal, and only the comparison of `describe` shows it.
 
-The same goes for a learner that an older version added and that never received anything, for
-example because its start failed. The leader's `cluster status` shows `nothing matched yet` for it
-(`matched_index` is null in `--json`). Remove it, clear it and join it again; do not just start it or
-use `cluster add-learner`. A node that is down since the leader last started looks the same there;
-if it had all the data before, just start it.
+A learner that an older version added and that never received anything, for example because its
+start failed, does not need that: once all nodes are upgraded, start it with the same `--join` again.
+It takes nothing from the leader until the leader has the snapshot for it. Do not add it with
+`cluster add-learner` instead of `--join`: then the log can reach it first. The leader's `cluster
+status` shows `nothing matched yet` for such a learner (`matched_index` is null in `--json`), but
+also for any node that is down since the leader last started. If that one had all the data before,
+just start it; if it had replayed the log without the data, remove and clear it as above.
 
 If no node has all the data, restore the backup (or `full.redb`) into an empty directory as a new
 cluster, let the other nodes join that one with cleared directories, and index again what was

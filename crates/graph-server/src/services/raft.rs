@@ -6,10 +6,15 @@
 //! * the sender's cluster id (`mg-cluster-id`): required once this node has
 //!   one and must match; a node that has none yet (an uninitialized member)
 //!   adopts it from a leader's `AppendEntries` or `InstallSnapshot`, which
-//!   make it a member, but not from a `Vote`, which any candidate may send;
+//!   make it a member, but not from a `Vote`, which any candidate may send
+//!   and which a node without an id does not grant;
 //! * the sender's extractor version set hash (`mg-extractors-hash`): a
 //!   replica must extract identically (D5), so Raft traffic from a node
 //!   built with other extractors is refused in both directions.
+//!
+//! A node in its first `--join` refuses every call with `UNAVAILABLE` until a
+//! leader has accepted it ([`ClusterIdentity::is_joining`]); senders back off
+//! and try again.
 //!
 //! Disk (D7): a follower whose disk guard trips refuses an `AppendEntries`
 //! that carries entries with `RESOURCE_EXHAUSTED` before appending
@@ -123,6 +128,11 @@ impl RaftService {
                  `{mine}`: a replica must extract identically (ADR 0004 D5)"
             )));
         }
+        if self.identity.is_joining() {
+            return Err(Status::unavailable(
+                "this node is joining; no leader has accepted it yet",
+            ));
+        }
         self.identity
             .check_or_adopt(header(CLUSTER_ID_HEADER), adopt)
             .map_err(Status::failed_precondition)
@@ -173,6 +183,15 @@ impl pb::raft_server::Raft for RaftService {
         req: Request<pb::VoteRequest>,
     ) -> Result<Response<pb::VoteResponse>, Status> {
         self.check_headers(&req, false)?;
+        // Only a voter is asked, and a node becomes one only once it has the
+        // cluster id (`promote_guarded`). So this node lost its data
+        // directory (see `is_joining`), or an older leader promoted it
+        // before its first append arrived; that one votes once it has the id.
+        if self.identity.get().is_none() {
+            return Err(Status::unavailable(
+                "this node has no cluster id yet; it does not vote",
+            ));
+        }
         let rpc = wire::vote_req_from_pb(req.into_inner()).map_err(bad)?;
         let resp = self.raft.vote(rpc).await.map_err(raft_status)?;
         Ok(Response::new(wire::vote_resp_to_pb(&resp)))

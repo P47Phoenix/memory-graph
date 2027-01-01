@@ -8,6 +8,8 @@
 //!   store format, the node id taken) fails the start at once. The answer
 //!   carries the cluster id, adopted and written to `node.json`; the leader
 //!   has added this node as a learner and catches it up by log or snapshot.
+//!   Until then this node refuses every Raft message: it may be a voter
+//!   that lost its data directory ([`ClusterIdentity::is_joining`]).
 //! * Restart (a cluster id in `node.json`): before anything is opened, the
 //!   peer is asked for its cluster id ([`check_peer_cluster`]); another
 //!   cluster is refused with `WrongCluster`, an unreachable peer only
@@ -214,7 +216,9 @@ pub async fn join(
         .await;
         match attempt {
             Ok(Ok(resp)) => {
-                adopt(identity, &resp.cluster_id)?;
+                identity
+                    .joined(&resp.cluster_id)
+                    .map_err(StoreError::Storage)?;
                 tracing::info!(
                     peer = %spec.peer,
                     cluster_id = %resp.cluster_id,
@@ -255,7 +259,9 @@ pub async fn join(
                  accepted the request; last error: {last}. If the leader added node {} as a \
                  learner before the answer was lost, it stays in the membership as a learner \
                  that never runs: remove it (`memory-graph cluster remove {}`) or start this \
-                 node again with the same --join to resume",
+                 node again with the same --join to resume. If the cluster has no leader because \
+                 most of its voters lost their data directories, neither helps: see \"Most voters \
+                 lost their data\" in docs/guide/cluster.md",
                 spec.peer, spec.timeout, req.node_id, req.node_id
             )));
         }
@@ -263,21 +269,6 @@ pub async fn join(
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(2));
     }
-}
-
-fn adopt(identity: &ClusterIdentity, cluster_id: &str) -> Result<(), StoreError> {
-    if let Some(mine) = identity.get() {
-        if mine != cluster_id {
-            return Err(StoreError::WrongCluster {
-                expected: cluster_id.to_string(),
-                found: mine,
-            });
-        }
-        return Ok(());
-    }
-    identity
-        .check_or_adopt(Some(cluster_id), true)
-        .map_err(StoreError::Storage)
 }
 
 /// `--auto-promote`: while this node is a learner, send `Join` again every
