@@ -51,7 +51,7 @@
 //! the outcome (a guard).
 use super::{status, Ctx};
 use crate::forward::{forward_error, Route};
-use crate::raft::node::{gap_in, installing_in};
+use crate::raft::node::{gap_in, installing_in, JoinerReady};
 use crate::raft::{NodeId, RaftSettings};
 use crate::SERVER_VERSION;
 use graph_proto::{pb, PROTOCOL_VERSION};
@@ -257,16 +257,24 @@ fn check_moved_member_cluster(
     Ok(())
 }
 
-/// Before an add: `UNAVAILABLE` while the snapshot the new member needs is
-/// being built ([`RaftNode::ready_for_joiner`]); joiners and the CLI ask
-/// again by themselves.
+/// Before `id` is added: refuse for now while the snapshot it needs is not
+/// there ([`RaftNode::ready_for_joiner`]). Joiners and the CLI ask again by
+/// themselves; the refusal is typed, so a forward passes it on as it is.
 ///
 /// [`RaftNode::ready_for_joiner`]: crate::raft::RaftNode::ready_for_joiner
-async fn ready_for_joiner(ctx: &Ctx) -> Result<(), Status> {
-    if ctx.raft.ready_for_joiner().await.map_err(status)? {
-        return Ok(());
-    }
-    Err(Status::unavailable(ctx.raft.joiner_snapshot_running()))
+async fn ready_for_joiner(ctx: &Ctx, id: NodeId) -> Result<(), Status> {
+    let why = match ctx.raft.ready_for_joiner(id).await.map_err(status)? {
+        JoinerReady::Yes => return Ok(()),
+        JoinerReady::Building => "is still building the snapshot that a new member needs",
+        JoinerReady::Purging => {
+            "has the snapshot that a new member needs, but cannot purge the start of its Raft log \
+             while another member is being sent it"
+        }
+    };
+    Err(graph_proto::error::transient_rejection(format!(
+        "node {} {why} (see `cluster status`); try again",
+        ctx.info.node_id
+    )))
 }
 
 fn check_extractors(ctx: &Ctx, id: NodeId, addr: &str, theirs: &str) -> Result<(), Status> {
@@ -745,6 +753,34 @@ pub(crate) fn tls_mismatch(leader_tls: bool, joiner_tls: bool) -> Option<StoreEr
     }
 }
 
+/// Whether the node of `r` is a learner at its address already (a restarted
+/// joiner that asks again); `false`: it is to be added. Refused when it can
+/// be neither.
+fn joins_as_learner(ctx: &Ctx, r: &pb::JoinRequest) -> Result<bool, Status> {
+    let (id, addr) = (r.node_id, &r.advertise);
+    let m = ctx.raft.metrics();
+    let mem = m.membership_config.membership();
+    match mem.get_node(&id) {
+        Some(n) if n.addr != *addr => Err(rejected(format!(
+            "node {id} is already a member at {}, not {addr}; remove it first (`cluster remove \
+             {id}`) or join with another --node-id",
+            n.addr
+        ))),
+        Some(_) if mem.voter_ids().any(|v| v == id) => Err(rejected(format!(
+            "node {id} is already a voter; a voter restarts from its data directory and never \
+             joins again (an empty directory under a voter's id would have lost its vote and \
+             log: remove the node first)"
+        ))),
+        Some(_) => Ok(true),
+        None if r.rejoin => Err(rejected(format!(
+            "node {id} is not a member of this cluster (it was removed); it is not added back on \
+             its own re-join. Add it again with `cluster add-learner {id} {addr}`, or join it \
+             from an empty data directory"
+        ))),
+        None => Ok(false),
+    }
+}
+
 /// `Join` on the leader.
 async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResponse, Status> {
     ensure_multi_node(ctx)?;
@@ -772,44 +808,19 @@ async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResp
     if let Some(e) = tls_mismatch(ctx.auth.tls().is_some(), r.tls) {
         return Err(status(e));
     }
-    let m = ctx.raft.metrics();
-    let mem = m.membership_config.membership();
     let mut log_index = 0;
-    match mem.get_node(&id) {
-        Some(n) if n.addr != addr => {
-            return Err(rejected(format!(
-                "node {id} is already a member at {}, not {addr}; remove it first (`cluster \
-                 remove {id}`) or join with another --node-id",
-                n.addr
-            )))
-        }
-        Some(_) if mem.voter_ids().any(|v| v == id) => {
-            return Err(rejected(format!(
-                "node {id} is already a voter; a voter restarts from its data directory and \
-                 never joins again (an empty directory under a voter's id would have lost its \
-                 vote and log: remove the node first)"
-            )))
-        }
-        // Already a learner at this address: a restarted joiner asking
-        // again. Nothing to add.
-        Some(_) => {}
-        None if r.rejoin => {
-            return Err(rejected(format!(
-                "node {id} is not a member of this cluster (it was removed); it is not added \
-                 back on its own re-join. Add it again with `cluster add-learner {id} {addr}`, \
-                 or join it from an empty data directory"
-            )))
-        }
-        None => {
-            probe_node(ctx, id, &addr).await?;
-            ready_for_joiner(ctx).await?;
-            log_index = ctx
-                .raft
-                .add_learner(id, &addr, false)
-                .await
-                .map_err(status)?;
-            tracing::info!(id, %addr, log_index, "added a joining node as a learner");
-        }
+    if !joins_as_learner(ctx, &r)? {
+        probe_node(ctx, id, &addr).await?;
+    }
+    ready_for_joiner(ctx, id).await?;
+    // Read again: the wait can be long.
+    if !joins_as_learner(ctx, &r)? {
+        log_index = ctx
+            .raft
+            .add_learner(id, &addr, false)
+            .await
+            .map_err(status)?;
+        tracing::info!(id, %addr, log_index, "added a joining node as a learner");
     }
     if r.auto_promote {
         spawn_auto_promote(Arc::clone(ctx), id);
@@ -1196,33 +1207,18 @@ impl pb::admin_server::Admin for AdminService {
             ));
         }
         ensure_leader_idle(&self.ctx)?;
-        if let Some(n) = self
-            .ctx
-            .raft
-            .metrics()
-            .membership_config
-            .membership()
-            .get_node(&r.node_id)
-        {
-            if n.addr != r.addr {
-                return Err(rejected(format!(
-                    "node {} is already a member at {}, not {}",
-                    r.node_id, n.addr, r.addr
-                )));
+        let m = self.ctx.raft.metrics();
+        let mem = m.membership_config.membership();
+        match mem.get_node(&r.node_id) {
+            // `add_learner` answers for it: a retried add, or a refusal.
+            Some(n) if n.addr != r.addr || mem.voter_ids().any(|v| v == r.node_id) => {}
+            learner => {
+                if learner.is_none() {
+                    probe_node(&self.ctx, r.node_id, &r.addr).await?;
+                }
+                ready_for_joiner(&self.ctx, r.node_id).await?;
             }
-            // Idempotent: already a learner (or a voter) at this address,
-            // e.g. a retried add whose first attempt committed.
-            tracing::info!(
-                node = r.node_id,
-                "add-learner: already a member at this address"
-            );
-            let m = self.ctx.raft.metrics();
-            return Ok(Response::new(pb::AddLearnerResponse {
-                log_index: membership_index(&m),
-            }));
         }
-        probe_node(&self.ctx, r.node_id, &r.addr).await?;
-        ready_for_joiner(&self.ctx).await?;
         let log_index = self
             .ctx
             .raft

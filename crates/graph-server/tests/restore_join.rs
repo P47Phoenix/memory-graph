@@ -9,7 +9,8 @@ use graph_core::NodeKind;
 use graph_server::raft::node::JOINER_SNAPSHOT_WAIT;
 use graph_server::testing::{ClusterTestbed, DeadAddr, CLUSTER_WAIT, TEST_RAFT};
 use graph_server::{InitMode, JoinSpec, RaftSettings, ServeConfig};
-use graph_store::{open_store, Store, StoreRead};
+use graph_store::{open_store, Store, StoreError, StoreRead};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -56,6 +57,39 @@ fn join_cfg(tb: &ClusterTestbed, id: u64, auto_promote: bool) -> ServeConfig {
 fn join(tb: &mut ClusterTestbed, id: u64) {
     let cfg = join_cfg(tb, id, true);
     tb.add_node(id, cfg, exts()).unwrap();
+}
+
+/// An address for a node that must have the same one twice.
+fn free_port() -> SocketAddr {
+    DeadAddr::reserve().to_string().parse().unwrap()
+}
+
+/// What an older version did: `id` is added without any snapshot.
+fn add_without_snapshot(tb: &ClusterTestbed, id: u64, addr: &str) {
+    let raft = tb.node(1).raft().unwrap().raft.clone();
+    let node = openraft::BasicNode::new(addr);
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(raft.add_learner(id, node, false))
+        .unwrap();
+}
+
+/// The builds that node 1 started.
+fn builds(tb: &ClusterTestbed) -> u64 {
+    tb.node(1).raft().unwrap().snapshots.build_state().started
+}
+
+/// Each snapshot build of node 1 takes `long`, then ends with `end`.
+fn slow_builds(tb: &ClusterTestbed, long: Duration, end: fn() -> Result<(), StoreError>) {
+    let snapshots = &tb.node(1).raft().unwrap().snapshots;
+    snapshots.set_build_hook(Some(Arc::new(move |_| {
+        std::thread::sleep(long);
+        end()
+    })));
+}
+
+fn no_build_runs(tb: &ClusterTestbed) -> bool {
+    !tb.node(1).raft().unwrap().snapshots.build_state().running()
 }
 
 fn write(tb: &ClusterTestbed, i: usize) {
@@ -220,7 +254,6 @@ fn a_join_reuses_the_snapshot_there_is() {
     let _w = watchdog("a_join_reuses_the_snapshot", TEST_LIMIT);
     let root = tempfile::tempdir().unwrap();
     let mut tb = restored(1, &backup(root.path()), |_, _| {});
-    let builds = |tb: &ClusterTestbed| tb.node(1).raft().unwrap().snapshots.build_state().started;
     let at = tb
         .client(1)
         .admin_trigger_snapshot(None)
@@ -238,6 +271,22 @@ fn a_join_reuses_the_snapshot_there_is() {
     for n in [2, 3] {
         assert_eq!(tb.node(n).raft().unwrap().snapshots_installed(), 1);
     }
+}
+
+/// `cluster snapshot` in the one-off run that restores, then a restart: the
+/// snapshot is still the one that the members get.
+#[test]
+fn a_snapshot_made_before_a_restart_is_reused() {
+    let _w = watchdog("a_snapshot_made_before_a_restart", TEST_LIMIT);
+    let root = tempfile::tempdir().unwrap();
+    let mut tb = restored(1, &backup(root.path()), |_, _| {});
+    tb.client(1).admin_trigger_snapshot(None).unwrap();
+    tb.node_mut(1).stop();
+    restart(&mut tb);
+    join(&mut tb, 2);
+    tb.wait_voters(&[1, 2], CLUSTER_WAIT);
+    assert_all_hold(&tb, &[1, 2], FILES);
+    assert_eq!(builds(&tb), 0, "since the restart");
 }
 
 /// Without room for the snapshot nobody is added, and the refusal says why;
@@ -287,10 +336,7 @@ fn two_joins_at_once_share_one_snapshot() {
         }
     });
     assert_all_hold(&tb, &[1, 2, 3], FILES);
-    assert_eq!(
-        tb.node(1).raft().unwrap().snapshots.build_state().started,
-        1
-    );
+    assert_eq!(builds(&tb), 1);
 }
 
 /// Node 1 restored, its snapshot builds taking longer than one request to
@@ -298,20 +344,12 @@ fn two_joins_at_once_share_one_snapshot() {
 fn slow_to_build(root: &Path) -> (ClusterTestbed, Duration) {
     let tb = restored(1, &backup(root), |_, _| {});
     let long = JOINER_SNAPSHOT_WAIT + Duration::from_secs(2);
-    tb.node(1)
-        .raft()
-        .unwrap()
-        .snapshots
-        .set_build_hook(Some(Arc::new(move |_| {
-            std::thread::sleep(long);
-            Ok(())
-        })));
+    slow_builds(&tb, long, || Ok(()));
     (tb, long)
 }
 
 fn assert_joined_with_one_build(tb: &ClusterTestbed) {
-    let snapshots = &tb.node(1).raft().unwrap().snapshots;
-    assert_eq!(snapshots.build_state().started, 1);
+    assert_eq!(builds(tb), 1);
     tb.wait_voters(&[1, 2], CLUSTER_WAIT);
     assert_all_hold(tb, &[1, 2], FILES);
 }
@@ -346,13 +384,250 @@ fn a_join_that_gave_up_during_the_build_is_resumed() {
         unreachable!()
     };
     spec.timeout = Duration::from_secs(1);
-    let port = DeadAddr::reserve();
-    cfg.listen = port.to_string().parse().unwrap();
-    drop(port);
+    cfg.listen = free_port();
     let e = tb.add_node(2, cfg.clone(), exts()).unwrap_err().to_string();
     assert!(e.contains("still building the snapshot"), "{e}");
     assert_eq!(tb.membership(1).0.len(), 1);
     assert!(tb.membership(1).1.is_empty());
     tb.add_node(2, cfg, exts()).unwrap();
     assert_joined_with_one_build(&tb);
+}
+
+/// A learner that an older version added and that never received anything:
+/// the leader is upgraded, and the node started again (or added again).
+/// It is not new, and still must get the data before it can be a voter.
+#[test]
+fn a_learner_that_an_older_version_added_gets_the_data() {
+    let _w = watchdog("a_learner_that_an_older_version_added", TEST_LIMIT);
+    for again in ["--join", "add-learner"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut tb = restored(1, &backup(root.path()), |_, _| {});
+        let addr = free_port();
+        // Node 2 receives nothing until the leader has answered.
+        tb.drop_append_entries_to(2);
+        add_without_snapshot(&tb, 2, &addr.to_string());
+        tb.node_mut(1).stop();
+        restart(&mut tb);
+        write(&tb, FILES);
+        if again == "--join" {
+            let mut cfg = join_cfg(&tb, 2, true);
+            cfg.listen = addr;
+            tb.add_node(2, cfg, exts()).unwrap();
+            tb.heal();
+        } else {
+            let mut cfg = tb.node_config(2, InitMode::Uninitialized);
+            cfg.listen = addr;
+            tb.add_node(2, cfg, exts()).unwrap();
+            let c = tb.client(1);
+            c.admin_add_learner(2, &addr.to_string(), false).unwrap();
+            tb.heal();
+            tb.node(1)
+                .raft()
+                .unwrap()
+                .raft
+                .metrics()
+                .borrow()
+                .purged
+                .expect("the log is purged before the answer");
+            assert_all_hold(&tb, &[1, 2], FILES + 1);
+            c.admin_promote(2).unwrap();
+        }
+        tb.wait_voters(&[1, 2], CLUSTER_WAIT);
+        assert_all_hold(&tb, &[1, 2], FILES + 1);
+    }
+}
+
+/// `cluster add-learner` during a long build, asked of the leader and of
+/// another member: it asks again until the snapshot is there, and with too
+/// short a deadline it says what it waited for.
+#[test]
+fn add_learner_outlasts_a_long_snapshot_build() {
+    let _w = watchdog("add_learner_outlasts_a_long_build", TEST_LIMIT);
+    for via in [1, 2] {
+        let root = tempfile::tempdir().unwrap();
+        let (tb, long) = slow_to_build_with_follower(root.path());
+        let addr = tb.node(3).endpoint();
+        let mut short = ClientConfig::new(tb.node(via).endpoint());
+        short.write_deadline = Duration::from_secs(1);
+        let short = RemoteStore::connect(short).unwrap();
+        let e = short.admin_add_learner(3, &addr, true).unwrap_err();
+        assert!(
+            matches!(&e, StoreError::Rejected(m) if m.contains("still building the snapshot")),
+            "via node {via}: {e:?}"
+        );
+        // The same again, by now on the build that runs.
+        wait_until("the build ends", || no_build_runs(&tb));
+        assert_eq!(builds(&tb), 1);
+
+        let root = tempfile::tempdir().unwrap();
+        let (tb, _) = slow_to_build_with_follower(root.path());
+        let started = Instant::now();
+        tb.client(via)
+            .admin_add_learner(3, &tb.node(3).endpoint(), true)
+            .unwrap_or_else(|e| panic!("via node {via}: {e:?}"));
+        assert!(started.elapsed() >= long);
+        assert_eq!(builds(&tb), 1);
+        assert_all_hold(&tb, &[1, 3], FILES);
+    }
+}
+
+/// [`slow_to_build`], with node 2 as a learner that was added without a
+/// snapshot (so the log is not purged yet) and passes requests on, and node
+/// 3 waiting to be added.
+fn slow_to_build_with_follower(root: &Path) -> (ClusterTestbed, Duration) {
+    let tb = restored(3, &backup(root), |_, _| {});
+    let long = JOINER_SNAPSHOT_WAIT + Duration::from_secs(2);
+    slow_builds(&tb, long, || Ok(()));
+    add_without_snapshot(&tb, 2, &tb.node(2).endpoint());
+    wait_node_applied(&tb.client(2), tb.leader_last_log_index());
+    (tb, long)
+}
+
+/// The same for `--join` through a member that is not the leader.
+#[test]
+fn a_join_through_a_follower_outlasts_a_long_snapshot_build() {
+    let _w = watchdog("a_join_through_a_follower", TEST_LIMIT);
+    let root = tempfile::tempdir().unwrap();
+    let (mut tb, long) = slow_to_build_with_follower(root.path());
+    let mut spec = JoinSpec::new(tb.node(2).endpoint());
+    spec.timeout = long * 3;
+    let cfg = tb.node_config(4, InitMode::Join(spec));
+    tb.add_node(4, cfg, exts()).unwrap();
+    assert_eq!(builds(&tb), 1);
+    assert_all_hold(&tb, &[1, 4], FILES);
+}
+
+/// A build that fails after the first answer ("still building") ends the
+/// join with its error; it is not started again behind the joiner's back.
+#[test]
+fn a_build_that_fails_late_is_reported_and_not_repeated() {
+    let _w = watchdog("a_build_that_fails_late", TEST_LIMIT);
+    fn broken() -> Result<(), StoreError> {
+        Err(StoreError::Storage("the disk broke".into()))
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut tb = restored(1, &backup(root.path()), |_, _| {});
+    slow_builds(&tb, JOINER_SNAPSHOT_WAIT + Duration::from_secs(2), broken);
+    let mut cfg = join_cfg(&tb, 2, true);
+    if let InitMode::Join(spec) = &mut cfg.init {
+        spec.timeout = JOINER_SNAPSHOT_WAIT * 6;
+    }
+    let e = tb.add_node(2, cfg, exts()).unwrap_err().to_string();
+    assert!(
+        e.contains("the disk broke") && e.contains("no member was added"),
+        "{e}"
+    );
+    assert_eq!(builds(&tb), 1);
+
+    // Also when it fails while nobody waits: the next request hears of it.
+    let mut short = ClientConfig::new(tb.node(1).endpoint());
+    short.write_deadline = Duration::from_secs(1);
+    let short = RemoteStore::connect(short).unwrap();
+    let other = ClusterTestbed::new(3, exts());
+    let addr = other.node(3).endpoint();
+    let e = short.admin_add_learner(3, &addr, true).unwrap_err();
+    assert!(e.to_string().contains("still building"), "{e}");
+    wait_until("the build fails", || no_build_runs(&tb));
+    let e = short.admin_add_learner(3, &addr, true).unwrap_err();
+    assert!(e.to_string().contains("the disk broke"), "{e}");
+    assert_eq!(builds(&tb), 2);
+    assert!(tb.membership(1).1.is_empty());
+
+    // Told once: after the repair the next one builds again.
+    slow_builds(&tb, Duration::ZERO, || Ok(()));
+    join(&mut tb, 4);
+    tb.wait_voters(&[1, 4], CLUSTER_WAIT);
+    assert_all_hold(&tb, &[1, 4], FILES);
+}
+
+/// Two servers that both say they are node 2, added while the snapshot is
+/// built: one is a member, the other is refused.
+#[test]
+fn one_id_is_not_added_at_two_addresses_during_a_build() {
+    let _w = watchdog("one_id_at_two_addresses", TEST_LIMIT);
+    let root = tempfile::tempdir().unwrap();
+    let tb = restored(2, &backup(root.path()), |_, _| {});
+    let other = ClusterTestbed::new(2, exts());
+    slow_builds(&tb, Duration::from_secs(2), || Ok(()));
+    let addrs = [tb.node(2).endpoint(), other.node(2).endpoint()];
+    let results: Vec<_> = std::thread::scope(|s| {
+        let asked: Vec<_> = addrs
+            .iter()
+            .map(|a| s.spawn(|| tb.client(1).admin_add_learner(2, a, false)))
+            .collect();
+        asked.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let refused: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert_eq!(refused.len(), 1, "{results:?}");
+    assert!(
+        refused[0].to_string().contains("already a member at"),
+        "{results:?}"
+    );
+}
+
+/// An empty store needs no snapshot: everything to come is in the log.
+#[test]
+fn no_snapshot_is_built_for_an_empty_cluster() {
+    let _w = watchdog("no_snapshot_for_an_empty_cluster", TEST_LIMIT);
+    let mut tb = ClusterTestbed::new(3, exts());
+    tb.form();
+    assert_eq!(builds(&tb), 0);
+    assert!(tb.node(1).raft().unwrap().metrics().purged.is_none());
+}
+
+/// Only what `log_keep_entries` allows is purged, and at least one entry.
+#[test]
+fn a_join_purges_no_more_of_the_log_than_it_must() {
+    let _w = watchdog("a_join_purges_no_more", TEST_LIMIT);
+    for keep in [3, 1000] {
+        let root = tempfile::tempdir().unwrap();
+        let mut tb = restored(1, &backup(root.path()), |_, c| {
+            c.raft = Some(RaftSettings {
+                log_keep_entries: keep,
+                ..TEST_RAFT
+            });
+        });
+        for i in 0..6 {
+            write(&tb, FILES + i);
+        }
+        let at = tb.leader_last_log_index();
+        assert!(at > 3);
+        join(&mut tb, 2);
+        let purged = tb.node(1).raft().unwrap().metrics().purged;
+        assert_eq!(
+            purged.map(|l| l.index),
+            Some(at.saturating_sub(keep)),
+            "{keep}"
+        );
+        assert_all_hold(&tb, &[1, 2], FILES + 6);
+    }
+}
+
+/// A build that runs already is waited for. The disk has no room for a
+/// second copy while the first is written, so to ask for one would fail.
+#[test]
+fn a_join_waits_for_the_build_that_runs_already() {
+    let _w = watchdog("a_join_waits_for_the_build", TEST_LIMIT);
+    let root = tempfile::tempdir().unwrap();
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let probe = Arc::clone(&free);
+    let mut tb = restored(1, &backup(root.path()), move |_, c| {
+        let probe = Arc::clone(&probe);
+        c.free_space_probe = Some(Arc::new(move |_| Some(probe.load(Ordering::SeqCst))));
+    });
+    slow_builds(&tb, Duration::from_secs(2), || Ok(()));
+    let c = tb.client(1);
+    let running = std::thread::spawn(move || c.admin_trigger_snapshot(None));
+    wait_until("the build starts", || builds(&tb) == 1);
+    // A write above what that build covers.
+    write(&tb, FILES);
+    free.store(1000, Ordering::SeqCst);
+    let joined = join_cfg(&tb, 2, true);
+    let joined = tb.add_node(2, joined, exts());
+    free.store(u64::MAX, Ordering::SeqCst);
+    joined.unwrap();
+    running.join().unwrap().unwrap();
+    assert_eq!(builds(&tb), 1);
+    tb.wait_voters(&[1, 2], CLUSTER_WAIT);
+    assert_all_hold(&tb, &[1, 2], FILES + 1);
 }

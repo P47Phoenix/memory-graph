@@ -344,6 +344,11 @@ In Compose: `down -v`, then start node1 once by hand with `--restore` on its vol
 `up -d --wait`. In Kubernetes: scale to 0, delete the claims, restore into pod 0's new claim with
 a one-off pod running the same command, then scale back to 3.
 
+With a large backup, make the snapshot for the other nodes in that same one-off run: once it
+prints `listening on`, run `cluster snapshot` against it, and stop it when that has answered. The
+snapshot stays in the data directory and is used after the restart, so the other nodes do not wait
+for a build when they join.
+
 ### Members without the data of a restore
 
 Before this was fixed, nodes that joined a restored node replayed only its new log: they
@@ -358,25 +363,35 @@ for n in n1:7000 n2:7000 n3:7000; do memory-graph --server $n describe --json > 
 ```
 
 The `applied_index` in `cluster status --json` must be the same on all of them, and the repos and
-their file counts too. If a node has less, then **first** save what the node with the most data has,
-and keep the backup you restored from:
+their file counts too. Ask learners and standbys as well: they get their data the same way, and a
+standby without it becomes a voter without it. If a node has less, then **first** save what the
+node with the most data has, and keep the backup you restored from:
 
 ```sh
 memory-graph --server n1:7000 cluster snapshot --out full.redb     # the node asked is the one copied
 memory-graph --db full.redb describe                               # everything is there?
 ```
 
-Then, with every node upgraded:
+Then upgrade every node, and ask node 1 again (`describe`): it must still have all the data, because
+another node can have led during the upgrade and sent it a snapshot. If it does not, go on below
+with "If no node has all the data", from `full.redb`.
 
-1. Make the node with the data the leader: `cluster transfer-leader 1`. Do this before anything
-   else: every node that joins gets what the leader has.
-2. Remove one node without the data: `cluster remove 3 --force`.
-3. Stop it, clear its data directory, and start it with `--join n1:7000 --auto-promote`.
-4. Compare its `describe` with that of node 1 again, then do the same with the next one. Before the
-   second one, check that node 1 still leads.
+Every node that joins gets what the leader has. So run `cluster leader` **right before each step 1
+and each step 3**; if it does not name node 1, run `cluster transfer-leader 1` first.
 
-If no node has all the data, restore the backup into an empty directory as a new cluster, let the
-other nodes join that one with cleared directories, and index again what was written since.
+1. Remove one node without the data: `cluster remove 3 --force`.
+2. Stop it and **clear its data directory**. This is not optional: a node that keeps its directory
+   goes on from the log it has and never gets the data. Its log may suggest `cluster add-learner`
+   after the removal; do not do that, for the same reason.
+3. Start it with `--join n1:7000 --auto-promote` (a standby: with `--standby`).
+4. Compare its `describe` with that of node 1, then do the same with the next one.
+
+A learner that is still in the membership is not repaired by starting it again either, once it has
+replayed the log. Only one that never received anything gets the snapshot.
+
+If no node has all the data, restore the backup (or `full.redb`) into an empty directory as a new
+cluster, let the other nodes join that one with cleared directories, and index again what was
+written since.
 
 ## Moving a node
 
