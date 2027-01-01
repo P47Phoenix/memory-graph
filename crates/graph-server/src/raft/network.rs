@@ -852,9 +852,11 @@ impl RaftNetwork<TypeConfig> for GrpcConnection {
                     "a learner lost Raft log entries it had acknowledged: its data directory was \
                      cleared, or put back to an older copy. A learner has no vote and no write \
                      counts on it, so nothing is at risk and the leader catches it up. If it was \
-                     cleared on purpose there is nothing to do, unless the learner stops because \
-                     entries are lost: then remove it from the cluster, clear its data directory \
-                     and join it again"
+                     cleared on purpose there is nothing to do, with two exceptions. If the \
+                     learner stops because entries are lost, or if this cluster was restored from \
+                     a backup (--restore) and the leader's log was never purged (the learner then \
+                     lacks the restored data), remove it from the cluster, clear its data \
+                     directory and join it again"
                 );
             } else {
                 tracing::error!(

@@ -816,7 +816,11 @@ async fn join_guarded(ctx: &Arc<Ctx>, r: pb::JoinRequest) -> Result<pb::JoinResp
     if !joins_as_learner(ctx, &r)? {
         probe_node(ctx, id, &addr).await?;
     }
-    ready_for_joiner(ctx, id).await?;
+    // A re-join adds nobody. A refusal for want of a snapshot would end it,
+    // and the node would stay a learner until it is restarted.
+    if !r.rejoin {
+        ready_for_joiner(ctx, id).await?;
+    }
     // Read again: the wait can be long.
     if joins_as_learner(ctx, &r)? {
         // Already a learner at this address: nothing to add.

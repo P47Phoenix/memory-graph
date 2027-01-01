@@ -6,6 +6,7 @@ use support::*;
 
 use graph_client::{ClientConfig, ReadMode, RemoteStore};
 use graph_core::NodeKind;
+use graph_proto::pb::admin_client::AdminClient;
 use graph_server::raft::node::JOINER_SNAPSHOT_WAIT;
 use graph_server::testing::{ClusterTestbed, DeadAddr, CLUSTER_WAIT, TEST_RAFT};
 use graph_server::{InitMode, JoinSpec, RaftSettings, ServeConfig};
@@ -457,6 +458,46 @@ fn a_learner_that_an_older_version_added_gets_the_data_when_it_joins_again() {
     tb.add_node(2, cfg, exts()).unwrap();
     tb.wait_voters(&[1, 2], CLUSTER_WAIT);
     assert_all_hold(&tb, &[1, 2], FILES + 1);
+}
+
+/// A running learner that asks again for its promotion, right after the
+/// leader restarted (which then knows nothing of what it acknowledged), is
+/// not refused because there is no room for a snapshot. A first join is.
+#[test]
+fn a_rejoin_needs_no_snapshot() {
+    let _w = watchdog("a_rejoin_needs_no_snapshot", TEST_LIMIT);
+    let root = tempfile::tempdir().unwrap();
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let probe = Arc::clone(&free);
+    let mut tb = restored(2, &backup(root.path()), move |_, c| {
+        let probe = Arc::clone(&probe);
+        c.free_space_probe = Some(Arc::new(move |_| Some(probe.load(Ordering::SeqCst))));
+    });
+    let addr = tb.node(2).endpoint();
+    add_without_snapshot(&tb, 2, &addr);
+    wait_node_applied(&tb.client(2), tb.leader_last_log_index());
+    tb.node_mut(1).stop();
+    tb.drop_append_entries_to(2);
+    restart(&mut tb);
+    write(&tb, FILES);
+    free.store(1000, Ordering::SeqCst);
+
+    let leader = tb.node(1).endpoint();
+    let hash = tb.client(1).admin_status().unwrap().extractors_hash;
+    let ask = |rejoin: bool| {
+        let mut req = graph_server::join::join_request(2, &addr, &hash, false);
+        req.rejoin = rejoin;
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let ch = graph_server::testing::connect(format!("http://{leader}")).await;
+            AdminClient::with_interceptor(ch, graph_proto::SendVersion)
+                .join(req)
+                .await
+        })
+    };
+    ask(true).expect("a re-join");
+    assert!(tb.node(1).raft().unwrap().metrics().purged.is_none());
+    let e = ask(false).unwrap_err();
+    assert_eq!(e.code(), tonic::Code::ResourceExhausted, "{e:?}");
 }
 
 /// `cluster add-learner` during a long build, asked of the leader and of
